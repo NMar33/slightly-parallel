@@ -273,6 +273,8 @@ class Segment:
         self.usage: dict[str, dict] = {}
         self.starts: dict[str, dict] = {}
         self.compacts: list[float] = []
+        self.boundaries: list[tuple[str, float]] = []
+        self.compact_floor = 0
         self.from_top = self.end == 0
         self.facts = Facts()
         # The last prompt in the stretch was the tool's own — a helper's
@@ -284,15 +286,19 @@ class Segment:
     def usage_lines(self) -> list[dict]:
         return list(self.usage.values())
 
-    def read(self) -> "Segment":
+    def read(self, *, tail_only: bool = False) -> "Segment":
         try:
             with open(self.path, "rb") as fh:
                 size = fh.seek(0, 2)
                 if self.end > size:
+                    if tail_only:
+                        return self
                     self.end = 0        # another file under the old name
                 if self.end:
                     fh.seek(self.end - 1)
                     if fh.read(1) != b"\n":
+                        if tail_only:
+                            return self
                         self.end = 0    # not where a line begins: trust nothing
                 if self.end == 0:
                     self.from_top = True
@@ -308,6 +314,10 @@ class Segment:
                         continue
                     if isinstance(rec, dict):
                         try:
+                            offset = self.end - len(raw)
+                            if offset >= self.compact_floor and raw.endswith(b"\n"):
+                                if boundary := shared.compact_boundary(rec, raw, offset):
+                                    self.boundaries.append(boundary)
                             self._take(rec)
                         except Exception:  # noqa: BLE001 — a record of an unknown shape is skipped, never the turn
                             continue
@@ -710,7 +720,7 @@ OVERTAKEN = OPEN_TURN_REASONS["overtaken"]
 
 def _read_segment(transcript_path: str, pos: int) -> Segment:
     seg = Segment(transcript_path, pos, _turntimes())
-    seg.read()
+    seg.read(tail_only=True)
     return seg
 
 
@@ -902,6 +912,8 @@ def main() -> int:
             seg = Segment(transcript_path, cap.transcript_pos(transcript_path), _turntimes() if stop else None)
             seg.session_id = session_id
             if transcript_path:
+                if args.tool == "claude-code":
+                    seg.compact_floor = cap.compact_floor(transcript_path, session_id)
                 seg.read()
                 tries = 0
                 while stop and not given and not seg.text and tries < _STOP_RETRIES:
@@ -923,8 +935,8 @@ def main() -> int:
                     seg.usage_lines() + (helpers.usage if helpers else []),
                     {**seg.starts, **(helpers.starts if helpers else {})}, compacts=seg.compacts,
                     whole=bool(transcript_path) and (seg.from_top or bool(helpers and helpers.replay)))
-            if args.tool == "claude-code" and seg.compacts:
-                cap.note_compacts(seg.compacts)
+            if args.tool == "claude-code" and seg.boundaries:
+                cap.note_compacts([], keys=seg.boundaries, session=session_id, path=transcript_path)
             if not stop:
                 return 0
             kept = not cap.usage_failed

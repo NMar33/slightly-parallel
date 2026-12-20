@@ -3551,6 +3551,248 @@ def test_late_carry_flush_preserves_new_memory_read(tmp_path: Path) -> None:
     assert cap._read_pending_restore_doc()["pending"][0]["read_id"] == "mr_new"
 
 
+def _count_reads(monkeypatch, target: Path) -> list[int]:
+    import builtins
+    import io
+
+    counts = []
+
+    class Meter:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def read(self, *args):
+            data = self.stream.read(*args)
+            counts.append(len(data))
+            return data
+
+        def readline(self, *args):
+            data = self.stream.readline(*args)
+            counts.append(len(data))
+            return data
+
+        def __iter__(self):
+            for line in self.stream:
+                counts.append(len(line))
+                yield line
+
+    def wrap(opener):
+        def measured(file, mode="r", *args, **kwargs):
+            f = opener(file, mode, *args, **kwargs)
+            return Meter(f) if str(file) == str(target) and "r" in mode else f
+        return measured
+
+    for module in (io, builtins):
+        monkeypatch.setattr(module, "open", wrap(module.open))
+    return counts
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_compact_tail_byte_budget_before_and_after_stop(tmp_path: Path, monkeypatch, enabled: bool):
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": enabled})
+    tr = tmp_path / "transcript.jsonl"
+    tr.write_bytes((b'{"text":"' + b"x" * 4096 + b'"}\n') * 512)
+    _seed_completed_chat(tmp_path, "sample", [("ask", "reply")], transcript_path=tr)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "sample")
+    monkeypatch.setattr(cap, "_post_memory_endpoint", lambda *a, **kw: (200, {"read_id": "mr_sample"}))
+    counts = _count_reads(monkeypatch, tr)
+
+    def run(via="prompt"):
+        counts.clear()
+        cap.handle_compaction_restore(via=via, transcript_path=str(tr), session_id="sample", after_turn=1)
+        return sum(counts)
+
+    assert run() < capture.COMPACT_TAIL_BYTES + 32_768
+    assert cap.transcript_pos(str(tr)) == 0
+    assert run() < 32_768
+    with tr.open("ab") as out:
+        out.write(b"{}\n" * 400_000)
+    cap.note_stop([], found_text=True, transcript=(str(tr), tr.stat().st_size))
+    cap.note_compacts([100.0], keys=[("uuid:stop", 100.0)], session="sample", path=str(tr))
+    assert run() < 32_768
+    if enabled:
+        assert cap._read_pending_restore_doc()["pending"][0]["delivery_key"] == ["sample", "uuid:stop"]
+    assert run("session-start") < 32_768
+    assert run() < 32_768
+
+
+def test_compact_tail_partial_line_rotation_and_busy_checkpoint(tmp_path: Path, monkeypatch):
+    from contextlib import nullcontext
+
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    tr = tmp_path / "session.jsonl"
+    tr.write_bytes(b'{}\n{"type":"system","subtype":"compact_boundary","uuid":"first"}')
+    _seed_completed_chat(tmp_path, "sample", [("ask", "reply")], transcript_path=tr)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "sample")
+    monkeypatch.setattr(cap, "_post_memory_endpoint", lambda *a, **kw: (200, {"read_id": "mr_sample"}))
+
+    def run():
+        cap.handle_compaction_restore(via="prompt", transcript_path=str(tr), session_id="sample")
+        return [r["delivery_key"][1] for r in cap._read_pending_restore_doc()["pending"]]
+
+    assert run() == [] and cap._load_meta()["compact_scan"]["pos"] == 3
+    with tr.open("ab") as f:
+        f.write(b'\n')
+    with monkeypatch.context() as patch:
+        patch.setattr(cap, "_restore_lock", lambda: nullcontext(False))
+        assert run() == [] and cap._load_meta()["compact_scan"]["pos"] == 3
+    assert run() == ["uuid:first"]
+    for key in ("other", "x", "third"):
+        tr.write_text(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": key}) + "\n")
+        assert "uuid:" + key in run()
+
+
+def test_reminder_tail_byte_budget_and_rebuild(tmp_path: Path, monkeypatch):
+    _write_settings(tmp_path, {"enabled": True, "grace_turns": 1, "unmarked_turns_limit": 1})
+    folder = _seed_completed_chat(tmp_path, "sample", [("ask", "я" * 5000)] * 40)
+    path = folder / "chat.md"
+    counts = _count_reads(monkeypatch, path)
+    assert not chatmarkup_core.check_pre_turn_reminder(folder, tmp_path, 41)
+    assert sum(counts) < 1024
+    chatmarkup_core.prime_reminder_cache(folder)
+    assert sum(counts) >= path.stat().st_size
+    counts.clear()
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("\n## Turn 41 · 2026-12-18T10:41:00\n**User**: new\n")
+    notice = chatmarkup_core.check_pre_turn_reminder(folder, tmp_path, 41)
+    assert "[SP Memory]" in notice
+    assert sum(counts) < 16_384
+    doc = json.loads((folder / "memory" / "reminder_state.json").read_text())
+    cache = doc["turn_index"]
+    assert len(cache["rows"]) == 40 and "ask" not in json.dumps(cache)
+    for suffix in ("**Agent**: reply\n", "\n## Turn 42 · 2026-12-18T10:42:00 · ping\n**User**: ping\n"):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(suffix)
+        updated = chatmarkup_core._summary_rows(folder, cache, rebuild=False)
+        assert updated == chatmarkup_core._summary_rows(folder, {}, rebuild=True)
+        cache = updated
+
+
+def test_compact_tail_reply_checkpoint_survives_session_start(tmp_path: Path):
+    capture = _load_capture()
+    tr = tmp_path / "s.jsonl"
+    tr.write_bytes(b"{}\n" * 500_000)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "sample")
+    cap.open_turn("first", deliver=True, transcript_path=str(tr), defer_restore=True)
+    start = tr.stat().st_size
+    with tr.open("ab") as f:
+        f.write(b'{"type":"assistant","message":{"content":"reply"}}\n')
+        f.write(b'{"type":"system","subtype":"compact_boundary","uuid":"new"}\n')
+    cap.handle_compaction_restore(via="session-start", session_id="s", transcript_path=str(tr))
+    assert capture._overtaken_pos(cap._load_meta(), str(tr)) == start
+    assert cap.compact_floor(str(tr), "s") == tr.stat().st_size
+
+
+def test_compact_tail_giant_record_and_busy_meta(tmp_path: Path):
+    capture = _load_capture()
+    tr = tmp_path / "s.jsonl"
+    tr.write_text(json.dumps({"isCompactSummary": True, "uuid": "long", "content": "x" * 530_000}))
+    cap = capture.TurnCapture(tmp_path, "DEMO", "sample", lock_timeout_s=0.01)
+    cap.open_turn("first", deliver=True)
+    with capture.shared.locked(cap.meta_path) as held:
+        assert held
+        assert not cap.handle_compaction_restore(via="prompt", session_id="s", transcript_path=str(tr))
+    cap.handle_compaction_restore(via="prompt", session_id="s", transcript_path=str(tr))
+    with tr.open("ab") as stream:
+        stream.write(b"\n")
+    cap.handle_compaction_restore(via="prompt", session_id="s", transcript_path=str(tr))
+    assert cap.compact_floor(str(tr), "s") == 0  # Stop must still process the whole record.
+
+
+@pytest.mark.parametrize("separator", ["\r", "\n", "\r\n"])
+def test_reminder_tail_header_parity(tmp_path: Path, separator: str):
+    path = tmp_path / "chat.md"
+    data = [
+        "## Turn 01 · 2026-01-01T00:00:00 · ping", "**User**: ignored",
+        "## Turn ٢ · 2026-01-01T00:00:00", "**User**: abc",
+        "## Turn 3 · 2026-99-99T00:00:00", "**Agent**: xyz",
+    ]
+    path.write_bytes(separator.join(data).encode())
+    index = chatmarkup_core._summary_rows(tmp_path, None, rebuild=True)
+    assert index and index["final"][0][0] == 2
+    assert [r[0] for r in index["rows"] + index["final"]] == [
+        row["turn"] for row in chatmarkup_core.parse_chat_turns(path)
+    ]
+    assert chatmarkup_core._summary_rows(tmp_path, index, rebuild=False) == index
+
+
+def test_compact_tail_old_stop_cannot_skip_events_after_rotation(tmp_path: Path):
+    capture = _load_capture()
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(b"{}\n" * 100)
+    meta = {"transcript_pos": {"path": str(path), "pos": 300}}
+    _, meta["compact_scan"] = capture._scan_compacts(str(path), "s", meta)
+    path.write_bytes(b"{}\n")
+    _, meta["compact_scan"] = capture._scan_compacts(str(path), "s", meta)
+    with path.open("ab") as stream:
+        stream.write(b'{"subtype":"compact_boundary","uuid":"keep"}\n' + b"{}\n" * 110)
+    found, _ = capture._scan_compacts(str(path), "s", meta)
+    assert [key for key, _ in found] == ["uuid:keep"]
+
+
+def test_compact_tail_overtaken_never_bootstraps(tmp_path: Path, monkeypatch):
+    capture = _load_capture()
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(b'{}\n{"content":"' + b"x" * 10000)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "sample")
+    cap.open_turn("first", defer_restore=True, transcript_path=str(path))
+    assert capture._overtaken_pos(cap._load_meta(), str(path)) == 3
+    monkeypatch.setattr(cap, "prime_reminders", lambda: pytest.fail("bootstrap during a prompt"))
+    assert cap.close_open_turn(reason="overtaken", incoming_prompt="next")
+
+
+def test_compact_tail_legacy_meta_replaced_transcript(tmp_path: Path, monkeypatch):
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(b"{}\n" * 100)
+    folder = _seed_completed_chat(tmp_path, "sample", [("ask", "reply")], transcript_path=path)
+    meta_path = folder / "meta.json"
+    old = json.loads(meta_path.read_text())
+    assert {"compact_scan", "compact_keys", "pending_claude_pos"}.isdisjoint(old)
+    old["transcript_pos"]["pos"] = path.stat().st_size
+    meta_path.write_text(json.dumps(old))
+    path.write_bytes(b'{"type":"system","subtype":"compact_boundary","uuid":"keep"}\n' + b"{}\n" * 110)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "sample")
+    monkeypatch.setattr(cap, "_post_memory_endpoint", lambda *a, **kw: (200, {"read_id": "mr_kept"}))
+    for _ in range(2):
+        assert "mr_kept" in cap.handle_compaction_restore(via="prompt", session_id="s", transcript_path=str(path))
+        pending, = cap._read_pending_restore_doc()["pending"]
+        assert pending["delivery_key"] == ["s", "uuid:keep"]
+        assert cap._load_meta()["transcript_pos"] == old["transcript_pos"]
+
+
+def test_reminder_tail_legacy_state_and_format_rebuild(tmp_path: Path):
+    _write_settings(tmp_path, {"enabled": True, "grace_turns": 1})
+    folder = _seed_completed_chat(tmp_path, "sample", [("ask", "answer")] * 3)
+    path = folder / "memory" / "reminder_state.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"last_reminded_turn": 3}))
+    chatmarkup_core.check_pre_turn_reminder(folder, tmp_path, 4)
+    state = json.loads(path.read_text())
+    expected = state["turn_index"]
+    assert expected["format"] == 1 and expected["rows"]
+    for version in ({}, {"format": 2}, {"format": True}):
+        stale = {k: v for k, v in expected.items() if k != "format"}
+        stale.update(version, rows=[[99, 0, True]])
+        path.write_text(json.dumps({**state, "turn_index": stale}))
+        chatmarkup_core.check_pre_turn_reminder(folder, tmp_path, 4)
+        rebuilt = json.loads(path.read_text())
+        assert rebuilt["turn_index"] == expected
+        assert rebuilt["last_reminded_turn"] == state["last_reminded_turn"]
+
+
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 def test_claude_warning_budget_on_text_stdout(tmp_path: Path, monkeypatch, newline: str):
     import io

@@ -177,8 +177,8 @@ TOOLS: dict[str, str] = {
     "notes": "The project's notes, or one note with the operator's ticks, answers and comments.",
     "message": "Send a message to another chat (an agent): advice between agents, delivered to Codex by thread, to Claude Code by terminal, or through the hooks or inbox.",
     "messages": "This chat's messages from other agents: unread first (reading marks them read), then the newest read ones.",
-    "chat_mark": "Group recent turns of this chat into topics and fragments (log, importance, tasks, cores, work), mark skipped turns, or link tasks and cores to earlier fragments.",
-    "chat_memory": "Read a chat's topics and fragments at log, quotes or highlights depth, or expand specific turns and fragment work notes in full.",
+    "chat_mark": "Group recent turns of this chat into topics and fragments (log, importance, tasks, cores, work), mark skipped turns, or link tasks and cores to earlier fragments. Read more ranges via chat_memory(turn_page=next_turn_page).",
+    "chat_memory": "Read a chat's topics and fragments at log, quotes or highlights depth, or expand specific turns and fragment work notes in full. Turn lists return ranges and count.",
     "memory_context": "Assemble a budget-bounded memory context packet for a chat (including inherited lineage), a task, or a core, with an operational read_id for expand.",
 }
 #: A program's tools (ProgramTranslator): the server refuses it everything else.
@@ -1778,7 +1778,7 @@ class Translator:
                  "`turns` (`[38, 39]` or `\"38-39\"`), `importance` (`0..4`), factual `log`, optional `tasks` (`tk_…`), "
                  "optional `cores` (`cr_…`), optional `work` (`{desc, where?, findings?}`), and optional `invalidates` "
                  "(bare list of fragment IDs explicitly overturned). Fragments have no "
-                 "titles or domains." + REPEAT_WHERE),
+                 "titles or domains. Coverage and skipped turns return ranges and count. Follow next_turn_page via chat_memory(turn_page=…). " + REPEAT_WHERE),
              "inputSchema": {"type": "object", "properties": {
                  "mark": {"type": "array", "items": {
                      "type": "object",
@@ -1832,6 +1832,8 @@ class Translator:
                  "expand": {"type": ["array", "string"], "items": {"type": "string"},
                             "description": "item address(es) to expand in full: 38/u, 38/a, 38/m:msg_…, msg:msg_…, fr_01/work, fr_01"},
                  "read_id": dict(mcp_memory_context.READ_ID_PARAM_SCHEMA),
+                 "turn_page": {"type": "integer", "minimum": 1, "maximum": 2147483647,
+                               "description": "Turn lists return ranges and total count. Repeat with next_turn_page as turn_page."},
                  "cursor": {"type": "string", "description": "Pass next_cursor from a restore page with its read_id."},
              }}},
             {
@@ -2111,7 +2113,8 @@ class Translator:
             if key in args and args[key] is not None:
                 payload[key] = args[key]
         aid = urllib.parse.quote(str(who["agent_id"]), safe="")
-        return self._post_intent(f"{chatstore.CHATS_API_PREFIX}{aid}/memory/mark", payload, who)
+        reply = self._post_intent(f"{chatstore.CHATS_API_PREFIX}{aid}/memory/mark", payload, who)
+        return mcp_memory_context.compact_turns(reply)
 
     def _observe_memory(self, payload: dict[str, Any]) -> None:
         try:
@@ -2164,7 +2167,12 @@ class Translator:
             assert who is not None
             query["read_id"] = read_id_arg
             query["caller_chat"] = str(who["agent_id"])
+        page = args.get("turn_page", 1)
+        if type(page) is not int or not 1 <= page <= 2147483647:
+            raise ApiError("turn_page must be a positive 32-bit integer")
         if read_id_arg and not (chat_arg or exp or any(query.get(k) for k in ("depth", "topic", "fragment"))):
+            if "turn_page" in args:
+                raise ApiError("turn_page cannot page a restore packet")
             payload: dict[str, Any] = {"agent_id": target_chat, "project": project, "read_id": read_id_arg}
             if "cursor" in args:
                 payload["cursor"] = args["cursor"]
@@ -2198,7 +2206,7 @@ class Translator:
                     "target_ref": target_chat,
                     "read_id": read_id_arg,
                 })
-        return got
+        return mcp_memory_context.compact_turns(got, page)
 
     def _call_memory_context(self, _name: str, args: dict) -> Any:
         who = self.identity()

@@ -3093,6 +3093,17 @@ def _usage_line(*, at: str, id: str, tool: str, model: str, new: int, cache_writ
     return line
 
 
+def compact_boundary(rec: dict, raw: bytes, offset: int) -> tuple[str, float] | None:
+    """Stable key shared by the Stop segment reader and the prompt tail."""
+    if not (is_compact(rec) or rec.get("subtype") == "compact_boundary"):
+        return None
+    at = epoch_of(rec.get("timestamp"))
+    message = rec.get("message")
+    uid = str(rec.get("uuid") or (message.get("id") if isinstance(message, dict) else "") or "").strip()
+    key = f"uuid:{uid}" if uid else f"off:{offset}:{hashlib.sha256(raw).hexdigest()}"
+    return key, float(at) if at is not None else now_epoch()
+
+
 def is_compact(rec: dict[str, Any]) -> bool:
     """A Claude Code record that marks a compaction of the context: the
     boundary record, or the summary that follows it."""
@@ -4085,6 +4096,11 @@ def chat_turns(chat_path: Any, *, strip: bool = True) -> list[tuple[int, str, st
         text = Path(chat_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
+    return parse_chat_text(text, strip=strip)
+
+
+def parse_chat_text(text: str, *, strip: bool = True) -> list[tuple[int, str, str, str]]:
+    """Parse complete turns from a chat or a suffix starting at a turn header."""
     out: list[tuple[int, str, str, str]] = []
     head: tuple[int, str] | None = None
     user: list[str] = []

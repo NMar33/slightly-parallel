@@ -373,8 +373,8 @@ def test_http_and_mcp_chat_memory_depths_cores_and_safeguards(synth_env) -> None
     res1 = tr1.call("chat_mark", mark_payload)
     assert res1["created_topics"] == ["tp_01"]
     assert res1["created_fragments"] == ["fr_01", "fr_02"]
-    assert res1["skipped_turns"] == [3]
-    assert res1["coverage"]["unfragmented_turns"] == []
+    assert res1["skipped_turns"] == {"ranges": ["3"], "count": 1}
+    assert res1["coverage"]["unfragmented_turns"] == {"ranges": [], "count": 0}
     assert res1["where"].endswith(f"→ {PROJ_A}")
 
     # Idempotent retry with same `request_id` returns `existing: True` without duplicating fragments.
@@ -3943,12 +3943,70 @@ def test_restore_pages_enforce_owner_access_expiry_and_final_ack(synth_env, monk
     assert offer()["read_id"] != rid
 
 def test_restore_pages_preserve_utf8_boundaries():
+    import json
+
     from backend import memory_delivery
 
     limit = memory_delivery.PAGE_BYTES
-    for symbol in ("a", "я", "界", "🙂"):
+    for symbol in ("a", "я", "界", "🙂", "\\", '"', "\n", "\x01"):
         for offset in range(5):
             text = "x" * (limit - offset) + symbol * limit
             pages = memory_delivery._pages(text)
             assert "".join(pages) == text
-            assert all(0 < len(p.encode()) <= limit for p in pages)
+            assert all(p and len(json.dumps(p, ensure_ascii=False).encode()) - 2 <= limit for p in pages)
+
+
+def test_mcp_turn_pages(synth_env):
+    import json
+
+    _, client, root, _ = synth_env
+    make_chat(root, PROJ_A, AGENT_2, [("2026-11-11T12:00:00", "u", "a")] * 4096, session_ref="sess-202")
+    tr = _translator_for(client, root, agent_id=AGENT_2)
+    marked = tr.call("chat_mark", {"skipped_turns": "1-4096"})
+    read = tr.call("chat_memory", {})
+    for response in (marked, read):
+        coverage = response["coverage"]
+        assert coverage["unmarked_turns"] == {"count": 4096, "ranges": ["1-4096"]}
+        assert coverage["skipped_turns"] == coverage["unmarked_turns"]
+        assert len(json.dumps(response, indent=1).encode()) < 2048
+    for bad in (0, -1, False, True, 1.5, "1", "１", "²", 2**31):
+        with pytest.raises(mcp.ApiError):
+            tr.call("chat_memory", {"turn_page": bad})
+    assert tr.call("chat_memory", {"turn_page": 2})["coverage"]["unmarked_turns"]["ranges"] == []
+
+
+def test_turn_page_boundaries():
+    import random
+
+    rng = random.Random(43)
+    for n in (*range(70), 6000):
+        turns = sorted(rng.sample(range(1, 2*n + 1), n))
+        found = []
+        page = 1
+        while True:
+            span = chatmarkup_core._format_turn_span(turns[::-1] + turns, page)
+            assert span["count"] == n
+            assert len(span["ranges"]) <= 16
+            for run in span["ranges"]:
+                ends = run.split("-")
+                found.extend(range(int(ends[0]), int(ends[-1]) + 1))
+            if "next_turn_page" not in span:
+                break
+            assert span["remaining_turns"] == n - len(found)
+            tail = set(turns[len(found):])
+            assert span["remaining_ranges"] == sum(t - 1 not in tail for t in tail)
+            assert span["next_turn_page"] == page + 1
+            page += 1
+        assert found == turns
+    sparse = list(range(1, 80, 2))
+    hint = chatmarkup_core._debt_preview(sparse)
+    assert "ещё 24 диапазонов, 24 ходов" in hint and "chat_memory(turn_page=1)" in hint
+    frag = {"turns": sparse}
+    projected = mcp.mcp_memory_context.compact_turns({"fragments": [frag], "expanded": {"fr_01": frag}}, 2)
+    for item in (projected["fragments"][0], projected["expanded"]["fr_01"]):
+        assert item["turns"]["ranges"] == list(map(str, sparse[16:32]))
+    assert frag["turns"] == sparse
+    write = {"skipped_turns": sparse, "coverage": {"unmarked_turns": sparse}}
+    reply = mcp.mcp_memory_context.compact_turns(write)
+    assert reply["skipped_turns"]["next_turn_page"] == 1
+    assert reply["coverage"]["unmarked_turns"]["next_turn_page"] == 1

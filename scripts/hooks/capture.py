@@ -211,6 +211,8 @@ META_LOCK = "meta.json.lock"
 META_LOCK_TIMEOUT_S = shared.HOOK_PROMPT_LOCK_TIMEOUT_S
 STOP_LOCK_TIMEOUT_S = shared.HOOK_STOP_LOCK_TIMEOUT_S
 CHAT_TAIL_BYTES = 8192
+COMPACT_TAIL_BYTES = 512 * 1024
+COMPACT_HISTORY = 10
 DONE_LOOKUP_TIMEOUT_S = 2
 _SPOOL_KEY_LIMIT = 64
 
@@ -1709,6 +1711,7 @@ class TurnCapture:
                                         marker_kind=mk,
                                         marker_row=payload.get("marker_row") if isinstance(payload.get("marker_row"), dict) else None,
                                         transformed_text=payload.get("transformed_text"),
+                                        opening=payload.get("opening"),
                                         spool_key=key,
                                     )
                             elif kind == "close":
@@ -1858,7 +1861,7 @@ class TurnCapture:
         touched = None
         committed = None
         if transcript_path and segment_reader is not None:
-            seg = segment_reader(transcript_path, self.transcript_pos(transcript_path))
+            seg = segment_reader(transcript_path, _overtaken_pos(meta, transcript_path))
             if seg is not None:
                 text = seg.text or ""
                 began = next(
@@ -1883,6 +1886,7 @@ class TurnCapture:
             expected_turn=expected_turn,
             expected_started=expected_started,
             allow_spool=(reason != "stop_missed"),
+            bootstrap=False,
             synthetic_reason=(reason if reason == "stop_missed" and used_placeholder else ""),
         )
         return bool(getattr(self, "_last_turn_closed", False))
@@ -2023,6 +2027,8 @@ class TurnCapture:
         spooled = False
         mid_turn_wake = False
 
+        opening = _transcript_open_position(transcript_path) if transcript_path else None
+
         def _spool_open() -> tuple[dict[str, Any], bool, bool, bool]:
             started_stamp = _parse_stamp(started_at)[0] or now_iso()
             origin = self._pending_origin
@@ -2032,6 +2038,7 @@ class TurnCapture:
                 "quiet": quiet,
                 "session_ref": session_ref,
                 "started_at": started_stamp,
+                "opening": opening,
                 "marker_kind": marker_kind,
                 "marker_row": marker_row,
                 "transformed_text": transformed_text,
@@ -2098,6 +2105,7 @@ class TurnCapture:
                             codex_notify=codex_notify,
                             started_at=started_at,
                             precomputed=precomputed,
+                            opening=opening,
                             marker_kind=marker_kind,
                             marker_row=marker_row,
                             transformed_text=transformed_text,
@@ -2208,6 +2216,7 @@ class TurnCapture:
         codex_notify: tuple[str, str, str | None] | None = None,
         started_at: str | None = None,
         precomputed: dict[str, Any] | None = None,
+        opening: dict | None = None,
         marker_kind: str = "",
         marker_row: dict | None = None,
         transformed_text: str | None = None,
@@ -2403,7 +2412,10 @@ class TurnCapture:
         if isinstance(inflight, dict) and isinstance(inflight.get("turn"), int) and inflight["turn"] <= turn:
             meta.pop("inflight_prompt", None)
         meta.pop("unanswered_pos", None)
+        meta.pop("pending_claude_pos", None)
         meta.pop("pending_codex_pos", None)
+        if opening:
+            meta["pending_claude_pos"] = opening
         if meta.get("tool") == "codex" and meta.get("transcript_pos"):
             meta["pending_codex_pos"] = meta["transcript_pos"]
         meta["pending_user_text"] = text_key
@@ -2542,7 +2554,7 @@ class TurnCapture:
                       stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
                       ended_at: str | None = None,
                       expected_turn: int | None = None, expected_started: str | None = None,
-                      allow_spool: bool = True, synthetic_reason: str = "") -> bool:
+                      allow_spool: bool = True, synthetic_reason: str = "", bootstrap: bool = True) -> bool:
         """Attach the final answer and return whether it belonged to a ping.
 
         Drains any spooled events first so a turn whose prompt was spooled is
@@ -2614,7 +2626,7 @@ class TurnCapture:
             if closed is None:
                 return False
             self._last_turn_closed = True
-            return self._finish_closed_turn(
+            ping = self._finish_closed_turn(
                 closed,
                 transcript=transcript,
                 times=times,
@@ -2625,6 +2637,10 @@ class TurnCapture:
                 turn_started=turn_started,
                 closed_markup=self._pop_closed_markup(),
             )
+        # Do not bootstrap history on prompt-side recovery or under the stamp lock.
+        if bootstrap and not ping and not recover_session:
+            self.prime_reminders()
+        return ping
 
     def _finish_closed_turn(
         self,
@@ -2980,6 +2996,7 @@ class TurnCapture:
         user_text = str(meta.pop("pending_user_text", None) or "")
         meta.pop("pending_operator", None)
         meta.pop("pending_session_ref", None)
+        meta.pop("pending_claude_pos", None)
         meta.pop("pending_codex_pos", None)
         started = meta.pop("pending_started", None)
         before = meta.pop("pending_dirty", None)
@@ -3765,9 +3782,35 @@ class TurnCapture:
         # while honoring boundaries already delivered under memory ON (e.g. after on -> off).
         mem_state = self._memory_state()
         sid = (session_id or self.agent_name).strip()
+        meta = self._load_meta()
+        bounds, scan = _scan_compacts(transcript_path, sid, meta)
+        previous = meta.get("compact_scan")
+
+        def checkpoint() -> None:
+            if not scan or previous == scan or not self.meta_path.exists():
+                return
+            # This is a disposable cursor. A busy capture lock only costs a repeat scan.
+            try:
+                with self._meta_lock(timeout_s=0):
+                    current = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                    if isinstance(current, dict) and current.get("compact_scan") == previous:
+                        current["compact_scan"] = scan
+                        _atomic_write_json(self.meta_path, current)
+            except (OSError, ValueError, RecursionError):
+                return
+
+        stop_keys = _stop_boundaries(meta, sid, transcript_path)
+        if via == "session-start" and not bounds and not event_id.strip():
+            last = scan.get("last")
+            if isinstance(last, (list, tuple)) and len(last) == 2 and isinstance(last[0], str) and type(last[1]) in (float, int):
+                bounds = [(last[0], last[1])]
+            elif stop_keys:
+                bounds = stop_keys[-1:]
         if mem_state == "off" and not self._has_pending_restore_file():
-            pos = 0 if via == "session-start" else self.transcript_pos(transcript_path) if transcript_path else 0
-            bounds = _transcript_compact_boundaries(transcript_path, pos) if transcript_path else []
+            if not bounds and via != "session-start":
+                bounds = stop_keys[-1:]
+            if not bounds:
+                checkpoint()
             boundary = bounds[-1][0] if bounds else f"event:{event_id.strip()}" if event_id.strip() else ""
             if boundary:
                 key = [sid, boundary]
@@ -3783,13 +3826,16 @@ class TurnCapture:
                     text = self.give_back_carried(via, at, delivery_key=key)
                     if text:
                         self._last_restore_mode = "compact"
+                    elif self._empty_carry_recorded:
+                        checkpoint()
                     return text
+                checkpoint()
                 if via == "session-start":
                     return ""
             # Session metadata alone can be created by a role refresh before any captured turn.
             if via == "session-start" and not after_turn and not self.chat_path.is_file():
                 return ""
-            due = [shared.now_epoch()] if via == "session-start" else self.compactions_due(transcript_path)
+            due = [shared.now_epoch()] if via == "session-start" else self.compactions_due()
             if due:
                 text = self.give_back_carried(via, due[-1])
                 if text:
@@ -3811,17 +3857,16 @@ class TurnCapture:
             default=0.0,
         )
 
-        boundaries: list[tuple[str, float]] = []
-        if transcript_path:
-            # Scan transcript from pos (including pos == 0!) so compactions without Stop are never missed.
-            pos = self.transcript_pos(transcript_path)
-            boundaries = _transcript_compact_boundaries(transcript_path, pos)
-            if via == "session-start" and not boundaries and pos > 0:
-                boundaries = _transcript_compact_boundaries(transcript_path, 0)
-            if via != "session-start" and legacy_served_until > 0.0:
-                boundaries = [
-                    (bk, cat) for bk, cat in boundaries if cat > legacy_served_until + 1.0
-                ]
+        boundaries = bounds
+        if via != "session-start" and legacy_served_until > 0.0:
+            boundaries = [(bk, cat) for bk, cat in boundaries if cat > legacy_served_until + 1.0]
+
+        def queue(**fields: Any) -> None:
+            if self.enqueue_memory_restore(**fields):
+                return
+            doc = self._read_pending_restore_doc()
+            if not any(d["delivery_key"] == fields["delivery_key"] for d in doc["pending"] + doc["delivered_boundaries"]):
+                raise TimeoutError("restore checkpoint busy")
 
         if via == "session-start":
             if boundaries:
@@ -3831,7 +3876,7 @@ class TurnCapture:
             else:
                 now_ts = shared.now_epoch()
                 bkey, compact_at = f"session_start:{time.time_ns()}", now_ts
-            self.enqueue_memory_restore(
+            queue(
                 delivery_key=[sid, bkey],
                 entry_mode="compact",
                 source_tool="hook_compact",
@@ -3848,7 +3893,7 @@ class TurnCapture:
                 if legacy_served_until <= 0.0 or ts > legacy_served_until + 1.0
             ]
             if meta_ts:
-                all_tr = _transcript_compact_boundaries(transcript_path, 0) if transcript_path else []
+                all_tr = boundaries + stop_keys
                 checkpoints = self._read_pending_restore_doc()
                 known_ts = [
                     float(d["compact_at"])
@@ -3857,18 +3902,18 @@ class TurnCapture:
                 ]
                 seen_bkeys = {bk for bk, _ in boundaries}
                 for ts in meta_ts:
-                    matched = next((pair for pair in all_tr if abs(pair[1] - ts) <= 1.0), None)
-                    if matched is not None:
+                    matches = [pair for pair in all_tr if pair[1] == ts]
+                    for matched in matches:
                         if matched[0] not in seen_bkeys:
                             seen_bkeys.add(matched[0])
                             boundaries.append(matched)
-                    elif not any(abs(dts - ts) <= 1.0 for dts in known_ts):
+                    if not matches and ts not in known_ts:
                         fallback_key = f"ts:{ts:.6f}"
                         if fallback_key not in seen_bkeys:
                             seen_bkeys.add(fallback_key)
                             boundaries.append((fallback_key, ts))
             for bkey, compact_at in boundaries:
-                self.enqueue_memory_restore(
+                queue(
                     delivery_key=[sid, bkey],
                     entry_mode="compact",
                     source_tool="hook_compact",
@@ -3879,6 +3924,7 @@ class TurnCapture:
                     after_turn=after_turn if turn_number is None else None,
                 )
 
+        checkpoint()
         if not self._has_pending_restore_file():
             return ""
         return self.run_pending_memory_restore(via=via, turn_number=turn_number)
@@ -3896,7 +3942,7 @@ class TurnCapture:
         return sorted({
             float(c)
             for c in raw_compacts
-            if isinstance(c, (int, float)) and not isinstance(c, bool)
+            if type(c) in (int, float) and 0 <= c <= sys.float_info.max
         })
 
     def request_calibration_hint(self) -> None:
@@ -4018,6 +4064,10 @@ class TurnCapture:
         if self._guide_pending:
             self._guide_pending = False
             self._set_guide_told(True)
+
+    def prime_reminders(self) -> None:
+        if chatmarkup is not None and self._memory_enabled() and not self.is_helper():
+            chatmarkup.prime_reminder_cache(self.folder)
 
     def memory_reminder(self, turn_number: int) -> str:
         """Offer the guide once per enabled interval, independently of debt reminders."""
@@ -4432,20 +4482,39 @@ class TurnCapture:
 
     # -- carried messages (#carry, #carry-brief) ---------------------------
 
+    def compact_floor(self, path: str, sid: str) -> int:
+        """Usage may replay history. Only new events belong to the live session."""
+        try:
+            with open(path, "rb") as fh:
+                scan = self._load_meta().get("compact_scan")
+                if isinstance(scan, dict) and scan.get("partial"):
+                    return 0
+                return _checked_scan_pos(fh, path, scan, sid)
+        except OSError:
+            return 0
+
     @_with_meta_lock
-    def note_compacts(self, boundaries: list[float]) -> None:
+    def note_compacts(self, boundaries: list[float], *, keys: Sequence[tuple[str, float]] = (),
+                      session: str = "", path: str = "") -> None:
         """Keep when the context was compacted, read at a Stop: the next
         prompt gives the carried messages back for one not answered yet
         (a folder whose hooks predate the SessionStart one)."""
         got = [b for b in boundaries if isinstance(b, (int, float))]
-        if not got or not self.meta_path.exists():
+        if not self.meta_path.exists():
             return
-        self._remember_compacts(self._load_meta(), got)
+        meta = self._load_meta()
+        if keys:
+            pairs = dict(_stop_boundaries(meta, session, path))
+            pairs.update(keys)
+            meta["compact_keys"] = {"sid": session, "path": path, "pairs": list(pairs.items())[-COMPACT_HISTORY:]}
+            got.extend(ts for _, ts in keys)
+        if got:
+            self._remember_compacts(meta, got, force=bool(keys))
 
-    def _remember_compacts(self, meta: dict, got: Sequence[float]) -> None:
+    def _remember_compacts(self, meta: dict, got: Sequence[float], *, force: bool = False) -> None:
         seen = sorted({*(c for c in meta.get("carry_compacts") or [] if isinstance(c, (int, float))), *got})
-        if seen != meta.get("carry_compacts"):
-            meta["carry_compacts"] = seen[-10:]
+        if force or seen != meta.get("carry_compacts"):
+            meta["carry_compacts"] = seen[-COMPACT_HISTORY:]
             _atomic_write_json(self.meta_path, meta)
 
     def _last_given(self) -> float:
@@ -5784,45 +5853,132 @@ def _pid_is_alive_other(pid: int) -> bool:
     return pid != os.getpid() and shared.process_started(pid) is not None
 
 
-def _transcript_compact_boundaries(transcript_path: str, pos: int = 0) -> list[tuple[str, float]]:
-    """Read compaction boundaries from a Claude Code JSONL transcript starting at ``pos`` (including ``pos == 0``).
+def _stop_boundaries(meta: dict, sid: str, path: str) -> list[tuple[str, float]]:
+    saved = meta.get("compact_keys")
+    if not isinstance(saved, dict) or saved.get("sid") != sid or saved.get("path") != path:
+        return []
+    pairs = saved.get("pairs")
+    if not isinstance(pairs, list):
+        return []
+    return [(p[0], p[1]) for p in pairs if isinstance(p, list) and len(p) == 2
+            and isinstance(p[0], str) and type(p[1]) in (float, int) and 0 <= p[1] <= sys.float_info.max]
 
-    Returns ``[(boundary_key, timestamp_epoch), ...]`` so two real compactions within 60 seconds
-    produce distinct ``boundary_key`` entries and neither is dropped.
-    """
-    out: list[tuple[str, float]] = []
-    seen_keys: set[str] = set()
+
+def _tail_start(fh: Any, size: int, pos: int) -> int:
+    """Use complete records only, including on first contact or after a replacement."""
+    start = pos if 0 < pos <= size else max(0, size - COMPACT_TAIL_BYTES)
+    if start:
+        fh.seek(start - 1)
+        if fh.read(1) != b"\n":
+            fh.readline(size - start)
+            return fh.tell()
+    return start
+
+
+def _checked_scan_pos(fh: Any, path: str, prev: Any, sid: str | None = None) -> int:
+    stat = os.fstat(fh.fileno())
+    if not isinstance(prev, dict) or prev.get("file") != [path, stat.st_dev, stat.st_ino]:
+        return 0
+    if sid is not None and prev.get("sid") != sid:
+        return 0
+    pos = prev.get("pos")
+    if type(pos) is not int or not 0 < pos <= stat.st_size:
+        return 0
+    fh.seek(max(0, pos - CHAT_TAIL_BYTES))
+    anchor = hashlib.sha256(fh.read(min(pos, CHAT_TAIL_BYTES))).hexdigest()
+    return pos if anchor == prev.get("anchor") else 0
+
+
+def _transcript_open_position(path: str) -> dict | None:
+    """Save the answer start separately from SessionStart and usage cursors."""
     try:
-        with open(transcript_path, "rb") as fh:
-            size = fh.seek(0, os.SEEK_END)
-            offset = pos if 0 <= pos <= size else 0
-            fh.seek(offset)
-            while True:
-                line_start = fh.tell()
-                raw = fh.readline()
-                if not raw:
+        with open(path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            fh.seek(max(0, st.st_size - CHAT_TAIL_BYTES))
+            tail = fh.read(min(st.st_size, CHAT_TAIL_BYTES))
+            if b"\n" not in tail and st.st_size > len(tail):
+                fh.seek(max(0, st.st_size - COMPACT_TAIL_BYTES))
+                tail = fh.read(min(st.st_size, COMPACT_TAIL_BYTES))
+            pos = fh.tell() - len(tail) + tail.rfind(b"\n") + 1 if b"\n" in tail else 0
+            fh.seek(max(0, pos - CHAT_TAIL_BYTES))
+            return {"file": [path, st.st_dev, st.st_ino], "pos": pos,
+                    "anchor": hashlib.sha256(fh.read(min(pos, CHAT_TAIL_BYTES))).hexdigest()}
+    except OSError:
+        return None
+
+
+def _overtaken_pos(meta: dict, path: str) -> int:
+    # The prompt cursor never advances the Stop usage checkpoint.
+    try:
+        with open(path, "rb") as fh:
+            stat = os.fstat(fh.fileno())
+            prev = meta.get("pending_claude_pos")
+            if isinstance(prev, dict):
+                return _checked_scan_pos(fh, path, prev) or _tail_start(fh, stat.st_size, 0)
+            stop = meta.get("transcript_pos")
+            pos = stop.get("pos") if isinstance(stop, dict) and stop.get("path") == path else 0
+            return _tail_start(fh, stat.st_size, pos if type(pos) is int else 0)
+    except OSError:
+        return 0
+
+
+def _scan_compacts(path: str, sid: str, meta: dict) -> tuple[list[tuple[str, float]], dict]:
+    """Only a fully read line advances the prompt cursor. Never touch usage accounting."""
+    if not path:
+        return [], {}
+    try:
+        with open(path, "rb") as fh:
+            stat = os.fstat(fh.fileno())
+            identity = [path, stat.st_dev, stat.st_ino]
+            size = stat.st_size
+            prev = meta.get("compact_scan")
+            stop = meta.get("transcript_pos")
+            stopped = stop.get("pos") if isinstance(stop, dict) and stop.get("path") == path else 0
+            if type(stopped) is not int or stopped < 0:
+                stopped = 0
+            pos = _checked_scan_pos(fh, path, prev, sid)
+            # Legacy Stop offsets prove neither file identity nor continuity.
+            # Only a verified prompt cursor can use a newer Stop on this file.
+            if pos and isinstance(prev, dict) and pos < stopped <= size and prev.get("stop") != stopped:
+                pos = stopped
+            start = _tail_start(fh, size, pos)
+            # A cold tail can begin inside a giant unfinished JSONL record.
+            # Leave its start to Stop's segment reader, which knows the full line.
+            partial = isinstance(prev, dict) and prev.get("partial") and pos and (
+                prev.get("stop") == stopped or stopped < pos or stopped > size
+            )
+            if start == size and size and not pos:
+                partial = True
+            fh.seek(start)
+            found: dict[str, float] = {}
+            end = start
+            while end < size:
+                raw = fh.readline(size - end)
+                if not raw.endswith(b"\n"):
                     break
-                if b"compact" not in raw and b"summary" not in raw:
+                offset = end
+                end += len(raw)
+                if b"compact" not in raw and b"summary" not in raw and b"isCompactSummary" not in raw:
                     continue
                 try:
                     rec = json.loads(raw.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
-                if not isinstance(rec, dict):
-                    continue
-                if not (shared.is_compact(rec) or rec.get("subtype") == "compact_boundary"):
-                    continue
-                at = shared.epoch_of(rec.get("timestamp"))
-                ts = float(at) if at is not None else shared.now_epoch()
-                message = rec.get("message")
-                uid = str(rec.get("uuid") or (message.get("id") if isinstance(message, dict) else "") or "").strip()
-                bkey = f"uuid:{uid}" if uid else f"off:{line_start}:{hashlib.sha256(raw).hexdigest()}"
-                if bkey not in seen_keys:
-                    seen_keys.add(bkey)
-                    out.append((bkey, ts))
-    except (OSError, TypeError):
-        return []
-    return out
+                if isinstance(rec, dict) and (pair := shared.compact_boundary(rec, raw, offset)):
+                    found.setdefault(*pair)
+            fh.seek(max(0, end - CHAT_TAIL_BYTES))
+            anchor = hashlib.sha256(fh.read(min(end, CHAT_TAIL_BYTES))).hexdigest()
+            scan = {"file": identity, "sid": sid, "pos": end, "anchor": anchor, "stop": stopped}
+            if partial:
+                scan["partial"] = True
+            if found:
+                key = next(reversed(found))
+                scan["last"] = [key, found[key]]
+            elif isinstance(prev, dict) and pos and start == pos and prev.get("last"):
+                scan["last"] = prev["last"]
+            return list(found.items()), scan
+    except OSError:
+        return [], {}
 
 
 def _strip_inherit_trailing_punct(raw: str) -> str:
@@ -6150,7 +6306,8 @@ def _open_turn_with_memory_tag(
     self._guide_pending = False
     self._carry_ack = None
     self._last_restore_mode = ""
-    signals = _raw_open_turn(self, user_text, quiet=quiet, deliver=deliver, **kwargs)
+    signals = _raw_open_turn(self, user_text, quiet=quiet, deliver=deliver,
+                             transcript_path=transcript_path if defer_restore else "", **kwargs)
     quote_spans = signals.pop("_quote_spans", None)
     if (
         not quiet

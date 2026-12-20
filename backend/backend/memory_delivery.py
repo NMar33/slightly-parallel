@@ -16,21 +16,26 @@ from .db import ViewStore
 TTL_SECONDS = 900
 MAX_PACKETS = 64
 MAX_PACKET_BYTES = 2_000_000
-PAGE_BYTES = 24_000  # Leave room for the MCP envelope and client token limits.
+PAGE_BYTES = 10_000  # Leave room for the MCP envelope and client token limits.
 LOCK_COUNT = 32
 _LOCKS = tuple(threading.Lock() for _ in range(LOCK_COUNT))
 _guard = threading.Lock()
 
 
 def _pages(text: str) -> tuple[str, ...]:
-    raw = text.encode()
+    # Measure the same JSON string as the MCP text envelope. Escaped controls
+    # can occupy six bytes, so a raw UTF-8 byte limit alone is insufficient.
     start = 0
     pages = []
-    while start < len(raw):
-        end = min(start + PAGE_BYTES, len(raw))
-        while end < len(raw) and raw[end] & 0xC0 == 0x80:
-            end -= 1
-        pages.append(raw[start:end].decode())
+    while start < len(text):
+        end = min(start + PAGE_BYTES, len(text))
+        while True:
+            part = text[start:end]
+            size = len(json.dumps(part, ensure_ascii=False).encode()) - 2
+            if size <= PAGE_BYTES:
+                break
+            end = start + max(1, len(part) * PAGE_BYTES // size)
+        pages.append(part)
         start = end
     return tuple(pages)
 
