@@ -3029,7 +3029,8 @@ def test_stage2b_budget_hook_endpoint_foreign_project_memory_off_and_corrupt_set
     assert r_hook.status_code == 200, r_hook.text
     hook_env = r_hook.json()
     assert hook_env["meta"]["budget"] == 2400
-    assert "УникальныйСекретВнешнегоПроектаБ" not in hook_env["packet"]
+    assert "packet" not in hook_env
+    assert "УникальныйСекретВнешнегоПроектаБ" not in tr1.call("chat_memory", {"read_id": hook_env["read_id"]})["packet"]
 
     # Hook fields sent with X-SP-Via: mcp (no X-SP-Stop-Proof) or with another chat's X-SP-Stop-Proof -> 403/422!
     r_mcp_hook_impersonation = agent_client.post(
@@ -3750,7 +3751,7 @@ def test_stage2c_end_to_end_telemetry_stop_proof_ack_watcher_backup_delete_and_d
     )
     assert r_ctx.status_code == 200, r_ctx.text
     rid_hook = r_ctx.json()["read_id"]
-    assert "[exp:exp_synth_2c:" in r_ctx.json()["packet"]
+    assert "packet" not in r_ctx.json()
 
     r_ack = agent_client.post(
         f"/api/chats/{AGENT_1}/memory/ack",
@@ -3763,7 +3764,10 @@ def test_stage2c_end_to_end_telemetry_stop_proof_ack_watcher_backup_delete_and_d
             "read_id": rid_hook,
         },
     )
-    assert r_ack.status_code == 200 and r_ack.json()["acked"] is True
+    assert r_ack.status_code == 403
+    restored = tr1.call("chat_memory", {"read_id": rid_hook})
+    assert "[exp:exp_synth_2c:" in restored["packet"]
+    assert restored["next_cursor"] is None
 
     # MCP expand + bypass tools (foreign raw chat_memory, task_thread, search) + hook stop/problem observations:
     tr1.call("chat_memory", {"expand": ["1/u"], "read_id": rid_hook})
@@ -3871,3 +3875,80 @@ def test_stage2c_end_to_end_telemetry_stop_proof_ack_watcher_backup_delete_and_d
     with pytest.raises(mcp.ApiError, match="409:.*slice_expired"):
         tr1.call("chat_memory", {"expand": ["1/u"], "read_id": rid_hook})
     _ = rid_del
+
+
+@pytest.mark.parametrize("mode", ["compact", "handover"])
+def test_restore_pages_enforce_owner_access_expiry_and_final_ack(synth_env, monkeypatch, mode):
+    from backend import hookshared, memory_delivery, memory_telemetry, msgledger
+
+    op, client, root, _ = synth_env
+    cwd = root / "repo"
+    cwd.mkdir(exist_ok=True)
+    one = _translator_for(client, cwd, agent_id=AGENT_1, project=PROJ_A)
+    other = _translator_for(client, cwd, agent_id=AGENT_2, project=PROJ_A, session_id="sess-synth-2")
+    folder = chatstore.folder(root, PROJ_A, AGENT_1)
+    (folder / msgledger.STOP_TOKEN_FILE).write_text('{"token":"tok-local"}', encoding="utf-8")
+    key = ["session", "boundary"]
+    payload = {
+        "agent_id": AGENT_1, "caller_chat": AGENT_1, "project": PROJ_A, "source_tool": "hook_" + mode,
+        "entry_mode": mode, "session_id": key[0], "delivery_key": key,
+    }
+    def offer():
+        response = client.post(
+            f"/api/chats/{AGENT_1}/memory/context", json=payload,
+            headers={msgledger.STOP_PROOF_HEADER: msgledger.stop_proof(root, "tok-local")},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    monkeypatch.setattr(memory_delivery, "PAGE_BYTES", 80)
+    observed = []
+    monkeypatch.setattr(memory_telemetry, "ack_memory_delivery", lambda *a, **kw: observed.append(kw))
+    reply = offer()
+    rid = reply["read_id"]
+    assert offer() == reply and "packet" not in reply
+    path = folder / "memory" / "pending_restore.json"
+    chatmarkup_core.atomic_write_json(path, {"pending": [{
+        **payload, "read_id": rid, "boundary_key": key[1], "lease_until_ts": 0,
+    }], "delivered_boundaries": []})
+    with pytest.raises(mcp.ApiError, match="403"):
+        other.call("chat_memory", {"read_id": rid})
+    for bad in ("1", "１２", "²", "-1", " " * 40, 1, False):
+        with pytest.raises(mcp.ApiError, match="422|cursor is text"):
+            one.call("chat_memory", {"read_id": rid, "cursor": bad})
+    first = one.call("chat_memory", {"read_id": rid})
+    assert first["next_cursor"] and not observed
+    assert one.call("chat_memory", {"read_id": rid}) == first
+    assert hookshared.read_restore_doc(path)["pending"]
+    parts = [first["packet"]]
+    cursor = first["next_cursor"]
+    while cursor:
+        assert not observed
+        args = {"read_id": rid, "cursor": cursor}
+        page = one.call("chat_memory", args)
+        parts.append(page["packet"])
+        cursor = page["next_cursor"]
+    assert "".join(parts) == "".join(memory_delivery._packets[rid].pages)
+    assert one.call("chat_memory", args) == page
+    assert len(observed) == 1 and observed[0]["read_id"] == rid
+    assert not hookshared.read_restore_doc(path)["pending"]
+    assert bool(hookshared.carried_deliveries(folder)) == (mode == "compact")
+    hookshared.set_chat_feature_choice(root, AGENT_1, "memory", False)
+    with pytest.raises(mcp.ApiError, match="409"):
+        one.call("chat_memory", {"read_id": rid})
+    hookshared.set_chat_feature_choice(root, AGENT_1, "memory", True)
+    memory_delivery._packets[rid].expires = 0
+    with pytest.raises(mcp.ApiError, match="slice_expired"):
+        one.call("chat_memory", {"read_id": rid})
+    assert offer()["read_id"] != rid
+
+def test_restore_pages_preserve_utf8_boundaries():
+    from backend import memory_delivery
+
+    limit = memory_delivery.PAGE_BYTES
+    for symbol in ("a", "я", "界", "🙂"):
+        for offset in range(5):
+            text = "x" * (limit - offset) + symbol * limit
+            pages = memory_delivery._pages(text)
+            assert "".join(pages) == text
+            assert all(0 < len(p.encode()) <= limit for p in pages)
