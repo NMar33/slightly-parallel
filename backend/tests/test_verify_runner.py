@@ -1224,7 +1224,7 @@ def test_a_job_queued_from_inside_a_queued_job_runs_in_its_slot(monkeypatch, tmp
     assert rows[-1]["event"] == "nested" and rows[-1]["parent"] == str(os.getpid())
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux slot guardians and /proc")
+@pytest.mark.skipif(sys.platform != "linux", reason="the slot guardian check reads /proc (Linux)")
 def test_nested_pytest_with_clean_env_does_not_queue_behind_the_next_heavy_job(tmp_path):
     """The outer queue owns the lock until the wrapper returns. Its pytest
     must finish before the second job can start, even across env -i."""

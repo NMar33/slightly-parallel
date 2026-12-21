@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,8 +66,9 @@ def open_directory(parent: Path) -> int:
         raise
 
 
-def reserve_windows(path: Path) -> os.stat_result:  # pragma: no cover - Windows
-    """Windows has no mkdirat. Hold ancestors without delete sharing during creation."""
+@contextmanager
+def hold_windows(directory: Path):
+    """Deny renames of the directory and its ancestors until the operation exits."""
     import ctypes
     import stat
     from ctypes import wintypes
@@ -77,20 +78,25 @@ def reserve_windows(path: Path) -> os.stat_result:  # pragma: no cover - Windows
                                   wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    attributes, share_read_write, existing = 0x80, 3, 3
+    attributes, list_directory, share_read_write, existing = 0x80, 0x01, 3, 3
     backup_semantics, open_reparse_point = 0x02000000, 0x00200000
     with ExitStack() as handles:
-        for parent in reversed(path.parents):
-            if parent == Path(path.anchor):
+        for parent in (*reversed(directory.parents), directory):
+            if parent == Path(directory.anchor):
                 continue
-            handle = kernel.CreateFileW(str(parent), attributes, share_read_write, None, existing,
+            handle = kernel.CreateFileW(str(parent), attributes | list_directory, share_read_write, None, existing,
                                         backup_semantics | open_reparse_point, None)
             if handle in (None, wintypes.HANDLE(-1).value):
                 raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
             handles.callback(kernel.CloseHandle, handle)
             if getattr(parent.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise InvalidWorkspace("Parent changed")
-        checked(path.parent)
+        checked(directory)
+        yield
+
+
+def reserve_windows(path: Path) -> os.stat_result:
+    with hold_windows(path.parent):
         try:
             path.mkdir()
         except FileExistsError:
@@ -196,7 +202,11 @@ class Worktree:
         parent = checked(path.parent).stat()
         repository = checked(self.repository)
         if os.name == "nt":
-            git(repository, "worktree", "add", "--", str(path), self.branch)
+            with hold_windows(path):
+                if (not os.path.samestat(path.parent.stat(), parent)
+                        or not os.path.samestat(path.stat(), reserved) or any(path.iterdir())):
+                    raise UncertainWorkspace("Reserved directory changed")
+                git(repository, "worktree", "add", "--", str(path), self.branch)
         else:
             fd = open_directory(path.parent)
             try:

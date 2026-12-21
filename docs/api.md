@@ -2962,9 +2962,9 @@ Send project, team_id, request_id and one item in items with key, name,
 role_id, hub_id, cli, mode (new), start (wait or go), and workspace.
 A retry of an eligible failed item supplies its ID in retry and a fresh
 request_id. Replaying an existing request_id returns the same launch.
-If a local process replaces a parent directory during git worktree add,
-Git may write outside the approved root before SP detects the change.
-Inspect the result before retrying.
+SP guards against parent directory renames and substitution before and
+during git worktree add, but a process running as the same user that
+deliberately changes a directory in place is outside this protection.
 
 The operator sets project tiers and model_defaults in ops_config settings.
 Each tier maps a name to cli, model and optional reasoning. A team graph
