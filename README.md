@@ -14,6 +14,7 @@ Slightly Parallel is an open-source dashboard that runs on your own computer and
 - Linux, macOS, Windows
 
 ## Install
+Want an agent to set it up for you? Point it at [AGENT-SETUP.md](AGENT-SETUP.md).
 
 You can watch how to install it on YouTube: [Install it and connect your first project](https://youtu.be/iVSJEZdb7Nw) (4:08).
 
@@ -179,13 +180,6 @@ If you want to know more about commands and SP, just type `#help` in the chat wi
 </details>
 
 <details>
-<summary>Dev info</summary>
-
-Working on Slightly Parallel's own code needs Node 20+: [docs/development.md](docs/development.md).
-
-</details>
-
-<details>
 <summary>Chat commands and dashboard pages</summary>
 
 - **Chats and Pins.** Search recorded conversations. Use `#important` to mark a message, `#pin` to return to it, or `#fork-later` to save the command for starting a separate chat from it.
@@ -211,13 +205,9 @@ Working on Slightly Parallel's own code needs Node 20+: [docs/development.md](do
 - [docs/integration.md](docs/integration.md) — what Setup writes into a project, the contract, the commands, the built-in skills, the same call without a browser.
 - [docs/configuration.md](docs/configuration.md) — `.env`, the ports, the network and the terminal; what the security model is and is not.
 - [docs/running.md](docs/running.md) — the launcher: `sp.sh up`, `status`, `logs`, `restart`, `down`; Windows.
-- [docs/development.md](docs/development.md) — the hot-reload start, tests, the lock file, the fresh-user test.
-- [docs/api.md](docs/api.md), [docs/logging.md](docs/logging.md) — the HTTP API and MCP tools; how chats are recorded.
-- [docs/performance.md](docs/performance.md) — what the server uses (memory, time), how it was measured, what was changed.
-- [docs/release-testing.md](docs/release-testing.md) — what is checked before a release, the checks done by hand on Windows and macOS, and the ones still to build.
+- [docs/api.md](docs/api.md) — the HTTP API and MCP tools.
 - [docs/programs.md](docs/programs.md) — connecting a program (a test runner, a bot) that answers agents' messages.
 - [docs/help.md](docs/help.md) — how to: import lost chats.
-- [AGENT-README.md](AGENT-README.md) — for an agent working on Slightly Parallel's own code.
 
 ## License
 
