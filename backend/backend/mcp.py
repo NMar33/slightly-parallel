@@ -107,7 +107,11 @@ def antigravity_conversation(params: Any) -> str:
 # Every tool, in one line each. The one list: the server's refusal, the
 # schema (`tools`), the Info page and the docs all read this, and a test
 # holds it equal to what tool_defs() really serves.
-OPTIONAL_TOOLS = {**ops_tools.SUMMARIES, "my_role": "Read this chat’s current role."}
+# Team mode and project Registry both provide ops_read.
+REGISTRY_TOOLS = {name: ops_tools.SUMMARIES[name] for name in ("ops_read", "ops_resource")}
+OPTIONAL_TOOLS = {name: text for name, text in ops_tools.SUMMARIES.items()
+                  if name not in REGISTRY_TOOLS or name == "ops_read"}
+OPTIONAL_TOOLS["my_role"] = "Read this chat’s current role."
 TOOLS: dict[str, str] = {
     "write_entry": "Create an entry: what it holds and its lens's columns, by name.",
     "update_entry": "Change an entry's lifecycle fields or its text.",
@@ -1857,11 +1861,12 @@ class Translator:
                           "inputSchema": {"type": "object", "properties": {}}})
         schema = self.schema or {}
         allowed = {t["name"] for t in schema.get("tools", [])}
-        if schema.get("registry_available") or "ops_resource" in allowed:
-            allowed.discard("ops_resource")
+        if schema.get("registry_available") or allowed.intersection(REGISTRY_TOOLS):
+            # Older schemas include Registry-only tools in the team catalog.
+            allowed.difference_update(REGISTRY_TOOLS.keys() - OPTIONAL_TOOLS.keys())
             try:
                 if self.identity().get("registry"):
-                    allowed.update(("ops_read", "ops_resource"))
+                    allowed.update(REGISTRY_TOOLS)
             except ApiError:
                 pass
         tools.extend(ops_tools.definitions(allowed, mcp_args.TOOL_ARGS))

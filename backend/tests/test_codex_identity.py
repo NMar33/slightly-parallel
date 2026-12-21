@@ -243,3 +243,39 @@ def test_role_tool_is_advertised_only_when_enabled(world):
     assert sum(t["name"] == "my_role" for t in on) == 1
     app_settings.save(root, {"agents.multi_agent_development": False})
     assert _server_for(c, work, "codex-mcp-client").tool_defs() == off
+
+
+def test_registry_tools_require_registry_in_the_callers_project(world):
+    from backend import app_settings
+    from backend.agentops import commands
+
+    c, root, work, _, _ = world
+
+    def advertised(thread=THREAD_A):
+        tr = _server_for(c, work, "codex-mcp-client")
+        tr.thread = thread
+        names = [t["name"] for t in tr.tool_defs()]
+        assert len(names) == len(set(names))
+        return set(names)
+
+    def configure(project, enabled, version=None):
+        body = {"project": project, "request_id": f"{project}-{enabled}", "settings": {"registry": enabled}}
+        if version:
+            body["expected_version"] = version
+        commands.run(c.app.state.store, "operator", "ops_config", body)
+
+    off = advertised()
+    assert not any(name.startswith("ops_") for name in off)
+    assert set(mcp.REGISTRY_TOOLS) == {"ops_read", "ops_resource"}
+    configure("Vega", True)
+    assert advertised() == off
+    configure("alpha", True)
+    assert advertised("") == off
+    assert advertised() == off | set(mcp.REGISTRY_TOOLS)
+    app_settings.save(root, {"agents.multi_agent_development": True})
+    team = off | set(mcp.OPTIONAL_TOOLS)
+    assert advertised() == team | set(mcp.REGISTRY_TOOLS)
+    configure("alpha", False, 1)
+    assert advertised() == team
+    app_settings.save(root, {"agents.multi_agent_development": False})
+    assert advertised() == off
