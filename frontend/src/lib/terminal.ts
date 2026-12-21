@@ -16,6 +16,7 @@ import { toast } from 'sonner'
 
 import { refreshChangedNotes } from './notesRevision'
 import { askToTrack } from './timer'
+import type { TransferNotice } from '../features/agentops/transferNotice'
 import { getJson, postJson } from './getJson'
 import { persistPref, readPref } from './uiPrefs'
 import { SETTINGS_QUERY_KEY, saveSettings } from './settings'
@@ -268,7 +269,8 @@ export function useTerminalActions() {
     },
     wake: async (id: string, shell = false) => {
       try {
-        await postJson(`/api/terminal/sessions/${encodeURIComponent(id)}/wake`, { actor: 'operator', shell })
+        const result = await postJson<TransferNotice>(`/api/terminal/sessions/${encodeURIComponent(id)}/wake`, { actor: 'operator', shell })
+        if (result?.workspace_transferred_to) void import('../features/agentops/transferNotice').then(m => m.notifyTransfer(qc, result)).catch(() => undefined)
       } catch (e) { toast.error(t('Could not open the terminal: {error}', { error: e instanceof Error ? e.message : String(e) })) }
       refresh()
     },

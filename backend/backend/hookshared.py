@@ -36,6 +36,18 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, Sequence
 from uuid import UUID
 
+
+def agent_name(meta: dict[str, Any], *, use_title: bool = True) -> str:
+    """Lists may fall back to a chat title. Notices use only an explicit text name."""
+    value = meta.get("agent_name")
+    if not use_title and not isinstance(value, str):
+        return ""
+    name = str(value or "")
+    if name and name != str(meta.get("agent_id") or ""):
+        return name
+    return str(meta.get("chat_title") or "") if use_title else ""
+
+
 def pasted_content_patterns(*, exact_name: bool, ignore_case: bool = False):
     """Build the block and tag matchers for a captured paste."""
     name = r"pasted_content\b" if exact_name else "pasted_content"
@@ -2752,6 +2764,80 @@ def codex_helper_kind(meta_line: Any) -> tuple[str, str]:
     if source == "exec" or pl.get("originator") == "codex_exec":
         return "codex-exec", ""
     return "", ""
+
+
+# Claude may copy tens of MiB, including individual records larger than 1 MiB.
+AUTO_FORK_PREFIX_BYTES = 16 * 1024 * 1024
+AUTO_FORK_COPY_BYTES = 128 * 1024 * 1024
+AUTO_FORK_COPY_ROWS = 50_000
+AUTO_FORK_MAX_PHYSICAL_LINES = 100_000  # Also bound blank lines, metadata and sidechains.
+
+
+class ClaudeFork(NamedTuple):
+    parent_sid: str
+    msg_uuid: str
+    problem: str
+    native_sid: str | None
+
+
+def claude_fork_parent(tpath: Path, session_id: str, *, prefix_bytes: int = AUTO_FORK_PREFIX_BYTES,
+                       copy_bytes: int = AUTO_FORK_COPY_BYTES, max_rows: int = AUTO_FORK_COPY_ROWS,
+                       max_lines: int = AUTO_FORK_MAX_PHYSICAL_LINES) -> ClaudeFork | None:
+    """Bounded prefix shared by capture and launch. None means wait for the first message."""
+    parent_sid = msg_uuid = problem = ""
+    native_sid = None
+    with tpath.open("rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        copied = 0
+        reached_native = False
+        for _ in range(max_lines):
+            limit = copy_bytes if parent_sid else prefix_bytes
+            remaining = limit - fh.tell()
+            if remaining <= 0:
+                break
+            raw = fh.readline(min(remaining, prefix_bytes))
+            if not raw and not parent_sid:
+                return None  # Only an early EOF can gain evidence within the probe limits.
+            if not raw or (not raw.endswith(b"\n") and fh.tell() < size):
+                break
+            if not raw.strip():
+                continue
+            # A native user/assistant row ends the copy even without fork metadata.
+            if not parent_sid and not any(token in raw for token in (b'"forkedFrom"', b'"user"', b'"assistant"')):
+                continue
+            try:
+                rec = json.loads(raw)
+            except (ValueError, RecursionError):
+                if parent_sid:
+                    problem = "the copied history is incomplete"
+                    break
+                continue
+            if not isinstance(rec, dict) or rec.get("isSidechain"):
+                continue
+            if rec.get("type") not in ("user", "assistant", "attachment", "system"):
+                continue
+            fork = rec.get("forkedFrom")
+            if not isinstance(fork, dict):
+                if rec.get("type") in ("user", "assistant"):
+                    native_sid = rec.get("sessionId")
+                    reached_native = True  # The first native message ends the copied block.
+                    break
+                continue
+            copied += 1
+            if copied > max_rows:
+                problem = "the copied history exceeds the probe limit"
+                break
+            sid = fork.get("sessionId")
+            if (not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", sid)
+                    or sid == session_id or (parent_sid and sid != parent_sid)):
+                problem = "the parent session is missing or ambiguous"
+                break
+            parent_sid = sid
+            uuid = fork.get("messageUuid")
+            msg_uuid = uuid.strip() if isinstance(uuid, str) else ""
+        if parent_sid and not problem and not reached_native and fh.tell() < size:
+            problem = "the copied history exceeds the probe limit"
+    return ClaudeFork(parent_sid, msg_uuid, problem, native_sid)
 
 
 def codex_session_meta(rollout: Any) -> dict[str, Any] | None:

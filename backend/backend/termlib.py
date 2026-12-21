@@ -573,9 +573,21 @@ def editor_of(settings: dict[str, Any]) -> str:
     return next((n for n in names if n in EDITORS and shutil.which(EDITORS[n][0])), "")
 
 
-def tmux_pane_cwd(data_root: Path, sid: str) -> str:
+def tmux_pane_cwd(data_root: Path, sid: str, *, expected_pid: int | None = None) -> str:
+    if expected_pid is not None:
+        out = tmux_read(data_root, "display-message", "-p", "-t", "=" + PREFIX + sid + ":",
+                        "#{pane_pid}\t#{pane_current_path}")
+        pid, _, cwd = out.stdout.removesuffix("\n").partition("\t")
+        return cwd if out.returncode == 0 and pid == str(expected_pid) else ""
     out = tmux_read(data_root, "display-message", "-p", "-t", PREFIX + sid, "#{pane_current_path}")
     return out.stdout.removesuffix("\n") if out.returncode == 0 else ""
+
+
+def observed_cwd(data_root: Path, sid: str, *, expected_pid: int | None = None) -> str | None:
+    """Report only what tmux observed, without a fallback to the startup directory."""
+    observed = (tmux_pane_cwd(data_root, sid) if expected_pid is None else
+                tmux_pane_cwd(data_root, sid, expected_pid=expected_pid))
+    return observed if observed and not cwd_has_controls(observed) else None
 
 
 def pane_dir(data_root: Path, row: dict[str, Any]) -> Path:
@@ -964,9 +976,12 @@ def codex_in_terminal() -> str:
     return "codex --no-daemon" if exe and _codex_has_no_daemon(exe) else "codex"
 
 
+_SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+
+
 def resume_command(tool: str, session_ref: str) -> str:
     # A ref starting with "-" would be read as an option of the tool.
-    if not session_ref or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", session_ref):
+    if not session_ref or not _SAFE_REF.match(session_ref):
         return ""
     if tool == "claude-code":
         return f"claude -r {session_ref}"
@@ -984,24 +999,28 @@ def resume_command(tool: str, session_ref: str) -> str:
 FORK_PROMPT_MAX = 100_000
 
 
-def fork_command(tool: str, session_ref: str, cwd: str, prompt: str, family: str | None = None) -> str:
-    """The command that starts a copy of a chat with ``prompt`` as its first
-    message, in the chat's folder: Claude Code resumes the session into a
-    new one (``--fork-session``), Codex forks it (``codex fork``). "" for a
-    tool that cannot, or a chat with no session or folder known. The server
-    never runs it: the operator copies it, or the page types it into a
-    terminal — so it is written for the terminals' shell (``family``)."""
-    if not cwd or not prompt.strip() or not session_ref \
-            or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", session_ref):
+def fork_command(tool: str, session_ref: str, cwd: str, prompt: str | None = None,
+                 family: str | None = None) -> str:
+    """Open a copy of a chat, optionally starting it with a first message.
+
+    A first message needs the chat's folder. An interactive copy can also
+    start in the current directory when no folder was recorded.
+    """
+    if not session_ref or not _SAFE_REF.match(session_ref):
         return ""
-    family = family or command_family()
-    q = quote_for(family, prompt if family != "bash" else prompt[:FORK_PROMPT_MAX])
+    if prompt is not None and (not cwd or not prompt.strip()):
+        return ""
     if tool == "claude-code":
-        run = f"claude -r {session_ref} --fork-session {q}"
+        run = f"claude -r {session_ref} --fork-session"
     elif tool == "codex":
-        run = f"{codex_in_terminal()} fork {session_ref} {q}"
+        run = f"{codex_in_terminal()} fork {session_ref}"
     else:
         return ""
+    if not cwd:
+        return run
+    family = family or command_family()
+    if prompt is not None:
+        run += " " + quote_for(family, prompt if family != "bash" else prompt[:FORK_PROMPT_MAX])
     if family == "powershell":
         # Windows PowerShell 5.1 has no &&: the run waits on Set-Location's success.
         return f"Set-Location -LiteralPath {ps_quote(cwd, literal=True)}; if ($?) {{ {run} }}"
@@ -1018,17 +1037,19 @@ def task_prompt(task: dict[str, Any]) -> str:
     return body
 
 
-def start_command(tool: str, task: dict[str, Any], family: str | None = None) -> str:
-    """The command that starts `tool` on a task, written for the terminals'
-    shell (``family``; bash on macOS and Linux)."""
-    q = quote_for(family or command_family(), task_prompt(task))
-    if tool == "codex":
-        return f"{codex_in_terminal()} {q}"
-    if tool == "opencode":
-        return f"opencode --prompt {q}"
-    if tool == "antigravity":
-        return f"agy --prompt-interactive {q}"
-    return f"claude {q}"
+TOOL_EXECUTABLE = {"claude-code": "claude", "codex": "codex", "opencode": "opencode", "antigravity": "agy"}
+
+
+def start_command(tool: str, task: dict[str, Any] | None, family: str | None = None, *, model: str = "") -> str:
+    """Start a task or capture a new team member before SP addresses a brief."""
+    shell = family or command_family()
+    prompt = task_prompt(task) if task is not None else (
+        "Connect to Slightly Parallel. Wait for your assignment in messages {}."
+    )
+    executable = codex_in_terminal() if tool == "codex" else TOOL_EXECUTABLE.get(tool, "claude")
+    option = " --model " + quote_for(shell, model) if task is None and model else ""
+    flag = {"opencode": "--prompt ", "antigravity": "--prompt-interactive "}.get(tool, "")
+    return f"{executable}{option} {flag}{quote_for(shell, prompt)}"
 
 
 def typed_form(command: str, shell: str, *, guarded: bool = False) -> str:
@@ -3054,14 +3075,18 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
                  sid: str = "", role: str = "", group: str = "",
                  expected_cwd: str | ConfirmedFolder | None = None,
                  waking: dict[str, Any] | None = None, restore_agent: bool = False,
-                 restore_server: bool = False) -> dict[str, Any]:
+                 restore_server: bool = False, agent_folder: ConfirmedFolder | None = None) -> dict[str, Any]:
     """A new terminal: its row, and — with tmux — the session, running `command`."""
     wake_command_text = command
     if command == "codex":
         command = codex_in_terminal()
     sid = sid if sid and SAFE_ID.match(sid) else new_id()
     confirmed = confirm_folder(expected_cwd) if expected_cwd is not None else None
-    where = str(resolve_cwd(data_root, project, cwd))
+    # A server-approved creation root can be outside the registered project.
+    # This argument is never read from the terminal request body.
+    if agent_folder and (agent_folder != confirmed or agent_folder.path != cwd):
+        raise CwdChangedError()
+    where = agent_folder.path if agent_folder else str(resolve_cwd(data_root, project, cwd))
     if confirmed is not None:
         try:
             actual = Path(where).resolve(strict=True)
@@ -4338,7 +4363,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     # the SP check and delivery.
     from . import stall
     stall.annotate(data_root, out, {sid: link for _r, sid, link, *_rest in prepared},
-                   {sid: (p or {}).get("pid") for _r, sid, _l, p, *_rest in prepared}, now)
+                   {sid: (p or {}).get("pid") for _r, sid, _l, p, *_rest in prepared}, now, display=display)
     out.sort(key=lambda x: x.get("created") or "")
     return out
 

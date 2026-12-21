@@ -293,6 +293,8 @@ class DebouncedHandler(FileSystemEventHandler):
     def on_any_event(self, event: FileSystemEvent) -> None:  # type: ignore[override]
         if event.event_type not in self.CHANGES:
             return
+        if listener := getattr(self, "terminal_views", None):
+            listener(event)
         if event.is_directory:
             # A folder's own "modified" says nothing a child's event does not
             # say (created, deleted, moved all pass below), and on Windows

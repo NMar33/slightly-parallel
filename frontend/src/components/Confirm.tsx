@@ -6,12 +6,13 @@
  * dialog — it blocks the page and cannot say what is lost. The caller keeps
  * the state (what is being asked) and renders this while it is set.
  */
-export function Confirm({ text, action, busy = false, onYes, onNo }: {
+export function Confirm({ text, action, busy = false, onYes, onNo, cancelLabel = 'Cancel' }: {
   /** What happens, and what is lost. */
   text: string
   /** The word on the button: Remove, Delete, Archive. */
   action: string
   busy?: boolean
+  cancelLabel?: string
   onYes: () => void
   onNo: () => void
 }) {
@@ -25,7 +26,7 @@ export function Confirm({ text, action, busy = false, onYes, onNo }: {
       </button>
       <button type="button" onClick={onNo}
         className="h-24 px-8 rounded-input text-12 text-tertiary hover:text-primary hover:bg-hover">
-        Cancel
+        {cancelLabel}
       </button>
     </div>
   )

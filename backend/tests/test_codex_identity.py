@@ -238,7 +238,8 @@ def test_role_tool_is_advertised_only_when_enabled(world):
     assert all(t["name"] != "my_role" for t in off)
     app_settings.save(root, {"agents.multi_agent_development": True})
     on = _server_for(c, work, "codex-mcp-client").tool_defs()
-    assert [t for t in on if t["name"] != "my_role"] == off
+    assert [t for t in on if t["name"] not in mcp.OPTIONAL_TOOLS] == off
+    assert {t["name"] for t in on} - {t["name"] for t in off} == set(mcp.OPTIONAL_TOOLS)
     assert sum(t["name"] == "my_role" for t in on) == 1
     app_settings.save(root, {"agents.multi_agent_development": False})
     assert _server_for(c, work, "codex-mcp-client").tool_defs() == off

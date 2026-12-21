@@ -2,7 +2,7 @@
 
 Covers every guarantee invariant on invented records:
 - auto-subscription (author + task active chat) and explicit note_subscribe {id, off?};
-- quiet window (60s), full-block context, rapid-edit dedup, and reply_to amendments;
+- ten-second quiet window and seven-minute deadline, full-block context, rapid-edit dedup, and reply_to amendments;
 - new note versions (notecarry carry-over never resent; item removed before quiet window not lost);
 - real create_app restart between mark and dispatch -> sent exactly once (msgledger return_key);
 - archived subscriber chat skipped without losing subscription, resumes on next act without backfill;
@@ -31,7 +31,7 @@ from backend.server import create_app
 def _make_chat(root: Path, project: str, agent_id: str, *, archived: bool = False) -> Path:
     folder = root / chatstore.PROJECTS / project / chatstore.CHATS / agent_id
     folder.mkdir(parents=True, exist_ok=True)
-    meta = {
+    meta: dict[str, str | bool] = {
         "agent_id": agent_id,
         "project": project,
         "tool": "claude-code",
@@ -318,8 +318,8 @@ def test_writing_dispatches_triggers_zero_catalogue_rebuilds(tmp_path: Path) -> 
         on_event=store.note_watch_event,
     )
     try:
-        assert not watcher.DebouncedHandler._relevant(root / notesubs.DISPATCHES_FILE, root)
-        assert not watcher.DebouncedHandler._relevant(root / notesubs.SUBSCRIPTIONS_FILE, root)
+        assert not watcher.DebouncedHandler._relevant(str(root / notesubs.DISPATCHES_FILE), root)
+        assert not watcher.DebouncedHandler._relevant(str(root / notesubs.SUBSCRIPTIONS_FILE), root)
 
         made = _write_note(store)
         nid = made["id"]
@@ -900,3 +900,98 @@ def test_note_full_captures_notes_revision_before_reading_note(
     assert order == ["stamp", "one"], order
     assert full["notes_revision"] == stamp_before
     assert full["notes_revision"] != stamp_after
+
+
+@pytest.mark.parametrize("case", ["closed", "hidden", "forgotten", "restart"])
+def test_note_reader_scheduler(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Run the server's message loop with virtual sleeps and real locks, HTTP and ledger."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from backend import msgdeliver, server
+
+    root = _setup_root(tmp_path)
+    app = create_app(data_root=root, watch=False, run_monitor=False)
+    client = TestClient(app)
+    client.cookies.set(*server.operator_cookie(app))
+    nid = _write_note(app.state.store)["id"]
+    url = f"/api/notes/{nid}/visible"
+    marker = root / notesubs.READERS_FILE
+    assert client.post(url, json={"time": "９"}).status_code == 422
+    assert client.post(url, json={"agent_id": "cc-synthetic"}).status_code >= 400
+    assert client.post("/api/notes/nt_missing/visible", json={}).status_code == 404
+    assert not marker.exists()
+
+    first = notelib.comment(app.state.store, nid, {"text": "First detail."})
+    last = notelib.comment(app.state.store, nid, {"text": "Another detail."})
+    started = datetime.fromisoformat(last["comment"]["at"]).timestamp()
+    assert first["comment"]["id"] != last["comment"]["id"]
+    now = started
+    left = started if case == "closed" else started + 12
+    due = started + 420 if case == "forgotten" else left + 10
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now, tz)
+
+    monkeypatch.setattr(notesubs, "datetime", Clock)
+    assert client.post(url, json={}).status_code == 204
+    assert backup._excluded(Path(notesubs.READERS_FILE))
+    if case != "closed":
+        now = left
+        assert client.post(url, json={}).status_code == 204
+    if case == "restart":
+        client.close()
+        app = create_app(data_root=root, watch=False, run_monitor=False)
+
+    class Finished(Exception):
+        pass
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        if now >= due + 4:
+            raise Finished
+        assert 0 < delay <= 3
+        now += delay
+        if case == "forgotten":
+            notesubs.reader_pulse(app.state.store, nid)
+
+    seen: list[float] = []
+
+    def delivered(folder: Path) -> int:
+        if msgledger.read_rows(folder):
+            seen.append(now)
+        return 0
+
+    monkeypatch.setattr(server, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(server, "asyncio", SimpleNamespace(
+        sleep=sleep, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError))
+    monkeypatch.setattr(msgdeliver, "retry_waiting", delivered)
+    with pytest.raises(Finished):
+        asyncio.run(server._message_loop(app))
+    assert seen[0] == due
+    rows = msgledger.read_rows(root)
+    assert len(rows) == 1
+    assert "First detail." in rows[0]["text"] and "Another detail." in rows[0]["text"]
+    client.close()
+
+
+def test_reader_pulses_expire_independently_and_recover_after_damage(tmp_path: Path) -> None:
+    root = _setup_root(tmp_path)
+    app = create_app(data_root=root, watch=False, run_monitor=False)
+    store = app.state.store
+    first, second = (_write_note(store, text=f"# Review {i}")["id"] for i in range(2))
+    marker = root / notesubs.READERS_FILE
+    notesubs.reader_pulse(store, first)
+    notesubs.reader_pulse(store, second)
+    saved = json.loads(marker.read_bytes())
+    assert set(saved) == {first, second}
+    saved[first] -= 20
+    marker.write_text(json.dumps(saved), encoding="utf-8")
+    notesubs.reader_pulse(store, second)
+    assert set(json.loads(marker.read_bytes())) == {second}
+    marker.write_bytes(b"{")
+    assert not notesubs._readers(root, datetime.now().timestamp())
+    notesubs.reader_pulse(store, first)
+    assert set(json.loads(marker.read_bytes())) == {first}

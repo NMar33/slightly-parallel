@@ -3,15 +3,12 @@ import { MessageSquare } from 'lucide-react'
 
 import { Button } from '../../../components/primitives/Button'
 import { locale, t, tn } from '../../../i18n/scope/notes'
+import { newRequestId } from '../../../lib/getJson'
 import { DeliveryLine, useNoteEnv, type NoteComment } from './env'
 import { allBlocks, type Note } from './model'
 
 const LIMIT = 2000
 export const CommentSection = createContext('')
-
-function requestId(): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
-}
 
 function CommentList({ rows, historical }: { rows: NoteComment[]; historical?: boolean }) {
   if (!rows.length) return null
@@ -82,7 +79,7 @@ export function CommentThread({ noteId, item = null, label, missing, children }:
     sending.current = true
     setBusy(true)
     setError('')
-    const key = attempt.current ?? requestId()
+    const key = attempt.current ?? newRequestId()
     attempt.current = key
     try {
       await commentEnv.post({ noteId, item, section: item === null ? undefined : section, requestId: key, text })

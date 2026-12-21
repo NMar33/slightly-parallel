@@ -20,6 +20,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import type { Mirror } from '../agentops/mirror'
 import type { Terminal } from 'xterm'
 import type { SearchAddon } from 'xterm-addon-search'
 
@@ -160,12 +161,13 @@ function setSteadyCursorColors(term: Terminal, theme: XtermTheme) {
   element.style.setProperty('--sp-cursor-text', theme.cursorAccent)
 }
 
-export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor = '', visible = true, program = '', project = '', taskId = '', backend = 'tmux', smooth = true, onEnded, onFocus, autoFocus = true, onZoom, bind, onInput, onTitle, hooks }: {
+export function Screen({ mirror, sid, token, fontSize = 13, scrollback = 10000, editor = '', visible = true, program = '', project = '', taskId = '', backend = 'tmux', smooth = true, onEnded, onFocus, autoFocus = true, onZoom, bind, onInput, onTitle, hooks }: {
   sid: string
   token: string
   fontSize?: number
   visible?: boolean
   program?: string
+  mirror?: Mirror
   project?: string
   /** tmux terminals ask the server about their history; plain ones own it here. */
   backend?: 'tmux' | 'plain'
@@ -428,8 +430,9 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         if (!t) return
         // As a paste in the reader does: the reader steps aside, the text goes to the shell.
         if (readerRef.current) closeReaderRef.current()
+        if (mirror) t.focus()
         t.paste(text)
-        t.focus()
+        if (!mirror) t.focus()
       },
       // tmux asks the window for bracketed paste whatever its pane's shell asked, and hands a paste
       // to a shell that did not ask unbracketed: its line breaks run. Only a plain terminal's mode is the shell's.
@@ -448,7 +451,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         clear: async () => { clearFolds(sid, foldOrigin); await refoldRef.current() },
       } })
     return () => bind?.(null)
-  }, [bind, toggleFind, toggleRange, copyWhole, rowsAt, selection, copyTmuxSelection, ownMenu, backend, sid, foldOrigin])
+  }, [bind, toggleFind, toggleRange, copyWhole, rowsAt, selection, copyTmuxSelection, ownMenu, backend, sid, foldOrigin, mirror])
 
   // The gutter numbers whole rows: a collapsed message opens while it is there, and closes again after.
   useEffect(() => {
@@ -595,16 +598,18 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       stopInputRef.current()
       return
     }
+    if (mirror) term.focus()
+    const stamp = mirror?.stamp
     try {
       const text = await navigator.clipboard.readText()
       // A clipboard permission prompt can outlive this socket or terminal.
       if (readySocket.current !== socket || termRef.current !== term || socket.readyState !== WebSocket.OPEN) return
-      if (text) term.paste(text)
+      if (text && stamp === mirror?.stamp) term.paste(text)
     } catch {
       toast.error(tr('The browser blocked the clipboard. Press {key} instead.', { key: pasteKeyName(IS_MAC) }))
     }
-    if (termRef.current === term) term.focus()
-  }, [])
+    if (!mirror && termRef.current === term) term.focus()
+  }, [mirror])
 
   /* --------------------------------------------------------------- xterm */
 
@@ -621,6 +626,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     let tries = 0
     let authFails = 0
     let onWheel: ((e: WheelEvent) => void) | null = null
+    let detachView: (() => void) | undefined
     let offFolds: (() => void) | null = null
     /** The terminal log's view of this screen (telemetry.ts): kinds, sizes, times. */
     let logged: Attached | null = null
@@ -653,6 +659,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       clearTimeout(pauseNotice)
       pauseNotice = undefined
       clearTimeout(restartHint)
+      if (mirror && !mirror.ownsInput) return
       setInputNotice(null)
       stopped = false
       for (const data of held.take()) deliver?.(data, true)
@@ -766,7 +773,9 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         const sc = (el.querySelector('.xterm-screen') as HTMLElement).getBoundingClientRect()
         const col = Math.floor(((e.clientX - sc.left) / sc.width) * t.cols) + 1
         const row = Math.floor(((e.clientY - sc.top) / sc.height) * t.rows) + 1
-        ws.send(JSON.stringify({ type: 'input', data: sgrWheel(n < 0, col, row).repeat(Math.min(Math.abs(n), 50)), typed: false }))
+        const frame = { type: 'input' as const, data: sgrWheel(n < 0, col, row).repeat(Math.min(Math.abs(n), 50)), typed: false }
+        if (mirror) mirror.input(frame)
+        else ws.send(JSON.stringify(frame))
       }
       const tmuxWheel = (e: WheelEvent) => {
         const now = performance.now()
@@ -1212,7 +1221,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       let lastFittedGeometry = ''
       const doFit = () => {
         if (!el.offsetWidth || !el.offsetHeight) return
-        try { fit.fit() } catch { /* not laid out yet */ }
+        const observing = mirror?.observer(t, el)
+        try { if (!observing) fit.fit() } catch { /* not laid out yet */ }
         // The size xterm drew, for the window's tests (the pty must get the same).
         el.dataset.cols = String(t.cols)
         el.dataset.rows = String(t.rows)
@@ -1223,8 +1233,11 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
           lastFittedGeometry = geometry
           layerRef.current?.resync()
         }
-        if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols: t.cols, rows: t.rows }))
+        if (mirror) {
+          if (!observing) mirror.resize(visibleRef.current && document.hasFocus() && !document.hidden && document.activeElement === t.textarea, t)
+        } else if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols: t.cols, rows: t.rows }))
       }
+      detachView = mirror?.attach(t, el, doFit, () => held.drop())
       fitRef.current = doFit
       api.current = { fit: doFit, focus: () => t.focus(), size: (n) => { t.options.fontSize = n; doFit() } }
       doFit()
@@ -1283,14 +1296,16 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       const marker = new InputMarker()
       t.onKey(() => marker.key())
       deliver = (data, typed) => {
-        if (readySocket.current !== ws || ws?.readyState !== WebSocket.OPEN) {
+        if (readySocket.current !== ws || ws?.readyState !== WebSocket.OPEN || mirror?.pending) {
           // A report or an answer of xterm's own is not kept: it is about a moment that has passed.
           if (!typed) return
           if (stopped) setInputNotice((notice) => notice ?? 'paused')
           else held.hold(data)
           return
         }
-        ws.send(JSON.stringify({ type: 'input', data, typed }))
+        if (mirror) {
+          if (!mirror.input({ type: 'input', data, typed })) return
+        } else ws.send(JSON.stringify({ type: 'input', data, typed }))
         // Typed into the live terminal: the reader steps aside, and what the pane shows is asked again.
         if (typed && readerRef.current) closeReaderRef.current()
         if (typed) typedHere()
@@ -1307,13 +1322,14 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         pauseInput()
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
         const url = `${proto}//${window.location.host}/ws/terminal/${encodeURIComponent(sid)}?token=${encodeURIComponent(token)}&cols=${t.cols}&rows=${t.rows}&project=${encodeURIComponent(project)}&input_ready=1`
-        const s = new WebSocket(url)
+        const s = new WebSocket(url + (mirror?.url() ?? ''))
         ws = s
         logged?.socket(s)
         s.binaryType = 'arraybuffer'
         s.onopen = () => {
           if (disposed || ws !== s) return
           tries = 0
+          mirror?.open(s)
           doFit()
           restartHint = setTimeout(() => stopInput('restart'), INPUT_RESTART_HINT_MS)
         }
@@ -1322,6 +1338,13 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         s.onmessage = (ev) => {
           if (disposed || ws !== s || s.readyState !== WebSocket.OPEN) return
           authFails = 0
+          if (mirror?.receive(ev.data)) {
+            if (mirror.ownsInput && readySocket.current === s) {
+              if (stopped) { stopped = false; setInputNotice(null) }
+              for (const data of held.take()) deliver?.(data, true)
+            }
+            return
+          }
           if (ev.data === '{"type":"terminal-ready"}') {
             confirmInput(s)
             return
@@ -1337,6 +1360,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         s.onclose = (ev) => {
           if (disposed || ws !== s) return
           pauseInput()
+          mirror?.disconnect()
+          if (mirror && (ev.code === 4403 || ev.code === 4410)) { mirror.close(ev.code); return }
           if (ev.code === ENDED) { t.write(`\r\n\x1b[90m${tr('— the terminal ended —')}\x1b[0m\r\n`); onEndedRef.current?.(); return }
           // A restart made a new token: fetch it. A new token remounts this
           // screen; the same one (fetched before a second restart, or a failed
@@ -1373,6 +1398,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       clearTimeout(restartHint)
       ro?.disconnect()
       if (onWheel) el.removeEventListener('wheel', onWheel, { capture: true })
+      detachView?.()
       offFolds?.()
       logged?.dispose()
       layerRef.current?.dispose()
@@ -1394,8 +1420,9 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     // when it is made (size changes go through api.size below), the callbacks
     // through refs. A new sid, token or project makes a new terminal.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sid, token, project, captureDiagnostics])
+  }, [sid, token, project, captureDiagnostics, mirror])
 
+  useEffect(() => { if (!visible) mirror?.blur() }, [visible, mirror])
   useEffect(() => { api.current?.size(fontSize) }, [fontSize])
   useEffect(() => {
     if (!visible) {

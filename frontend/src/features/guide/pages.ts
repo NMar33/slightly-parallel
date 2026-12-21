@@ -223,6 +223,12 @@ export const GUIDE_PAGES: GuidePage[] = [
       t('The timers of all projects and where your time went. At the top: the totals, today as a dial and the last 26 weeks, for all projects. Below, a row per block: start, pause and stop its timer, set the project\'s mode, and see its time on each of the last 7 days. Then the entries of those days. Shares, notes and edits are on the project\'s Timer tab.'),
   },
   {
+    route: '/agentops',
+    title: t('AgentOps'),
+    text:
+      t('Team mode is off by default. Turn it on at the top of AgentOps to start managing teams, then choose a project. Assign roles and launch agents in batches. Follow review requests and rounds on the team graph. Open Activity to see the Who works where table. You can pause or archive a team, replace a participant and open the same terminal in another tab as a mirror.'),
+  },
+  {
     route: '/terminal',
     title: t('Terminal'),
     text:

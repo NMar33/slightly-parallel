@@ -1,6 +1,9 @@
 {
   "The server did not confirm the write. Reconnect to Slightly Parallel. Check the saved data before retrying.": "Сервер не подтвердил запись. Восстановите связь со Slightly Parallel и проверьте сохранённые данные перед повторной попыткой.",
   "See messages that have been waiting for delivery. Each row shows the sender, the recipient, when the message was sent, and what you can do next. Select a sender or recipient to open their agent page.": "Здесь видны сообщения, которые ждут доставки. В каждой строке указаны отправитель, получатель, время отправки и что можно сделать дальше. Нажмите на отправителя или получателя, чтобы открыть страницу агента.",
+  "AgentOps": "AgentOps",
+  "Team mode is off by default. Turn it on at the top of AgentOps to start managing teams, then choose a project. Assign roles and launch agents in batches. Follow review requests and rounds on the team graph. Open Activity to see the Who works where table. You can pause or archive a team, replace a participant and open the same terminal in another tab as a mirror.": "Командный режим по умолчанию выключен. Чтобы начать работу с командами, включите его вверху страницы AgentOps и выберите проект. Назначайте роли и запускайте агентов группами. На графе команды следите за запросами и кругами проверки. Откройте «Активность», чтобы увидеть таблицу «Кто где работает». Команду можно приостановить или отправить в архив, участника — заменить. В другой вкладке можно открыть зеркало того же терминала.",
+  "agent teams, roles and permissions": "команды агентов, роли и права",
   "Primary navigation": "Основная навигация",
   "Expand sidebar ({key})": "Развернуть боковую панель ({key})",
   "Expand sidebar": "Развернуть боковую панель",

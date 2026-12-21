@@ -57,7 +57,7 @@ export function useSport(active = true, progress = false) {
 }
 
 export function sportChanged() { window.dispatchEvent(new Event(CHANGED)) }
-export const sportRequestId = () => Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('')
+export { newRequestId as sportRequestId } from '../../lib/getJson'
 export const pretty = (value: number) => String(Number(value.toFixed(2)))
 export const holdTime = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 

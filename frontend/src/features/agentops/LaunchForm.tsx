@@ -1,0 +1,161 @@
+import { Place } from './Display'
+import { useRef, useState } from 'react'
+import { Confirm } from '../../components/Confirm'
+import { Button } from '../../components/primitives/Button'
+import { FIELD } from '../../components/ui'
+import { useFormValidation } from '../../hooks/useFormValidation'
+import { t } from '../../i18n/scope/aqua'
+import { useReview } from './commands'
+import { GraphEditor } from './GraphEditor'
+import { ReviewModal } from './GraphReview'
+import { LaunchFields, launchLabel, workspace, type Options } from './LaunchFields'
+import { ItemResult } from './LaunchResults'
+import { validChoice } from './ModelFields'
+import type { ProjectView, TeamView } from './view'
+
+interface Draft extends Options {
+  key: string
+  name: string
+  work?: string
+}
+
+function packet(team: TeamView, defaults: Options, drafts: Draft[]) {
+  const { model, ...fields } = defaults
+  return {
+    team_id: team.id,
+    defaults: { ...fields, ...model, mode: 'new' },
+    items: drafts.map(({ model, ...row }) => ({
+      ...row, name: row.name.trim(), mode: 'new', ...model,
+      workspace: row.workspace && workspace(row.workspace, defaults.workspace),
+    })),
+  }
+}
+
+export function LaunchForm({ view, team, close }: {
+  view: ProjectView; team: TeamView; close: () => void
+}) {
+  const validation = useFormValidation()
+  const state = useReview(view.project, close)
+  const { preview, save, edit, review, back } = state
+  const [hub, create] = useState(false)
+  const sequence = useRef(1)
+  const [defaults, setDefaults] = useState<Options>({ model: {}, workspace: { type: 'project' } })
+  const [drafts, setDrafts] = useState<Draft[]>([{ key: 'new', name: '', model: {} }])
+  const supported = view.permission(team.id, 'preview_spawn')
+  const [withPreview] = useState(supported.allowed)
+  const changed = withPreview !== supported.allowed
+  const [checked, record] = useState('')
+  const versions = JSON.stringify([team.version, view.settings.version,
+    drafts.map(d => view.roles.find(r => r.id === (d.role_id || defaults.role_id))?.version)])
+  const stale = checked !== versions
+  const valid = !changed && (withPreview || drafts.length === 1) && validChoice(defaults.model) && drafts.every(d => validChoice(d.model))
+  const result = preview.data?.preview === true ? preview.data.items : undefined
+  const matching = result && result.length === drafts.length &&
+    drafts.every(d => result.some(r => r.key === d.key && r.parameters?.name === d.name.trim() &&
+      r.expected && typeof r.expected === 'object' && !Array.isArray(r.expected)))
+  const shared = drafts.length > 1
+  const hasDefaults = !!(defaults.hub_id || defaults.role_id || defaults.start ||
+    Object.keys(defaults.model).length || defaults.workspace?.type === 'worktree')
+  const canCreate = view.permission(team.id, 'ops_graph').allowed
+  const title = t('Launch')
+  const heading = <h2>{title} · {view.project} · {team.name}</h2>
+  const confirmed = save.data?.items?.map(item =>
+    team.launches.flatMap(l => l.items).find(row => row.id === item.id && Number(row.version) >= Number(item.version)) ?? item)
+  const confirmation = confirmed ? <div role="status">
+    {confirmed.map(item => <ItemResult key={item.key} item={item} />)}
+  </div> : <>
+    {preview.isPending && <p role="status">{t('Checking changes')}</p>}
+    {preview.refusal && <p role="alert">{preview.refusal}</p>}
+    {preview.isSuccess && !matching && <p role="alert">{t('Launch settings could not be verified. Preview again.')}</p>}
+    {matching && result.map(item => <div key={item.key}>
+      <ItemResult item={item} />
+      <p>{t('Start')} · {item.parameters.start === 'go' ? t('Start now') : t('Wait')}</p>
+      <Place value={item.parameters.workspace} />
+    </div>)}
+    {save.refusal && <p role="alert">{save.refusal}</p>}
+    {save.isPending && <p role="status">{t('Saving')}</p>}
+    {changed && <p role="alert">{supported.reason ?? t('Unavailable')}</p>}
+    {stale && <p role="alert">{t('Settings changed after preview. Review again.')}</p>}
+    {matching && edit && supported.allowed && !save.isPending && !stale
+      ? <Confirm cancelLabel={t('Cancel')} text={t('Confirm the changes shown above')} action={title} busy={save.isPending}
+        onYes={() => {
+          const items = (edit.body.items as { key: string }[]).map(row => ({
+            ...row, expected: result.find(r => r.key === row.key)?.expected,
+          }))
+          save.mutate({ ...edit, body: { ...edit.body, items } })
+        }} onNo={save.isError ? close : back} />
+      : !save.isError && <Button onClick={back} disabled={preview.isPending || save.isPending}>{t('Back')}</Button>}
+  </>
+  if (hub) return <GraphEditor view={view} team={team} initial={{}} close={() => create(false)} />
+  return <ReviewModal {...{ view, team, label: title, state, close, heading, confirmation }}>
+    {confirmed ? confirmation : <form noValidate className="flex flex-col gap-12" onChange={validation.clear}
+      onSubmit={event => {
+        event.preventDefault()
+        if (!valid || save.isPending || !validation.validate(event.currentTarget)) return
+        const missing = drafts.find(d => !d.start && !defaults.start)
+        if (missing) {
+          const group = event.currentTarget.querySelector(`[data-launch="${missing.key}"]`)
+          validation.reject(event.currentTarget, missing.key + '-start', [missing.name.trim(), t('Start'), t('Fill in this field.')].join(' · '))
+          group?.querySelector<HTMLButtonElement>('[role="radio"]')?.focus()
+          return
+        }
+        const body = packet(team, defaults, drafts)
+        if (withPreview) {
+          record(versions)
+          review({ op: 'ops_spawn', body })
+        } else {
+          const item = body.items[0]
+          save.mutate({ op: 'ops_spawn', body: { team_id: team.id, items: [
+            { ...item, workspace: item.workspace ?? defaults.workspace },
+          ] } })
+        }
+      }}>
+      <fieldset className="flex flex-col gap-12 min-w-0" disabled={save.isPending || save.isError}>
+        <div className="flex items-center gap-10 flex-wrap">
+          <label className={launchLabel}>{t('Context')}
+            <select className={FIELD} value="new" disabled>
+              <option value="new">New</option>
+              <option disabled>Fork</option>
+              <option disabled>Inherit</option>
+            </select>
+          </label>
+          <p>{t('This server has not enabled Fork or Inherit.')}</p>
+          {canCreate && <Button className="self-start" onClick={() => create(true)}>{t('New hub')}</Button>}
+        </div>
+        {(shared || hasDefaults) && <fieldset className="flex flex-col gap-10 min-w-0">
+          <legend className="text-13 font-semibold pb-8">{t('Launch defaults')}</legend>
+          <LaunchFields view={view} team={team} value={defaults} change={next => { validation.clear(); setDefaults(next) }} shared />
+        </fieldset>}
+        {drafts.map((draft, index) => {
+          function update(patch: Partial<Draft>) {
+            validation.clear()
+            setDrafts(all => all.map(row => row.key === draft.key ? { ...row, ...patch } : row))
+          }
+          return <fieldset key={draft.key} data-launch={draft.key} className="flex flex-col gap-10 min-w-0 border-t border-border-default">
+            <legend className="text-13 font-semibold py-8 pr-8 break-words">{draft.name.trim() || `${t('Agent')} ${index + 1}`}</legend>
+            <div className="grid grid-cols-2 gap-12">
+              <label className={launchLabel}>{t('Name')} <input className={FIELD} required maxLength={80} pattern=".*\S.*"
+                {...validation.field(draft.key)} value={draft.name} onChange={e => update({ name: e.target.value })} /></label>
+              {view.graph.works.length > 0 && <label className={launchLabel}>{t('Work')}
+                <select className={FIELD} value={draft.work ?? ''} onChange={e => update({ work: e.target.value || undefined })}>
+                  <option value="">—</option>
+                  {view.graph.works.map(w => <option key={w.id} value={w.id}>{w.goal} · {w.id}</option>)}
+                </select>
+              </label>}
+            </div>
+            <LaunchFields view={view} team={team} value={draft} change={update} defaults={defaults} />
+            {shared && <Button className="self-start" onClick={() =>
+              setDrafts(all => all.filter(row => row.key !== draft.key))}>{t('Remove')}</Button>}
+          </fieldset>
+        })}
+        {withPreview && <Button className="self-start" onClick={() => setDrafts([...drafts, { key: 'new-' + sequence.current++, name: '', model: {} }])}>{t('Add agent')}</Button>}
+      </fieldset>
+      {validation.error}
+      {changed && <p role="alert">{t('Team changed. Select the action again.')}</p>}
+      {save.refusal && <p role="alert">{save.refusal}</p>}
+      <div className="flex gap-8">
+        <Button type="submit" variant="primary" disabled={!valid || save.isPending}>{withPreview ? t('Preview') : t('Confirm')}</Button>
+      </div>
+    </form>}
+  </ReviewModal>
+}

@@ -223,6 +223,9 @@ def inbox(request: Request, body: Annotated[InboxBody, Depends(_inbox_body)],
         got = msgledger.inbox(_root(request), who, recent)
     except msgledger.LedgerBusy as exc:
         raise _ledger_busy(exc) from exc
+    if got.get("unread"):
+        from ..agentops.observations import attach
+        attach(request.app.state.store, who, got)
     return {**got, "how_to_reply": "MCP tool message {to: <from_agent>, text, reply_to: <id>}"}
 
 

@@ -8,7 +8,7 @@
 import { createContext } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
-import { getJson, postJson } from '../../lib/getJson'
+import { getJson, newRequestId, postJson } from '../../lib/getJson'
 import type { FragmentHighlightsView, FragmentQuoteItem } from '../chats/chatMarkup'
 import type {
   AutoComplexityView, HandoverItemView, HumanAttention, QueuePriority, TaskAgentStateView, TaskAssessmentView, TaskOrigin,
@@ -293,10 +293,6 @@ export const shortAgent = (id: string) => (id.length > 14 ? id.slice(0, 12) : id
 /** Under `tasks`, so the page's freshness poll reads it again when a task or a note moves. */
 export const CONTROL_CENTER_KEY = ['tasks', 'control-center'] as const
 export const threadKey = (taskId: string) => ['tasks', 'thread', taskId] as const
-
-export function newRequestId(): string {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('')
-}
 
 export function useControlCenter() {
   return useQuery({

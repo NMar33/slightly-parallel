@@ -42,7 +42,10 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from .terminal_limit import DisplayProcesses
 
 REASONS = ("not_running", "signin", "question", "offline", "draft_stuck", "asleep")
 #: A message waiting this long for an agent whose turn is over, with no
@@ -129,6 +132,7 @@ def turn_processes(
     *,
     until: float | None = None,
     agent_pid: int | None = None,
+    display: DisplayProcesses | None = None,
 ) -> dict[int, float] | None:
     """The live processes under a tab's pane started within ``[since, until]``
     (or at/after ``since`` when ``until`` is None), excluding the agent's own
@@ -142,7 +146,13 @@ def turn_processes(
     try:
         root = psutil.Process(int(pane_pid))
         found: dict[int, float] = {}
-        for child in root.children(recursive=True):
+        if display is None:
+            children = root.children(recursive=True)
+        else:
+            if not display.children or not display.current(root):
+                return None
+            children = [path[-1] for path in display.descendants(root, recursive=True, strict=True)]
+        for child in children:
             try:
                 created = child.create_time()
             except psutil.NoSuchProcess:
@@ -154,7 +164,7 @@ def turn_processes(
             if created >= since - 1 and (until is None or created <= until + 1):
                 found[child.pid] = created
         return found
-    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, OSError):
         return None
 
 
@@ -386,8 +396,20 @@ def waiting_since(data_root: Any) -> dict[str, float]:
     return out
 
 
+def _turn_probe(pid: int, display: DisplayProcesses | None):
+    """Share the pane observation between reason and stop_missed in this listing."""
+    from functools import cache
+
+    @cache
+    def live():
+        return turn_processes(pid, 0, display=display)
+
+    # Both callers filter the observation to their own turn window.
+    return lambda since, until=None: live()
+
+
 def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
-             pids: dict[str, Any], now_s: float) -> None:
+             pids: dict[str, Any], now_s: float, *, display: DisplayProcesses | None = None) -> None:
     """Put ``stall`` (reason()) on each agent tab of the tab list that stands still."""
     from . import netcheck
     offline = netcheck.down_since()
@@ -402,7 +424,7 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
         agent = str(item.get("agent_id") or item.get("remembered_agent") or "")
         pid = pids.get(sid)
         link = links.get(sid)
-        proc_fn = (lambda since, until=None, pid=pid: turn_processes(int(pid), since, until=until)) if pid else None
+        proc_fn = _turn_probe(int(pid), display) if pid else None
         pending_spool = _has_pending_spool(data_root, link)
         got = reason(
             item, link=link, now=now_s, offline_since=offline, waiting_since=waits.get(agent),

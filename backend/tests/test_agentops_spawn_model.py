@@ -1,0 +1,196 @@
+"""Model selection is shared by the read-only projection and the actual launch."""
+import pytest
+from fastapi import HTTPException
+
+from backend.agentops import contract as c, spawn
+from backend.agentops.store import Store
+from tests.test_agentops_spawn import ATLAS, setup  # noqa: F401
+
+
+def configure(e, layer):
+    fields = {"model": "Astra"}
+    with Store.open(e.root, "operator", write=True) as store:
+        settings = store.all(c.ProjectSettings)[0]
+        store.edit(settings, "settings", tiers={"Sol": {"model": "Nova", "cli": "codex"}},
+                   model_defaults={} if layer == "cli_default" else fields)
+        if layer in ("team", "role", "individual", "defaults", "direct"):
+            store.edit(store.all(c.Team)[0], "settings", model_defaults={"tier": "Sol"})
+        if layer in ("role", "individual", "defaults", "direct"):
+            store.edit(store.all(c.Role)[0], "settings", fields={"model": "Vega"})
+    e.spec["cli"] = "codex"
+    if layer in ("individual", "defaults", "direct"):
+        e.spec["overrides"] = {"model": "Atlas"}
+    if layer in ("defaults", "direct"):
+        e.body["defaults"] = {"model": "Sirius"}
+    if layer == "direct":
+        e.spec["model"] = "Sol"
+
+
+CASES = [("cli_default", ""), ("project", "Astra"), ("team", "Nova"), ("role", "Vega"),
+         ("individual", "Atlas"), ("defaults", "Sirius"), ("direct", "Sol")]
+
+
+@pytest.mark.parametrize("layer,model", CASES)
+def test_preview_and_run(setup, layer, model):  # noqa: F811
+    e = setup
+    configure(e, layer)
+    if layer == "team":
+        e.spec.pop("cli")
+    log = e.root / "agentops" / "commands.csv"
+    before = log.read_bytes()
+    preview = e.run(preview=True)
+    assert not e.cli.opened and not e.cli.briefs and log.read_bytes() == before
+    assert not e.records(c.Item) and not e.records(c.Workspace)
+    received = e.run()
+    assert received["stage"] == "ready"
+    params = received["parameters"]
+    assert preview["parameters"] == params
+    assert params["cli"] == "codex" and params["model"] == model and params["model_source"] == layer
+    if layer == "team":
+        assert params["tier"] == "Sol"
+
+
+def test_restrict_final_model(setup):  # noqa: F811
+    e = setup
+    configure(e, "team")
+    with Store.open(e.root, "operator", write=True) as store:
+        store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
+                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], models=["Astra"]))
+    for preview in (True, False):
+        item = spawn.run(e.view, ATLAS, e.body | {"preview": preview}, hub=None)["items"][0]
+        assert item["error"] == "forbidden"
+    assert not e.cli.opened and not e.records(c.Workspace)
+
+
+def test_no_tier_fallback(setup):  # noqa: F811
+    e = setup
+    configure(e, "project")
+    e.spec.update(tier="Vega")
+    for preview in (True, False):
+        item = e.run(preview=preview)
+        assert item["error"] == "cli_unavailable" and "tier" in item["reason"]
+        assert not item["parameters"]["model"]
+    assert not e.cli.opened and not e.records(c.Workspace)
+
+
+def test_recheck_before_preparing(setup, monkeypatch):  # noqa: F811
+    e = setup
+    configure(e, "team")
+
+    prepare = spawn.Runner.prepare
+
+    def change(runner):
+        with Store.open(e.root, "operator", write=True) as store:
+            store.edit(store.all(c.Team)[0], "settings", model_defaults={"model": "Vega"})
+
+        return prepare(runner)
+
+    monkeypatch.setattr(spawn.Runner, "prepare", change)
+    assert e.run()["error"] == "version_conflict"
+    assert not e.cli.opened and not e.records(c.Workspace)
+
+
+def grant(e):
+    with Store.open(e.root, "operator", write=True) as store:
+        store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
+                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], models=["Nova"]))
+
+
+def test_agent_mixed_models(setup):  # noqa: F811
+    e = setup
+    configure(e, "team")
+    grant(e)
+    e.body["items"] = [e.spec | dict(key="s", name="Sirius", model="Vega"), e.spec,
+                       e.spec | dict(key="a", name="Astra", tier="Vega")]
+    for preview in (True, False):
+        bad, good, missing = spawn.run(e.view, ATLAS, e.body | {"preview": preview}, hub=None)["items"]
+        assert bad["error"] == "forbidden" and missing["error"] == "cli_unavailable"
+        assert good["parameters"]["model"] == "Nova" and not good.get("error")
+    assert len(e.cli.opened) == len(e.records(c.Workspace)) == 1
+    assert [i.stage for i in e.records(c.Item)].count("ready") == 1
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_cross_cli(setup, bound):  # noqa: F811
+    e = setup
+    with Store.open(e.root, "operator", write=True) as store:
+        pair = {"cli": "codex", "model": "Astra"}
+        store.edit(store.all(c.ProjectSettings)[0], "settings", tiers={"Sol": pair},
+                   model_defaults=pair if bound else {"model": "Astra"})
+    for preview in (True, False):
+        item = e.run(preview=preview)
+        assert item["error"] == "cli_unavailable"
+        assert "direct" in item["reason"] and "project" in item["reason"]
+        assert item["parameters"]["cli_source"] == "direct"
+    assert not e.cli.opened and not e.records(c.Workspace)
+
+
+def test_receipt_before_permissions_and_settings(setup):  # noqa: F811
+    e = setup
+    configure(e, "team")
+    grant(e)
+    first = spawn.run(e.view, ATLAS, e.body, hub=None)
+    with Store.open(e.root, "operator", write=True) as store:
+        store.edit(store.all(c.Team)[0], "settings", model_defaults={"model": "Vega"})
+        store.edit(store.all(c.Grant)[0], "revoke", revoked_at=c.timestamp())
+    log = e.root / "agentops" / "commands.csv"
+    before = log.read_bytes()
+    for preview in (True, False):
+        result = spawn.run(e.view, ATLAS, e.body | {"preview": preview}, hub=None)
+        assert result["items"] == first["items"]
+    e.spec.update(start="wait")
+    with pytest.raises(HTTPException) as exc:
+        spawn.run(e.view, ATLAS, e.body, hub=None)
+    assert exc.value.status_code == 409
+    with pytest.raises(HTTPException) as exc:
+        spawn.run(e.view, ATLAS, e.body | {"request_id": "Sol"}, hub=None)
+    assert exc.value.status_code == 403
+    assert len(e.cli.opened) == 1 and log.read_bytes() == before
+
+
+@pytest.mark.parametrize("reasoning", ["Nova", 0, False])
+def test_real_terminal_rejects_unsupported_reasoning(setup, monkeypatch, reasoning):  # noqa: F811
+    from backend.agentops import spawn_terminal
+
+    monkeypatch.setattr(spawn_terminal.shutil, "which", lambda _: "codex")
+    with pytest.raises(spawn_terminal.Unavailable, match="reasoning"):
+        spawn_terminal.Terminal(setup.view, None).check("codex", "Nova", reasoning)
+
+
+def test_preview_frees_expired_reservation_only_in_snapshot(setup, monkeypatch):  # noqa: F811
+    e = setup
+    with Store.open(e.root, "operator", write=True) as store:
+        store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
+                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], limits={"spawn": 1}))
+    with monkeypatch.context() as patch:
+        def stop(_):
+            raise KeyboardInterrupt()
+
+        patch.setattr(spawn.Runner, "launch", stop)
+        with pytest.raises(KeyboardInterrupt):
+            spawn.run(e.view, ATLAS, e.body, hub=None)
+    later = spawn.clocktime.now() + 2 * spawn.LEASE
+    monkeypatch.setattr(spawn.clocktime, "now", lambda: later)
+    body = e.body | {"request_id": "Nova"}
+    before = e.records(c.Item)
+    result = spawn.run(e.view, ATLAS, body | {"preview": True}, hub=None)
+    assert not result["changes"] and not result["items"][0].get("error")
+    assert before == e.records(c.Item) and not e.cli.opened
+    assert spawn.run(e.view, ATLAS, body, hub=None)["items"][0]["stage"] == "ready"
+
+
+def test_unavailable_cli_does_not_take_last_slot(setup, monkeypatch):  # noqa: F811
+    from backend.agentops import spawn_terminal
+
+    e = setup
+    configure(e, "team")
+    with Store.open(e.root, "operator", write=True) as store:
+        store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
+                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], limits={"spawn": 1}))
+    e.body["items"] = [e.spec | dict(key="s", name="Sirius"), e.spec | dict(cli="claude-code", model="Astra")]
+    monkeypatch.setattr(spawn_terminal.shutil, "which", lambda name: None if name == "codex" else name)
+    monkeypatch.setattr(e.cli, "check", spawn_terminal.Terminal(e.view, None).check)
+    for preview in (True, False):
+        bad, good = spawn.run(e.view, ATLAS, e.body | {"preview": preview}, hub=None)["items"]
+        assert bad["error"] == "cli_unavailable" and not good.get("error")
+    assert good["stage"] == "ready" and len(e.cli.opened) == 1

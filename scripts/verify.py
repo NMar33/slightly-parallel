@@ -574,10 +574,14 @@ def scoped_command(command: list[str], timeout: float, lane: str = "heavy",
             ",".join(map(str, cores if lane == "slot" else cores[:limits.cpus])), *command]
 
 
+def current_cgroup() -> Path:
+    relative = Path("/proc/self/cgroup").read_text().split("0::")[-1].strip()
+    return Path("/sys/fs/cgroup") / relative.lstrip("/")
+
+
 def scope_exec(cpus: str, command: list[str]) -> None:
     """Check the actual controller files before executing any workload."""
-    relative = Path("/proc/self/cgroup").read_text().split("0::")[-1].strip()
-    group = Path("/sys/fs/cgroup") / relative.lstrip("/")
+    group = current_cgroup()
     if group.name != os.environ["VERIFY_SCOPE_NAME"]:
         raise RuntimeError("Test command did not enter its systemd scope")
     cpuset = {int(cpu) for cpu in cpus.split(",")}
@@ -993,28 +997,42 @@ ANCESTRY_MAX_DEPTH = 64
 
 
 def queued_parent() -> bool:
-    """This process runs inside a queued job: VERIFY_HUB_SLOT is what the
-    queue sets for its job (release.sh, test-hub-guard.cjs and the backend's
-    conftest read it so too). A number is the queue's own process and must be
-    a live ancestor of this one; any other value (a hub lease, a test
-    harness) counts as set."""
+    """Check the inherited queue marker, recovering it from a live Linux
+    slot guardian if a wrapper started the command with a clean environment."""
     slot = os.environ.get("VERIFY_HUB_SLOT", "")
-    if not slot:
+    if sys.platform != "linux" or (slot and not slot.isdigit()):
+        return bool(slot)
+    try:
+        # A clean environment loses the marker but keeps the kernel scope.
+        # Outside our queue, never inspect other processes' environments.
+        group = current_cgroup().name if not slot else ""
+        if not slot and not group.startswith(scope_prefix() + "-"):
+            return False
+        pid, wanted = os.getppid(), int(slot) if slot else None
+        for _ in range(ANCESTRY_MAX_DEPTH):
+            if pid == wanted:
+                return bool(process_started(pid))
+            if pid <= 1:
+                return False
+            proc = Path("/proc") / str(pid)
+            parent = int((proc / "stat").read_bytes().rsplit(b")", 1)[1].split()[1])
+            if not slot:
+                args = (proc / "cmdline").read_bytes().split(b"\0", 3)
+                # Only guarded_run's direct child holds the original grant.
+                if (len(args) == 4 and args[1] == os.fsencode(REPO / "scripts/docker_slot.py")
+                        and args[2].isdigit()):
+                    started = process_started(parent)
+                    if not started or group != scope_name(parent, started):
+                        return False
+                    fields = (proc / "environ").read_bytes().split(b"\0")
+                    marker = next((v.split(b"=", 1)[1] for v in fields if v.startswith(b"VERIFY_HUB_SLOT=")), b"")
+                    if not marker or (marker.isdigit() and int(marker) != parent):
+                        return False
+                    os.environ["VERIFY_HUB_SLOT"] = os.fsdecode(marker)
+                    return True
+            pid = parent
+    except (OSError, IndexError, ValueError):
         return False
-    if not slot.isdigit():
-        return True
-    if sys.platform != "linux":
-        return True
-    pid, wanted = os.getppid(), int(slot)
-    for _ in range(ANCESTRY_MAX_DEPTH):
-        if pid == wanted:
-            return bool(process_started(pid))
-        if pid <= 1:
-            return False
-        try:
-            pid = int(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[1])
-        except (OSError, IndexError, ValueError):
-            return False
     return False
 
 

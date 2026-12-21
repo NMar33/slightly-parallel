@@ -393,8 +393,11 @@ class TerminalHub:
                     self._starting_tmux_codex[root] = remaining
                 else:
                     self._starting_tmux_codex.pop(root, None)
+        mirror_listing = getattr(self, "mirror_listing", None)
         for row in rows:
             sid = row["id"]
+            if mirror_listing:
+                mirror_listing(sid, row.get("agent_id"))
             if stamp := opened.get(sid):
                 row["last_opened"] = stamp
             if (polling and row["state"] == "unknown" and row.get("backend") == "plain"
@@ -704,14 +707,23 @@ class TerminalHub:
                 return self._open(root, body, store, kind, agent_id)
         return self._open(root, body, store, kind, agent_id)
 
-    def _open(self, root: Path, body: dict, store: ViewStore, kind: str, agent_id: str) -> dict[str, Any] | Response:
+    def open_agent(self, root: Path, store: ViewStore, sid: str, project: str, label: str,
+                   folder: termlib.ConfirmedFolder, command: str) -> None:
+        """Internal New launch with a reserved ID and a server-confirmed directory."""
+        body = dict(project=project, label=label, cwd=folder.path, command=command)
+        result = self._open(root, body, store, "shell", "", reserved_sid=sid, confirmed=folder)
+        if isinstance(result, Response):
+            raise HTTPException(status_code=429, detail="Terminal limit reached")
+
+    def _open(self, root: Path, body: dict, store: ViewStore, kind: str, agent_id: str, *,
+              reserved_sid: str = "", confirmed: termlib.ConfirmedFolder | None = None) -> dict[str, Any] | Response:
         cfg = _cfg(root)
         project = str(body.get("project") or "")
         cwd = str(body.get("cwd") or "")
         label = str(body.get("label") or "")
         task_id = str(body.get("task_id") or "")
         command = ""
-        expected_cwd = None
+        expected_cwd = confirmed
         if kind == "resume":
             agent, command = _resume_agent(store, agent_id)
             project = project or str(agent.get("project") or "")
@@ -723,8 +735,7 @@ class TerminalHub:
                     raise HTTPException(status_code=409, detail="The chat changed. Select it again.")
                 expected_cwd = _confirm_folder(chosen)
             # The name the pages show: a real name, else the chat's title, else the id.
-            name = str(agent.get("agent_name") or "")
-            label = label or (name if name and name != agent_id else str(agent.get("chat_title") or agent_id))
+            label = label or hookshared.agent_name(agent) or agent_id
             if marked := _running_resume_pane(root, agent_id):
                 sid, pane = marked
                 with self.session_change(sid):
@@ -773,8 +784,10 @@ class TerminalHub:
             command = str(body.get("command") or "")
         else:
             raise HTTPException(status_code=422, detail="kind must be shell, resume or start")
-        sid = termlib.new_id()
+        sid = reserved_sid or termlib.new_id()
         with self.session_change(sid):
+            if reserved_sid and termlib.get(root, sid) is not None:
+                raise HTTPException(status_code=409, detail="Terminal already exists")
             limit = _cfg(root)[app_settings.TERMINAL_SESSION_LIMIT]
             live, count = self._reserve_capacity(root, sid, limit)
             if limit and count >= limit:
@@ -787,7 +800,8 @@ class TerminalHub:
                 try:
                     row = termlib.open_session(root, cfg, kind=kind, project=project, cwd=cwd, command=command,
                                                label=label, agent_id=agent_id, task_id=task_id, sid=sid,
-                                               role=str(body.get("role") or ""), group=group, expected_cwd=expected_cwd)
+                                               role=str(body.get("role") or ""), group=group, expected_cwd=expected_cwd,
+                                               agent_folder=confirmed)
                 except (termlib.CwdChangedError, termlib.CwdControlError) as exc:
                     raise _folder_error(exc) from None
                 except Exception as exc:  # noqa: BLE001 — tmux failing is the operator's to see
@@ -821,6 +835,28 @@ class TerminalHub:
         if row is None:
             raise not_found("terminal", sid)
         return row
+
+    def confirmed_stopped(self, root: Path, sid: str, *, agent_id: str, project: str) -> bool:
+        """Require positive exit evidence before handing a workspace to another writer."""
+        if not agent_id or not project or not termlib.SAFE_ID.fullmatch(sid):
+            return False
+        try:
+            # listing reaps dead PTYs. Preserve the handle as evidence.
+            session = self.plain_session(sid)
+            row = self.listed(root, sid, fresh_links=True)
+            if (row.get("agent_id") != agent_id or row.get("project") != project
+                    or row.get("state") not in ("ended", "asleep")):
+                return False
+            if row.get("backend") == "tmux":
+                # tmux_ended alone also accepts a missing socket.
+                server = row.get("server")
+                return bool(server and termlib.tmux_ended(root, sid) and termlib.tmux_server_pid(root) == server)
+            if row.get("backend") == "plain" and session is not None and not session.alive():
+                current = self.plain_session(sid)
+                return current is None or current is session
+        except (HTTPException, OSError, RuntimeError, ValueError):
+            return False
+        return False
 
     def sleep(self, root: Path, sid: str, store: ViewStore) -> dict[str, Any]:
         with self.session_change(sid):
@@ -979,8 +1015,7 @@ class TerminalHub:
                 opened["state"] = "unknown"
             opened.update(restore_status=woken["restore_status"], restore_reason=woken["restore_reason"])
         if expected_cwd is not None and not cmd and opened.get("backend") == "tmux":
-            observed = termlib.tmux_pane_cwd(root, sid)
-            if observed and not termlib.cwd_has_controls(observed):
+            if observed := termlib.observed_cwd(root, sid):
                 opened["observed_cwd"] = observed
         return opened
 

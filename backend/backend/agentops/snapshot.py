@@ -1,0 +1,307 @@
+"""Operator projection of the selected project. Never expose an unlinked chat."""
+from typing import get_args
+
+from fastapi import HTTPException
+
+from . import access, mode, observations
+from .. import agent_roles, memberships, termlib
+from . import session_facts
+from . import roles
+from . import contract as c
+from .store import Store
+
+
+def project_agents(view, project):
+    current = memberships.current(view)
+    agents = {}
+    for key in sorted(memberships.origins_of(view.agents())):
+        if project not in current.members(key):
+            continue
+        meta = access.member(view, key, project)
+        if meta:
+            agents[key] = c.Agent(agent_id=key, home=current.home(key),
+                                  name=meta.get("agent_name") or meta.get("name"), session_ref=meta["session_ref"])
+    return agents
+
+
+def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
+         terminal_hub=None, finish_terminal_id=None) -> c.Snapshot:
+    from .commands import review_records
+    from . import lifecycle, replacement, registry_read
+
+    root = view.data_root
+    links = None
+    affected = None
+    if finish_terminal_id and mode.team_enabled(root):
+        links = termlib.agent_links(root, fresh=True)
+    config = {"project": c.Actions(allowed=["ops_config"])}
+    with Store.open(root, "operator", view) as store:
+        settings = [cfg for cfg in store.all(c.ProjectSettings) if cfg.project == project]
+        enabled, registry = mode.flags(root, project, store=store)
+        if not enabled:
+            objects = operator_objects(store, settings)
+            cursor = store.cursor if registry else 0
+            scan = registry_read.project_records(store, project, objects, config) if registry else None
+            return c.Snapshot(project=project, version=max(1, cursor), cursor=cursor, registry=registry,
+                              agents=list(project_agents(view, project).values()) if registry else [],
+                              actions=config, objects=objects, scan=scan)
+        agents = project_agents(view, project)
+        if links is not None and finish_terminal_id:
+            target = links.get(finish_terminal_id)
+            if target and not target.get("helper") and target["agent_id"] in agents:
+                affected = session_facts.affected(store, agents[target["agent_id"]])
+        teams = {t.id: t for t in store.all(c.Team)
+                 if project in t.projects and (team_id is None or t.id == team_id)}
+        if team_id is not None and not teams:
+            raise HTTPException(404, "Team unavailable")
+        hubs = {h.id: h for h in store.all(c.Hub) if h.team_id in teams}
+        actions = {key: c.Actions(allowed=["ops_access"]) for key in agents}
+        for hub_id in hubs:
+            actions[hub_id] = c.Actions()
+        vacant = {}
+        seats = []
+        for p in store.all(c.Participation):
+            if p.hub_id not in hubs or p.left_at:
+                continue
+            replacement.add_actions(store, project, p, actions)
+            if p.agent_id in agents and agents[p.agent_id].session_ref == p.session_ref:
+                seats.append(p)
+            else:
+                hub = hubs[p.hub_id]
+                vacant.setdefault(hub.id, []).append({"id": p.id, "version": p.version})
+                next_step = None
+                if hub.purpose == "coordinate" and teams[hub.team_id].status != "archived":
+                    next_step = f"Choose a replacement for {p.id} at version {p.version}"
+                actions[p.hub_id].blocked["open_terminal"] = c.Block(
+                    code=c.ErrorCode.NO_MEMBERSHIP, reason="Session unavailable in this project", next_step=next_step)
+        allowed = ["ops_config", "catalog", "preview_access", "create_team", "add_current"]
+        blocked = {}
+        coordinated = {hubs[p.hub_id].team_id for p in seats
+                       if hubs[p.hub_id].purpose == "coordinate" and not hubs[p.hub_id].manager_id
+                       and teams[hubs[p.hub_id].team_id].status == "active"}
+        missing = c.Block(code=c.ErrorCode.FORBIDDEN, reason="Нужен ответственный координатор",
+                          next_step="Добавьте текущего агента или назначьте координатора")
+        for team in teams:
+            options = lifecycle.actions(store, project, teams[team])
+            if teams[team].status != "archived":
+                options.allowed.append("ops_graph")
+            if any(h.team_id == team and "replace" in actions[h.id].allowed for h in hubs.values()):
+                options.allowed.append("replace")
+            if teams[team].status == "active":
+                options.allowed.extend(["ops_work", "ops_request"])
+            if team in coordinated:
+                options.allowed.extend(["spawn", "preview_spawn"])
+            else:
+                options.blocked["spawn"] = missing
+            actions[team] = options
+        if coordinated:
+            allowed.append("spawn")
+        else:
+            blocked["spawn"] = missing
+        actions["project"] = c.Actions(allowed=allowed, blocked=blocked)
+        records = [*settings, *teams.values(), *hubs.values(), *seats, *roles.catalog(store)]
+        for key, agent in agents.items():
+            binding = roles.visible(store, project, key, agent.session_ref)
+            if binding:
+                records.append(binding)
+        records.extend(g for g in store.all(c.Grant) if g.agent_id in agents
+                       and g.session_ref == agents[g.agent_id].session_ref and project in g.scope.projects)
+        launches = {r.id: r for r in store.all(c.Launch) if r.team_id in teams and r.project == project}
+        items = [r for r in store.all(c.Item) if r.launch_id in launches and r.hub_id in hubs
+                 and (not r.agent_id or (r.agent_id in agents and r.session_ref == agents[r.agent_id].session_ref))]
+        items = [item.model_copy(update={"retry": False, "error": c.ErrorCode.RECONCILIATION_REQUIRED,
+                                         "reconciliation": "Требуется сверка"})
+                 if store.needs_reconciliation(item) else item for item in items]
+        for item in items:
+            if item.stage == "failed" or item.reconciliation:
+                actions[item.id] = retry_actions(store, item)
+        places = {r.workspace_id for r in [*items, *seats]}
+        participants = {s.id: s.agent_id for s in seats}
+        jobs = [r for r in store.all(c.Assignment) if r.participation_id in participants]
+        assigned = {j.work_id for j in jobs}
+        works = {r.id: r for r in store.all(c.Work) if r.project == project and r.id in assigned}
+        jobs = [j for j in jobs if j.work_id in works]
+        records.extend(review_records(store, project, set(hubs), {w.id for w in store.all(c.Work) if w.project == project}))
+        records.extend(s for s in store.all(c.Subscription) if project in s.scope.projects
+                       and set(s.scope.team_ids or []).intersection(teams))
+        records.extend([*launches.values(), *items, *jobs, *works.values()])
+        records.extend(r for r in store.all(c.Workspace) if r.id in places and r.project == project)
+        records.extend(observations.records(store, works, set(participants.values())))
+        states = {}
+        for job in jobs:
+            agent = participants[job.participation_id]
+            when = job.started_at if job.status == "started" else job.accepted_at
+            if (when and job.status in ("started", "accepted")
+                    and (agent not in states or when > states[agent].at)):
+                states[agent] = c.State(status=job.status, source="agent", at=when)
+
+        objects = summarize(store, operator_objects(store, records), actions)
+        scan = registry_read.project_records(store, project, objects, actions) if registry else None
+        for obj in objects:
+            if obj.get("type") == "Hub" and obj["id"] in vacant:
+                obj["vacant_seats"] = vacant[obj["id"]]
+        cursor = store.cursor
+    sessions = []
+    if links is None:
+        links = termlib.agent_links(root) if agents else {}
+    for sid, link in links.items():
+        key = link["agent_id"]
+        if key in agents and not link.get("helper"):
+            session = session_facts.session_for(view, project, agents[key], sid,
+                                                terminal_hub if sid == terminal_id else None,
+                                                affected if sid == finish_terminal_id else None)
+            if session:
+                sessions.append(session)
+                actions[key] = c.Actions(allowed=["ops_access", "open_terminal"])
+    return c.Snapshot(project=project, team_mode=True, registry=registry, team_id=team_id,
+                      version=teams[team_id].version if team_id else max(1, cursor), cursor=cursor,
+                      agents=list(agents.values()), sessions=sessions, actions=actions, states=states,
+
+                      objects=objects, scan=scan)
+
+
+def wire(record) -> c.Fields:
+    return {"type": type(record).__name__, **record.model_dump(mode="json")}
+
+
+
+def workspace_types(records):
+    """Use only visible launch items for workspaces created before the type was recorded."""
+    types = {}
+    for item in records:
+        if not isinstance(item, c.Item) or not item.workspace_id:
+            continue
+        place = item.parameters.get("workspace")
+        kind = place.get("type") if isinstance(place, dict) else None
+        if kind not in get_args(c.WorkspaceType) or types.setdefault(item.workspace_id, kind) != kind:
+            types[item.workspace_id] = None
+    return types
+
+
+def operator_objects(store, records):
+    types = workspace_types(records)
+    cards = {r.id: r for r in records if isinstance(r, c.Role)}
+    result = []
+    for record in records:
+        row = wire(record)
+        if isinstance(record, c.ProjectSettings):
+            row["scan_active"] = record.scan_active
+        if isinstance(record, c.Workspace) and record.workspace_type is None:
+            row["workspace_type"] = types.get(record.id)
+        if isinstance(record, c.Role):
+            row["builtin"] = record.id in agent_roles.BUILTINS
+        if isinstance(record, c.AgentRole):
+            card = cards.get(record.role_id)
+            if not card or card.version != record.role_version:
+                card = store.find(c.Role, record.role_id, record.role_version)
+            if card:
+                fields, sources = roles.effective(card, record.overrides)
+                row["role_name"] = card.name
+                fields.pop("name", None)
+                sources.pop("name", None)
+                row["effective"] = {**fields}
+                row["sources"] = {**sources}
+        result.append(row)
+    return result
+
+def summarize(store, objects, actions):
+    from . import pool, requests
+
+    from .work import require_writer
+
+    for row in objects:
+        if row["type"] != "Assignment" or row["status"] in ("completed", "cancelled"):
+            continue
+        job = store.get(c.Assignment, row["id"])
+        seat = store.get(c.Participation, job.participation_id)
+        try:
+            require_writer(store, job, seat, store.get(c.Work, job.work_id).project)
+        except HTTPException as exc:
+            block = requests.action_block(exc.detail)
+            actions[job.id] = c.Actions(blocked={"go": block, "start": block})
+
+    ordered = pool.in_order(store)
+    annotate(objects, pool.load(store), ordered, store.all(c.Attempt), actions)
+    projects = {w.id: w.project for w in store.all(c.Work)}
+    for request in ordered:
+        if request.id in actions:
+            requests.add_actions(store, projects[request.work_id], request, actions[request.id])
+    return objects
+
+
+def annotate(objects, busy, ordered, attempts, actions):
+    """Use only the latest request for each required hub at this exact revision."""
+    from . import requests
+
+    candidates = requests.next_rounds(ordered)
+    works = {row["id"]: row for row in objects if row["type"] == "Work"}
+    findings = {a.request_id for a in attempts if a.status == "closed" and a.outcome == "changes"}
+    reviews = {}
+    for request in ordered:
+        work = works.get(request.work_id)
+        if work and not requests.revision_error(request.revision) and work["revision"] == request.revision.model_dump(mode="json"):
+            reviews.setdefault(request.work_id, {})[request.to_hub] = request
+    for row in objects:
+        if row["type"] == "Request":
+            candidate = candidates.get((row["work_id"], row["to_hub"]))
+            status = works.get(row["work_id"], {}).get("status")
+            actions[row["id"]] = requests.resubmit_action(candidate, row["id"], status)
+        if row["type"] == "Participation":
+            row["busy"] = busy[row["agent_id"]]
+        if row["type"] == "Work":
+            results = reviews.get(row["id"], {})
+            required = row["required_hubs"]
+            checks = {key: outcome(results.get(key), findings) for key in required or results}
+            row["checks"] = checks
+            if required:
+                row["ready"] = all(key in results and checks[key] == expected(results[key]) for key in required)
+    return objects
+
+
+def expected(request):
+    value = request.rules.expected_result.strip().casefold()
+    return c.Check.ANSWER if value == c.Check.ANSWER else c.Check.PASS
+
+
+def outcome(request, findings):
+    if request:
+        if request.status == "completed" and request.reason in ("pass", "answer"):
+            return c.Check(request.reason)
+        if ((request.status == "escalated" and request.id in findings) or
+                (request.status == "completed" and request.reason == "changes")):
+            return c.Check.FINDINGS
+        if request.status in ("queued", "assigned", "handover"):
+            return c.Check.PENDING
+    return c.Check.UNKNOWN
+
+
+def retry_actions(store, item):
+    from pydantic import ValidationError
+    from . import requests, spawn
+
+    try:
+        spawn.retry_owner(store, item)
+    except HTTPException as exc:
+        return c.Actions(blocked={"retry": requests.action_block(exc.detail)})
+    except ValidationError:
+        return c.Actions(blocked={"retry": c.Block(code=c.ErrorCode.REQUEST_CONFLICT,
+                                                   reason="Invalid saved launch parameters")})
+    return c.Actions(allowed=["retry"])
+
+
+
+def writer_places(store, project, session, team_id):
+    from . import registry
+
+    for seat in access.active_seats(store, store.actor, session):
+        if not seat.workspace_id:
+            continue
+        hub = store.get(c.Hub, seat.hub_id)
+        if team_id and hub.team_id != team_id:
+            continue
+        if project not in store.get(c.Team, hub.team_id).projects:
+            continue
+        place = registry.workspace(store, seat)
+        if place and place.project == project and place.owned and place.writer_id in (store.actor, None):
+            yield {"type": "Workspace", "id": place.id, "version": place.version,
+                   "participation_id": seat.id, "writer_id": place.writer_id}

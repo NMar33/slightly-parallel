@@ -140,6 +140,8 @@ class AutoTimer:
         self.read_suspended = read_suspended
         self._write_gate = write_gate
         self._lock = threading.RLock()
+        # In-memory beats, focus and sequence only. When nested, take _lock first.
+        self._signals_lock = threading.Lock()
         self._beats: dict[str, dict[str, Any]] = {}      # project → {at, seq, task_id, source}
         self._seq = 0                                    # shared monotonic order for beats & file changes
         self._closed_seq = 0                             # watermark: new spans need sig_seq > _closed_seq
@@ -263,22 +265,26 @@ class AutoTimer:
     def suppress(self) -> None:
         """Advance the monotonic watermark so signals already seen cannot reopen
         an auto span until a strictly newer signal arrives (tk_cdad52a7)."""
-        with self._lock:
-            self._closed_seq = max(self._closed_seq, self._seq)
+        with self._lock, self._signals_lock:
+            self._suppress_through(self._seq)
+
+    def _suppress_through(self, seq: int) -> None:
+        self._closed_seq = max(self._closed_seq, seq)
 
     def beat(self, project: str, task_id: str = "", source: str = "page") -> None:
         """Someone is working on `project` right now (and on `task_id`)."""
         if not project:
             return
         now = self.clock()
-        with self._lock:
+        with self._signals_lock:
             self._seq += 1
             self._beats[project] = {"at": now, "seq": self._seq, "task_id": task_id, "source": source}
             if task_id:
                 self._focus[project] = (task_id, now)
 
-    def _task_in_focus(self, project: str, now: float) -> str:
-        got = self._focus.get(project)
+    @staticmethod
+    def _task_in_focus(focus: dict[str, tuple[str, float]], project: str, now: float) -> str:
+        got = focus.get(project)
         return got[0] if got and now - got[1] <= FOCUS_KEEP_SEC else ""
 
     def _files_changed_at(self, project: str, folder: Path) -> float:
@@ -500,6 +506,8 @@ class AutoTimer:
         default: str,
         folders: dict[str, Path],
         changed: dict[str, float],
+        beats: dict[str, dict[str, Any]],
+        focus: dict[str, tuple[str, float]],
     ) -> tuple[str, float, str, int] | None:
         """Pick the single project (if any) receiving auto-time right now:
         ``(project, signal_ts, task_id, sig_seq)`` or ``None`` (tk_cdad52a7).
@@ -511,7 +519,7 @@ class AutoTimer:
         projects BEFORE checking ``mode == "auto"`` or ``timebreak.held``.
         """
         latest_explicit: tuple[int, str, float, dict[str, Any]] | None = None
-        for project, beat in self._beats.items():
+        for project, beat in beats.items():
             seq = int(beat.get("seq") or 0)
             at = float(beat["at"])
             if latest_explicit is None or (seq, project) > (latest_explicit[0], latest_explicit[1]):
@@ -527,7 +535,7 @@ class AutoTimer:
                 if age <= grace:
                     if (modes.get(project) or default) != "auto" or timebreak.held(self, project):
                         return None
-                    task = str(beat.get("task_id") or "") or self._task_in_focus(project, wall)
+                    task = str(beat.get("task_id") or "") or self._task_in_focus(focus, project, wall)
                     return (project, beat_at, task, beat_seq)
                 if age < file_quiet:
                     return None
@@ -550,14 +558,13 @@ class AutoTimer:
         file_seq, _keep, project, file_at = best_file
         if (modes.get(project) or default) != "auto" or timebreak.held(self, project):
             return None
-        return (project, file_at, self._task_in_focus(project, wall), file_seq)
+        return (project, file_at, self._task_in_focus(focus, project, wall), file_seq)
 
     def _working(self, now: datetime, cfg: dict[str, Any], idle_sec: float | None,
                  changed: dict[str, float] | None = None) -> None:
         from .termlib import registered_project_dirs
         grace = int(cfg.get("time.grace_seconds") or 60)
         limit = int(cfg.get("time.idle_minutes") or 10) * 60
-        wall = self.clock()
         present = idle_sec is None or idle_sec < limit
         if changed is None:
             changed = self._file_signals(cfg, idle_sec)
@@ -572,17 +579,23 @@ class AutoTimer:
             sig = (at_f, rev)
             if at_f > 0 and self._file_sig_seen.get(p) != sig:
                 new_files.append((p, sig))
-        if new_files:
-            self._seq += 1
-            for p, sig in new_files:
-                self._file_sig_seen[p] = sig
-                self._file_sig_seq[p] = self._seq
+        with self._signals_lock:
+            wall = self.clock()
+            beats, focus = self._beats.copy(), self._focus.copy()
+            if new_files:
+                self._seq += 1
+                for p, sig in new_files:
+                    self._file_sig_seen[p] = sig
+                    self._file_sig_seq[p] = self._seq
+
+            # A beat during disk I/O belongs to the next tick, even if this one closes a span.
+            observed_seq = self._seq
 
         modes = self.modes()
         default = str(cfg.get("time.default_mode") or "remind")
         folders = registered_project_dirs(self.root)
         active = (
-            self._pick_active(wall, grace, modes, default, folders, changed)
+            self._pick_active(wall, grace, modes, default, folders, changed, beats, focus)
             if present else None
         )
         winner = active[0] if active is not None else ""
@@ -598,7 +611,7 @@ class AutoTimer:
             # Preserve a real beat on the leaving project that arrived between
             # 15 s ticks before the switch (only while present, not on away).
             if present:
-                b = self._beats.get(project)
+                b = beats.get(project)
                 if b is not None:
                     b_at = float(b["at"])
                     if 0 < b_at <= wall and b_at > end.timestamp():
@@ -612,7 +625,7 @@ class AutoTimer:
                 self._closed_seq = max(self._closed_seq, sig_seq - 1)
 
         if active is None:
-            self.suppress()
+            self._suppress_through(observed_seq)
             return
         project, _signal_ts, task, sig_seq = active
         assert seen is not None
@@ -628,13 +641,13 @@ class AutoTimer:
             self._close(project, seen)
             span = None
         if top <= 0:
-            self.suppress()
+            self._suppress_through(observed_seq)
             return
         if span is None:
             if sig_seq <= self._closed_seq:
                 return
             if self._covered_by_recent_manual(project, seen, wall):
-                self.suppress()
+                self._suppress_through(observed_seq)
                 return
             self._open(project, top, task, seen)
         else:
@@ -647,6 +660,8 @@ class AutoTimer:
         idle_sec, how = self.read_idle()
         grace = int(cfg.get("time.grace_seconds") or 60)
         with self._lock:
+            with self._signals_lock:
+                beats = self._beats.copy()
             return {
                 "idle_sec": None if idle_sec is None else int(idle_sec),
                 "idle_source": how,
@@ -661,7 +676,7 @@ class AutoTimer:
                 # The last beat per project: where it came from and how long ago.
                 "signals": [{"project": p, "source": b["source"], "task_id": b["task_id"],
                              "sec_ago": max(0, int(self.clock() - b["at"]))}
-                            for p, b in sorted(self._beats.items())],
+                            for p, b in sorted(beats.items())],
             }
 
     def dismiss(self, entry_id: str) -> dict[str, Any] | None:

@@ -1,0 +1,292 @@
+"""Check the committed reservation again before placing or waking an SP message."""
+from pathlib import Path
+from types import SimpleNamespace
+
+from .. import csvio, file_safety, memberships, tablink
+from ..msgledger import REQUEST_PREFIX as PREFIX
+from .journal import decode, journal
+
+HANDOVER = PREFIX + "handover:"
+
+
+def allowed(root, return_key, to):
+    if not return_key or not return_key.startswith(PREFIX):
+        return True
+    root = Path(root)
+    path = root / "agentops" / "commands.csv"
+    try:
+        with file_safety.acquire_flock(csvio.lock_path(path), mode="r", timeout_s=0):
+            return _current(root, return_key, to)
+    except OSError:
+        return False
+
+
+def _current(root, return_key, to):
+    from .mode import team_enabled
+
+    try:
+        if not team_enabled(root):
+            return False
+        rows = journal(root / "agentops" / "commands.csv").current().latest
+
+        def row(kind, key):
+            return decode(rows[kind][key])
+
+        if return_key.startswith(HANDOVER):
+            job = row("Assignment", return_key[len(HANDOVER):])
+            seat = row("Participation", job["participation_id"])
+            work = row("Work", job["work_id"])
+            team = row("Team", row("Hub", seat["hub_id"])["team_id"])
+            meta = tablink.chat_meta(root, to)
+            view = SimpleNamespace(data_root=root, captured_agents=lambda _: [])
+            member = memberships.agent_view(view, to, for_write=True)
+            return bool(job["status"] == "sent" and work["status"] == "open" and not seat["left_at"]
+                        and seat["agent_id"] == to and team["status"] == "active" and member and meta
+                        and work["project"] in member.members and work["project"] in team["projects"]
+                        and meta.get("session_ref") == seat["session_ref"])
+        attempt = row("Attempt", return_key[len(PREFIX):])
+        request = row("Request", attempt["request_id"])
+        if (attempt["executor"] != to or attempt["status"] not in ("reserved", "delivered")
+                or request["status"] != "assigned" or attempt["revision"] != request["revision"]
+                or attempt["round"] != request["round"]):
+            return False
+        work = row("Work", request["work_id"])
+        project = work["project"]
+        if work["status"] != "open":
+            return False
+        for key in ("from_hub", "to_hub"):
+            team = row("Team", row("Hub", request[key])["team_id"])
+            if team["status"] != "active" or project not in team["projects"]:
+                return False
+        view = SimpleNamespace(data_root=root, captured_agents=lambda _: [])
+        sender_found = receiver_found = False
+        for raw in rows.get("Participation", {}).values():
+            seat = decode(raw)
+            if not seat["left_at"] and seat["hub_id"] == request["from_hub"]:
+                sender = tablink.chat_meta(root, seat["agent_id"])
+                membership = memberships.agent_view(view, seat["agent_id"], for_write=True)
+                if (sender and membership and project in membership.members and seat["session_ref"]
+                        and sender.get("session_ref") == seat["session_ref"]):
+                    sender_found = True
+            if (seat["agent_id"] != to or seat["left_at"] or seat["hub_id"] != request["to_hub"]
+                    or seat["availability"] == "exhausted"):
+                continue
+            meta = tablink.chat_meta(root, to)
+            member = memberships.agent_view(view, to, for_write=True)
+            if (member and project in member.members and meta and meta.get("agent_id") == to
+                    and seat["session_ref"] and meta.get("session_ref") == seat["session_ref"]):
+                receiver_found = True
+        return sender_found and receiver_found
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def cancelled(root, return_key, to):
+    """Only confirmed final states can retire an unread notice."""
+    if not return_key or not return_key.startswith(PREFIX):
+        return False
+    from .mode import team_enabled
+    root = Path(root)
+    path = root / "agentops" / "commands.csv"
+    try:
+        with file_safety.acquire_flock(csvio.lock_path(path), mode="r", timeout_s=0):
+            if not team_enabled(root):
+                return False
+            rows = journal(path).current().latest
+            if return_key.startswith(HANDOVER):
+                job = decode(rows["Assignment"][return_key[len(HANDOVER):]])
+                seat = decode(rows["Participation"][job["participation_id"]])
+                team_id = decode(rows["Hub"][seat["hub_id"]])["team_id"]
+                team = decode(rows["Team"][team_id])
+                return seat["agent_id"] == to and (job["status"] != "sent" or team["status"] == "archived")
+            attempt = decode(rows["Attempt"][return_key[len(PREFIX):]])
+            return attempt["executor"] == to and attempt["status"] == "closed"
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def retry(view):
+    """Use the existing SP message tick after a restart or a change in membership."""
+    from . import lifecycle, replacement
+    from . import contract as c
+    from .mode import team_enabled
+    from .store import Store
+
+    root = view.data_root
+    if not Store.exists(root) or not team_enabled(root):
+        return
+    with Store.open(root, "operator", view) as store:
+        if (not any(r.status in ("assigned", "queued") for r in store.all(c.Request))
+                and not any(responses(store, None)) and not any(replacement.pending(store, None))
+                and not any(lifecycle.notices(store, None))):
+            return
+    flush(view, None)
+
+
+def flush(view, project):
+    """The committed reservation is the intent. Confirm by SP return key on recovery."""
+    from .. import msgledger
+    from . import lifecycle, pool
+    from . import replacement
+    from . import contract as c
+    from .mode import team_enabled
+    from .store import Store
+
+    root = view.data_root
+    if not team_enabled(root):
+        return
+    claims = {}
+    with memberships.locked(root), Store.open(root, "operator", view, write=True) as store:
+        if not team_enabled(root):
+            return
+        for key, request, *_ in responses(store, project):
+            lease = reserve_reply(store, key, request)
+            if lease:
+                claims[key] = lease
+    with memberships.locked(root), Store.open(root, "operator", view, write=True) as store:
+        if not team_enabled(root):
+            return
+        lifecycle.notify(store, project)
+        replacement.notify(store, project)
+        if project is None:
+            pool.dispatch(store, None)
+        if claims:
+            send_replies(store, project, claims)
+        for attempt in store.all(c.Attempt):
+            if attempt.status != "reserved" or store.needs_reconciliation(attempt):
+                continue
+            if not store._state.versions.get(attempt.id):
+                # A newly reserved attempt must commit before any external operation.
+                continue
+            request = store.get(c.Request, attempt.request_id)
+            if store.needs_reconciliation(request):
+                continue
+            work = store.get(c.Work, request.work_id)
+            key = PREFIX + attempt.id
+            if not _current(root, key, attempt.executor):
+                continue
+            text = (f"{work.goal}\n{request.rules.receiver_instruction}\n"
+                    f"{request.rules.expected_result}\n{request.revision.model_dump_json()}\n"
+                    f"ops_result request={request.id} attempt={attempt.id} round={attempt.round}")
+            message = msgledger.find_return(root, key)
+            if message is None:
+                message, _ = msgledger.record(root, project=work.project, from_agent=request.author,
+                                              to_agent=attempt.executor, text=text, return_key=key)
+            store.edit(attempt, "delivered", status="delivered", message_id=message["id"])
+
+
+def responses(store, project):
+    """Resolve the current origin or escalation hub, never a personal successor."""
+    from .. import msgledger
+    from . import access, pool
+    from . import contract as c
+
+    root = store.view_store.data_root
+    done = {e.operation for e in store.all(c.Effect) if e.status == "done"}
+    attempts_by_request = {}
+    for attempt in store.all(c.Attempt):
+        attempts_by_request.setdefault(attempt.request_id, []).append(attempt)
+    created = {}
+    finished = {}
+    for idx, (_, key, version, _, _, reason) in enumerate(store._state.events):
+        if version == 1:
+            created[key] = idx
+        if reason == "result":
+            finished[key] = idx
+    for request in store.all(c.Request):
+        if request.status not in ("completed", "escalated", "cancelled", "replaced"):
+            continue
+        work = store.get(c.Work, request.work_id)
+        if project is not None and work.project != project:
+            continue
+        project_id = work.project
+        attempts = attempts_by_request.get(request.id, [])
+        closed = [a for a in attempts if a.outcome in ("pass", "changes", "answer", "withdrawn")]
+        if not closed:
+            continue
+        last = closed[0]
+        source = store.get(c.Hub, request.from_hub)
+        team = store.get(c.Team, source.team_id)
+        if team.status == "archived":
+            continue
+        text = (f"{request.id} R{request.round} {request.status} {request.revision.model_dump_json()}\n"
+                f"{last.outcome} {last.evidence or ''}\n" + "\n".join(last.findings))
+        recipients = []
+        if last.outcome == "withdrawn":
+            prior = msgledger.find_return(root, PREFIX + last.id)
+            if (prior and (prior.get("read_at") or prior.get("delivered_at"))
+                    and access.member(store.view_store, last.executor, project_id)):
+                recipients.append(("withdrawn", last.executor))
+        else:
+            recipients.append(("response", c.Address(kind="hub", id=source.id)))
+            if request.status == "escalated" and request.rules.escalation_hub_id:
+                recipients.append(("escalation", c.Address(kind="hub", id=request.rules.escalation_hub_id)))
+            for sub in store.all(c.Subscription):
+                if (sub.enabled and created[sub.id] < finished.get(request.id, 0)
+                        and project_id in sub.scope.projects and team.id in (sub.scope.team_ids or [])
+                        and request.status in sub.events):
+                    recipients.append((sub.id, sub.recipient))
+        for reason, address in recipients:
+            key = f"ao:{reason}:{request.id}"
+            if key in done:
+                continue
+            if isinstance(address, str):
+                target = address
+            elif address.kind == "agent":
+                target = address.id
+            else:
+                hub = store.get(c.Hub, address.id)
+                destination = store.get(c.Team, hub.team_id)
+                if project_id not in destination.projects or destination.status == "archived":
+                    continue
+                seats = pool.eligible(store, project_id, hub)
+                if not seats:
+                    continue
+                target = min(seats, key=lambda s: (s.agent_id != request.author, s.availability != "available", s.id)).agent_id
+            if not access.member(store.view_store, target, project_id):
+                continue
+            sender = request.author if last.outcome == "withdrawn" else last.executor
+            yield key, request, project_id, sender, target, text
+
+
+def reserve_reply(store, key, request):
+    """Persist a lease before posting. Only a verified absent return key permits retry."""
+    from datetime import timedelta
+    from .. import clocktime, msgledger
+    from . import contract as c
+
+    for effect in store.all(c.Effect):
+        if effect.operation != key or effect.status == "cancelled":
+            continue
+        if effect.status == "pending" and store.expire(effect):
+            effect = store.get(c.Effect, effect.id)
+        if effect.status != "reconcile":
+            return None
+        prior = msgledger.find_return(store.view_store.data_root, key)
+        if prior:
+            store.resolve(effect, "done", prior["id"])
+            return None
+        store.resolve(effect, "cancelled", None)
+    if store.needs_reconciliation(request):
+        return None
+    lease = c.Effect(id=store._id(c.Effect), object_id=request.id, operation=key, status="claimed",
+                     lease_owner="reply", lease_until=clocktime.now() + timedelta(seconds=30))
+    store.claim(lease)
+    return lease
+
+
+def send_replies(store, project, claims):
+    from .. import msgledger
+
+    root = store.view_store.data_root
+    for key, _, project_id, sender, target, text in responses(store, project):
+        if key not in claims:
+            continue
+        lease = claims.pop(key)
+        message = msgledger.find_return(root, key)
+        if not message:
+            message, _ = msgledger.record(root, project=project_id, from_agent=sender, to_agent=target,
+                                          text=text, return_key=key)
+        store.finish(lease, "done", message["id"])
+    for unused in claims.values():
+        store.finish(unused, "cancelled", None)

@@ -35,6 +35,7 @@ const ImportantPage = lazy(() => import('./pages/ImportantPage'))
 const PinsPage = lazy(() => import('./pages/PinsPage'))
 const MonitorPage = lazy(() => import('./pages/MonitorPage'))
 const UsagePage = lazy(() => import('./pages/UsagePage'))
+const AgentOpsPageRoute = lazy(() => import('./features/agentops/AgentOpsPage'))
 const TerminalPageRoute = lazy(() => import('./pages/TerminalPage'))
 const StatsPage = lazy(() => import('./pages/StatsPage'))
 const TimePage = lazy(() => import('./pages/TimePage'))
@@ -211,6 +212,7 @@ export function App() {
                 <Route path="/notes" element={<NotesPage />} />
                 <Route path="/monitor" element={<MonitorPage />} />
                 <Route path="/usage" element={<UsagePage />} />
+                <Route path="/agentops" element={<AgentOpsPageRoute />} />
                 <Route path="/terminal" element={<TerminalPageRoute />} />
                 <Route path="/stats" element={<StatsPage />} />
                 <Route path="/time" element={<TimePage />} />

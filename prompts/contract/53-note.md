@@ -3,7 +3,7 @@ key: note
 section: 4
 title: Note
 enabled: true
-brief: **Note** (no command; your own call). A text the operator will read again or keep — context to come back to, a text to paste elsewhere, a review with pictures, a plan for helpers, a helper's report, steps only the operator can do — goes into a note with `note_write {text, kind, task_id?, entrypoint_id?}`, not into a long chat reply or a markdown file. The reply then says one line and the note's id. The skill `write-a-note` holds the blocks and the steps. Read `notes {id}` after the operator reviews the note. It returns their ticks, answers and comments. The note's author and its task's active chat are subscribed automatically; any other chat can call `note_subscribe {id}` (or `off: true` to unsubscribe). A minute after the operator answers, ticks or comments on the note, the server sends subscribers one summary message from `notes` with each answered block and the operator's words.
+brief: **Note** (no command; your own call). A text the operator will read again or keep — context to come back to, a text to paste elsewhere, a review with pictures, a plan for helpers, a helper's report, steps only the operator can do — goes into a note with `note_write {text, kind, task_id?, entrypoint_id?}`, not into a long chat reply or a markdown file. The reply then says one line and the note's id. The skill `write-a-note` holds the blocks and the steps. Read `notes {id}` after the operator reviews the note. It returns their ticks, answers and comments. The note's author and its task's active chat are subscribed automatically; any other chat can call `note_subscribe {id}` (or `off: true` to unsubscribe). The server sends subscribers one summary from `notes` 10 seconds after the last visible reader leaves or hides the note, at most 7 minutes after the last answer, tick or comment.
 ---
 
 **Note — no command; write one on your own.** A text the operator will
@@ -50,7 +50,7 @@ answer stays in the chat.
    when the item changes or disappears.
 6. The note's author and its task's active chat are subscribed
    automatically; any other chat of the project can call
-   `note_subscribe {id}` (or `off: true` to unsubscribe). A minute after
-   the operator answers, ticks or comments on the note, the server sends
-   subscribers one summary message from `notes` with each answered block
-   and the operator's words.
+   `note_subscribe {id}` (or `off: true` to unsubscribe). The server sends
+   subscribers one summary from `notes` with the answered blocks and the
+   operator's words 10 seconds after the last visible reader leaves or hides
+   the note, at most 7 minutes after the last answer, tick or comment.

@@ -1,0 +1,504 @@
+"""Shared wire and storage vocabulary. Timestamps are offset ISO 8601.
+
+Agent, Session and Membership are projections of SP, never local records.
+Use model_dump(mode="json") for snapshots and model_validate for reads.
+"""
+from typing import Literal
+from enum import StrEnum
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, PositiveInt, StrictInt, field_validator
+
+from .. import app_settings, clocktime, membership_fold, msgledger
+
+
+class Check(StrEnum):
+    PASS = "pass"
+    ANSWER = "answer"
+    FINDINGS = "findings"
+    PENDING = "pending"
+    UNKNOWN = "unknown"
+
+
+class ErrorCode(StrEnum):
+    FORBIDDEN = "forbidden"
+    NO_MEMBERSHIP = "no_membership"
+    VERSION_CONFLICT = "version_conflict"
+    OCCUPIED = "occupied"
+    CLI_UNAVAILABLE = "cli_unavailable"
+    STALE_ATTEMPT = "stale_attempt"
+    TEAM_STOPPED = "team_stopped"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
+    REQUEST_CONFLICT = "request_conflict"
+
+
+class LaunchFailure(StrEnum):
+    INVALID_WORKSPACE = "invalid_workspace"
+    WORKSPACE_FAILED = "workspace_failed"
+    IDENTITY_UNCONFIRMED = "identity_unconfirmed"
+    DELIVERY_FAILED = "delivery_failed"
+
+
+Operation = Literal[
+    "ops_read", "ops_graph", "ops_config", "ops_access", "ops_spawn", "ops_work",
+    "ops_request", "ops_result", "ops_replace", "ops_team", "ops_resource",
+    "ops_intent", "ops_manage",
+]
+Start = Literal["go", "wait"]
+Delivery = Literal["soft", "normal", "hard"]
+WorkspaceType = Literal["project", "worktree"]
+Mode = Literal["new", "fork", "inherit"]
+Action = Literal[
+    "graph", "manage", "spawn", "delegate", "redelegate", "catalog",
+    "create_resource", "transfer", "connect", "hard", "cli_answer",
+]
+Fields = dict[str, JsonValue]
+
+
+def timestamp() -> str:
+    return clocktime.now().isoformat()
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class Command(Model):
+    project: str
+    request_id: str
+    expected_version: PositiveInt | None = None
+
+
+class Agent(Model):
+    agent_id: str
+    session_ref: str
+    home: str
+    name: str | None = None
+
+
+class AffectedTeam(Model):
+    team_id: str
+    name: str
+    project: str
+
+
+class Session(Model):
+    session_id: str
+    agent_id: str | None
+    cli: str
+    model: str | None = None
+    cwd: str | None = None
+    working_project: str | None = None
+    last_write_project: str | None = None
+    last_write_at: AwareDatetime | None = None
+    last_write_source: Literal["capture"] | None = None
+    affected_teams: list[AffectedTeam] | None = None
+
+
+class Membership(Model):
+    agent_id: str
+    project: str
+    level: StrictInt
+
+    @field_validator("level")
+    @classmethod
+    def supported_level(cls, value: int) -> int:
+        if value not in membership_fold.LEVELS:
+            raise ValueError("Unknown SP task level")
+        return value
+
+
+class Record(Model):
+    id: str
+    version: PositiveInt = 1
+
+
+class ModelSettings(Record):
+    model_defaults: Fields = {}
+
+    @field_validator("model_defaults")
+    @classmethod
+    def choices(cls, values):
+        if values.keys() - {"cli", "model", "reasoning", "tier"}:
+            raise ValueError("Unknown model setting")
+        if any(not isinstance(v, (str, bool, int)) for v in values.values()):
+            raise ValueError("Model settings must be scalar")
+        for key in ("model", "tier", "cli"):
+            if key in values and (not isinstance(values[key], str)
+                                  or values[key] and not app_settings.MODEL_NAME.fullmatch(values[key])):
+                raise ValueError("Invalid model, tier or CLI name")
+        if values.get("model") and values.get("tier"):
+            raise ValueError("Select a model or a tier")
+        return values
+
+
+class ProjectSettings(ModelSettings):
+    tiers: dict[str, dict[str, str | StrictInt | bool]] = {}
+
+    @field_validator("tiers")
+    @classmethod
+    def tier_options(cls, values):
+        for name, option in values.items():
+            if (not app_settings.MODEL_NAME.fullmatch(name) or option.keys() - {"cli", "model", "reasoning"}
+                    or not all(isinstance(option.get(k), str) and app_settings.MODEL_NAME.fullmatch(option[k])
+                               for k in ("cli", "model"))):
+                raise ValueError("A named tier needs CLI and model")
+        return values
+
+    project: str
+    registry: bool = False
+    create_roots: list[str] = []
+    scan_roots: list[str] = []
+    scan_interval_minutes: StrictInt = Field(default=60, ge=0)
+    escalation_minutes: StrictInt = Field(default=60, gt=0)
+    base: str | None = None
+
+    @property
+    def scan_active(self) -> bool:
+        return self.registry and bool(self.scan_roots) and self.scan_interval_minutes > 0
+
+
+class View(Record):
+    session_id: str
+    project: str
+    window_id: str
+    group: str | None = None
+    team_id: str | None = None
+    source_view_id: str | None = None
+
+
+class Team(ModelSettings):
+    name: str
+    projects: list[str]
+    status: Literal["active", "paused", "archived"] = "active"
+    language: str | None = None
+
+
+class Hub(Record):
+    team_id: str
+    name: str
+    purpose: str
+    manager_id: str | None = None
+    role_ids: list[str] = []
+    inbound: list[str] = []
+
+
+class Participation(Record):
+    session_ref: str | None = None
+    hub_id: str
+    agent_id: str
+    joined_at: AwareDatetime
+    left_at: AwareDatetime | None = None
+    availability: Literal["available", "busy", "exhausted", "unknown"] = "unknown"
+    capacity: PositiveInt = 1
+    idle_since: AwareDatetime | None = None
+    workspace_id: str | None = None
+
+
+class Role(Record):
+    name: str
+    fields: Fields = {}
+
+
+class AgentRole(Record):
+    agent_id: str
+    session_ref: str
+    role_id: str
+    role_version: PositiveInt
+    overrides: Fields = {}
+
+
+class Scope(Model):
+    projects: list[str]
+    team_ids: list[str] | None = None
+    role_ids: list[str] | None = None
+    models: list[str] | None = None
+    limits: dict[str, int] = {}
+    answer_classes: list[str] = []
+
+
+class Grant(Record):
+    session_ref: str | None = None
+    agent_id: str
+    issuer: str
+    scope: Scope
+    actions: list[Action]
+    delegable: list[Action] = []
+    parent_id: str | None = None
+    participation_id: str | None = None
+    expires_at: AwareDatetime | None = None
+    revoked_at: AwareDatetime | None = None
+
+
+class ConnectionType(Record):
+    project: str | None = None
+    purpose: str
+    sender_instruction: str
+    receiver_instruction: str
+    trigger: Literal["manual", "ready"]
+    expected_result: str
+    max_rounds: PositiveInt | None = None
+    escalation_hub_id: str | None = None
+
+
+class Connection(Record):
+    from_hub: str
+    to_hub: str
+    type_id: str
+    type_version: PositiveInt
+    enabled: bool = True
+
+
+class Address(Model):
+    kind: Literal["agent", "hub"]
+    id: str
+
+
+class Subscription(Record):
+    recipient: Address
+    events: list[str]
+    scope: Scope
+    delivery: Delivery = "soft"
+    enabled: bool = True
+
+
+class Launch(Record):
+    request_id: str
+    project: str
+    team_id: str
+    initiator: str
+    defaults: Fields = {}
+
+
+class Item(Record):
+    launch_id: str
+    name: str
+    hub_id: str | None = None
+    retry: bool = False
+    key: str
+    parameters: Fields
+    coordinator_id: str
+    mode: Mode
+    start: Start
+    stage: Literal["planned", "preparing", "starting", "connected", "ready", "failed"]
+    last_stage: str | None = None
+    failed_step: str | None = None
+    failure: LaunchFailure | None = None
+    assignment_id: str | None = None
+    session_ref: str | None = None
+    delivery_status: Literal["pending", "delivered", "failed"] | None = None
+    delivery_error: LaunchFailure | None = None
+    workspace_id: str | None = None
+    resource_ids: list[str] = []
+    agent_id: str | None = None
+    session_id: str | None = None
+    participation_id: str | None = None
+    inherit: Literal["inherited", "empty", "denied", "unknown"] | None = None
+    reason: str | None = None
+    error: ErrorCode | None = None
+    reconciliation: str | None = None
+
+
+class Code(Model):
+    kind: Literal["code"] = "code"
+    repository: str
+    sha: str
+
+
+class Note(Model):
+    kind: Literal["note"] = "note"
+    note_id: str
+    version: PositiveInt
+
+
+class Result(Model):
+    kind: Literal["result"] = "result"
+    result_id: str
+
+
+Revision = Code | Note | Result
+
+
+class Work(Record):
+    project: str
+    goal: str
+    task_id: str | None = None
+    revision: Revision | None = None
+    required_hubs: list[str] | None = None
+    status: Literal["open", "completed", "cancelled"] = "open"
+
+
+class Assignment(Record):
+    work_id: str
+    participation_id: str
+    start: Start
+    status: Literal["sent", "delivered", "accepted", "started", "waiting", "completed", "cancelled"]
+    accepted_at: AwareDatetime | None = None
+    go_at: AwareDatetime | None = None
+    started_at: AwareDatetime | None = None
+    waiting_for: Address | None = None
+    reason: str | None = None
+    result: str | None = None
+
+
+class Request(Record):
+    work_id: str
+    assignment_id: str
+    from_hub: str
+    to_hub: str
+    author: str
+    rules: ConnectionType
+    revision: Revision
+    connection_id: str | None = None
+    round: PositiveInt | None = None
+    status: Literal["queued", "assigned", "handover", "completed", "cancelled", "replaced", "escalated"]
+    replacement_id: str | None = None
+    reason: str | None = None
+
+
+class Attempt(Record):
+    request_id: str
+    executor: str
+    round: PositiveInt
+    revision: Revision
+    assigned_at: AwareDatetime
+    status: Literal["reserved", "delivered", "accepted", "started", "waiting", "closed"]
+    message_id: str | None = None
+    closed_at: AwareDatetime | None = None
+    outcome: str | None = None
+    evidence: str | None = None
+    findings: list[str] = []
+    late_results: list[Fields] = []
+
+
+class Workspace(Record):
+    workspace_type: WorkspaceType | None = None
+    project: str
+    directory: str
+    writer_id: str | None = None
+    owned: list[str] = []
+    shared: list[str] = []
+    repository: str | None = None
+    ref: str | None = None
+    base_sha: str | None = None
+
+
+class Resource(Record):
+    project: str
+    repository: str | None = None
+    kind: Literal["branch", "worktree", "directory", "environment"]
+    address: str
+    purpose: str
+    creator: str | None
+    owner: str | None
+    created_at: AwareDatetime
+    expires_at: AwareDatetime | None = None
+    status: Literal["candidate", "active", "review", "released"]
+    work_ids: list[str] = []
+    discrepancy: str | None = None
+    notification_key: str | None = None
+
+
+class Use(Record):
+    resource_id: str
+    agent_id: str
+    workspace_id: str | None = None
+    ended_at: AwareDatetime | None = None
+
+
+class Intent(Record):
+    parent_id: str
+    work: str
+    purpose: str
+    role: str
+    round: PositiveInt
+    count: PositiveInt = 1
+    model: str | None = None
+
+
+class Observation(Record):
+    source: Literal["cli", "parent", "timer", "unknown"]
+    at: AwareDatetime
+    fact: str
+    intent_id: str | None = None
+    external_id: str | None = None
+    notification_key: str | None = None
+
+
+class Event(Model):
+    cursor: int
+    id: str
+    object_id: str
+    version: PositiveInt
+    actor: str
+    at: AwareDatetime
+    reason: str
+
+
+class Effect(Record):
+    object_id: str
+    operation: str
+    status: Literal["pending", "claimed", "reconcile", "done", "cancelled"] = "pending"
+    lease_owner: str | None = None
+    lease_until: AwareDatetime | None = None
+    result_id: str | None = None
+
+
+PREFIXES: dict[type[Model], str] = {
+    ProjectSettings: "aops_", View: "aov_", Team: "aot_", Hub: "aoh_", Participation: "aop_",
+    Role: "aor_", AgentRole: "aoar_", Grant: "aog_", ConnectionType: "aoct_",
+    Connection: "aoc_", Subscription: "aos_", Launch: "aol_", Item: "aoi_",
+    Work: "aow_", Assignment: "aoa_", Request: "aoq_", Attempt: "aoat_",
+    Workspace: "aows_", Resource: "aors_", Use: "aou_", Intent: "aoin_",
+    Observation: "aoob_", Event: "aoe_", Effect: "aof_",
+}
+
+
+def new_id(kind: type[Model], taken: set[str]) -> str:
+    return msgledger.new_id(taken, prefix=PREFIXES[kind])
+
+
+class Block(Model):
+    code: ErrorCode
+    reason: str
+    next_step: str | None = None
+
+
+class Actions(Model):
+    allowed: list[str] = []
+    blocked: dict[str, Block] = {}
+
+
+class State(Model):
+    status: str
+    source: Literal["agent", "cli", "timer", "server"]
+    at: AwareDatetime
+
+
+class Conflict(Model):
+    version: PositiveInt
+    changed: list[str]
+
+
+class AccessPreview(Model):
+    effective: Fields
+    sources: dict[str, Literal["role", "agent"]]
+    grants: list[Grant]
+    dependent_ids: list[str]
+
+
+class Snapshot(Model):
+    """Only authorized projections. For a hidden terminal return the visible
+    hub and blocked action on its ID, omitting the agent, session and state.
+    """
+    project: str
+    team_mode: bool = False
+    registry: bool = False
+    team_id: str | None = None
+    version: PositiveInt
+    cursor: int
+    objects: list[Fields] = []
+    agents: list[Agent] = []
+    sessions: list[Session] = []
+    actions: dict[str, Actions] = {}
+    states: dict[str, State] = {}
+    scan: Fields | None = None

@@ -149,7 +149,8 @@ NON_DATA_ROOT_EXEMPT: dict[tuple[str, str, str], tuple[str, str | None]] = {
         "types initial command into PTY, no data_root writes",
         None,
     ),
-    ("backend/backend/routers/terminal.py", "_register_terminal_socket.terminal_ws", "create_task:_pump"): (
+    ("backend/backend/agentops/freeze.py", "notify", "create_task:room.broadcast"): ("Owner event over WebSocket, access refresh touches only the excluded terminal registry", "terminal"),
+    ("backend/backend/routers/terminal.py", "_register_terminal_socket.stream", "create_task:_pump"): (
         "tmux websocket I/O pump, no non-excluded data_root writes",
         None,
     ),

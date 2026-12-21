@@ -146,7 +146,7 @@ function deliveryTime(at: string): string {
 
 function deliveryPhrase(entry: NoteDeliveryEntry): string {
   const time = deliveryTime(entry.at)
-  if (entry.state === 'pending') return t('Will be sent to {who} in a minute', { who: entry.chat })
+  if (entry.state === 'pending') return t('Summary for {who} 10 seconds after leaving the note, within 7 minutes of your last reply', { who: entry.chat })
   if (entry.state === 'read') return time ? t('{who} read, {time}', { who: entry.chat, time }) : t('{who} read', { who: entry.chat })
   if (entry.state === 'received') return time ? t('{who} received, {time}', { who: entry.chat, time }) : t('{who} received', { who: entry.chat })
   return time ? t('Sent to {who}, {time}', { who: entry.chat, time }) : t('Sent to {who}', { who: entry.chat })

@@ -22,9 +22,13 @@ import websockets
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
-from backend import app_settings, chatstore
+from backend import app_settings, chatstore, msgledger
 
 SESSION_POLL_INTERVAL_S = 2
+TIMER_READ_DELAY_S = 0.2
+DELIVERED_MESSAGE_COUNT = 12_000
+ECHO_P95_MS = 50
+MIN_ECHO_SAMPLES = 20
 HTTP_TIMEOUT_S = 90
 HEALTH_CHECK_ATTEMPTS = 600
 HEALTH_CHECK_INTERVAL_S = 0.1
@@ -32,7 +36,7 @@ SERVER_SHUTDOWN_TIMEOUT_S = 15
 TAB_LINK_ATTEMPTS = 60
 TAB_LINK_INTERVAL_S = 0.25
 
-ROUTES = {"/api/terminal/sessions": SESSION_POLL_INTERVAL_S, "/api/terminal/tabs": 5}
+ROUTES: dict[str, float] = {"/api/terminal/sessions": SESSION_POLL_INTERVAL_S, "/api/terminal/tabs": 5}
 clock = time.perf_counter
 
 
@@ -106,9 +110,28 @@ def seed(work, agents, tasks, messages, *, today=None):
     return data
 
 
+def slow_timer_app():
+    """Hold the real status read during simulated slow storage on the scratch server."""
+    if os.environ.get("SP_SANDBOX") != "1":
+        raise RuntimeError("requires a disposable server")
+    from backend.server import app
+
+    from backend import timeauto
+
+    timer = timeauto.of(app)
+    modes = timer.modes
+
+    def delayed_modes():
+        time.sleep(TIMER_READ_DELAY_S)
+        return modes()
+
+    timer.modes = delayed_modes
+    return app
+
+
 @asynccontextmanager
 async def server(work, data, *, wait_profile=False, tree=ROOT, inherited_env=None, startup=None, weekly_probe=False,
-                 profile_clock=False):
+                 profile_clock=False, slow_timer=False):
     # Pass an already-bound loopback socket so a port race cannot target a different service.
     with socket.socket() as listener, (work / "server.log").open("wb") as log:
         listener.bind(("127.0.0.1", 0))
@@ -128,7 +151,9 @@ async def server(work, data, *, wait_profile=False, tree=ROOT, inherited_env=Non
         started_wall, started = time.time(), clock()
         profile_started = time.monotonic()
         app = ["backend.server:app"]
-        if profile_clock:
+        if slow_timer:
+            app = ["--app-dir", str(Path(__file__).parent), "--factory", "terminal_poll:slow_timer_app"]
+        elif profile_clock:
             app = ["--app-dir", str(Path(__file__).parent), "profile_ready:app"]
         elif weekly_probe:
             app = ["--app-dir", str(Path(__file__).parent), "weekly_probe:app"]
@@ -243,8 +268,23 @@ async def until(ws, mark):
                 seen = (seen + frame)[-32768:]
 
 
-async def measure(api, base, process, sid, windows, seconds):
-    samples = {k: [] for k in [*ROUTES, "pty_echo"]}
+def message_load(data):
+    """Delivered history visible to the inbox but irrelevant to both live polls."""
+    agent = f"cc-{0:08x}"
+    token = "synthetic-stop"
+    (bench_chat(data, 0) / msgledger.STOP_TOKEN_FILE).write_text(json.dumps({"token": token}))
+    stamp = msgledger.now_local()
+    with msgledger.transaction(data) as db:
+        db.executemany(
+            "INSERT INTO messages (id,project,from_agent,to_agent,text,sent_at,delivered_via,read_at,exported) "
+            "VALUES (?,'bench',?,?,?,?,'terminal',?,1)",
+            ((f"msg_{i:08x}", f"cc-{1:08x}", agent, "x" * 800, stamp, stamp) for i in range(DELIVERED_MESSAGE_COUNT)),
+        )
+    return {msgledger.STOP_PROOF_HEADER: msgledger.stop_proof(data, token)}
+
+
+async def measure(api, base, process, sid, windows, seconds, *, routes=ROUTES):
+    samples = {k: [] for k in [*routes, "pty_echo"]}
     lag = {k: [] for k in samples}
     token = (await api.get("/api/terminal/state")).json()["token"]
     uri = base.replace("http:", "ws:") + f"/ws/terminal/{sid}?token={token}"
@@ -262,7 +302,7 @@ async def measure(api, base, process, sid, windows, seconds):
 
         await send("stty -echo -icanon && printf '%s%s' READY BENCH && exec cat\r")
         await until(ws, b"READYBENCH")
-        for route in ROUTES:
+        for route in routes:
             (await api.get(route)).raise_for_status()
         start = clock()
         end = start + seconds
@@ -298,7 +338,7 @@ async def measure(api, base, process, sid, windows, seconds):
                 i += 1
 
         await asyncio.gather(
-            echo(), *(poll(k, v, i) for i in range(windows) for k, v in ROUTES.items())
+            echo(), *(poll(k, v, i) for i in range(windows) for k, v in routes.items())
         )
         elapsed = clock() - start
         return {
@@ -314,15 +354,19 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--json", type=Path, required=True)
+    parser.add_argument("--message-load", action="store_true", help="Check p95 PTY echo during Stop, inbox and slow timer polls")
     args = parser.parse_args()
     if args.seconds < 5:
         parser.error("use at least five seconds")
+    routes = ROUTES.copy()
+    if args.message_load:
+        routes.update({"/api/time/auto": 2, "/api/messages/waiting": 2, f"/api/messages/terminal?agent_id=cc-{0:08x}": 0.5})
     report = {
         "platform": platform.platform(),
         "commit": subprocess.check_output(  # noqa: ASYNC221 — provenance collected before any workers start
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
-        "cadences_s": ROUTES,
+        "cadences_s": routes,
         "sample_s": args.seconds,
         "sessions": 24,
         "tasks": 300,
@@ -330,17 +374,21 @@ async def main():
         "condition": "warm, staggered visible windows; linked plain PTYs with chat facts",
         "cases": [],
     }
+    if args.message_load:
+        report.update(delivered_messages=DELIVERED_MESSAGE_COUNT, timer_read_delay_s=TIMER_READ_DELAY_S)
     print(
         "windows  metric                    n     p50 ms     p95 ms     p99 ms    CPU %",
         flush=True,
     )
-    for n in [1, 5, 10, 20]:
+    for n in ([5] if args.message_load else [1, 5, 10, 20]):
         with tempfile.TemporaryDirectory(prefix="sp-poll-") as tmp:
             work = Path(tmp)
             data = seed(work, 24, 300, 3000)
-            async with server(work, data) as (api, base, proc):
+            headers = message_load(data) if args.message_load else {}
+            async with server(work, data, slow_timer=args.message_load) as (api, base, proc):
+                api.headers.update(headers)
                 ids = await configure(api, 24, data)
-                case = await measure(api, base, proc, ids[0], n, args.seconds)
+                case = await measure(api, base, proc, ids[0], n, args.seconds, routes=routes)
         report["cases"].append(case)
         for route, x in case["milliseconds"].items():
             p, q, r = percentiles(x)
@@ -349,6 +397,10 @@ async def main():
                 flush=True,
             )
         args.json.write_text(json.dumps(report, indent=2) + "\n")
+        if args.message_load:
+            echo = case["milliseconds"]["pty_echo"]
+            if len(echo) < MIN_ECHO_SAMPLES or percentiles(echo)[1] > ECHO_P95_MS:
+                raise SystemExit(f"PTY echo needs at least {MIN_ECHO_SAMPLES} samples and p95 <= {ECHO_P95_MS} ms")
 
 
 if __name__ == "__main__":

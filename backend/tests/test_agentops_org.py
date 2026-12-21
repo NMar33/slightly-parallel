@@ -1,0 +1,212 @@
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from backend import app_settings, clocktime
+from backend.agent_roles import SETTING
+from backend.agentops import access, roles
+from backend.agentops import contract as c
+from backend.agentops.store import Store
+from backend.server import create_app, operator_cookie
+
+ATLAS = "ag-00000001"
+NOVA = "ag-00000003"
+
+
+@pytest.fixture
+def world(tmp_path):
+    for agent, name in [(ATLAS, "Atlas"), (NOVA, "Nova")]:
+        folder = tmp_path / "projects" / "app" / "chats" / agent
+        folder.mkdir(parents=True)
+        (folder / "meta.json").write_text(json.dumps({
+            "agent_id": agent, "project": "app", "session_ref": name, "name": name, "tool": "codex",
+        }), encoding="utf-8")
+    (tmp_path / "projects/app/goals.csv").write_text("id,goal_text\n", encoding="utf-8")
+    return SimpleNamespace(data_root=tmp_path, captured_agents=lambda agent: [{"project": "app"}])
+
+
+def test_snapshot(world):
+    root = world.data_root
+    app = create_app(data_root=root, watch=False, run_monitor=False)
+    with TestClient(app, base_url="http://127.0.0.1:8123") as client:
+        path = "/api/agentops/ops_read"
+        client.cookies.clear()
+        body = {"project": "app"}
+        assert client.post(path, json=body).status_code == 403
+        client.cookies.set(*operator_cookie(app))
+        assert client.post(path, json={**body, "agent_id": ATLAS}).status_code in (403, 422)
+        off = client.post(path, json=body).json()
+        assert not off["team_mode"] and off["objects"] == []
+        app_settings.save(root, {SETTING: True})
+        empty = client.post(path, json=body).json()
+        assert "spawn" in empty["actions"]["project"]["blocked"]
+        with Store.open(root, "operator", app.state.store, write=True) as store:
+            team = store.add(c.Team, "create", projects=["app"], name="Atlas")
+            other = store.add(c.Team, "create", projects=["app"], name="Nova")
+            hub = store.add(c.Hub, "hub", team_id=team.id, name="Atlas", purpose="coordinate")
+            store.add(c.Participation, "join", agent_id=ATLAS, session_ref="Atlas",
+                      joined_at=c.timestamp(), hub_id=hub.id)
+            roles.assign(store, ATLAS, "Atlas", "coordinator", {})
+        data = client.post(path, json=body).json()
+        assert "spawn" in data["actions"][team.id]["allowed"], data
+        assert "spawn" in data["actions"][other.id]["blocked"]
+        with Store.open(root, "operator", app.state.store, write=True) as store:
+            launch = store.add(c.Launch, "spawn", request_id="create", project="app",
+                               team_id=team.id, initiator="operator")
+            item = store.add(c.Item, "brief", launch_id=launch.id, hub_id=hub.id, name="Vega", key="Vega",
+                             parameters={}, coordinator_id=ATLAS, mode="new", start="wait",
+                             stage="ready", delivery_status="pending")
+        (root / "agentops" / "agentops.sqlite").rename(root / "lost")
+        recovered = client.post(path, json=body).json()
+        assert recovered["actions"][item.id]["blocked"]["retry"]["code"] == "reconciliation_required"
+        app_settings.save(root, {SETTING: False})
+        assert client.post(path, json=body).json() == off
+
+
+def test_atomic_history_and_replay(world):
+    with Store.open(world.data_root, ATLAS, world, write=True) as store:
+        def add():
+            return {"id": store.add(c.Team, "create", name="Atlas", projects=["app"]).id}
+        body = {"request_id": "create"}
+        result = store.once("ops_graph", body, add)
+    with Store.open(world.data_root, ATLAS, world, write=True) as store:
+        assert store.once("ops_graph", body, add) == result
+        with pytest.raises(HTTPException) as conflict:
+            store.once("ops_graph", {**body, "name": "Nova"}, add)
+        assert conflict.value.detail["code"] == "request_conflict"
+        original, = store.all(c.Team)
+        store.edit(original, "renamed", name="Nova")
+        with pytest.raises(HTTPException) as stale:
+            store.edit(original, "stale", name="Atlas")
+        assert stale.value.detail["version"] == 2
+        assert store.get(c.Team, result["id"], 1) == original
+    with Store.open(world.data_root, ATLAS, world) as store:
+        assert [r.reason for r in store.events()] == ["create", "renamed"]
+
+
+def test_pinned_role_and_session(world):
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        role = store.add(c.Role, "role", name="Worker", fields={"tier": "dev", "count": 2})
+        pinned = roles.assign(store, ATLAS, "Atlas", role.id, {"count": 0, "enabled": False})
+        store.edit(role, "template", fields={"tier": "new"})
+        fields, sources = roles.effective(store.get(c.Role, role.id, pinned.role_version), pinned.overrides)
+        assert fields == {"tier": "dev", "count": 0, "enabled": False}
+        assert sources["count"] == "agent" and sources["tier"] == "role"
+        with pytest.raises(HTTPException):
+            roles.assign(store, ATLAS, "Nova", role.id, {})
+        assert roles.current(store, ATLAS, "Nova") is None
+        reset = roles.assign(store, ATLAS, "Atlas", role.id, {"count": None}, expected_version=1)
+        assert reset.id == pinned.id and reset.overrides == {"enabled": False} and reset.role_version == 2
+        for expected in (None, 1):
+            with pytest.raises(HTTPException) as exc:
+                roles.assign(store, ATLAS, "Atlas", role.id, {"enabled": True}, expected_version=expected)
+            assert exc.value.status_code == 409
+        assert store.all(c.Grant) == []
+
+
+def test_grants_checked_again_after_reopen(world, monkeypatch):
+    root = world.data_root
+    app_settings.save(root, {SETTING: True})
+    now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(clocktime, "now", lambda: now)
+    scope = c.Scope(projects=["app"], models=["dev"], limits={"spawn": 1})
+    with Store.open(root, "operator", world, write=True) as s:
+        parent = s.add(c.Grant, "grant", agent_id=ATLAS, session_ref="Atlas", issuer="operator",
+                       scope=scope, actions=["spawn", "delegate"], delegable=["spawn"],
+                       expires_at=now+timedelta(hours=5))
+    with Store.open(root, ATLAS, world, write=True) as s:
+        s.add(c.Grant, "delegate", agent_id=NOVA, session_ref="Nova", issuer=ATLAS,
+              scope=scope, actions=["spawn"], parent_id=parent.id)
+    with Store.open(root, NOVA, world) as s:
+        access.require(s, "app", "spawn", model="dev")
+        access.require(s, "app", "manage")
+    with Store.open(root, "operator", world, write=True) as s:
+        narrower = s.edit(parent, "restrict", scope=c.Scope(projects=["app"], models=[]))
+    with Store.open(root, NOVA, world) as s:
+        with pytest.raises(HTTPException):
+            access.require(s, "app", "spawn", model="dev")
+    with Store.open(root, "operator", world, write=True) as s:
+        s.edit(narrower, "restore", scope=scope)
+    with Store.open(root, NOVA, world) as s:
+        for params in ({"model": "dev", "count": 2}, {"model": "other"}):
+            with pytest.raises(HTTPException):
+                access.require(s, "app", "spawn", **params)
+    with Store.open(root, "operator", world, write=True) as s:
+        revoked = s.edit(s.get(c.Grant, parent.id), "revoke", revoked_at=now)
+        s.edit(revoked, "restore", revoked_at=None)
+    with Store.open(root, NOVA, world, write=True) as s:
+        with pytest.raises(HTTPException):
+            access.require(s, "app", "spawn", model="dev")
+        s.add(c.Grant, "forged", agent_id=NOVA, session_ref="Nova", issuer="operator",
+              scope=scope, actions=["spawn"])
+        with pytest.raises(HTTPException):
+            access.require(s, "app", "spawn", model="dev")
+    with Store.open(root, "operator", world, write=True) as s:
+        s.add(c.Grant, "grant", agent_id=NOVA, session_ref="Nova", issuer="operator",
+              scope=scope, actions=["spawn"], expires_at=now+timedelta(hours=5, microseconds=500000))
+    now += timedelta(hours=5)
+    with Store.open(root, NOVA, world, write=True) as s:
+        with pytest.raises(HTTPException):
+            access.require(s, "app", "spawn", model="dev")
+    with Store.open(root, "operator", world, write=True) as s:
+        direct = s.add(c.Grant, "grant", agent_id=NOVA, session_ref="Nova", issuer="operator",
+                       scope=scope, actions=["spawn"])
+    with Store.open(root, NOVA, world) as s:
+        assert access.require(s, "app", "spawn", model="dev") == direct
+    with Store.open(root, "operator", world, write=True) as s:
+        s.edit(direct, "revoke", revoked_at=now)
+    with Store.open(root, NOVA, world) as s:
+        with pytest.raises(HTTPException):
+            access.require(s, "app", "spawn", model="dev")
+
+
+def test_claim_result_exactly_once(world):
+    effect = c.Effect(id=c.new_id(c.Effect, set()), object_id="Atlas", operation="branch",
+                      status="claimed", lease_owner=ATLAS, lease_until=clocktime.now() + timedelta(minutes=1))
+    with Store.open(world.data_root, ATLAS, world, write=True) as store:
+        store.claim(effect)
+    with Store.open(world.data_root, ATLAS, world, write=True) as store:
+        assert store.finish(effect, "done", "Vega")
+        assert not store.finish(effect, "done", "Nova")
+
+
+def test_registry_independent(world):
+    from backend.agentops.mode import flags
+    root = world.data_root
+    assert flags(root, "app") == (False, False)
+    assert not (root / "agentops").exists()
+    with Store.open(root, "operator", write=True) as store:
+        store.add(c.ProjectSettings, "configured", project="app", registry=True)
+        assert flags(root, "app", store=store) == (False, True)
+    assert flags(root, "app") == (False, True)
+    with Store.open(root, "operator", world, write=True) as store:
+        grant = store.add(c.Grant, "grant", agent_id=ATLAS, session_ref="Atlas", issuer="operator",
+                          scope=c.Scope(projects=["app"]), actions=["create_resource", "transfer", "spawn"])
+    with Store.open(root, ATLAS, world) as store:
+        for action in ("create_resource", "transfer"):
+            assert access.require(store, "app", action) == grant
+        with pytest.raises(HTTPException):
+            access.require(store, "app", "spawn")
+    assert flags(root, "other") == (False, False)
+    app_settings.save(root, {SETTING: True})
+    assert flags(root, "app") == (True, True)
+
+
+def test_server_recovers_working_state(world):
+    root = world.data_root
+    app_settings.save(root, {SETTING: True})
+    with Store.open(root, "operator", write=True) as store:
+        team = store.add(c.Team, "created", name="Vega", projects=["app"])
+        store.add(c.Role, "created", name="Sol")
+    folder = root / "agentops"
+    (folder / "agentops.sqlite").write_bytes(b"damaged")
+    (folder / "roles.json").write_text("{}")
+    with TestClient(create_app(data_root=root, watch=False, run_monitor=False)):
+        assert (folder / "agentops.sqlite").read_bytes().startswith(b"SQLite format")
+        assert "Sol" in (folder / "roles.json").read_text()
+        with Store.open(root, "operator") as store:
+            assert store.get(c.Team, team.id) == team

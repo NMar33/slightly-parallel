@@ -2,7 +2,7 @@
 
 from dataclasses import asdict, dataclass
 
-from . import app_settings
+from .agentops import mode, role_reader
 from .file_safety import safe_read_json
 
 
@@ -74,19 +74,27 @@ SETTING = "agents.multi_agent_development"
 ASSIGNMENTS = "chat-roles.json"
 
 
-def current_role(root, agent_id: str, project: str, session_ref: str) -> dict:
-    if not app_settings.load(root)[SETTING]:
+def current_role(root, agent_id: str, project: str, session_ref: str, *, store=None) -> dict:
+    if not mode.team_enabled(root) or not session_ref or not project:
         return {}
     try:
+        pinned = role_reader.assigned(root, agent_id, session_ref, store)
+        if pinned:
+            binding, saved = pinned
+            key = binding["role_id"]
+            fields = {**saved["fields"], "name": saved["name"]} if saved else asdict(BUILTINS[key])
+            return role_reader.render(key, fields, binding["overrides"], RULES)
         assignments = safe_read_json(root / ASSIGNMENTS)
-    except FileNotFoundError:
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
         return {}
-    assignment = assignments.get(agent_id, {})
+    assignment = assignments.get(agent_id, {}) if isinstance(assignments, dict) else {}
+    if not isinstance(assignment, dict):
+        return {}
     if not session_ref or assignment.get("session_ref") != session_ref:
         return {}
     if not project or assignment.get("project") != project:
         return {}
     key = assignment.get("role")
-    if key not in BUILTINS:
+    if not isinstance(key, str) or key not in BUILTINS:
         return {}
     return {"role": key, **asdict(BUILTINS[key]), "rules": RULES}

@@ -1821,3 +1821,36 @@ def test_old_chat_checkpoints_its_first_stop_then_protects_the_next_turn(root: P
     cap.complete_turn("next answer")
     assert cap.chat_path.read_bytes().count(b"**Agent**: next an") == 1
     assert cap.chat_path.read_text(encoding="utf-8").endswith("**Agent**: next answer\n")
+
+
+def test_registered_directory_ties(root):
+    from backend.project_dir import resolve_project
+
+    codex = _load("sp_codex", "codex-capture.py")
+    nested = root / "Nova"
+    nested.mkdir()
+    path = root / "integrations.csv"
+    rows = f"\ufeff project , path \nAtlas,{root}\nVega,{root}\nNova,{nested}\nNova,{nested}\n"
+    path.write_text(rows, encoding="utf-8")
+    assert codex.resolve_project(root, str(root)) == "Atlas"
+    assert resolve_project(root, str(root), unique=True) == ""
+    assert codex.resolve_project(root, str(nested)) == resolve_project(root, str(nested), unique=True) == "Nova"
+    path.write_text(rows + f"Sol,{nested}\n", encoding="utf-8")
+    assert codex.resolve_project(root, str(nested)) == "Nova"
+    assert resolve_project(root, str(nested), unique=True) == ""
+
+
+def test_codex_missing_project_module(root, monkeypatch):
+    codex = _load("sp_codex", "codex-capture.py")
+
+    def missing(name):
+        assert name == "project_dir"
+        raise FileNotFoundError("Sol")
+
+    monkeypatch.setattr(codex, "_backend_module", missing)
+    event = {"type": "agent-turn-complete", "cwd": str(root), "input-messages": ["Atlas"]}
+    monkeypatch.setattr(sys, "argv", ["codex-capture.py", "--data-root", str(root), json.dumps(event)])
+    assert codex.main() == 0
+    line, = (root / ".capture/errors.jsonl").read_text(encoding="utf-8").splitlines()
+    assert json.loads(line)["error"] == "project_dir не найден, ход не записан"
+    assert "Atlas" not in line and "Sol" not in line and str(root) not in line

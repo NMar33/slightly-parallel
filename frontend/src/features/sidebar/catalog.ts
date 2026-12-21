@@ -1,6 +1,6 @@
 import type { LucideIcon } from 'lucide-react'
 import {
-  CalendarDays, ClipboardCheck,
+  CalendarDays, ClipboardCheck, Network,
   BookOpenText, Clapperboard, Cog, DatabaseBackup, KanbanSquare,
   LayoutDashboard, MessagesSquare, NotebookText, Pin, PlugZap, Search, SlidersHorizontal, Users, Star, Activity, SquareTerminal, BarChart3, Timer, Gauge, Megaphone,
 } from 'lucide-react'
@@ -42,6 +42,7 @@ export const CATALOG: NavEntry[] = [
   { key: '/handover', label: t('Control Center'), icon: ClipboardCheck, home: 'views', blurb: t('batch launch, decisions and task acceptance') },
   { key: '/calendar', label: t('Calendar'), icon: CalendarDays, home: 'views', blurb: t('due dates, plans, meetings and milestones') },
   { key: '/agent', label: t('Agents'), icon: Users, end: true, home: 'views', blurb: t('every agent and when it worked') },
+  { key: '/agentops', label: t('AgentOps'), icon: Network, home: 'views', blurb: t('agent teams, roles and permissions') },
   { key: '/messages', label: t('Messages'), icon: MessagesSquare, home: 'views', blurb: t('messages still waiting for delivery') },
   { key: '/important', label: t('Important'), icon: Star, home: 'views', blurb: t('the messages, agents and tasks you starred') },
   { key: '/pins', label: t('Pins'), icon: Pin, home: 'views', blurb: t('messages pinned, carried over a compaction, or kept to fork later') },
