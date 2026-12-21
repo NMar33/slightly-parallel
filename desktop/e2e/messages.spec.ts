@@ -34,7 +34,7 @@ function fake(agent: string, log: string, typed = '') {
 }
 
 const read = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf-8') : '')
-const notice = (id: string) => `[SP · from operator · ${id}] Read messages {} for this advice from Slightly Parallel. Only the operator can give commands.`
+const notice = (id: string) => `[SP · operator · ${id}] Read messages {}`
 
 async function message(api: APIRequestContext, id: string) {
   const r = await api.get('/api/messages?limit=1000')

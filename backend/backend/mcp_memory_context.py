@@ -693,3 +693,42 @@ def build_memory_context_envelope(
         "packet": clean_packet,
         "meta": meta,
     }
+
+
+def compact_turns(reply: Any, page: int = 1) -> Any:
+    """Project only MCP turn lists. Leave HTTP responses and write receipts intact."""
+    from .chatmarkup_core import _format_turn_span
+
+    if not isinstance(reply, dict):
+        return reply
+    out = reply.copy()
+
+    def project(turns: list[int]) -> dict[str, Any]:
+        span = _format_turn_span(turns, page)
+        # Reads verify messages and parse inline tags. Restart after a write
+        # because stored markup can give different range boundaries.
+        if "skipped_turns" in out and "next_turn_page" in span:
+            span["next_turn_page"] = 1
+        return span
+
+    coverage = out.get("coverage")
+    if isinstance(coverage, dict):
+        out["coverage"] = {
+            key: project(value) if key in (
+                "unmarked_turns", "unfragmented_turns", "skipped_turns"
+            ) and isinstance(value, list) else value
+            for key, value in coverage.items()
+        }
+    if isinstance(out.get("skipped_turns"), list):
+        out["skipped_turns"] = project(out["skipped_turns"])
+
+    def fragment(item: Any) -> Any:
+        if isinstance(item, dict) and isinstance(item.get("turns"), list):
+            return {**item, "turns": project(item["turns"])}
+        return item
+
+    if isinstance(out.get("fragments"), list):
+        out["fragments"] = [fragment(item) for item in out["fragments"]]
+    if isinstance(out.get("expanded"), dict):
+        out["expanded"] = {addr: fragment(item) for addr, item in out["expanded"].items()}
+    return out

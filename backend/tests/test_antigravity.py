@@ -1193,7 +1193,7 @@ def test_agy_now_midturn_matches_open_turn_sp_marker_classification(tmp_path, mo
             msgledger.claim_terminal(data_root, mid, "term_1", state="sending")
             msgledger.finish_terminal(data_root, mid, sent=True)
         w1, w2 = msgledger.wake_text(m1), msgledger.wake_text(m2)
-        legacy_m3 = f"{msgledger.marker('cc-11112222', m3['id'])} advice mentioning #now-todo"
+        legacy_m3 = f"[SP · from cc-11112222 · {m3['id']}] advice mentioning #now-todo"
 
         for batch_prompt in (f"{w1}\n{w2}", f"{w1}\n{w2}\n{legacy_m3}"):
             assert adapter.handle({
@@ -1260,8 +1260,7 @@ def test_agy_now_midturn_matches_open_turn_sp_marker_classification(tmp_path, mo
         store.rebuild()
         assert nowlib.adopt(store) == []
 
-        # 2(c): Non-late terminal wake + operator #now keeps wake in description (matches chat.md);
-        # late uncertain wake (delivered via inbox) + operator #now strips wake (matches strip_late_notice).
+        # 2(c): Both regular and late wakes leave only the operator's #now in the description.
         m_norm = msgledger.add(data_root, project="alpha", from_agent="cc-11112222", to_agent=agent, text="norm")
         msgledger.claim_terminal(data_root, m_norm["id"], "term_3", state="sending")
         msgledger.finish_terminal(data_root, m_norm["id"], sent=True)
@@ -1275,7 +1274,7 @@ def test_agy_now_midturn_matches_open_turn_sp_marker_classification(tmp_path, mo
             "agent_id": agent, "title": "Non-late wake with #now", "tags": "ag_bug", "status": "doing",
         })
         assert r_n.status_code == 201, r_n.text
-        assert r_n.json()["description"].strip() == norm_prompt
+        assert r_n.json()["description"].strip() == "#now fix X"
         raw_log += (
             json.dumps({"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": norm_prompt}) + "\n"
             + json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ok", "status": "DONE"}) + "\n"

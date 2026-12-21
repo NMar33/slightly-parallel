@@ -72,7 +72,7 @@ class Client:
 def _seen(client, thread, envelope):
     def contains(turns):
         return any(
-            part.get("text") == envelope
+            msgledger.same_notice(part.get("text") or "", envelope)
             for turn in turns
             for item in turn.get("items", [])
             if item.get("type") == "userMessage"
@@ -168,7 +168,7 @@ def try_delivery(root, row, meta):
     except ValueError:
         return False, "unknown Codex thread"
     sock = _control_socket()
-    envelope = msgledger.wake_text(row)
+    envelope = msgledger.wake_text(row, root)
     deadline = time.monotonic() + _OPEN_TIMEOUT_S
     reserved = bool(row["codex_thread"])
     try:

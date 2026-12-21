@@ -307,6 +307,7 @@ together, every refusal in one answer.
   scope guard and frozen per scope), records `skipped_turns`, or attaches
   `tasks` and `cores` to existing fragments via `link_fragments`. Refused with
   `409` when chat memory is disabled or its state is `unknown`.
+  MCP `chat_mark` and `chat_memory` return turn lists in coverage, skipped turns and fragments as `{ranges: ["1-4", "7"], count: 5}`. Each list shows up to 16 ranges per page. When `remaining_ranges` and `remaining_turns` are present, pass `next_turn_page` as `turn_page` to `chat_memory` with the same read filters (after a write or reminder, start at page 1 because reads verify message links and inline markup). Counts cover the entire list. Pages reflect the current state. HTTP turn arrays remain unchanged.
 - `POST /api/chats/{agent_id}/memory/mode` — the operator's only. Body:
   `enabled` (`true`, `false`, or `null` to follow the project again) and
   optional `project`. Updates `settings.json["chats"][agent_id]["memory"]` and
@@ -1056,7 +1057,7 @@ with `delivered_via: "program"` at once: no terminal is tried, it never
 waits or strays, and its sender gets no waiting notice. 404 for a program
 that is unknown or revoked. A program's message to an agent is delivered as
 any message; the notice names the sender as one:
-`[SP · from prog-test-hub (программа) · msg_…]`, and the Stop line says «a
+`[SP · prog-test-hub (программа) · msg_…] Read messages {}`, and the Stop line says «a
 program». The Messages page and the message card label the sender
 «программа» ("program").
 

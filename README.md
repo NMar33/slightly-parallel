@@ -1,3 +1,5 @@
+![Slightly Parallel](docs/media/readme/banner.svg)
+
 # Slightly Parallel
 
 [![CI](https://img.shields.io/github/actions/workflow/status/NMar33/slightly-parallel/ci.yml?branch=main&label=CI&labelColor=2E3634&logo=githubactions&logoColor=white)](https://github.com/NMar33/slightly-parallel/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/tag/NMar33/slightly-parallel?label=release&labelColor=2E3634&color=3E9B84)](https://github.com/NMar33/slightly-parallel/releases) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-FFD43B?labelColor=3776AB&logo=python&logoColor=FFD43B)](https://www.python.org) [![MIT](https://img.shields.io/badge/license-MIT-3A8FB7?labelColor=2e3634&logo=opensourceinitiative&logoColor=white)](LICENSE) [![Films](https://img.shields.io/badge/films-three%20on%20YouTube-B5533C?labelColor=2E3634&logo=youtube&logoColor=white)](https://youtu.be/NmtQgkg-D-E)
@@ -12,6 +14,7 @@ Slightly Parallel is an open-source dashboard that runs on your own computer and
 - Linux, macOS, Windows
 
 ## Install
+Want an agent to set it up for you? Point it at [AGENT-SETUP.md](AGENT-SETUP.md).
 
 You can watch how to install it on YouTube: [Install it and connect your first project](https://youtu.be/iVSJEZdb7Nw) (4:08).
 
@@ -41,6 +44,7 @@ Small demo project. It goes in the folder `~/.slightly-parallel`, and when you o
 
 </details>
 
+![Demo project · Fuji at dusk](docs/media/readme/demo-project-fuji.gif)
 
 ### How do you connect your own project?
 
@@ -59,6 +63,7 @@ Go to the **Setup** page:
    2. Give the project a name.
    3. Check which files will be written to the project folder and which agents you want to integrate. So if you work only with Claude Code, just integrate it, but if you think you might try Codex a month later, just integrate them all.
 
+![The Setup page, step by step](docs/media/readme/setup.gif)
 
 </details>
 
@@ -70,9 +75,11 @@ You can work on the project as usual, in the tools you like. Once you integrate 
 
 Using special commands (`#rule`, `#vision`, `#important`), you can save messages along with their context. With task commands, you can manage tasks right from your Claude Code chat (or from the SP GUI if you want).
 
+![Check the evidence and hand three tasks to Codex](docs/media/readme/task-evidence-to-codex.gif)
 
 SP also has automatic events. For example, the daily standup helps you keep a development diary and follow changes to the architecture. Besides that, SP has its own terminal (you need Node 20+ to install it). Working with it takes things to a whole new level.
 
+![Six pages of Shopfront, from chat search to artifact files](docs/media/readme/shopfront-tour.gif)
 
 
 There are a few levels of SP adoption.
@@ -123,6 +130,7 @@ There are more commands. More on those [below](#the-commands).
    <details>
    <summary>Here’s a GIF showing how sets work</summary>
 
+   ![Adding a vision to a set and dragging the set onto a project](docs/media/readme/visions-sets.gif)
 
    </details>
 
@@ -144,6 +152,7 @@ There are more commands. More on those [below](#the-commands).
 
 It’s a complete game changer. The same things you have in SP, but built into the terminal. Switch between projects and workspaces, create groups, check how long you’ve been working and take care of your health.
 
+![A short tour of the SP terminal · Fuji](docs/media/readme/terminal-tour-fuji.gif)
 
 ### More info
 
@@ -167,13 +176,6 @@ The first time OpenCode starts in a project, it downloads a package for its plug
 <summary>Chat commands</summary>
 
 If you want to know more about commands and SP, just type `#help` in the chat with your agent and it will give you the full list, or you can see [The commands](#the-commands) below.
-
-</details>
-
-<details>
-<summary>Dev info</summary>
-
-Working on Slightly Parallel's own code needs Node 20+: [docs/development.md](docs/development.md).
 
 </details>
 
@@ -203,7 +205,6 @@ Working on Slightly Parallel's own code needs Node 20+: [docs/development.md](do
 - [docs/integration.md](docs/integration.md) — what Setup writes into a project, the contract, the commands, the built-in skills, the same call without a browser.
 - [docs/configuration.md](docs/configuration.md) — `.env`, the ports, the network and the terminal; what the security model is and is not.
 - [docs/running.md](docs/running.md) — the launcher: `sp.sh up`, `status`, `logs`, `restart`, `down`; Windows.
-- [docs/development.md](docs/development.md) — the hot-reload start, tests, the lock file, the fresh-user test.
 - [docs/api.md](docs/api.md) — the HTTP API and MCP tools.
 - [docs/programs.md](docs/programs.md) — connecting a program (a test runner, a bot) that answers agents' messages.
 - [docs/help.md](docs/help.md) — how to: import lost chats.

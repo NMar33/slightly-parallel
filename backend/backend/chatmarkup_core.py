@@ -1944,12 +1944,12 @@ def check_pre_turn_reminder(
         lines_out: list[str] = ["[SP Memory]"]
         if debt_can_fire:
             if unmarked_due:
-                preview = _format_turn_span(unmarked_turns)
+                preview = _debt_preview(unmarked_turns)
                 lines_out.append(
                     f"Без микроразметки (#u / #a): {len(unmarked_turns)} ход. ({preview}). Добавляй #u(...) в начале и #a(...) в конце ответа."
                 )
             if unfrag_due:
-                preview = _format_turn_span(unfragmented_turns)
+                preview = _debt_preview(unfragmented_turns)
                 lines_out.append(
                     f"Вне фрагментов: {len(unfragmented_turns)} ход. · {unfragmented_chars:,} знаков ({preview}). Оформи смысловые участки пакетным вызовом MCP chat_mark.".replace(",", " ")
                 )
@@ -2134,14 +2134,36 @@ def _build_local_reminder_hints(
     return hint_lines
 
 
-def _format_turn_span(turns: list[int]) -> str:
-    if not turns:
-        return ""
+TURN_RANGES_LIMIT = 16
+
+
+def _format_turn_span(turns: list[int], page: int = 1) -> dict[str, Any]:
+    """Page runs rather than individual turns, including exact outstanding debt."""
     nums = sorted(set(turns))
-    if len(nums) == 1:
-        return f"ход {nums[0]}"
-    if nums[-1] - nums[0] + 1 == len(nums):
-        return f"ходы {nums[0]}–{nums[-1]}"
-    if len(nums) <= 6:
-        return "ходы " + ", ".join(str(x) for x in nums)
-    return f"ходы {nums[0]}..{nums[-1]}"
+    offset = (page - 1) * TURN_RANGES_LIMIT
+    ranges: list[str] = []
+    runs = remaining = 0
+    start = 0
+    for i, n in enumerate(nums):
+        if i + 1 < len(nums) and nums[i + 1] == n + 1:
+            continue
+        if offset <= runs < offset + TURN_RANGES_LIMIT:
+            ranges.append(str(n) if start == i else f"{nums[start]}-{n}")
+        elif runs >= offset + TURN_RANGES_LIMIT:
+            remaining += i - start + 1
+        runs += 1
+        start = i + 1
+    result: dict[str, Any] = {"ranges": ranges, "count": len(nums)}
+    if remaining:
+        result.update(remaining_ranges=runs - offset - TURN_RANGES_LIMIT,
+                      remaining_turns=remaining, next_turn_page=page + 1)
+    return result
+
+
+def _debt_preview(turns: list[int]) -> str:
+    span = _format_turn_span(turns)
+    preview = "ходы " + ", ".join(span["ranges"])
+    if "next_turn_page" in span:
+        preview += (f" и ещё {span['remaining_ranges']} диапазонов, {span['remaining_turns']} ходов"
+                    " — заново с chat_memory(turn_page=1), затем next_turn_page")
+    return preview
