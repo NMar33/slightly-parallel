@@ -599,3 +599,50 @@ def test_draft_stuck_priority_and_clear() -> None:
     stall.clear_draft_stuck(root, "t1")
     cleared = stall.reason(item("waiting"), link=None, now=NOW, offline_since=None, waiting_since=None, root=root)
     assert cleared is None
+
+
+def test_display_processes_share_one_snapshot_and_fail_closed(monkeypatch):
+    import os
+
+    import psutil
+
+    from backend import terminal_limit
+
+    root = os.getpid()
+    reads = []
+
+    def parents(*, fallback):
+        reads.append(fallback)
+        return {root: os.getppid()}
+
+    monkeypatch.setattr(terminal_limit, "_process_parents", parents)
+    display = terminal_limit.DisplayProcesses()
+    for _ in range(3):
+        assert stall.turn_processes(root, 0, display=display) == {}
+    assert reads == [False]
+    display.children.clear()
+    assert stall.turn_processes(root, 0, display=display) is None
+    display.children[root] = [os.getppid()]
+    create_time = psutil.Process.create_time
+
+    def restricted(process):
+        if process.pid != root:
+            raise psutil.AccessDenied(process.pid)
+        return create_time(process)
+
+    monkeypatch.setattr(psutil.Process, "create_time", restricted)
+    assert stall.turn_processes(root, 0, display=display) is None
+    assert display.descendants(psutil.Process(root), recursive=True) == []
+
+
+def test_stall_checks_share_one_pane_observation(monkeypatch):
+    calls = []
+
+    def observe(pid, since, *, display):
+        calls.append(pid)
+        return {42: NOW - 100}
+
+    monkeypatch.setattr(stall, "turn_processes", observe)
+    probe = stall._turn_probe(1, None)
+    assert probe(NOW - 500) == probe(NOW - 200, NOW) == {42: NOW - 100}
+    assert calls == [1]

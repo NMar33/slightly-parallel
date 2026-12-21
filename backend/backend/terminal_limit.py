@@ -143,7 +143,7 @@ class DisplayProcesses:
     def current(self, process: psutil.Process) -> bool:
         return process.create_time() <= self._started_at and process.is_running()
 
-    def descendants(self, root: psutil.Process, *, recursive: bool) -> list[tuple[psutil.Process, ...]]:
+    def descendants(self, root: psutil.Process, *, recursive: bool, strict: bool = False) -> list[tuple[psutil.Process, ...]]:
         children = self.children
         if root.create_time() > self._started_at:
             return []
@@ -160,8 +160,14 @@ class DisplayProcesses:
                 try:
                     child = psutil.Process(pid)
                     if not parent.create_time() <= child.create_time() <= self._started_at:
+                        if strict:
+                            raise ValueError("process identity changed during the display snapshot")
                         continue
-                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                except psutil.NoSuchProcess:
+                    continue
+                except (psutil.AccessDenied, OSError):
+                    if strict:
+                        raise
                     continue
                 branch = (*path, child)
                 result.append(branch)

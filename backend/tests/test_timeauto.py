@@ -879,3 +879,46 @@ def test_switching_tabs_preserves_leaving_projects_last_beat_between_ticks(env) 
     assert _when(entries[0]["ended_at"]) == T0 + 35 and entries[0]["duration_min"] == 1
     assert _when(entries[1]["started_at"]) == T0 + 38
     assert _when(entries[0]["ended_at"]) <= _when(entries[1]["started_at"])
+
+
+def test_terminal_beat_does_not_wait_for_timer_disk_reads(env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _, timer, _ = env
+    reading, release = Event(), Event()
+
+    def slow_modes():
+        reading.set()
+        assert release.wait(10)
+        return {}
+
+    monkeypatch.setattr(timer, "modes", slow_modes)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        status = pool.submit(timer.status)
+        try:
+            assert reading.wait(5)
+            pool.submit(timer.beat, "alpha", "task", "terminal").result(timeout=1)
+        finally:
+            release.set()
+        status.result()
+    assert timer.status()["signals"] == [
+        {"project": "alpha", "source": "terminal", "task_id": "task", "sec_ago": 0}
+    ]
+
+
+def test_tick_does_not_suppress_a_beat_received_after_its_snapshot(env, monkeypatch):
+    _, timer, clock = env
+    timer.set_mode("alpha", "auto")
+    modes = timer.modes
+
+    def read_after_input():
+        timer.beat("alpha", "task", "terminal")
+        return modes()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(timer, "modes", read_after_input)
+        _at(clock, 0, timer)
+    assert not timer.spans
+    _at(clock, 1, timer)
+    assert timer.spans["alpha"].task_id == "task"

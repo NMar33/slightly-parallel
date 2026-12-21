@@ -4344,7 +4344,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     # the SP check and delivery.
     from . import stall
     stall.annotate(data_root, out, {sid: link for _r, sid, link, *_rest in prepared},
-                   {sid: (p or {}).get("pid") for _r, sid, _l, p, *_rest in prepared}, now)
+                   {sid: (p or {}).get("pid") for _r, sid, _l, p, *_rest in prepared}, now, display=display)
     out.sort(key=lambda x: x.get("created") or "")
     return out
 

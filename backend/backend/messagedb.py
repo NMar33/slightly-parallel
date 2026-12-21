@@ -20,6 +20,7 @@ FIELDS = (
     "wait_reason", "wait_reported_at", "wait_reminded_at", "_return_key",
 )
 FIELD_LIST = ", ".join(FIELDS)
+PENDING = "archived=0 AND delivered_via=''"
 INSERT = f"INSERT INTO messages ({FIELD_LIST}) VALUES ({', '.join('?' for _ in FIELDS)})"
 
 
@@ -296,7 +297,7 @@ def _initialize(root):
         for field in ("from_agent", "to_agent", "_return_key", "sent_at", "project"):
             db.execute(f"CREATE INDEX IF NOT EXISTS messages_{field} ON messages({field})")
         db.execute("CREATE INDEX IF NOT EXISTS pending_messages ON messages(to_agent, from_agent) "
-                   "WHERE archived=0 AND delivered_via=''")
+                   f"WHERE {PENDING}")
         _ensure_query_indexes(db, in_tx=True)
         db.execute("CREATE TABLE IF NOT EXISTS imports (source TEXT PRIMARY KEY, digest TEXT, rows INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT, attempt INTEGER, kind TEXT, PRIMARY KEY(id,attempt,kind))")

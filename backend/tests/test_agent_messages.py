@@ -1631,3 +1631,31 @@ def test_message_body_models_preserve_legacy_json_and_openapi(client):
         assert body == {"required": True, "content": {"application/json": {
             "schema": {"type": "object", "additionalProperties": True, "title": "Body"}}}}
         assert client.post(path, json=[]).status_code == 422
+
+
+def test_live_polls_ignore_delivered_history_and_keep_pending_order(tmp_path, monkeypatch):
+    stamp = msgledger.now_local()
+    with msgledger.transaction(tmp_path) as db:
+        db.executemany(
+            "INSERT INTO messages (id,to_agent,sent_at,delivered_via,archived,codex_thread,wait_reason,strayed) "
+            "VALUES (?,?,?,?,?,?, 'draft',?)",
+            [
+                ("past", WORKER, stamp, "terminal", 0, "", "yes"),
+                ("archive", WORKER, stamp, "", 1, "", "yes"),
+                ("other", COORD, stamp, "", 0, "", ""),
+                ("claimed", WORKER, stamp, "", 0, "thread", "yes"),
+                ("new", WORKER, stamp, "", 0, "", ""),
+            ],
+        )
+    original = msgledger._public_message
+
+    def pending_only(row):
+        assert row["id"] not in {"past", "archive"}
+        return original(row)
+
+    monkeypatch.setattr(msgledger, "_public_message", pending_only)
+    assert not msgledger.stop_needs_wake(tmp_path, WORKER)
+    assert [r["id"] for r in msgledger.waiting_messages(tmp_path)] == ["other", "new"]
+    with msgledger.transaction(tmp_path) as db:
+        db.execute("UPDATE messages SET strayed='yes' WHERE id='new'")
+    assert msgledger.stop_needs_wake(tmp_path, WORKER)

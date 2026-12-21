@@ -871,20 +871,26 @@ def _stop_pending(rows: list[dict[str, str]], agent_id: str) -> list[dict[str, s
             and not r["terminal_state"]]
 
 
+_STOP_PENDING = messagedb.PENDING + " AND to_agent=? AND codex_thread='' AND terminal_state=''"
+
+
 def stop_waiting(data_root: Any, agent_id: str) -> bool:
     """Would the Stop hook have a message to hand over now? A read only: the
     hook asks the terminal first (msgdeliver.stop_leaves) only when it would."""
     if not ledger_path(data_root).exists():
         return False
     with messagedb.connection(data_root) as db:
-        return bool(db.execute("SELECT 1 FROM messages WHERE archived=0 AND to_agent=? AND delivered_via='' "
-                               "AND codex_thread='' AND terminal_state='' LIMIT 1", (agent_id,)).fetchone())
+        return bool(db.execute(f"SELECT 1 FROM messages WHERE {_STOP_PENDING} LIMIT 1", (agent_id,)).fetchone())
 
 
 def stop_needs_wake(data_root: Any, agent_id: str) -> bool:
     """A pending message the terminal retry loop will not pick up."""
     now = _shared.now_dt()
-    return any(not retryable(row, now) for row in _stop_pending(read_rows(data_root), agent_id))
+    if not ledger_path(data_root).exists():
+        return False
+    with messagedb.connection(data_root) as db:
+        rows = db.execute(f"SELECT * FROM messages WHERE {_STOP_PENDING}", (agent_id,))
+        return any(not retryable(_public_message(row), now) for row in rows)
 
 
 def stop_opening(row: dict[str, str]) -> str:
@@ -1182,7 +1188,7 @@ def waiting(data_root: Any, now: datetime | None = None) -> list[dict[str, str]]
     with messagedb.connection(data_root) as db:
         rows = [_public_message(row) for row in db.execute(
             "SELECT * FROM messages WHERE id IN ("
-            "SELECT id FROM messages WHERE archived=0 AND delivered_via='' "
+            f"SELECT id FROM messages WHERE {messagedb.PENDING} "
             "UNION "
             "SELECT id FROM messages WHERE archived=0 AND terminal_state IN ('reserved','sending')"
             ") ORDER BY rowid"
@@ -1256,9 +1262,8 @@ def waiting_messages(data_root: Any) -> list[dict[str, str | int]]:
     cutoff = at - _wait_seconds(data_root)
     now = datetime.fromtimestamp(at)
     waiting: list[dict[str, str | int]] = []
-    for row in read_rows(data_root):
-        if row["delivered_via"]:
-            continue
+    # Sort only the partial index's matches, even with a large delivered history.
+    for row in _rows(data_root, f"rowid IN (SELECT rowid FROM messages WHERE {messagedb.PENDING})"):
         view = _wait_view(row, now)
         if view["reason"] in ("draft", "stall_draft_stuck", "permission", "action"):
             sent = _shared.epoch_of(row["sent_at"])
