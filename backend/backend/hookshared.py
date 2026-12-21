@@ -36,6 +36,18 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, Sequence
 from uuid import UUID
 
+
+def agent_name(meta: dict[str, Any], *, use_title: bool = True) -> str:
+    """Lists may fall back to a chat title. Notices use only an explicit text name."""
+    value = meta.get("agent_name")
+    if not use_title and not isinstance(value, str):
+        return ""
+    name = str(value or "")
+    if name and name != str(meta.get("agent_id") or ""):
+        return name
+    return str(meta.get("chat_title") or "") if use_title else ""
+
+
 def pasted_content_patterns(*, exact_name: bool, ignore_case: bool = False):
     """Build the block and tag matchers for a captured paste."""
     name = r"pasted_content\b" if exact_name else "pasted_content"

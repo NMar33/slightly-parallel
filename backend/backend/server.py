@@ -633,12 +633,19 @@ async def _archive_loop(app: FastAPI) -> None:
     """Run daily storage maintenance for the active data folder."""
     from . import msgarchive, trash_retention, typing_retention, usage_retention, writekeys
 
+    from .agentops import runtime as agentops_runtime
+
     await asyncio.sleep(ARCHIVE_FIRST_SECONDS)
     while True:
-        jobs = [msgarchive.export_completed, msgarchive.prune_database]
+        def reconcile_launches(root):
+            from .agentops.mode import recover
+            recover(root, app.state.store, startup=False)
+
+        jobs = [msgarchive.export_completed, msgarchive.prune_database, reconcile_launches]
         if msgarchive.AUTOMATIC:
             jobs.append(msgarchive.move)
-        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain])
+        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain,
+                     agentops_runtime.maintain])
         for job in jobs:
             try:
                 await asyncio.to_thread(_run_storage_job, app, job)
@@ -893,6 +900,7 @@ _MCP_WRITE_PATHS = (
     r"/api/messages",
     r"/api/messages/inbox",
     r"/api/roles/current",
+    r"/api/agentops/ops_(?:read|graph|access|spawn)",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/mark",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/context",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/observe",
@@ -947,8 +955,8 @@ def stamped_in_body(path: str, data: Any, *, via_mcp: bool = False) -> list[str]
     # there. The task, scan and architecture creates have routes of their
     # own and dropped the rest without a word.
     own = ("agent_id", "actor", *(("created_date", "created_time") if lens_create(path) else ()))
-    if via_mcp and path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply"):
-        own += ("session_id",)  # The translator stamps session_id on these five writes.
+    if via_mcp and (path.startswith("/api/agentops/") or path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply")):
+        own += ("session_id",)  # The translator stamps the calling session.
     return sorted(k for k in data if k in mcp_args.STAMPED and k not in own and data[k] not in (None, ""))
 
 
@@ -1701,6 +1709,10 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_refusal(request: Request, exc: StarletteHTTPException) -> Response:
+        if request.url.path.startswith("/api/agentops/") and isinstance(exc.detail, dict):
+            from .routers.agentops import refusal
+            if (response := refusal(exc.status_code, exc.detail)) is not None:
+                return response
         if 400 <= exc.status_code < 500:
             detail = exc.detail if isinstance(exc.detail, str) and exc.detail else "Request refused."
             headers = dict(exc.headers) if exc.headers is not None else None
@@ -1804,6 +1816,8 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(story_release.router)
     app.include_router(calendar.router)
     app.include_router(agent_roles.router)
+    from .routers.agentops import router as agentops_router
+    app.include_router(agentops_router)
     app.include_router(cores.router)
     app.include_router(publish.router)
     app.include_router(usage.router)
@@ -1868,6 +1882,8 @@ async def _running_app(
             msgdeliver.drain_capture_spools(data_root)
             msgledger.messagedb.initialize(data_root)
             msgledger.reconcile(data_root)
+            from .agentops.mode import recover
+            recover(data_root, app.state.store)
             app.state.message_wal.point_at(data_root)
     except BaseException:
         if watch:
@@ -2159,6 +2175,8 @@ def _configure_root_switch(
                 old.close()
         new_store = _open_store(new_root)
         if new_root.resolve() != FIXTURES.resolve():
+            from .agentops.mode import recover
+            recover(new_root, new_store)
             try:
                 migrate_legacy_board_lanes(new_store)
             except OSError as exc:

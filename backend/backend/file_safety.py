@@ -88,6 +88,13 @@ class FileSafetyError(OSError):
     """Raised when a filesystem-safety primitive cannot be honored."""
 
 
+def file_stamp(path: Path, *, include_ctime: bool = False) -> tuple[int, ...]:
+    """One stat per cache check. Callers decide which errors mean missing."""
+    st = path.stat()
+    base = (st.st_size, st.st_mtime_ns, st.st_ino)
+    return (*base, st.st_ctime_ns) if include_ctime else base
+
+
 # ---------------------------------------------------------------------------
 # Atomic writes
 # ---------------------------------------------------------------------------

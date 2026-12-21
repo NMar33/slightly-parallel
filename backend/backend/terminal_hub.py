@@ -704,14 +704,23 @@ class TerminalHub:
                 return self._open(root, body, store, kind, agent_id)
         return self._open(root, body, store, kind, agent_id)
 
-    def _open(self, root: Path, body: dict, store: ViewStore, kind: str, agent_id: str) -> dict[str, Any] | Response:
+    def open_agent(self, root: Path, store: ViewStore, sid: str, project: str, label: str,
+                   folder: termlib.ConfirmedFolder, command: str) -> None:
+        """Internal New launch with a reserved ID and a server-confirmed directory."""
+        body = dict(project=project, label=label, cwd=folder.path, command=command)
+        result = self._open(root, body, store, "shell", "", reserved_sid=sid, confirmed=folder)
+        if isinstance(result, Response):
+            raise HTTPException(status_code=429, detail="Terminal limit reached")
+
+    def _open(self, root: Path, body: dict, store: ViewStore, kind: str, agent_id: str, *,
+              reserved_sid: str = "", confirmed: termlib.ConfirmedFolder | None = None) -> dict[str, Any] | Response:
         cfg = _cfg(root)
         project = str(body.get("project") or "")
         cwd = str(body.get("cwd") or "")
         label = str(body.get("label") or "")
         task_id = str(body.get("task_id") or "")
         command = ""
-        expected_cwd = None
+        expected_cwd = confirmed
         if kind == "resume":
             agent, command = _resume_agent(store, agent_id)
             project = project or str(agent.get("project") or "")
@@ -723,8 +732,7 @@ class TerminalHub:
                     raise HTTPException(status_code=409, detail="The chat changed. Select it again.")
                 expected_cwd = _confirm_folder(chosen)
             # The name the pages show: a real name, else the chat's title, else the id.
-            name = str(agent.get("agent_name") or "")
-            label = label or (name if name and name != agent_id else str(agent.get("chat_title") or agent_id))
+            label = label or hookshared.agent_name(agent) or agent_id
             if marked := _running_resume_pane(root, agent_id):
                 sid, pane = marked
                 with self.session_change(sid):
@@ -773,8 +781,10 @@ class TerminalHub:
             command = str(body.get("command") or "")
         else:
             raise HTTPException(status_code=422, detail="kind must be shell, resume or start")
-        sid = termlib.new_id()
+        sid = reserved_sid or termlib.new_id()
         with self.session_change(sid):
+            if reserved_sid and termlib.get(root, sid) is not None:
+                raise HTTPException(status_code=409, detail="Terminal already exists")
             limit = _cfg(root)[app_settings.TERMINAL_SESSION_LIMIT]
             live, count = self._reserve_capacity(root, sid, limit)
             if limit and count >= limit:
@@ -787,7 +797,8 @@ class TerminalHub:
                 try:
                     row = termlib.open_session(root, cfg, kind=kind, project=project, cwd=cwd, command=command,
                                                label=label, agent_id=agent_id, task_id=task_id, sid=sid,
-                                               role=str(body.get("role") or ""), group=group, expected_cwd=expected_cwd)
+                                               role=str(body.get("role") or ""), group=group, expected_cwd=expected_cwd,
+                                               agent_folder=confirmed)
                 except (termlib.CwdChangedError, termlib.CwdControlError) as exc:
                     raise _folder_error(exc) from None
                 except Exception as exc:  # noqa: BLE001 — tmux failing is the operator's to see

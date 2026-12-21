@@ -1,0 +1,271 @@
+"""One locked command with revisions, a receipt and disposable effect leases."""
+from contextlib import contextmanager, nullcontext
+import csv
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+from typing import NoReturn, TypeVar
+
+from fastapi import HTTPException
+
+from .. import clocktime, csvio, file_safety
+from . import contract as c
+from .journal import BadCommand, Fold, encode, journal
+from .runtime import runtime, uncertainty
+
+R = TypeVar("R", bound=c.Record)
+
+
+def refuse(code: c.ErrorCode, reason: str, status: int = 403, **details) -> NoReturn:
+    raise HTTPException(status, {"code": code.value, "reason": reason, **details})
+
+
+class Store:
+    def __init__(self, state, actor, view_store=None, db=None, uncertain=0):
+        self._state = state
+        self._db = db
+        self._uncertain = uncertain
+        self._leases = {}
+        self.actor = actor
+        self.view_store = view_store
+        self._pending = []
+        self._receipt = None
+
+    @staticmethod
+    def exists(root):
+        return (Path(root) / "agentops" / "commands.csv").is_file()
+
+    @classmethod
+    @contextmanager
+    def open(cls, root, actor, view_store=None, *, write=False):
+        if not actor:
+            raise ValueError("Actor required")
+        folder = Path(root) / "agentops"
+        path = folder / "commands.csv"
+        if not write and not folder.exists():
+            yield cls(Fold(), actor, view_store)
+            return
+        try:
+            lock = csvio.lock_path(path)
+            if write:
+                folder.mkdir(exist_ok=True)
+            guard = file_safety.acquire_flock(lock, mode="a" if write else "r")
+            with guard if write or lock.exists() else nullcontext():
+                ledger = journal(path)
+                try:
+                    if write:
+                        if file_safety.settle_append_receipt(path).status == "refused":
+                            raise OSError("Unconfirmed journal tail")
+                        csvio._set_torn_tail_aside(path)
+                    state = ledger.current()
+                except BadCommand as exc:
+                    refuse(c.ErrorCode.RECONCILIATION_REQUIRED, str(exc), 503)
+                except (ValueError, TypeError, KeyError, csv.Error) as exc:
+                    raise OSError("Invalid command journal") from exc
+                if not write:
+                    reader = cls(state, actor, view_store)
+                    reader._uncertain = uncertainty(folder, len(state.events), reader._leases)
+                    yield reader
+                    return
+                with runtime(folder, len(state.events)) as (db, uncertain):
+                    store = cls(state, actor, view_store, db, uncertain)
+                    yield store
+                    if store._pending or store._receipt:
+                        receipt = store._receipt or ("internal", "", "", "")
+                        reason = store._pending[0][3] if store._pending else receipt[0]
+                        values = (actor, c.timestamp(), *receipt, encode(store._pending), reason)
+                        if any(len(cell) > csv.field_size_limit() for cell in values):
+                            raise HTTPException(413, "Command exceeds CSV field size")
+                        ledger.append(state, values)
+                        db.execute("UPDATE checkpoint SET cursor=?", (len(state.events),))
+                        state.project(folder)
+        except (sqlite3.Error, csvio.DamagedFile, OSError):
+            refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "AgentOps storage unavailable", 503)
+
+    @property
+    def cursor(self):
+        return len(self._state.events) + len(self._pending)
+
+    def events(self, after=0):
+        return [c.Event(cursor=i, id=e, object_id=key, version=v, actor=a, at=t, reason=r)
+                for i, (e, key, v, a, t, r) in enumerate(self._state.events[after:], after + 1)]
+
+    def needs_reconciliation(self, record):
+        if record is None:
+            return False
+        for intent in self.all(c.Effect):
+            if record.id not in (intent.object_id, intent.id):
+                continue
+            if intent.status == "reconcile" or (
+                    intent.status == "pending" and (self._lost(intent.id) or self._expired(intent.id))):
+                return True
+        if not self._uncertain:
+            return False
+        if isinstance(record, c.Item):
+            if record.stage in ("ready", "failed") and record.delivery_status != "pending":
+                return False
+        elif not isinstance(record, c.Request) or record.status not in ("queued", "assigned", "handover"):
+            return False
+        return self._lost(record.id)
+
+    def _lost(self, key):
+        return any(self._state.events[i][1] == key for i in range(self._uncertain))
+
+    def claim(self, effect: c.Effect) -> None:
+        if self._db is None:
+            raise RuntimeError("Write transaction required")
+        if (effect.status != "claimed" or not effect.lease_owner or effect.lease_until is None
+                or effect.version != 1 or effect.result_id is not None):
+            raise ValueError("Expected a new leased effect")
+        if any(i.object_id == effect.object_id and self.needs_reconciliation(i) for i in self.all(c.Effect)):
+            refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Unsettled intent", 409)
+        for model in (c.Item, c.Request):
+            if self.needs_reconciliation(self.find(model, effect.object_id)):
+                refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Reconcile before retrying", 409)
+        if (effect.id in self._state.ids or any(
+                old.id == effect.id or (old.status != "cancelled" and old.object_id == effect.object_id
+                                        and old.operation == effect.operation) for old in self.all(c.Effect))
+                or self._db.execute("SELECT 1 FROM leases WHERE id=? OR (object_id=? AND operation=?)",
+                                    (effect.id, effect.object_id, effect.operation)).fetchone()):
+            refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Effect already claimed or settled", 409)
+        self._db.execute("INSERT INTO leases VALUES (?,?,?,?,?)",
+                         (effect.id, effect.object_id, effect.operation, effect.lease_owner,
+                          effect.lease_until.isoformat()))
+        intent = c.Effect(id=effect.id, object_id=effect.object_id, operation=effect.operation)
+        self._pending.append((self._id(c.Event), "Effect", intent.model_dump(mode="json"), "intent"))
+
+    def finish(self, effect: c.Effect, status: str, result_id: str | None) -> bool:
+        if self._db is None:
+            raise RuntimeError("Write transaction required")
+        if status not in {"done", "cancelled", "reconcile"}:
+            raise ValueError("Invalid effect outcome")
+        if effect.version != 1 or not effect.lease_until:
+            return False
+        if effect.lease_until <= clocktime.now():
+            intent = self.find(c.Effect, effect.id)
+            if intent is not None:
+                self.expire(intent)
+            return False
+        result = self._db.execute(
+            "DELETE FROM leases WHERE id=? AND object_id=? AND operation=? AND owner=? AND until_at=?",
+            (effect.id, effect.object_id, effect.operation, effect.lease_owner, effect.lease_until.isoformat()))
+        if not result.rowcount:
+            return False
+        # Resolve the durable intent without ever replaying a lease from a backup.
+        intent = self.get(c.Effect, effect.id)
+        self.expect(intent, effect.version)
+        return self._outcome(intent, status, result_id)
+
+    def _expired(self, key: str) -> bool:
+        if self._db is None:
+            until = self._leases.get(key)
+        else:
+            lease = self._db.execute("SELECT until_at FROM leases WHERE id=?", (key,)).fetchone()
+            until = lease[0] if lease else None
+        try:
+            return not until or datetime.fromisoformat(until) <= clocktime.now()
+        except (ValueError, TypeError):
+            return True
+
+    def expire(self, intent: c.Effect) -> bool:
+        """Missing or expired ownership means reconcile, never repeat the effect."""
+        if self._db is None:
+            raise RuntimeError("Write transaction required")
+        if intent.status != "pending" or self.find(c.Effect, intent.id) != intent:
+            return False
+        if not self._expired(intent.id):
+            return False
+        self._db.execute("DELETE FROM leases WHERE id=?", (intent.id,))
+        return self._outcome(intent, "reconcile", None)
+
+    def resolve(self, intent: c.Effect, status: str, result_id: str | None) -> bool:
+        """Record an explicitly verified outcome against the exact disputed revision."""
+        if self._db is None:
+            raise RuntimeError("Write transaction required")
+        if intent.status != "reconcile" or self.find(c.Effect, intent.id) != intent:
+            return False
+        if status not in ("done", "cancelled") or (status == "done" and not result_id):
+            raise ValueError("Expected a verified outcome")
+        return self._outcome(intent, status, result_id)
+
+    def _outcome(self, intent, status, result_id):
+        outcome = c.Effect.model_validate(dict(id=intent.id, object_id=intent.object_id,
+                                              operation=intent.operation, version=intent.version + 1,
+                                              status=status, result_id=result_id))
+        self._pending.append((self._id(c.Event), "Effect", outcome.model_dump(mode="json"), status))
+        return True
+
+    def find(self, model: type[R], key: str, version: int | None = None) -> R | None:
+        for _, kind, row, _ in reversed(self._pending):
+            if kind == model.__name__ and row["id"] == key and version in (None, row["version"]):
+                return model.model_validate(row)
+        if key not in self._state.latest.get(model.__name__, {}):
+            return None
+        if version in (None, self._state.versions[key]):
+            return model.model_validate_json(self._state.latest[model.__name__][key])
+        if version is None or not 1 <= version < self._state.versions[key]:
+            return None
+        return model.model_validate_json(self._state.history[key][version - 1])
+
+    def get(self, model: type[R], key: str, version: int | None = None) -> R:
+        obj = self.find(model, key, version)
+        if obj is None:
+            raise HTTPException(404, "Object unavailable")
+        return obj
+
+    def all(self, model: type[R]) -> list[R]:
+        rows = self._state.latest.get(model.__name__, {}).copy()
+        for _, kind, row, _ in self._pending:
+            if kind == model.__name__:
+                rows[row["id"]] = encode(row)
+        return [model.model_validate_json(rows[key]) for key in sorted(rows)]
+
+    def _id(self, model):
+        while True:
+            key = c.new_id(model, self._state.ids)
+            if all(key not in (e, row["id"]) for e, _, row, _ in self._pending):
+                return key
+
+    def _write(self, record: R, transition: str) -> R:
+        if self._db is None or isinstance(record, c.Effect) or not transition:
+            raise RuntimeError("Use a write transaction for records and the outbox for effects")
+        self._pending.append((self._id(c.Event), type(record).__name__, record.model_dump(mode="json"), transition))
+        return record
+
+    def add(self, record_type: type[R], transition: str, **fields) -> R:
+        return self._write(record_type.model_validate({**fields, "id": self._id(record_type), "version": 1}),
+                           transition)
+
+    def edit(self, record: R, transition: str, **changes) -> R:
+        self.expect(self.get(type(record), record.id), record.version)
+        data = record.model_dump() | changes | {"id": record.id, "version": record.version + 1}
+        return self._write(type(record).model_validate(data), transition)
+
+    def expect(self, record: c.Record, expected):
+        if type(expected) is int and record.version == expected:
+            return
+        since = expected if type(expected) is int and 0 < expected < record.version else 0
+        reasons = [r for _, key, v, _, _, r in self._state.events if key == record.id and v > since]
+        refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh before editing", 409,
+               version=record.version, changed=reasons)
+
+    def check_receipt(self, operation, body):
+        digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+        existing = self._state.receipts.get((self.actor, operation, body["request_id"]))
+        if existing and existing[0] != digest:
+            refuse(c.ErrorCode.REQUEST_CONFLICT, "Use a new request_id", 409)
+        return digest, existing
+
+    def once(self, operation, body, apply):
+        """Run after rechecking access. Memoize identifiers, never a private snapshot."""
+        key = (self.actor, operation, body["request_id"])
+        if self._db is None or self._receipt or not operation or not isinstance(key[2], str) or not key[2]:
+            raise ValueError("Expected one command in a write transaction")
+        digest, existing = self.check_receipt(operation, body)
+        if existing:
+            return json.loads(existing[1])
+        result = apply()
+        self._receipt = (operation, key[2], digest, encode(result))
+        return result

@@ -87,14 +87,6 @@ def pane_titles(
     return out
 
 
-def _name_of(a: dict[str, Any]) -> str:
-    aid = str(a.get("agent_id") or "")
-    name = str(a.get("agent_name") or "")
-    if name and name != aid:
-        return name
-    return str(a.get("chat_title") or "")
-
-
 def _tab_relations(store: ViewStore, targets: dict[str, tuple[str, str]], ids: list[str]) -> tuple:
     # Only the facts from the materialized view belong in this cache.
     cache_key = (store.view_mtime, tuple(targets.items()))
@@ -172,7 +164,7 @@ def chat_facts(
         ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
         used = ctx.get("used_pct")
         out[sid] = {
-            "name": _name_of(a),
+            "name": hookshared.agent_name(a),
             "tool": tool,
             "tasks_done": sum(1 for s in mine.values() if s.strip().lower() in DONE_STATUSES),
             "tasks_all": len(mine),
@@ -260,7 +252,7 @@ def terminal_resumable(request: Request, project: str = Query(...), store: ViewS
             continue
         if not termlib.resume_command(tool, str(a.get("session_ref") or "")):
             continue
-        out.append({"agent_id": aid, "name": _name_of(a) or aid, "tool": tool,
+        out.append({"agent_id": aid, "name": hookshared.agent_name(a) or aid, "tool": tool,
                     "last_active": str(a.get("last_active") or a.get("created_date") or "")})
     out.sort(key=lambda x: x["last_active"], reverse=True)
     return {"chats": out[:RESUMABLE_MAX]}
@@ -320,4 +312,4 @@ def terminal_branch(agent_id: str, request: Request, store: ViewStore = Depends(
     cmd = branch_command(str(a.get("tool") or ""), str(a.get("session_ref") or ""), str(a.get("cwd") or ""))
     if not cmd:
         raise HTTPException(status_code=422, detail="This chat cannot be branched: only Claude Code and Codex chats with a recorded session can.")
-    return {"command": cmd, "project": str(a.get("project") or ""), "cwd": str(a.get("cwd") or ""), "name": _name_of(a) or agent_id}
+    return {"command": cmd, "project": str(a.get("project") or ""), "cwd": str(a.get("cwd") or ""), "name": hookshared.agent_name(a) or agent_id}

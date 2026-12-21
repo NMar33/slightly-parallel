@@ -99,14 +99,6 @@ def codex_thread_names(home: Path | None = None) -> dict[str, str]:
     return names
 
 
-def _name_of(a: dict[str, Any]) -> str:
-    aid = str(a.get("agent_id") or "")
-    name = str(a.get("agent_name") or "")
-    if name and name != aid:
-        return name
-    return str(a.get("chat_title") or "")
-
-
 def _stamp(value: str) -> float | None:
     """A local, naive ``YYYY-MM-DDTHH:MM:SS`` (how chat.md stamps a turn) as epoch seconds."""
     try:
@@ -159,7 +151,7 @@ def project_agents(store: Any, project: str, now: datetime | None = None) -> lis
         out.append({
             "agent_id": aid,
             # A Codex chat: its latest thread name in Codex's own index (its meta has no title).
-            "name": thread or _name_of(a),
+            "name": thread or hookshared.agent_name(a),
             "tool": tool,
             "resumable": bool(termlib.resume_command(tool, str(a.get("session_ref") or ""))),
             "last_active": last,

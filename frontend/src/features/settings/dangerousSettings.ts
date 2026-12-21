@@ -59,6 +59,10 @@ export const DANGEROUS_SETTINGS: Record<string, DangerRule> = {
     kind: 'reduce-limit',
     reason: 'Lowering the work history target removes more older records during compaction.',
   },
+  'storage.agentops_damaged_days': {
+    kind: 'reduce-limit',
+    reason: 'Lowering retention deletes damaged AgentOps databases sooner.',
+  },
   'storage.trash_days': {
     kind: 'reduce-limit',
     reason: 'Lowering trash retention deletes trashed items sooner.',

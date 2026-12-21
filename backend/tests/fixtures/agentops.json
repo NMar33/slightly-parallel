@@ -1,0 +1,629 @@
+{
+  "project": "app",
+  "team_mode": true,
+  "registry": true,
+  "team_id": "aot_00000001",
+  "version": 1,
+  "cursor": 72,
+  "objects": [
+    {
+      "type": "Team",
+      "id": "aot_00000001",
+      "version": 1,
+      "name": "Программа",
+      "projects": [
+        "app"
+      ],
+      "status": "active",
+      "language": null,
+      "model_defaults": {}
+    },
+    {
+      "type": "Hub",
+      "id": "aoh_00000002",
+      "version": 1,
+      "team_id": "aot_00000001",
+      "name": "Atlas",
+      "purpose": "coordinate",
+      "manager_id": null,
+      "role_ids": [],
+      "inbound": []
+    },
+    {
+      "type": "Participation",
+      "id": "aop_00000003",
+      "version": 2,
+      "session_ref": "session-ag-00000001",
+      "hub_id": "aoh_00000002",
+      "agent_id": "ag-00000001",
+      "joined_at": "2030-01-01T00:00:00Z",
+      "left_at": null,
+      "availability": "available",
+      "capacity": 1,
+      "idle_since": null,
+      "workspace_id": "aows_00000009"
+    },
+    {
+      "type": "Role",
+      "id": "aor_00000004",
+      "version": 1,
+      "name": "Coordinator",
+      "fields": {}
+    },
+    {
+      "type": "Role",
+      "id": "aor_00000005",
+      "version": 1,
+      "name": "Worker",
+      "fields": {
+        "tier": "dev"
+      }
+    },
+    {
+      "type": "AgentRole",
+      "id": "aoar_00000006",
+      "version": 1,
+      "agent_id": "ag-00000001",
+      "session_ref": "session-ag-00000001",
+      "role_id": "aor_00000004",
+      "role_version": 1,
+      "overrides": {}
+    },
+    {
+      "type": "Grant",
+      "id": "aog_00000007",
+      "version": 1,
+      "session_ref": "session-ag-00000001",
+      "agent_id": "ag-00000001",
+      "issuer": "operator",
+      "scope": {
+        "projects": [
+          "app"
+        ],
+        "team_ids": null,
+        "role_ids": null,
+        "models": null,
+        "limits": {},
+        "answer_classes": []
+      },
+      "actions": [
+        "graph",
+        "spawn",
+        "manage",
+        "create_resource",
+        "connect"
+      ],
+      "delegable": [],
+      "parent_id": null,
+      "participation_id": "aop_00000003",
+      "expires_at": null,
+      "revoked_at": null
+    },
+    {
+      "type": "Subscription",
+      "id": "aos_00000008",
+      "version": 1,
+      "recipient": {
+        "kind": "hub",
+        "id": "aoh_00000002"
+      },
+      "events": [
+        "failure"
+      ],
+      "scope": {
+        "projects": [
+          "app"
+        ],
+        "team_ids": [
+          "aot_00000001"
+        ],
+        "role_ids": null,
+        "models": null,
+        "limits": {},
+        "answer_classes": []
+      },
+      "delivery": "soft",
+      "enabled": true
+    },
+    {
+      "type": "Workspace",
+      "id": "aows_00000009",
+      "version": 1,
+      "project": "app",
+      "directory": "app/atlas",
+      "writer_id": "ag-00000001",
+      "owned": [],
+      "shared": [],
+      "repository": null,
+      "ref": null,
+      "base_sha": null
+    },
+    {
+      "type": "Launch",
+      "id": "aol_0000000a",
+      "version": 1,
+      "request_id": "L7",
+      "project": "app",
+      "team_id": "aot_00000001",
+      "initiator": "ag-00000001",
+      "defaults": {}
+    },
+    {
+      "type": "Hub",
+      "id": "aoh_0000000b",
+      "version": 1,
+      "team_id": "aot_00000001",
+      "name": "Vega",
+      "purpose": "work",
+      "manager_id": "aoh_00000002",
+      "role_ids": [],
+      "inbound": []
+    },
+    {
+      "type": "Item",
+      "id": "aoi_0000000c",
+      "version": 6,
+      "launch_id": "aol_0000000a",
+      "name": "Vega",
+      "hub_id": "aoh_0000000b",
+      "retry": false,
+      "key": "v",
+      "parameters": {
+        "name": "Vega",
+        "path": "app/Vega"
+      },
+      "coordinator_id": "ag-00000001",
+      "mode": "new",
+      "start": "go",
+      "stage": "ready",
+      "last_stage": "ready",
+      "failed_step": null,
+      "failure": null,
+      "assignment_id": "aoa_00000016",
+      "session_ref": "session-ag-00000002",
+      "delivery_status": "delivered",
+      "delivery_error": null,
+      "workspace_id": "aows_00000011",
+      "resource_ids": [
+        "aors_0000000d",
+        "aors_00000010"
+      ],
+      "agent_id": "ag-00000002",
+      "session_id": "terminal-Vega",
+      "participation_id": "aop_00000013",
+      "inherit": null,
+      "reason": null,
+      "error": null,
+      "reconciliation": null
+    },
+    {
+      "type": "Resource",
+      "id": "aors_0000000d",
+      "version": 2,
+      "project": "app",
+      "kind": "branch",
+      "address": "app:refs/heads/Vega",
+      "purpose": "work",
+      "creator": "ag-00000001",
+      "owner": "ag-00000002",
+      "created_at": "2030-01-01T00:00:00Z",
+      "expires_at": null,
+      "status": "active",
+      "work_ids": [],
+      "discrepancy": null,
+      "notification_key": null
+    },
+    {
+      "type": "Resource",
+      "id": "aors_00000010",
+      "version": 2,
+      "project": "app",
+      "kind": "worktree",
+      "address": "app/Vega",
+      "purpose": "work",
+      "creator": "ag-00000001",
+      "owner": "ag-00000002",
+      "created_at": "2030-01-01T00:00:00Z",
+      "expires_at": null,
+      "status": "active",
+      "work_ids": [],
+      "discrepancy": null,
+      "notification_key": null
+    },
+    {
+      "type": "Workspace",
+      "id": "aows_00000011",
+      "version": 1,
+      "project": "app",
+      "directory": "app/Vega",
+      "writer_id": "ag-00000002",
+      "owned": [
+        "aors_0000000d",
+        "aors_00000010"
+      ],
+      "shared": [],
+      "repository": "app",
+      "ref": "refs/heads/Vega",
+      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "type": "Participation",
+      "id": "aop_00000013",
+      "version": 1,
+      "session_ref": "session-ag-00000002",
+      "hub_id": "aoh_0000000b",
+      "agent_id": "ag-00000002",
+      "joined_at": "2030-01-01T00:00:00Z",
+      "left_at": null,
+      "availability": "available",
+      "capacity": 1,
+      "idle_since": null,
+      "workspace_id": "aows_00000011"
+    },
+    {
+      "type": "AgentRole",
+      "id": "aoar_00000014",
+      "version": 1,
+      "agent_id": "ag-00000002",
+      "session_ref": "session-ag-00000002",
+      "role_id": "aor_00000005",
+      "role_version": 1,
+      "overrides": {}
+    },
+    {
+      "type": "Work",
+      "id": "aow_00000015",
+      "version": 1,
+      "project": "app",
+      "goal": "Vega",
+      "task_id": null,
+      "revision": {
+        "kind": "code",
+        "repository": "app",
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "required_hubs": null,
+      "status": "open"
+    },
+    {
+      "type": "Assignment",
+      "id": "aoa_00000016",
+      "version": 3,
+      "work_id": "aow_00000015",
+      "participation_id": "aop_00000013",
+      "start": "go",
+      "status": "started",
+      "accepted_at": "2030-01-01T00:00:00Z",
+      "go_at": "2030-01-01T00:00:00Z",
+      "started_at": "2030-01-01T00:00:00Z",
+      "waiting_for": null,
+      "reason": null,
+      "result": null
+    },
+    {
+      "type": "Hub",
+      "id": "aoh_00000018",
+      "version": 1,
+      "team_id": "aot_00000001",
+      "name": "Nova",
+      "purpose": "work",
+      "manager_id": "aoh_00000002",
+      "role_ids": [],
+      "inbound": []
+    },
+    {
+      "type": "Item",
+      "id": "aoi_00000019",
+      "version": 6,
+      "launch_id": "aol_0000000a",
+      "name": "Nova",
+      "hub_id": "aoh_00000018",
+      "retry": false,
+      "key": "n",
+      "parameters": {
+        "name": "Nova",
+        "path": "app/Nova"
+      },
+      "coordinator_id": "ag-00000001",
+      "mode": "new",
+      "start": "wait",
+      "stage": "ready",
+      "last_stage": "ready",
+      "failed_step": null,
+      "failure": null,
+      "assignment_id": "aoa_00000023",
+      "session_ref": "session-ag-00000003",
+      "delivery_status": "delivered",
+      "delivery_error": null,
+      "workspace_id": "aows_0000001e",
+      "resource_ids": [
+        "aors_0000001a",
+        "aors_0000001d"
+      ],
+      "agent_id": "ag-00000003",
+      "session_id": "terminal-Nova",
+      "participation_id": "aop_00000020",
+      "inherit": null,
+      "reason": null,
+      "error": null,
+      "reconciliation": null
+    },
+    {
+      "type": "Resource",
+      "id": "aors_0000001a",
+      "version": 2,
+      "project": "app",
+      "kind": "branch",
+      "address": "app:refs/heads/Nova",
+      "purpose": "work",
+      "creator": "ag-00000001",
+      "owner": "ag-00000003",
+      "created_at": "2030-01-01T00:00:00Z",
+      "expires_at": null,
+      "status": "active",
+      "work_ids": [],
+      "discrepancy": null,
+      "notification_key": null
+    },
+    {
+      "type": "Resource",
+      "id": "aors_0000001d",
+      "version": 2,
+      "project": "app",
+      "kind": "worktree",
+      "address": "app/Nova",
+      "purpose": "work",
+      "creator": "ag-00000001",
+      "owner": "ag-00000003",
+      "created_at": "2030-01-01T00:00:00Z",
+      "expires_at": null,
+      "status": "active",
+      "work_ids": [],
+      "discrepancy": null,
+      "notification_key": null
+    },
+    {
+      "type": "Workspace",
+      "id": "aows_0000001e",
+      "version": 1,
+      "project": "app",
+      "directory": "app/Nova",
+      "writer_id": "ag-00000003",
+      "owned": [
+        "aors_0000001a",
+        "aors_0000001d"
+      ],
+      "shared": [],
+      "repository": "app",
+      "ref": "refs/heads/Nova",
+      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "type": "Participation",
+      "id": "aop_00000020",
+      "version": 1,
+      "session_ref": "session-ag-00000003",
+      "hub_id": "aoh_00000018",
+      "agent_id": "ag-00000003",
+      "joined_at": "2030-01-01T00:00:00Z",
+      "left_at": null,
+      "availability": "available",
+      "capacity": 1,
+      "idle_since": null,
+      "workspace_id": "aows_0000001e"
+    },
+    {
+      "type": "AgentRole",
+      "id": "aoar_00000021",
+      "version": 1,
+      "agent_id": "ag-00000003",
+      "session_ref": "session-ag-00000003",
+      "role_id": "aor_00000005",
+      "role_version": 1,
+      "overrides": {}
+    },
+    {
+      "type": "Work",
+      "id": "aow_00000022",
+      "version": 1,
+      "project": "app",
+      "goal": "Nova",
+      "task_id": null,
+      "revision": {
+        "kind": "code",
+        "repository": "app",
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "required_hubs": null,
+      "status": "open"
+    },
+    {
+      "type": "Assignment",
+      "id": "aoa_00000023",
+      "version": 3,
+      "work_id": "aow_00000022",
+      "participation_id": "aop_00000020",
+      "start": "wait",
+      "status": "waiting",
+      "accepted_at": "2030-01-01T00:00:00Z",
+      "go_at": null,
+      "started_at": null,
+      "waiting_for": {
+        "kind": "hub",
+        "id": "aoh_00000002"
+      },
+      "reason": "wait for go",
+      "result": null
+    },
+    {
+      "type": "Hub",
+      "id": "aoh_00000025",
+      "version": 1,
+      "team_id": "aot_00000001",
+      "name": "Sirius",
+      "purpose": "work",
+      "manager_id": "aoh_00000002",
+      "role_ids": [],
+      "inbound": []
+    },
+    {
+      "type": "Item",
+      "id": "aoi_00000026",
+      "version": 3,
+      "launch_id": "aol_0000000a",
+      "name": "Sirius",
+      "hub_id": "aoh_00000025",
+      "retry": true,
+      "key": "s",
+      "parameters": {
+        "name": "Sirius",
+        "path": "app/Sirius"
+      },
+      "coordinator_id": "ag-00000001",
+      "mode": "new",
+      "start": "go",
+      "stage": "failed",
+      "last_stage": "preparing",
+      "failed_step": "worktree",
+      "failure": "workspace_failed",
+      "assignment_id": null,
+      "session_ref": null,
+      "delivery_status": null,
+      "delivery_error": null,
+      "workspace_id": null,
+      "resource_ids": [
+        "aors_00000027"
+      ],
+      "agent_id": null,
+      "session_id": null,
+      "participation_id": null,
+      "inherit": null,
+      "reason": null,
+      "error": "occupied",
+      "reconciliation": null
+    },
+    {
+      "type": "Resource",
+      "id": "aors_00000027",
+      "version": 1,
+      "project": "app",
+      "kind": "branch",
+      "address": "app:refs/heads/Sirius",
+      "purpose": "work",
+      "creator": "ag-00000001",
+      "owner": "ag-00000001",
+      "created_at": "2030-01-01T00:00:00Z",
+      "expires_at": null,
+      "status": "active",
+      "work_ids": [],
+      "discrepancy": null,
+      "notification_key": null
+    }
+  ],
+  "agents": [
+    {
+      "agent_id": "ag-00000001",
+      "session_ref": "session-ag-00000001",
+      "home": "app",
+      "name": "Atlas"
+    },
+    {
+      "agent_id": "ag-00000002",
+      "session_ref": "session-ag-00000002",
+      "home": "app",
+      "name": "Vega"
+    },
+    {
+      "agent_id": "ag-00000003",
+      "session_ref": "session-ag-00000003",
+      "home": "app",
+      "name": "Nova"
+    }
+  ],
+  "sessions": [
+    {
+      "session_id": "terminal-Atlas",
+      "agent_id": "ag-00000001",
+      "cli": "codex",
+      "model": "dev",
+      "cwd": null,
+      "working_project": "app",
+      "last_write_project": null
+    },
+    {
+      "session_id": "terminal-Vega",
+      "agent_id": "ag-00000002",
+      "cli": "codex",
+      "model": "dev",
+      "cwd": null,
+      "working_project": "app",
+      "last_write_project": null
+    },
+    {
+      "session_id": "terminal-Nova",
+      "agent_id": "ag-00000003",
+      "cli": "codex",
+      "model": "dev",
+      "cwd": null,
+      "working_project": "app",
+      "last_write_project": null
+    }
+  ],
+  "actions": {
+    "ag-00000001": {
+      "allowed": [
+        "open_terminal"
+      ],
+      "blocked": {}
+    },
+    "project": {
+      "allowed": [
+        "create_team",
+        "add_current",
+        "spawn"
+      ],
+      "blocked": {}
+    },
+    "ag-00000002": {
+      "allowed": [
+        "open_terminal"
+      ],
+      "blocked": {}
+    },
+    "ag-00000003": {
+      "allowed": [
+        "open_terminal"
+      ],
+      "blocked": {}
+    },
+    "aoi_00000026": {
+      "allowed": [
+        "retry"
+      ],
+      "blocked": {
+        "open_terminal": {
+          "code": "occupied",
+          "reason": "Path occupied",
+          "next_step": "Choose another path"
+        }
+      }
+    }
+  },
+  "states": {
+    "ag-00000001": {
+      "status": "connected",
+      "source": "cli",
+      "at": "2030-01-01T00:00:00Z"
+    },
+    "ag-00000002": {
+      "status": "started",
+      "source": "agent",
+      "at": "2030-01-01T00:00:00Z"
+    },
+    "ag-00000003": {
+      "status": "waiting",
+      "source": "agent",
+      "at": "2030-01-01T00:00:00Z"
+    }
+  }
+}

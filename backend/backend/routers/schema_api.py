@@ -27,7 +27,8 @@ from ..hookshared import process_started, session_key
 from .deps import etag_for, get_store, json_response, maybe_304
 from ..entities import ENTITIES
 from ..tasklib import AGENT_TAGS
-from .. import app_settings, chatstore, entry_fields, memberships, programs
+from .. import chatstore, entry_fields, memberships, programs
+from ..agentops import mode
 from ..mcp import OPTIONAL_TOOLS, TOOLS as _MCP_TOOLS
 from ..entitylib import AGENT_CREATE_REFUSED
 from .lenses import ENUM_FIELDS, HEADLINE_REQUIRED, OPERATOR_ONLY
@@ -167,13 +168,16 @@ def build_schema() -> dict:
 
 @router.get("/api/schema")
 def schema(request: Request, store: ViewStore = Depends(get_store)) -> Response:
-    roles = app_settings.load(store.data_root)["agents.multi_agent_development"]
-    etag = etag_for("schema:v1:roles" if roles else "schema:v1", store)
+    roles = mode.team_enabled(store.data_root)
+    registry = not roles and mode.any_registry(store.data_root)
+    etag = etag_for("schema:v1:roles" if roles else "schema:v1:registry" if registry else "schema:v1", store)
     if (r := maybe_304(request, etag)) is not None:
         return r
     payload = build_schema()
     if roles:
-        payload["tools"].append({"name": "my_role", "summary": OPTIONAL_TOOLS["my_role"]})
+        payload["tools"].extend({"name": n, "summary": text} for n, text in OPTIONAL_TOOLS.items())
+    elif registry:
+        payload["registry_available"] = True
     return json_response(payload, etag)
 
 
@@ -515,6 +519,8 @@ def _with_membership(store: ViewStore, who: dict) -> dict:
         home, members, level = who["project"], [who["project"]] if who["project"] else [], 2
     else:
         home, members, level = view.home or who["project"], list(view.members), view.level
+    if members and mode.any_registry(store.data_root, members):
+        who = {**who, "registry": True}
     return {**who, "home": home, "members": members, "level": level}
 
 

@@ -1,0 +1,114 @@
+"""Check current SP identity and the complete grant chain at the point of use."""
+from datetime import timezone
+
+from .. import clocktime, memberships, msgdeliver
+from .mode import flags
+from . import contract as c
+from .store import Store, refuse
+
+
+def member(view_store, agent_id, project):
+    current = memberships.agent_view(view_store, agent_id, for_write=True)
+    if not current or project not in current.members:
+        return None
+    meta = msgdeliver.chat_meta(view_store.data_root, agent_id)
+    if not meta or meta.get("agent_id") != agent_id or not meta.get("session_ref"):
+        return None
+    return meta
+
+
+def authentic(store: Store, grant: c.Grant) -> bool:
+    """Every revision needs an authorized writer. Revocation is permanent."""
+    authors = {version: actor for _, key, version, actor, _, _ in store._state.events if key == grant.id}
+    authors.update({row["version"]: store.actor for _, kind, row, _ in store._pending
+                    if kind == "Grant" and row["id"] == grant.id})
+    if authors.get(1) != grant.issuer or len(authors) != grant.version:
+        return False
+    for version, author in authors.items():
+        if author not in ("operator", grant.issuer):
+            return False
+        prior = store.get(c.Grant, grant.id, version)
+        if (prior.revoked_at or prior.issuer != grant.issuer or prior.parent_id != grant.parent_id
+                or prior.agent_id != grant.agent_id or prior.session_ref != grant.session_ref):
+            return False
+    return True
+
+
+def live(store: Store, grant: c.Grant, project: str, now, *, required=None, proposed=False) -> bool:
+    seen = set()
+    while True:
+        if grant.id in seen or grant.revoked_at or project not in grant.scope.projects:
+            return False
+        if proposed:
+            if grant.issuer != store.actor:
+                return False
+            proposed = False
+        elif not authentic(store, grant):
+            return False
+        seen.add(grant.id)
+        if required and not covers(grant, *required):
+            return False
+        if grant.expires_at and now >= grant.expires_at.astimezone(timezone.utc).replace(microsecond=0):
+            return False
+        meta = member(store.view_store, grant.agent_id, project)
+        if not meta or meta["session_ref"] != grant.session_ref:
+            return False
+        if grant.participation_id:
+            seat = store.find(c.Participation, grant.participation_id)
+            if (not seat or seat.left_at or seat.agent_id != grant.agent_id
+                    or seat.session_ref != grant.session_ref):
+                return False
+        if not grant.parent_id:
+            return grant.issuer == "operator"
+        parent = store.find(c.Grant, grant.parent_id)
+        if not parent or parent.agent_id != grant.issuer:
+            return False
+        if ("delegate" not in parent.actions or not set(grant.actions) <= set(parent.delegable)
+                or (grant.delegable and "redelegate" not in parent.actions)):
+            return False
+        grant = parent
+
+
+def covers(grant, action, team_id, role_id, model, count):
+    if action not in grant.actions and not (action == "manage" and "spawn" in grant.actions):
+        return False
+    scope = grant.scope
+    if scope.team_ids is not None and team_id not in scope.team_ids:
+        return False
+    if action == "spawn":
+        if scope.models is not None and model not in scope.models:
+            return False
+        if type(count) is not int or count <= 0 or count > scope.limits.get("spawn", count):
+            return False
+    if role_id is not None or action == "spawn":
+        if scope.role_ids is not None and role_id not in scope.role_ids:
+            return False
+    return True
+
+
+def require(store: Store, project: str, action: c.Action, *, team_id=None,
+            role_id=None, model=None, count=1) -> c.Grant | None:
+    view = store.view_store
+    if view is None:
+        refuse(c.ErrorCode.FORBIDDEN, "Project unavailable")
+    enabled = flags(view.data_root, project, store=store)
+    registry_action = action in ("create_resource", "transfer")
+    if not (enabled.registry if registry_action else enabled.team):
+        refuse(c.ErrorCode.TEAM_STOPPED, "Registry is off" if registry_action else "Team mode is off", 409)
+    if store.actor != "operator" and not member(view, store.actor, project):
+        refuse(c.ErrorCode.NO_MEMBERSHIP, "Project membership required")
+    if team_id:
+        team = store.find(c.Team, team_id)
+        if not team or project not in team.projects:
+            refuse(c.ErrorCode.FORBIDDEN, "Team unavailable")
+        if team.status == "archived" or team.status == "paused" and action == "spawn":
+            refuse(c.ErrorCode.TEAM_STOPPED, "Team is not active", 409)
+    if store.actor == "operator":
+        return None
+    now = clocktime.now().astimezone(timezone.utc)
+    for grant in store.all(c.Grant):
+        if (grant.agent_id == store.actor and live(
+                store, grant, project, now, required=(action, team_id, role_id, model, count))):
+            return grant
+    refuse(c.ErrorCode.FORBIDDEN, "An active grant is required")
+    return None

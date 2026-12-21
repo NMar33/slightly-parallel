@@ -2926,3 +2926,48 @@ processes on the machine respect MCP identity stamping. An unassigned chat
 or a disabled installation receives an empty object.
 
 The tool list reflects the setting when the MCP session opens. Each call checks the current setting, including calls from an already open session. Claude Code and Codex read the current role again when the chat resumes or its context is compacted. This works even when the MCP session opened with the switch off. The hook checks the project, chat and captured session before returning the role text. Role re-delivery for the Cursor and OpenCode adapters is outside this stage.
+
+### AgentOps team snapshot
+
+The operator page calls `POST /api/agentops/ops_read` with `project` and optional
+`team_id`. It returns the project, `team_mode`, `registry`, version, event cursor,
+objects, agents, sessions and available or blocked actions. When team mode is
+off, no team or role is returned. The page requires the operator cookie.
+
+The operator can send a project and a unique request_id with these commands.
+A retry uses the same body. A changed body needs a new request_id.
+
+- `POST /api/agentops/ops_graph` creates a named team or changes a team by
+  team_id and expected_version. The ordered changes array accepts hub, join,
+  rename and manager operations. A join refers to an existing chat by to.
+- `POST /api/agentops/ops_access` assigns a role to a chat by to and role_id,
+  previews or issues an explicit grant, or revokes by revoke_id. Changes
+  to existing assignments and grants require expected_version.
+- `POST /api/agentops/ops_config` changes the project's Registry settings.
+  Only the operator can change settings. Registry can work independently.
+
+For identified agents the translator supplies the calling agent and full
+session. The server checks current membership and effective grants. Agent
+reads include the caller's visible teams and assignments.
+
+For graph, access and Registry settings, pass `preview: true` to validate
+the same change on a read-only snapshot. The changes list gives the
+affected record type, temporary ID, resulting version, reason and fields
+under after. Submit the original body without preview to commit. The
+server rechecks permissions and versions. A version conflict includes
+version and changed, an ordered list of change reasons.
+
+`POST /api/agentops/ops_spawn` starts one new chat in a named team and hub.
+Send project, team_id, request_id and one item in items with key, name,
+role_id, hub_id, cli, mode (new), start (wait or go), and workspace.
+A retry of an eligible failed item supplies its ID in retry and a fresh
+request_id. Replaying an existing request_id returns the same launch.
+If a local process replaces a parent directory during git worktree add,
+Git may write outside the approved root before SP detects the change.
+Inspect the result before retrying.
+
+The operator sets project tiers and model_defaults in ops_config settings.
+Each tier maps a name to cli, model and optional reasoning. A team graph
+editor can set model_defaults with ops_graph. A defaults object accepts
+cli, model or tier, and reasoning. Sending an empty object clears the
+selection. The server stores these preferences separately from grants.

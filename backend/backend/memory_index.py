@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any
 
-from . import chatmarkup_core, chatstore, corelib, memberships, memory_lineage
+from . import chatmarkup_core, chatstore, corelib, file_safety, memberships, memory_lineage
 from .db import ViewStore
 
 INDEX_SNAPSHOT_MAX_ATTEMPTS = 5
@@ -49,10 +49,10 @@ def canonical_fragment_ref(default_chat_id: str, raw_target: str) -> tuple[str, 
 
 def _file_sig(path: Path) -> tuple[int, int, int] | None:
     try:
-        st = path.stat()
+        size, mtime, inode = file_safety.file_stamp(path)
+        return size, mtime, inode
     except OSError:
         return None
-    return (st.st_size, st.st_mtime_ns, st.st_ino)
 
 
 def _consistent_pair(topics_doc: dict[str, Any], frags_doc: dict[str, Any]) -> bool:

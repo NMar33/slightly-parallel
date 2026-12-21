@@ -63,6 +63,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Literal
 
 from . import chatstore, limits, messagedb
+from .agentops.runtime import runtime_file
 from .file_safety import (
     APPEND_RECEIPT_GLOB,
     DATA_BACKUP_FOLDER,
@@ -576,6 +577,8 @@ def _is_diagnostics(name: str) -> bool:
 
 
 def _excluded(rel: Path) -> bool:
+    if runtime_file(rel):
+        return True
     if rel.parts[:2] == ("write_requests", "chat_move"):
         return True
     parts = rel.parts[2:] if rel.parts[:1] == (".trash",) else rel.parts

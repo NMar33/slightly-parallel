@@ -63,7 +63,16 @@ def assign(request: Request, body: dict = Body(...), store: ViewStore = Depends(
             if any(rows.get(to, {}).get(key) != value for key, value in binding.items()):
                 rows[to] = {**binding, "notice": "role_" + uuid4().hex}
 
-    saved = edit_json(store.data_root / ASSIGNMENTS, change)
+    if app_settings.load(store.data_root)[SETTING]:
+        from ..agentops import roles
+        from ..agentops.store import Store
+
+        with memberships.locked(store.data_root), Store.open(store.data_root, "operator", store) as current:
+            if roles.current(current, to, session):
+                raise HTTPException(409, "Role pinned in AgentOps. Edit it there with its current version.")
+            saved = edit_json(store.data_root / ASSIGNMENTS, change)
+    else:
+        saved = edit_json(store.data_root / ASSIGNMENTS, change)
     if role and app_settings.load(store.data_root)[SETTING]:
         send_message(request, {
             "to": to,

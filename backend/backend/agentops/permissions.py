@@ -1,0 +1,146 @@
+"""Explicit grants, delegation bounds and global role assignments."""
+from datetime import timedelta
+
+from fastapi import HTTPException
+
+from .. import clocktime
+from . import access, roles
+from . import contract as c
+from .graph import name
+from .store import refuse
+
+
+def subset(child: c.Scope, parent: c.Scope):
+    for key in ("projects", "team_ids", "role_ids", "models", "answer_classes"):
+        limit = getattr(parent, key)
+        value = getattr(child, key)
+        if limit is not None and (value is None or not set(value) <= set(limit)):
+            return False
+    return all(k in child.limits and child.limits[k] <= n for k, n in parent.limits.items())
+
+
+def issue(store, project, target, session, spec):
+    now = clocktime.now()
+    seconds = spec.get("duration_seconds")
+    if seconds is not None and (type(seconds) is not int or seconds <= 0):
+        raise HTTPException(422, "Choose a positive duration")
+    until = now + timedelta(seconds=seconds) if seconds is not None else None
+    scope = c.Scope.model_validate(spec.get("scope"))
+    if scope.projects != [project] or any(n < 0 for n in scope.limits.values()):
+        raise HTTPException(422, "Choose this project and nonnegative limits")
+    for key in scope.team_ids or []:
+        if project not in store.get(c.Team, key).projects:
+            raise HTTPException(404, "Object unavailable")
+    grant = c.Grant.model_validate(dict(
+        id="preview", agent_id=target, session_ref=session, issuer=store.actor, scope=scope,
+        actions=spec.get("actions"), delegable=spec.get("delegable", []), expires_at=until,
+        parent_id=spec.get("parent_id"), participation_id=spec.get("participation_id")))
+    if not grant.actions or not set(grant.delegable) <= set(grant.actions):
+        raise HTTPException(422, "Choose actions to grant")
+    if store.actor != "operator":
+        parent = store.get(c.Grant, name(grant.parent_id))
+        if (target == store.actor or parent.agent_id != store.actor or not subset(scope, parent.scope)
+                or not set(grant.actions) <= set(parent.actions)
+                or not set(grant.actions) <= set(parent.delegable)):
+            refuse(c.ErrorCode.FORBIDDEN, "Delegation exceeds the parent grant")
+        if parent.expires_at and (not until or until > parent.expires_at):
+            grant = grant.model_copy(update={"expires_at": parent.expires_at})
+    elif grant.parent_id:
+        raise HTTPException(422, "Operator issues direct grants")
+    if not access.live(store, grant, project, now, proposed=True):
+        refuse(c.ErrorCode.FORBIDDEN, "Inactive grant or participation")
+    return grant
+
+
+def dependents(store, key):
+    grants = store.all(c.Grant)
+    seen = {key}
+    while True:
+        more = {g.id for g in grants if g.parent_id in seen and not g.revoked_at} - seen
+        if not more:
+            return sorted(seen - {key})
+        seen.update(more)
+
+
+def change(store, body):
+    project = body["project"]
+    revoke = body.get("revoke_id")
+    old = store.get(c.Grant, name(revoke)) if revoke else None
+    if old:
+        if (body.get("to", old.agent_id) != old.agent_id or project not in old.scope.projects
+                or store.actor not in ("operator", old.issuer)):
+            raise HTTPException(404, "Object unavailable")
+        if {"grant", "role_id", "overrides"} & body.keys():
+            raise HTTPException(422, "Revoke separately")
+
+        def withdraw():
+            store.expect(old, body.get("expected_version"))
+            dependent_ids = dependents(store, old.id)
+            revoked = store.edit(old, "revoked", revoked_at=clocktime.now())
+            return {"dependent_ids": dependent_ids, "version": revoked.version}
+
+        return store.once("ops_access", body, withdraw)
+
+    target = name(body.get("to"))
+    meta = access.member(store.view_store, target, project)
+    if not meta:
+        refuse(c.ErrorCode.NO_MEMBERSHIP, "Project membership required")
+    session = meta["session_ref"]
+    previous = roles.visible(store, project, target, session)
+    role_id = body.get("role_id")
+    pinned_version = previous.role_version if previous and not role_id else None
+    if role_id or "overrides" in body:
+        role_id = name(role_id or (previous and previous.role_id))
+        team = body.get("team_id")
+        access.require(store, project, "graph", team_id=team, role_id=role_id)
+        if previous and previous.role_id != role_id:
+            access.require(store, project, "graph", team_id=team, role_id=previous.role_id)
+        if team and store.actor != "operator":
+            hubs = {h.id for h in store.all(c.Hub) if h.team_id == team}
+            if not any(p.hub_id in hubs and p.session_ref == session and p.agent_id == target
+                       and p.left_at is None for p in store.all(c.Participation)):
+                refuse(c.ErrorCode.FORBIDDEN, "Target outside team")
+    spec = body.get("grant")
+    if not isinstance(spec, (dict, type(None))) or not (role_id or spec):
+        raise HTTPException(422, "Choose a grant or role")
+    overrides = previous.overrides.copy() if previous else {}
+    patch = body.get("overrides", {})
+    if not isinstance(patch, dict):
+        raise HTTPException(422, "Invalid role fields")
+    overrides.update(patch)
+    overrides = {k: v for k, v in overrides.items() if v is not None}
+
+    def apply():
+        result = {}
+        if role_id:
+            if previous:
+                store.expect(previous, body.get("expected_version"))
+            elif body.get("expected_version") is not None:
+                refuse(c.ErrorCode.VERSION_CONFLICT, "Assignment changed", 409)
+            if previous and previous.id.startswith("legacy_"):
+                # Keep the imported version so a stale editor cannot win again at v1.
+                store.add(c.AgentRole, "imported", agent_id=target, session_ref=session,
+                          role_id=previous.role_id, role_version=previous.role_version)
+            pinned = roles.assign(store, target, session, role_id, patch, pinned_version=pinned_version,
+                                  expected_version=body.get("expected_version"))
+            result.update(role_id=pinned.role_id, version=pinned.version)
+        if spec:
+            proposed = issue(store, project, target, session, spec)
+            grant = store.add(c.Grant, "granted", **proposed.model_dump(exclude={"id", "version"}))
+            result["grant_id"] = grant.id
+        return result
+
+    if body.get("preview"):
+        apply()
+        fields, sources = {}, {}
+        if role_id:
+            role = next((r for r in roles.catalog(store) if r.id == role_id), None)
+            if not role:
+                raise HTTPException(404, "Role unavailable")
+            if pinned_version and role.version != pinned_version:
+                role = store.get(c.Role, role.id, pinned_version)
+            fields, sources = roles.effective(role, overrides)
+        return c.AccessPreview.model_validate(dict(effective=fields, sources=sources,
+                               grants=[issue(store, project, target, session, spec)] if spec else [],
+                               dependent_ids=[])).model_dump(mode="json")
+    return store.once("ops_access", body, apply)

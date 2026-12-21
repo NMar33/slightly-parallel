@@ -41,6 +41,7 @@ from typing import Any, ClassVar
 from uuid import UUID
 
 from . import __version__, chatstore, mcp_args, mcp_memory_context
+from .agentops import tools as ops_tools
 # This process's parents: the capture hook reads them the same way, and the
 # two find each other by the tool process they share (hookshared.py).
 from .hookshared import ancestors, parse_target
@@ -106,7 +107,7 @@ def antigravity_conversation(params: Any) -> str:
 # Every tool, in one line each. The one list: the server's refusal, the
 # schema (`tools`), the Info page and the docs all read this, and a test
 # holds it equal to what tool_defs() really serves.
-OPTIONAL_TOOLS = {"my_role": "Read this chat’s current role."}
+OPTIONAL_TOOLS = {**ops_tools.SUMMARIES, "my_role": "Read this chat’s current role."}
 TOOLS: dict[str, str] = {
     "write_entry": "Create an entry: what it holds and its lens's columns, by name.",
     "update_entry": "Change an entry's lifecycle fields or its text.",
@@ -217,6 +218,8 @@ class _DirectHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _DirectHandler())
 
 API_REQUEST_TIMEOUT_S = 30
+# Allow workspace preparation and capture of the new session before the response.
+SPAWN_REQUEST_TIMEOUT_S = 180
 
 
 class ApiError(RuntimeError):
@@ -262,11 +265,11 @@ class Api:
         # Sent on every request besides the MCP mark (a program's key).
         self.headers: dict[str, str] = {}
 
-    def _transport_error(self, method: str, exc: Exception) -> ApiError:
+    def _transport_error(self, method: str, exc: Exception, timeout=API_REQUEST_TIMEOUT_S) -> ApiError:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         if isinstance(reason, _ConnectFailure) or not isinstance(reason, BaseException):
             return ApiError(f"cannot reach the Slightly Parallel server at {self.base} — is it running? ({reason})")
-        message = (f"No answer in {API_REQUEST_TIMEOUT_S} s." if isinstance(reason, TimeoutError)
+        message = (f"No answer in {timeout} s." if isinstance(reason, TimeoutError)
                    else f"No answer from the Slightly Parallel server at {self.base}.")
         if method in ("POST", "PUT", "PATCH", "DELETE"):
             return UncertainWrite(message + " The write may have happened. Check before retrying.")
@@ -281,8 +284,9 @@ class Api:
             # here: agent writes without it are refused (server.py).
             headers={**self.headers, "Content-Type": "application/json", VIA_HEADER: VIA_VALUE},
         )
+        timeout = SPAWN_REQUEST_TIMEOUT_S if path == "/api/agentops/ops_spawn" else API_REQUEST_TIMEOUT_S
         try:
-            with _DIRECT.open(req, timeout=API_REQUEST_TIMEOUT_S) as resp:
+            with _DIRECT.open(req, timeout=timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             try:
@@ -290,12 +294,12 @@ class Api:
                 detail = answer.get("detail", "")
                 reasons = answer.get("reasons")
             except (OSError, http.client.HTTPException) as transport:
-                raise self._transport_error(method, transport) from None
+                raise self._transport_error(method, transport, timeout) from None
             except Exception:  # noqa: BLE001 — the body is best-effort
                 detail, reasons = "", None
             raise ApiError(f"{exc.code}: {_numbered(reasons) or detail or exc.reason}") from None
         except (OSError, http.client.HTTPException) as exc:
-            raise self._transport_error(method, exc) from None
+            raise self._transport_error(method, exc, timeout) from None
         try:
             return json.loads(raw.decode("utf-8"))
         except ValueError:
@@ -1848,6 +1852,15 @@ class Translator:
         if any(tool["name"] == "my_role" for tool in (self.schema or {}).get("tools", [])):
             tools.append({"name": "my_role", "description": "Read the current role assigned to this chat.",
                           "inputSchema": {"type": "object", "properties": {}}})
+        schema = self.schema or {}
+        allowed = {t["name"] for t in schema.get("tools", [])}
+        if schema.get("registry_available"):
+            try:
+                if self.identity().get("registry"):
+                    allowed.add("ops_read")
+            except ApiError:
+                pass
+        tools.extend(ops_tools.definitions(allowed, mcp_args.TOOL_ARGS))
         return tools
 
     def _type_problems(self, name: str, args: dict) -> list[str]:
@@ -2090,6 +2103,15 @@ class Translator:
             return self._post_intent("/api/messages", body, who)
         except UncertainWrite as exc:
             raise UncertainWrite(f"{exc} Call messages and look for this send in sent.") from None
+
+    def _call_ops(self, name: str, args: dict) -> Any:
+        who = self.identity()
+        if who.get("identity_source") not in ("process", "thread", "conversation") or not who.get("session_id"):
+            raise ApiError("AgentOps needs this chat's thread, conversation or tool process.")
+        body = {**args, "project": self._target(args, who), "agent_id": who["agent_id"],
+                "session_id": who["session_id"]}
+        path = f"/api/agentops/{name}"
+        return self.api.post(path, body) if name == "ops_read" else self._post_intent(path, body, who)
 
     def _call_my_role(self, _name: str, _args: dict) -> Any:
         who = self.identity()
@@ -2654,6 +2676,7 @@ class Translator:
         "pins": _call_pins,
         "message": _call_message,
         "my_role": _call_my_role,
+        **dict.fromkeys(ops_tools.SUMMARIES, _call_ops),
         "messages": _call_messages,
         "carry_brief": _call_carry_brief,
         "cores": _call_cores,

@@ -135,8 +135,8 @@ def sender_name(root: Any, sender: str) -> str:
             return ""
         meta = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(meta, dict) and meta.get("agent_id") == sender:
-            name = meta.get("agent_name")
-            if isinstance(name, str) and name != sender and re.fullmatch(_NAME, name):
+            name = _shared.agent_name(meta, use_title=False)
+            if re.fullmatch(_NAME, name):
                 clean = name.strip()
                 if (clean.casefold().startswith(("operator", "from ", PROGRAM_PREFIX))
                         or clean.casefold() == NOTES_SENDER
@@ -388,9 +388,9 @@ def _find(root, column, value):
         return _public_message(row) if row else None
 
 
-def new_id(taken: set[str]) -> str:
+def new_id(taken: set[str], *, prefix: str = "msg_") -> str:
     while True:
-        mid = f"msg_{secrets.token_hex(4)}"
+        mid = f"{prefix}{secrets.token_hex(4)}"
         if mid not in taken:
             return mid
 

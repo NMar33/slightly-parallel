@@ -31,7 +31,7 @@ from typing import Any, Iterable, Iterator
 from . import chatstore
 from . import membership_fold as mf
 from .csvio import append_checked, lock_path
-from .file_safety import acquire_flock
+from .file_safety import acquire_flock, file_stamp
 
 log = logging.getLogger(__name__)
 
@@ -118,10 +118,9 @@ _cache_lock = threading.Lock()
 
 def _sig(path: Path) -> tuple:
     try:
-        st = path.stat()
+        return file_stamp(path)
     except OSError:
         return (None,)
-    return (st.st_size, st.st_mtime_ns, st.st_ino)
 
 
 def origins_of(agents: Iterable[dict[str, Any]]) -> dict[str, tuple[str, ...]]:

@@ -129,6 +129,11 @@ SPECS: tuple[SettingSpec, ...] = (
         type="int", default=150, group="Storage", unit="MiB", minimum=1,
     ),
     SettingSpec(
+        key="storage.agentops_damaged_days", label="Keep damaged AgentOps databases for",
+        description="Keep damaged working databases and their sidecar files for at least this many days.",
+        type="int", default=90, group="Storage", unit="days", minimum=90,
+    ),
+    SettingSpec(
         key="storage.trash_days", label="Keep deleted items for",
         description="Keep each completed trash entry for at least this many days.",
         type="int", default=31, group="Storage", unit="days", minimum=31,
@@ -962,7 +967,7 @@ def _deep_merge_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, A
     return merged
 
 
-_FREE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
+MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 
 
 def coerce(key: str, value: Any) -> Any:
@@ -981,7 +986,7 @@ def coerce(key: str, value: Any) -> Any:
     if spec.type == "choice":
         if isinstance(value, str) and value in spec.options:
             return value
-        if spec.free and isinstance(value, str) and _FREE_NAME.match(value.strip()):
+        if spec.free and isinstance(value, str) and MODEL_NAME.match(value.strip()):
             return value.strip()
         if spec.free:
             raise ValueError(f"{key}: one of {', '.join(spec.options)}, or a model name of letters, digits, . _ : / -")
@@ -1163,6 +1168,28 @@ def _settings_entry_present(data_root: Path, lock_name: str) -> tuple[bool | Non
     return hookshared.settings_entry_present(data_root, lock_name, filename=SETTINGS_FILENAME)
 
 
+def _storage_int(entries: dict[str, Any], key: str) -> int | None:
+    """Use the configured default only when the key is genuinely absent."""
+    raw = entries.get(key.partition(".")[2], _SPEC_BY_KEY[key].default)
+    if type(raw) is not int:
+        return None
+    try:
+        return int(coerce(key, raw))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+@contextmanager
+def retention_limit(root: Path, key: str) -> Iterator[int | None]:
+    """Keep the validated storage limit stable through the caller's deletion."""
+    with _try_settings_guard(root) as held:
+        if not held:
+            yield None
+            return
+        known, _, entries, _ = strict_section(root, "storage", retry_absent=True)
+        yield _storage_int(entries, key) if known else None
+
+
 def server_log_limit_state(
     data_root: Path,
     *,
@@ -1197,18 +1224,11 @@ def server_log_limit_state(
     limits: list[int] = []
     any_stored = False
     for key in keys:
-        _, _, name = key.partition(".")
-        if name not in entries:
-            limits.append(int(_SPEC_BY_KEY[key].default))
-            continue
-        any_stored = True
-        raw = entries[name]
-        if isinstance(raw, bool) or not isinstance(raw, int):
+        any_stored |= key.partition(".")[2] in entries
+        limit = _storage_int(entries, key)
+        if limit is None:
             return _unknown_log_limit("invalid server log limit value")
-        try:
-            limits.append(int(coerce(key, raw)))
-        except (ValueError, TypeError, OverflowError):
-            return _unknown_log_limit("invalid server log limit value")
+        limits.append(limit)
     return logbook.RetentionState(
         days=limits[0],
         max_mb=limits[1],

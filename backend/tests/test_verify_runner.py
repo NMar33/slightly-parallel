@@ -1224,6 +1224,65 @@ def test_a_job_queued_from_inside_a_queued_job_runs_in_its_slot(monkeypatch, tmp
     assert rows[-1]["event"] == "nested" and rows[-1]["parent"] == str(os.getpid())
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux slot guardians and /proc")
+def test_nested_pytest_with_clean_env_does_not_queue_behind_the_next_heavy_job(tmp_path):
+    """The outer queue owns the lock until the wrapper returns. Its pytest
+    must finish before the second job can start, even across env -i."""
+    import json
+
+    # Private lock and registry. Keep the real CLI, ticket order and
+    # docker_slot guardian, replacing only the user systemd manager.
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "systemctl").symlink_to("/bin/true")
+    verify = scripts / "verify.py"
+    verify.write_text(
+        "from pathlib import Path\nimport runpy\n"
+        f"main = runpy.run_path({str(ROOT / 'scripts/verify.py')!r})['main']\n"
+        "group = Path(__file__).parents[1] / 'group'\n"
+        "main.__globals__.update(current_cgroup=lambda: Path(group.read_text()) if group.exists() else Path('/'),\n"
+        "    LOCK=Path(__file__).parents[1] / 'queue.lock',\n"
+        "    local_linux=lambda: True, prepare_scopes=lambda: True,\n"
+        "    scoped_command=lambda launch, timeout, lane: launch)\n"
+        "raise SystemExit(main())\n", encoding="utf-8")
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "test_slot.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "def test_slot():\n"
+        "    Path(__file__).with_name('marker').write_text(os.environ['VERIFY_HUB_SLOT'])\n", encoding="utf-8")
+    parent = (
+        "import os, sys, time\nfrom pathlib import Path\n"
+        "Path('ready').touch()\n"
+        "while not Path('go').exists(): time.sleep(.05)\n"
+        "assert 'VERIFY_HUB_SLOT' not in os.environ\n"
+        "os.execv(sys.executable, [sys.executable, 'scripts/verify.py', 'queue', '--',\n"
+        "    sys.executable, '-m', 'pytest', '-q', 'backend/test_slot.py'])\n")
+    env = {"HOME": str(tmp_path), "PATH": str(scripts) + os.pathsep + os.environ["PATH"],
+           "VERIFY_HUB": "0", "VERIFY_MIN_AVAILABLE_MIB": "1", "VERIFY_WAIT_SECONDS": "45"}
+    queue = [sys.executable, str(verify), "queue", "--timeout", "40", "--"]
+    clean = ["env", "-i", *(f"{k}={v}" for k, v in env.items()), "VERIFY_WAIT_SECONDS=5"]
+    log = tmp_path / ".slightly-parallel/test-hub/log.jsonl"
+    with subprocess.Popen([*queue, *clean, sys.executable, "-c", parent], cwd=tmp_path, env=env) as first:
+        for _ in range(200):
+            if (tmp_path / "ready").exists() or first.poll() is not None:
+                break
+            time.sleep(.05)
+        assert (tmp_path / "ready").exists()
+        with subprocess.Popen([*queue, sys.executable, "-c", "pass"], cwd=tmp_path, env=env) as second:
+            for _ in range(200):
+                if log.read_text().count('"enqueue"') >= 2:
+                    break
+                time.sleep(.05)
+            (tmp_path / "group").write_text(runner.scope_name(first.pid))
+            (tmp_path / "go").touch()
+            assert first.wait(timeout=45) == 0
+            assert second.wait(timeout=45) == 0
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["event"] for r in rows] == ["enqueue", "start", "enqueue", "nested", "end", "start", "end"]
+    assert rows[3]["parent"] == (backend / "marker").read_text() == str(first.pid)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
 def test_a_slot_number_counts_only_as_a_live_ancestor(monkeypatch):
     monkeypatch.setenv("VERIFY_HUB_SLOT", "999999999")  # a stale number: not this process's queue

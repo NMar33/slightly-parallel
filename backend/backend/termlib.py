@@ -1018,17 +1018,19 @@ def task_prompt(task: dict[str, Any]) -> str:
     return body
 
 
-def start_command(tool: str, task: dict[str, Any], family: str | None = None) -> str:
-    """The command that starts `tool` on a task, written for the terminals'
-    shell (``family``; bash on macOS and Linux)."""
-    q = quote_for(family or command_family(), task_prompt(task))
-    if tool == "codex":
-        return f"{codex_in_terminal()} {q}"
-    if tool == "opencode":
-        return f"opencode --prompt {q}"
-    if tool == "antigravity":
-        return f"agy --prompt-interactive {q}"
-    return f"claude {q}"
+TOOL_EXECUTABLE = {"claude-code": "claude", "codex": "codex", "opencode": "opencode", "antigravity": "agy"}
+
+
+def start_command(tool: str, task: dict[str, Any] | None, family: str | None = None, *, model: str = "") -> str:
+    """Start a task or capture a new team member before SP addresses a brief."""
+    shell = family or command_family()
+    prompt = task_prompt(task) if task is not None else (
+        "Connect to Slightly Parallel. Wait for your assignment in messages {}."
+    )
+    executable = codex_in_terminal() if tool == "codex" else TOOL_EXECUTABLE.get(tool, "claude")
+    option = " --model " + quote_for(shell, model) if task is None and model else ""
+    flag = {"opencode": "--prompt ", "antigravity": "--prompt-interactive "}.get(tool, "")
+    return f"{executable}{option} {flag}{quote_for(shell, prompt)}"
 
 
 def typed_form(command: str, shell: str, *, guarded: bool = False) -> str:
@@ -3054,14 +3056,18 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
                  sid: str = "", role: str = "", group: str = "",
                  expected_cwd: str | ConfirmedFolder | None = None,
                  waking: dict[str, Any] | None = None, restore_agent: bool = False,
-                 restore_server: bool = False) -> dict[str, Any]:
+                 restore_server: bool = False, agent_folder: ConfirmedFolder | None = None) -> dict[str, Any]:
     """A new terminal: its row, and — with tmux — the session, running `command`."""
     wake_command_text = command
     if command == "codex":
         command = codex_in_terminal()
     sid = sid if sid and SAFE_ID.match(sid) else new_id()
     confirmed = confirm_folder(expected_cwd) if expected_cwd is not None else None
-    where = str(resolve_cwd(data_root, project, cwd))
+    # A server-approved creation root can be outside the registered project.
+    # This argument is never read from the terminal request body.
+    if agent_folder and (agent_folder != confirmed or agent_folder.path != cwd):
+        raise CwdChangedError()
+    where = agent_folder.path if agent_folder else str(resolve_cwd(data_root, project, cwd))
     if confirmed is not None:
         try:
             actual = Path(where).resolve(strict=True)

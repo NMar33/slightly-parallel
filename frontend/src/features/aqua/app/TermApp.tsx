@@ -30,6 +30,10 @@
  * window of one workspace.
  */
 
+import { keyOf, useTeamStrip } from '../../agentops/projection'
+import { GraphTab, ViewSwitch } from '../../agentops/TeamTabs'
+import { Access } from '../../agentops/Access'
+import { TeamGraph } from '../../agentops/TeamGraph'
 import { OFFLINE_BAND_HEIGHT, OfflineBand, waitsForYou } from '../../terminal/stall'
 import { persistPref, readPref, useWindowPref } from '../../../lib/uiPrefs'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type MutableRefObject } from 'react'
@@ -107,7 +111,7 @@ const WINDOW_RESIZE_ACK_TIMEOUT_MS = 500
 
 type Status = NonNullable<ReturnType<typeof useTerminalStatus>['data']>
 /** A page that opens as a tab of the window. */
-type PageKind = 'new' | 'agents' | 'close'
+type PageKind = 'new' | 'agents' | 'close' | `team:${string}`
 
 const BAR = 34
 const BAR_FOLDED = 12
@@ -313,6 +317,12 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const selectedWs = !ready || workspaces.some((w) => w.id === wsSel) ? wsSel : ''
   const ws = fixedWs || selectedWs || (pickedS ? wsIdOf(pickedS, groups) : '') || firstWs
   const wsObj = workspaces.find((w) => w.id === ws)
+  const teamStrip = useTeamStrip(kind !== 'chat' && wsObj?.kind === 'project' ? wsObj.key : '')
+  const { grouped } = teamStrip
+  const graph = teamStrip.teams.find(team => pageOn === `team:${team.id}`)
+  useEffect(() => {
+    if (pageOn?.startsWith('team:') && !graph) setPageOn(null)
+  }, [graph, pageOn])
   const active: AquaSession | undefined = kind === 'chat'
     ? byId.get(fixedChat)
     : pickedS && wsIdOf(pickedS, groups) === ws ? pickedS : lastTabIn(wsObj, lastTabs)
@@ -343,6 +353,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const [folded, setFolded] = useState(false)
   const unfoldedAt = useRef(0)
   const [instant, setInstant] = useWindowPref(MOTION_KEY, parseMotion, encodeMotion)
+  const [accessRef, setAccessRef] = useState('')
+  const access = teamStrip.view?.agents.find(a => a.sessionRef === accessRef && accessRef)
   const [menu, setMenu] = useState<Menu>(null)
   const [rtab, setRtab] = useState<RightTab>('messages')
   /** An ended terminal the operator chose to open a plain shell in. */
@@ -409,14 +421,14 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     if (!s) return
     if (kind === 'chat' && id !== fixedChat) return
     if (kind === 'ws' && wsIdOf(s, groups) !== fixedWs) { openWindow(detachUrl('chat', id)); return }
-    if (s.group && collapsedGroups.includes(s.group)) collapseGroup(s.group, false)
+    if (!grouped && s.group && collapsedGroups.includes(s.group)) collapseGroup(s.group, false)
     pageOnRef.current = null
     setPageOn(null)
     select(wsIdOf(s, groups), id)
     setLevel('chat')
     setMenu(null)
     refocus()
-  }, [byId, kind, fixedChat, fixedWs, groups, collapsedGroups, collapseGroup, select, refocus])
+  }, [byId, kind, fixedChat, fixedWs, groups, grouped, collapsedGroups, collapseGroup, select, refocus])
 
   const goWs = useCallback((id: string, to: Level = 'chat') => {
     if (fixedWs || kind === 'chat') return
@@ -893,10 +905,16 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   }
   const strip_ = foldTabs(workspaces, ws, hidden)
   const projectGroups = wsObj?.kind === 'project' ? (groups ?? []).filter((g) => g.project === wsObj.key) : []
-  const sections = tabSections(orderedTabs(strip_.tabs, tabOrder[ws]), projectGroups)
-  const visibleTabs = sections.flatMap(({ group, tabs }) => group && collapsedGroups.includes(group.id) ? [] : tabs)
-  const tabPositions = new Map(visibleTabs.map((s, i) => [s.id, i]))
-  const selection = tabSelection?.ws === ws ? tabSelection : undefined
+  const sections = teamStrip.sections(tabSections(orderedTabs(strip_.tabs, tabOrder[ws]), projectGroups), strip_.tabs, sessions)
+  const collapsedOf = (id: string) => grouped ? teamStrip.collapsed(id) : collapsedGroups.includes(id)
+  const activeKey = teamStrip.active(activeId, sections)
+  const graphTab = (team: typeof teamStrip.teams[number]) => (
+    <GraphTab key={team.id} team={team} selected={graph === team}
+      open={() => { setLevel('chat'); setPageOn(`team:${team.id}`); setMenu(null) }} />
+  )
+  const visibleTabs = sections.flatMap(({ group, tabs }) => group && collapsedOf(group.id) ? [] : tabs)
+  const tabPositions = new Map(visibleTabs.map((s, i) => [keyOf(s), i]))
+  const selection = !grouped && tabSelection?.ws === ws ? tabSelection : undefined
   const markedTabs = visibleTabs.filter((s) => selection?.ids.includes(s.id))
   const markRange = (start: string, end: string) => {
     const anchor = [selection?.anchor, start, end].find((id) => id && tabPositions.has(id))!
@@ -905,10 +923,10 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     const ids = visibleTabs.slice(Math.min(first, last), Math.max(first, last) + 1).map((tab) => tab.id)
     setTabSelection({ ws, anchor, ids })
   }
-  const bulk = menu?.kind === 'tabSelection' && wsObj?.kind === 'project' && ws === menu.ws
+  const bulk = !grouped && menu?.kind === 'tabSelection' && wsObj?.kind === 'project' && ws === menu.ws
     ? { project: wsObj.key, tabs: visibleTabs.filter((s) => menu.ids.includes(s.id)), count: menu.ids.length }
     : undefined
-  visibleTabs.slice(0, 9).forEach((s, i) => { keys[`alt+Digit${i + 1}`] = () => go(s.id) })
+  visibleTabs.slice(0, 9).forEach((s, i) => { keys[`alt+Digit${i + 1}`] = () => { teamStrip.pick(s); go(s.id) } })
   const keysRef = useRef(keys)
   keysRef.current = !terminalShown || agentConfirm || detailShown ? {} : keys
   useEffect(() => {
@@ -938,14 +956,14 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const tabListRef = useRef<HTMLDivElement>(null)
   const tabRefs = useRef(new Map<string, HTMLButtonElement>())
   const groupRefs = useRef(new Map<string, HTMLButtonElement>())
-  const activeGroup = sections.find(({ group, tabs }) => group && tabs.some((tab) => tab.id === activeId))?.group?.id
+  const activeGroup = sections.find(({ group, tabs }) => group && tabs.some((tab) => keyOf(tab) === activeKey))?.group?.id
   const stripOrder = sections.map(({ group, tabs }) => `${group?.id ?? ''}:${tabs.map((s) => s.id).join(',')}`).join('|')
   useLayoutEffect(() => {
     const strip = tabListRef.current
     if (!strip || !activeId) return
     // Reveal a selected tab without moving focus away from the terminal.
     const reveal = () => {
-      const tab = tabRefs.current.get(activeId) ?? (activeGroup ? groupRefs.current.get(activeGroup) : undefined)
+      const tab = tabRefs.current.get(activeKey) ?? (activeGroup ? groupRefs.current.get(activeGroup) : undefined)
       if (!tab) return
       const visible = strip.getBoundingClientRect()
       const rect = tab.getBoundingClientRect()
@@ -959,7 +977,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     // Agent/OSC titles can resize earlier tabs after the workspace appears.
     for (const item of strip.children) observer.observe(item)
     return () => observer.disconnect()
-  }, [activeId, activeGroup, ws, alt, stripOrder, collapsedGroups])
+  }, [activeId, activeKey, activeGroup, ws, alt, stripOrder, collapsedGroups, visibleTabs.length])
   const menuLeft = (el: HTMLElement) => {
     const frame = el.closest('[data-aqua-frame]')?.getBoundingClientRect()
     return el.getBoundingClientRect().left - (frame?.left ?? 0)
@@ -979,19 +997,21 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const splitSession = byId.get(splitId)
   const right = splitSession && screenable(splitSession) && wsIdOf(splitSession, groups) === ws ? splitSession : undefined
   const renderTab = (s: AquaSession, under?: string) => {
-    const on = s.id === activeId && !pageOn
-    const i = tabPositions.get(s.id)!
+    const key = keyOf(s)
+    const on = key === activeKey && !pageOn
+    const i = tabPositions.get(key)!
     const previous = visibleTabs[i - 1]
     const ping = pingStatuses?.[s.agent_id]
     return (
-      <StripTab key={s.id} s={s} title={titleOf(s)} f={factsOf(s, tabInfo?.[s.id], nowMs)} index={i} on={on}
+      <StripTab key={key} s={s} title={titleOf(s)} f={factsOf(s, tabInfo?.[s.id], nowMs)} index={i} on={on}
         marked={markedTabs.some((tab) => tab.id === s.id)} dim={on && level !== 'chat'} alt={alt}
         waiting={waitingByAgent.get(s.agent_id)}
         pingWait={ping?.state === 'waiting_draft' && ping.terminal_id === s.id ? pingDraftWait(ping, nowMs) : undefined}
         under={under} gapBefore={roleOf(s) === 'server' && !!previous && roleOf(previous) !== 'server'} canClose
-        tabRef={(el) => { if (el) tabRefs.current.set(s.id, el); else tabRefs.current.delete(s.id) }}
+        tabRef={(el) => { if (el) tabRefs.current.set(key, el); else tabRefs.current.delete(key) }}
         onSelect={(e) => {
           if (s.id === right?.id && level === 'chat' && !(e?.shiftKey || e?.metaKey || e?.ctrlKey)) { focusRight(); return }
+          if (grouped) { teamStrip.pick(s); go(s.id); return }
           if (!canGroup || wsObj?.kind !== 'project' || !(e?.shiftKey || e?.metaKey || e?.ctrlKey)) { go(s.id); return }
           if (e.shiftKey) {
             markRange(activeId, s.id)
@@ -1002,7 +1022,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         }}
         onClose={() => void act.close(s.id).then(refocus)}
         onRename={(v) => { void act.rename(s.id, v).then(refocus) }}
-        onDropTab={(source, before) => {
+        onDropTab={grouped ? undefined : (source, before) => {
           const order = moveTab(sections, source, s.id, before)
           if (!order) return
           setTabOrder(saved => ({ ...saved, [ws]: order }))
@@ -1020,6 +1040,9 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   }
   const stripEl = kind === 'chat' ? null : (
     <div data-window-tabs data-compact={layout.prefs.tabsScale > 1 || undefined} className={`shrink-0 flex items-end gap-2 px-6 min-w-0 relative ${native && folded ? 'aq-app-drag' : ''}`} style={{ height: strip, background: 'var(--r2-strip)', borderBottom: '1px solid var(--aq-line)', paddingLeft: folded ? 24 : undefined, paddingRight: folded ? 24 : undefined, '--aq-tab-height': `${Math.max(14, strip - 6)}px` } as CSSProperties}>
+      {teamStrip.enabled && <ViewSwitch grouped={grouped} change={mode => {
+        setTabSelection(undefined); setMenu(null); teamStrip.mode(mode)
+      }} />}
       <div ref={tabListRef} className="flex items-end gap-1 min-w-0 overflow-x-auto overflow-y-hidden r2-tabs" role="tablist" aria-label={t('Chats')}
         onKeyDown={(e) => {
           if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
@@ -1027,7 +1050,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           const i = list.indexOf(document.activeElement as HTMLElement)
           if (i < 0) return
           const next = i + (e.key === 'ArrowRight' ? 1 : -1)
-          if (e.shiftKey && canGroup && wsObj?.kind === 'project') {
+          if (e.shiftKey && !grouped && canGroup && wsObj?.kind === 'project') {
             const target = Math.max(0, Math.min(next, list.length - 1))
             const start = list[i]?.closest<HTMLElement>('[data-tab]')?.dataset.tab
             const end = list[target]?.closest<HTMLElement>('[data-tab]')?.dataset.tab
@@ -1038,9 +1061,10 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           }
           e.preventDefault()
         }}>
-        {sections.map(({ group, tabs }) => {
+        {!grouped && teamStrip.teams.map(graphTab)}
+        {sections.map(({ group, tabs, team }) => {
           if (!group) return renderTab(tabs[0]!, wsObj?.kind === 'group' ? lane(wsObj.color) : undefined)
-          const collapsed = collapsedGroups.includes(group.id)
+          const collapsed = collapsedOf(group.id)
           const color = lane(group.color)
           const waiting = collapsed && tabs.find(waitsForYou)
           return (
@@ -1049,21 +1073,21 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
                 <button type="button" data-nodrag className="aq-btn !h-[20px] !rounded-none focus-visible:!outline-offset-[-2px] gap-4"
                   ref={(el) => { if (el) groupRefs.current.set(group.id, el); else groupRefs.current.delete(group.id) }}
                   aria-label={group.name} aria-expanded={!collapsed} aria-current={collapsed && activeGroup === group.id ? 'true' : undefined}
-                  data-on={collapsed && activeGroup === group.id} onClick={() => collapseGroup(group.id, !collapsed)}>
+                  data-on={collapsed && activeGroup === group.id} onClick={() => team ? teamStrip.toggle(group.id) : collapseGroup(group.id, !collapsed)}>
                   {collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
-                  <span className="max-w-[110px] truncate">{group.name}</span>
-                  {collapsed && <span className="text-10 tabular-nums opacity-75">{tabs.length}</span>}
+                  {!team && <span className="max-w-[110px] truncate">{group.name}</span>}
+                  {!team && collapsed && <span className="text-10 tabular-nums opacity-75">{tabs.length}</span>}
                   {waiting && <span className="aq-dot waiting" aria-label={t('your turn')} />}
                 </button>
-                <button type="button" data-nodrag className="aq-btn icon !h-[20px] !rounded-none focus-visible:!outline-offset-[-2px]" aria-haspopup="menu"
+                {team ? graphTab(team) : <button type="button" data-nodrag className="aq-btn icon !h-[20px] !rounded-none focus-visible:!outline-offset-[-2px]" aria-haspopup="menu"
                   aria-label={t('Tab group settings: {name}', { name: group.name })}
-                  onClick={(e) => setMenu({ kind: 'tabGroup', id: group.id, x: menuLeft(e.currentTarget) })}><Menu size={10} /></button>
+                  onClick={(e) => setMenu({ kind: 'tabGroup', id: group.id, x: menuLeft(e.currentTarget) })}><Menu size={10} /></button>}
               </div>
               {!collapsed && tabs.map((s) => renderTab(s, color))}
             </div>
           )
         })}
-        {!strip_.tabs.length && !pages.length && <span className="self-center px-8 text-12 aq-ink3">{t('No terminal here yet.')}</span>}
+        {!strip_.tabs.length && !teamStrip.teams.length && !pages.length && <span className="self-center px-8 text-12 aq-ink3">{t('No terminal here yet.')}</span>}
         {pages.map((k) => {
           const name = k === 'new' ? t('New chat') : k === 'agents' ? t('Agents') : t('Close unneeded')
           return (
@@ -1234,7 +1258,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       {loaded && kind !== 'chat' && <button type="button" className="aq-btn solid" onClick={() => void newTerminal('shell')}><Plus size={12} />{t('New terminal')}</button>}
     </div>
   )
-  const pageEl = pageOn === 'new' ? (
+  const pageEl = graph ? <TeamGraph team={graph} open={go} /> : pageOn === 'new' ? (
     <NewChatPage where={status.projects?.[projectHere] || projectHere}
       options={startOptions(offeredAgents(installed.data ?? null, currentAgent), (a) => { closePage('new'); void openAgent(a) })} />
   ) : pageOn === 'agents' ? (
@@ -1356,6 +1380,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const foldedToggles = kind !== 'chat' && folded && <>{toggleBtn('left')}{toggleBtn('right')}</>
 
   const tabMenuS = menu?.kind === 'tab' ? byId.get(menu.id) : undefined
+  const accessTarget = tabMenuS && teamStrip.view?.agents.find(a =>
+    a.terminal === tabMenuS.id && a.id === (tabInfo?.[tabMenuS.id]?.agent_id || tabMenuS.agent_id))
   const groupMenuWs = menu?.kind === 'group' ? workspaces.find((w) => w.id === menu.ws) : undefined
   const tabGroupMenu = menu?.kind === 'tabGroup' ? projectGroups.find((g) => g.id === menu.id) : undefined
 
@@ -1516,6 +1542,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           ) : (
             <>
               <Item autoFocus onClick={() => setMenu({ ...menu, form: 'rename' })}>{t('Rename…')}</Item>
+              {accessTarget && <Item onClick={() => { setMenu(null); setAccessRef(accessTarget.sessionRef) }}>{t('Role and permissions')}</Item>}
               {canSleep && tabMenuS.state !== 'ended' && <Item onClick={() => { setMenu(null); void sleepOne(tabMenuS, !isAsleep(tabMenuS)) }}>{isAsleep(tabMenuS) ? t('Wake') : t('Sleep: the agent stops, the chat stays')}</Item>}
               {canGroup && <Item onClick={() => setMenu({ ...menu, form: 'group' })}>{t('New group from this tab')}…</Item>}
               {canGroup && moveTargets(tabMenuS, groups).map((g) => (
@@ -1630,6 +1657,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           onClose={() => { setMenu(null); refocus() }} />
       )}
       {menu?.kind === 'keys' && <Keys onClose={() => { setMenu(null); refocus() }} />}
+      {teamStrip.view && access && <Access key={accessRef} view={teamStrip.view} agent={access}
+        close={() => { setAccessRef(''); refocus() }} />}
       {agentConfirm && <Modal key={agentConfirm.seq} label={agentConfirm.tab ? t('Wake agent terminal') : t('Resume agent terminal')}
         onClose={cancelAgentTerminal} isolateKeys>
         <h2 className="mt-0 mb-8 text-14">{agentConfirm.tab ? t('Wake agent terminal') : t('Resume agent terminal')}</h2>
