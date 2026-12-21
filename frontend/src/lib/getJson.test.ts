@@ -18,6 +18,15 @@ describe('postJson', () => {
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps a final visibility pulse alive across page exit', async () => {
+    const send = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', send)
+    await postJson('/api/notes/nt_demo/visible', {}, undefined, { keepalive: true })
+    expect(send).toHaveBeenCalledWith('/api/notes/nt_demo/visible', expect.objectContaining({
+      keepalive: true, method: 'POST', body: '{}',
+    }))
+  })
+
   it('returns the parsed answer', async () => {
     vi.stubGlobal('fetch', answer(200, { metadata: { id: 'tk_1' }, existing: true }))
     const data = await postJson<{ existing?: boolean }>('/api/tasks', { title: 'x' })

@@ -608,10 +608,15 @@ async def _message_loop(app: FastAPI) -> None:
     terminal (the operator was typing, the agent showed a menu): tried
     again, off the request path."""
     from . import msgdeliver, notesubs
+    deadlines: list[float] = []
     while True:
-        await asyncio.sleep(MESSAGE_TICK_SECONDS)
+        delay = MESSAGE_TICK_SECONDS
+        if deadlines:
+            delay = min(delay, max(0.0, min(deadlines) - time.time()))
+        await asyncio.sleep(delay)
+        deadlines.clear()
         try:
-            await asyncio.to_thread(_run_storage_job, app, notesubs.flush_due_root)
+            await asyncio.to_thread(_run_storage_job, app, lambda root: notesubs.flush_due_root(root, deadlines=deadlines))
             await asyncio.to_thread(_run_storage_job, app, msgdeliver.retry_waiting)
         except asyncio.CancelledError:
             raise

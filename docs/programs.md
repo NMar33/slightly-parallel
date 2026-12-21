@@ -75,7 +75,10 @@ An answer goes to the sender of the message it names in `reply_to`. It is
 refused when that message was not sent to this program, when it is older
 than 7 days, after 10 answers to one message, and over 30 messages a
 minute; the refusal says which. The agent sees the answer as
-`[SP · from prog-test-hub (программа) · msg_…]`. Every call of a program,
+`[SP · prog-test-hub (программа) · msg_…] Read messages {}`. Notices already in transit can still start with
+`[SP · from prog-test-hub (программа) · msg_…]` and carry the longer instruction.
+Programs read the structured inbox by message ID in either case.
+Every call of a program,
 and every refusal, is a line of `programs/log.csv` in the data folder.
 
 The routes and the log's columns: [api.md](api.md#programs).

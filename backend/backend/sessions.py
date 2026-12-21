@@ -36,7 +36,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
-from . import spquotes
+from . import msgledger, spquotes
 from .hookshared import pasted_content_patterns
 from .file_safety import given_path
 from .hookshared import (
@@ -466,7 +466,7 @@ _NOT_OPERATOR = NOT_OPERATOR
 
 _MID_TURN_SP_MESSAGE_RE = re.compile(
     r'\n?<sp-message from="[A-Za-z0-9][A-Za-z0-9_.-]{0,79}" id="msg_[0-9a-f]{8}"[^>]*>\n'
-    r'\[SP · from [^\n]+\n</sp-message>\n?'
+    + msgledger._MARKER_PATTERN + r'[^\n]*\n</sp-message>\n?'
 )
 
 

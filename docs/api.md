@@ -1057,7 +1057,7 @@ with `delivered_via: "program"` at once: no terminal is tried, it never
 waits or strays, and its sender gets no waiting notice. 404 for a program
 that is unknown or revoked. A program's message to an agent is delivered as
 any message; the notice names the sender as one:
-`[SP · from prog-test-hub (программа) · msg_…]`, and the Stop line says «a
+`[SP · prog-test-hub (программа) · msg_…] Read messages {}`, and the Stop line says «a
 program». The Messages page and the message card label the sender
 «программа» ("program").
 
@@ -1084,6 +1084,14 @@ the marks, comments and the archive are the operator's.
   images?}`. MCP `note_write`.
 - `POST /api/notes/{note_id}/images` — adds a picture: `{agent_id,
   data_base64, caption?}`. MCP `note_image`.
+- `POST /api/notes/{note_id}/visible` — the operator's page sends `{}` every
+  three seconds while the note is in view and once on leaving or hiding it.
+  Returns 204. All windows share one server timestamp per note in
+  `monitor/note-readers.json`. It survives restart, stays out of backups and
+  expires after ten seconds. Each pulse drops expired entries. The scheduler sends one summary
+  ten seconds after the last pulse or answer, whichever was later. Even with
+  a visible reader, the last answer, tick or comment starts a seven-minute
+  deadline. A lost exit signal expires from the last pulse.
 - `POST /api/notes/{note_id}/marks` — the operator's tick, answer or copy on
   an item: `{item, kind: tick|answer|copy, value, version?}`; `version` is the
   note version the page shows, kept with the mark (the act follows its item to

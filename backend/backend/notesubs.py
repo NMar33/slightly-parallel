@@ -2,8 +2,8 @@
 
 When the operator ticks a checklist item, picks a choice, or leaves a comment
 on a note, subscribed chats receive one summary message via the existing SP
-message ledger (``msgledger`` / ``msgdeliver``) after a short quiet window
-(``QUIET_S = 60.0`` seconds, constant — not a setting).
+message ledger (``msgledger`` / ``msgdeliver``) 10 seconds after the last visible
+reader leaves, at most seven minutes after the last confirmed act.
 
 Storage lives inside one subfolder of the data root (``notes-delivery/``),
 which is listed in ``watcher.DebouncedHandler.IGNORED_DIRS`` (same pattern as
@@ -38,7 +38,7 @@ from .actors import is_agent
 from .csvio import append_row, read_rows, read_rows_for_write
 from .date_utils import now_iso
 from .entities import DONE_STATUSES, ENTITIES
-from .file_safety import acquire_flock
+from .file_safety import acquire_flock, atomic_write_json
 
 log = logging.getLogger("sp.notesubs")
 
@@ -47,9 +47,10 @@ SUBSCRIPTIONS_FILE = f"{FOLDER}/subscriptions.csv"
 DISPATCHES_FILE = f"{FOLDER}/dispatches.csv"
 LOCK_FILE = f"{FOLDER}/delivery.lock"
 
-#: Quiet window (seconds) after the operator's latest act on a note before
-#: sending the summary. Constant by operator decision.
-QUIET_S = 60.0
+# Every visible reader sends a pulse and one final pulse when leaving.
+# A lost exit event expires naturally. A pulse never extends the hard deadline.
+AFTER_LEAVE_S = 10.0
+MAX_WAIT_S = 7 * 60.0
 
 #: Special key used in UI delivery status for whole-note comments (item == "").
 NOTE_ITEM_KEY = "__note__"
@@ -567,7 +568,7 @@ def _format_summary(
 
     Deduplicates rapid edits to the same choice/check within one quiet window
     to the latest act. Drops an un-picked choice or un-ticked check if it was
-    never previously sent to this subscriber (no-op within the 60s window).
+    never previously sent to this subscriber (no-op within the pending batch).
     """
     nid = str(note_row.get("id") or "")
     title = str(note_row.get("title") or nid)
@@ -680,11 +681,42 @@ def _format_summary(
     return body, delivered_meta
 
 
+# Local to this server. Like the other monitor samples, never restored on
+# another machine. Only the dispatch ledger is authoritative for delivery.
+READERS_FILE = "monitor/note-readers.json"
+
+
+def _readers(root: Path, now: float) -> dict[str, float]:
+    try:
+        raw = json.loads((root / READERS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: stamp for key, stamp in raw.items()
+        if notelib.NOTE_ID_RE.fullmatch(key) and type(stamp) in (int, float)
+        and now - AFTER_LEAVE_S < stamp <= now
+    }
+
+
+def reader_pulse(store: Any, note_id: str) -> None:
+    """One server timestamp per note, shared by all windows and surviving restart."""
+    if not notelib.NOTE_ID_RE.fullmatch(note_id) or notelib.row_of(store, note_id) is None:
+        raise LookupError(note_id)
+    root = _root_of(store)
+    with acquire_flock(root / LOCK_FILE, mode="a"):
+        now = datetime.now().timestamp()
+        readers = _readers(root, now)
+        readers[note_id] = now
+        atomic_write_json(root / READERS_FILE, readers, fsync=False)
+
+
 def flush_due(
     store_or_root: Any,
     *,
     now: float | None = None,
-    quiet_s: float = QUIET_S,
+    deadlines: list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """Dispatch summaries for all notes whose quiet window has elapsed.
 
@@ -697,7 +729,6 @@ def flush_due(
     if not dispatches_path.is_file():
         return []
 
-    now_s = datetime.now().timestamp() if now is None else float(now)
     results: list[dict[str, Any]] = []
     to_deliver: list[tuple[str, str]] = []
 
@@ -874,6 +905,8 @@ def flush_due(
         pending_by_note = _pending_acts_by_note(
             rows, marks_by_id=marks_by_id, comments_by_id=comments_by_id,
         )
+        now_s = datetime.now().timestamp() if now is None else float(now)
+        readers = _readers(root, now_s) if pending_by_note else {}
         for nid, pending_acts in sorted(pending_by_note.items()):
             note = _note_row(root, nid, for_write=True)
             all_ids = sorted({a["act_id"] for a in pending_acts})
@@ -889,7 +922,11 @@ def flush_due(
 
             epochs = [t for a in pending_acts if (t := _epoch(str(a.get("at") or ""))) is not None]
             latest_at = max(epochs) if epochs else 0.0
-            if now_s - latest_at < quiet_s:
+            last_seen = max(latest_at, readers.get(nid, latest_at))
+            due = min(last_seen + AFTER_LEAVE_S, latest_at + MAX_WAIT_S)
+            if now_s < due:
+                if deadlines is not None:
+                    deadlines.append(due)
                 continue
 
             note_project = str(note.get("project") or "").strip()
@@ -1009,9 +1046,9 @@ def flush_due(
     return results
 
 
-def flush_due_root(data_root: Path) -> None:
+def flush_due_root(data_root: Path, *, deadlines: list[float] | None = None) -> None:
     """Entry point for ``server._run_storage_job``."""
-    flush_due(data_root)
+    flush_due(data_root, deadlines=deadlines)
 
 
 # ---------------------------------------------------------------------------

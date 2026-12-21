@@ -634,7 +634,7 @@ def _type(data_root: Path, sid: str, pinned: dict[str, str], row: dict[str, str]
     buf = "sp-" + row["id"]
     try:
         loaded = _in_stage("tmux", termlib.tmux)(data_root, "load-buffer", "-b", buf, "-",
-                                                 input=msgledger.terminal_text(row)).returncode == 0
+                                                 input=msgledger.terminal_text(row, data_root)).returncode == 0
     except termlib.TmuxError as exc:
         return None, str(exc)
     if not loaded:

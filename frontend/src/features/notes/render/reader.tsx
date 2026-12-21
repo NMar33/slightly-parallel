@@ -4,10 +4,11 @@
  * reads in place, its marks shown and not changed.
  */
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Segmented } from '../../../components/Segmented'
 import { t } from '../../../i18n/scope/notes'
+import { postJson } from '../../../lib/getJson'
 import { NoteBody, type Density } from './blocks'
 import { NoteEnvProvider, useNoteEnv, type Marks, type NoteComment } from './env'
 import type { Note } from './model'
@@ -56,9 +57,59 @@ export function NoteHead({ note, size = 'big', omit, ver, onVer, older }: {
 const noVersionMarks = (): Marks | undefined => undefined
 const noVersionComments = (): NoteComment[] | undefined => undefined
 
+const READER_PULSE_MS = 3000
+
+// The feed mounts offscreen notes too. Only a reader on screen keeps a
+// summary pending. All tabs share the server clock and cannot close each other.
+function useVisibleNote(id: string) {
+  const article = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const element = article.current
+    if (!element || typeof IntersectionObserver === 'undefined') return
+    let inView = false
+    let away = false
+    let timer: number | undefined
+    const pulse = () => {
+      void postJson(`/api/notes/${encodeURIComponent(id)}/visible`, {}, undefined, { keepalive: true })
+        .catch(() => { /* A missed pulse expires at the server. */ })
+    }
+    const stop = () => {
+      if (timer === undefined) return
+      window.clearInterval(timer)
+      timer = undefined
+      pulse()
+    }
+    const update = () => {
+      if (away || !inView || document.visibilityState !== 'visible') return stop()
+      if (timer !== undefined) return
+      pulse()
+      timer = window.setInterval(pulse, READER_PULSE_MS)
+    }
+    const hide = () => { away = true; stop() }
+    const show = () => { away = false; update() }
+    const observer = new IntersectionObserver((entries) => {
+      inView = entries[entries.length - 1]?.isIntersecting ?? false
+      update()
+    })
+    observer.observe(element)
+    document.addEventListener('visibilitychange', update)
+    window.addEventListener('pagehide', hide)
+    window.addEventListener('pageshow', show)
+    return () => {
+      observer.disconnect()
+      document.removeEventListener('visibilitychange', update)
+      window.removeEventListener('pagehide', hide)
+      window.removeEventListener('pageshow', show)
+      hide()
+    }
+  }, [id])
+  return article
+}
+
 /** The head and the whole body, at reading width; the version switch reads an earlier version in place. */
 export function NoteRead({ note, density = 'read', size = 'big', omit }: { note: Note; density?: Density; size?: 'big' | 'mid'; /** An id the page already shows above the note. */ omit?: string }) {
   const env = useNoteEnv()
+  const article = useVisibleNote(note.id)
   const [n, setVersion] = useState<number | null>(null)
   const ver = String(n ?? note.versions)
   const older = env.useVersion(note, n)
@@ -74,7 +125,7 @@ export function NoteRead({ note, density = 'read', size = 'big', omit }: { note:
     : undefined
   const body = n != null && older ? older : note
   return (
-    <article data-note={note.id} className="flex flex-col gap-16 min-w-0">
+    <article ref={article} data-note={note.id} className="flex flex-col gap-16 min-w-0">
       <NoteHead note={note} size={size} omit={omit} ver={ver}
         onVer={(next) => setVersion(next === String(note.versions) ? null : Number(next))} older={n != null ? older : undefined} />
       {n == null

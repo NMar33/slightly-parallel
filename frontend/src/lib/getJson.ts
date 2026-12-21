@@ -109,7 +109,9 @@ const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
  * other answer, or none (a timeout, a broken connection), it is never sent
  * twice: the write may have happened.
  */
-export async function postJson<T = unknown>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
+export async function postJson<T = unknown>(
+  path: string, body: unknown = {}, signal?: AbortSignal, options?: Pick<RequestInit, 'keepalive'>,
+): Promise<T> {
   const payload = JSON.stringify(body)
   const named = typeof (body as { request_id?: unknown } | null)?.request_id === 'string'
   for (let waited = 0; ;) {
@@ -121,6 +123,7 @@ export async function postJson<T = unknown>(path: string, body: unknown = {}, si
         headers: { 'content-type': 'application/json' },
         body: payload,
         signal,
+        keepalive: options?.keepalive,
       })
       data = await res.json().catch((error: unknown) => {
         const expectsJson = res.status !== 204 && res.headers?.get('content-type')?.includes('application/json')

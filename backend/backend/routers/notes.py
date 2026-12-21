@@ -28,7 +28,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 
-from .. import notelib as N
+from .. import notelib as N, notesubs
 from ..db import ViewStore
 from .deps import etag_for, get_store, json_response, maybe_304, not_found, operator_only
 
@@ -113,6 +113,19 @@ def note_image(note_id: str, body: Any = Body(...), store: ViewStore = Depends(g
         raise _refused(exc) from None
     except LookupError:
         raise not_found("note", note_id) from None
+
+
+@router.post("/api/notes/{note_id}/visible", status_code=204)
+def note_visible(note_id: str, body: Any = Body(...), store: ViewStore = Depends(get_store)) -> Response:
+    """A visible reader's pulse, also sent once on leaving the note."""
+    operator_only(body, "note visibility")
+    if body != {}:
+        raise HTTPException(status_code=422, detail="send an empty object")
+    try:
+        notesubs.reader_pulse(store, note_id)
+    except LookupError:
+        raise not_found("note", note_id) from None
+    return Response(status_code=204)
 
 
 @router.post("/api/notes/{note_id}/marks")

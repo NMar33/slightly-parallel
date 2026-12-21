@@ -233,7 +233,7 @@
   "answer to v{v}": "ответ на v{v}",
   "ticked: {text}": "отмечено: {text}",
   "unticked: {text}": "снята отметка: {text}",
-  "Will be sent to {who} in a minute": "Отправится агенту {who} через минуту",
+  "Summary for {who} 10 seconds after leaving the note, within 7 minutes of your last reply": "Сводка для {who} через 10 секунд после ухода из заметки, не позднее 7 минут после последнего ответа",
   "Sent to {who}, {time}": "Отправлено агенту {who}, {time}",
   "Sent to {who}": "Отправлено агенту {who}",
   "{who} received, {time}": "Агент {who} получил, {time}",

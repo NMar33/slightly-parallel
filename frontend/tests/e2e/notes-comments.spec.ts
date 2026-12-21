@@ -66,3 +66,46 @@ test('Notes keeps separate comments on a checklist item and on the whole note', 
   await expect(page.getByText('Keep this item', { exact: false })).toBeVisible()
   await expect(note.getByRole('paragraph').filter({ hasText: 'These comments apply to this review.' })).toBeVisible()
 })
+
+test('Notes holds one summary until the last visible reader leaves', async ({ page, request, context }) => {
+  test.setTimeout(60_000)
+  await request.get('/api/health', { headers: { 'Sec-Fetch-Site': 'same-origin' } })
+  const created = await request.post('/api/notes/write', {
+    headers: { 'X-SP-Via': 'mcp' },
+    data: {
+      project: 'pdr-framework-dev', agent_id: 'mira-sztern-lenses-2608-09', kind: 'report',
+      text: '# Delivery review\n\n- [ ] Verify delivery',
+    },
+  })
+  expect(created.ok(), await created.text()).toBeTruthy()
+  const { id } = await created.json() as { id: string }
+  const pulse = (target: typeof page) => target.waitForResponse(r =>
+    r.url().endsWith(`/api/notes/${id}/visible`) && r.status() === 204)
+  const second = await context.newPage()
+  for (const tab of [page, second]) {
+    await Promise.all([pulse(tab), tab.goto(`/notes?note=${id}`)])
+  }
+  const tick = second.locator(`article[data-note="${id}"]`).getByRole('checkbox', { name: 'Verify delivery' })
+  await tick.click()
+  await expect(tick).toBeChecked()
+  const states = async () => {
+    const response = await request.get(`/api/notes/${id}/full`)
+    const { delivery } = await response.json()
+    return Object.values<Array<{ state: string }>>(delivery.items).flat().map(item => item.state)
+  }
+  await expect.poll(states).toEqual(['pending'])
+  // Chromium headless keeps both windows visible. Hide the one with the reply.
+  const hide = async (tab: typeof page) => {
+    await Promise.all([pulse(tab), tab.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })])
+  }
+  await hide(second)
+  // Four more heartbeats from the other window span a whole quiet interval.
+  for (let i = 0; i < 4; i++) await pulse(page)
+  expect(await states()).toEqual(['pending'])
+  await hide(page)
+  await expect.poll(states, { timeout: 16_000 }).toEqual([expect.stringMatching(/^(sent|received|read)$/)])
+  await second.close()
+})

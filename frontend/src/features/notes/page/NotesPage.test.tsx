@@ -39,6 +39,7 @@ function serve(feed: Feed, options: { failFirstComment?: boolean; versions?: Rec
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+    if (url.endsWith('/visible')) return new Response(null, { status: 204 })
     if (init?.method === 'POST') {
       const body = JSON.parse(String(init.body))
       posts.push({ url, body })
@@ -273,7 +274,7 @@ describe('the Notes page on the server\'s notes', () => {
   it('shows honest delivery states under answered blocks in plain words', async () => {
     const choiceId = `nt_0a1b2c3d:q:${hashOf('Which icon?The wave|The moon')}`
     const states: Array<['pending' | 'sent' | 'received' | 'read', RegExp]> = [
-      ['pending', /Will be sent to cc-11111111 in a minute/],
+      ['pending', /Summary for cc-\d+ 10 seconds after leaving the note, within 7 minutes/],
       ['sent', /Sent to cc-11111111, 14:01/],
       ['received', /cc-11111111 received, 14:01/],
       ['read', /cc-11111111 read, 14:02/],
@@ -323,7 +324,7 @@ describe('the Notes page on the server\'s notes', () => {
       },
     })
     render(wrap(<NotesPage />, '/notes?note=nt_0a1b2c3d'))
-    expect(await screen.findByText(/Will be sent to cc-11111111 in a minute/)).toBeTruthy()
+    expect(await screen.findByText(/Summary for cc-\d+ 10 seconds after leaving the note, within 7 minutes/)).toBeTruthy()
     expect(screen.getByText('your answer is needed')).toBeTruthy()
   })
 
@@ -450,7 +451,7 @@ describe('the Notes page on the server\'s notes', () => {
 
     // Release the fresh feed: confirmed cancellation now shows pending.
     await act(async () => { releaseRefetch?.() })
-    expect(await within(choiceBlock).findByText(/Will be sent to cc-11111111 in a minute/)).toBeTruthy()
+    expect(await within(choiceBlock).findByText(/Summary for cc-\d+ 10 seconds after leaving the note, within 7 minutes/)).toBeTruthy()
   })
 
   it('keeps both per-call callbacks when two marks settle out of order (delivery restored and 409 reverted)', async () => {
