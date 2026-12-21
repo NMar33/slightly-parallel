@@ -46,6 +46,7 @@ import pytest
 
 from backend import keeplib, mcp
 from backend import server as _server
+from backend.agentops import tools as ops_tools
 from tests.conftest import git_env, git_repo, make_chat
 from tests.test_membership_tools import A, PAGE, world  # noqa: F401 — the fixture
 
@@ -437,6 +438,14 @@ WALK: dict[str, Walk] = {
     "standup_material": (lambda x, n: {"date": f"2610-{(n % 28) + 1:02d}", "claim": True}, ()),
     "messages": (_messages, ()),
     "my_role": (lambda x, n: {}, ()),
+    "ops_read": (lambda x, n: {}, ()),
+    "ops_graph": (lambda x, n: {"request_id": f"graph{n}", "name": "Atlas", "changes": [
+        {"op": "hub", "key": "Sol", "name": "Sol", "purpose": "work"}]}, (("changes", 0),)),
+    "ops_access": (lambda x, n: {"request_id": f"role{n}", "catalog": {"name": "Astra"}}, (("catalog",),)),
+    "ops_spawn": (lambda x, n: {"request_id": f"launch{n}", "team_id": x.ids["team"], "items": [
+        {"key": "Vega", "name": "Vega", "role_id": "worker", "hub_id": x.ids["hub"], "mode": "new",
+         "cli": "codex", "start": "wait", "workspace": {"type": "project"}}]},
+        (("items", 0), ("items", 0, "workspace"))),
     "chat_mark": (
         lambda x, n: {
             "mark": [{
@@ -493,7 +502,7 @@ def _cell(ctx: Ctx, tool: str, args: dict, value: str, before: dict[str, bytes])
 
 #: Matrix case labels and the MCP tools they call.
 WALKED = {
-    **{tool: tool for tool in (*_server._WRITE_TOOLS, "standup_material", "my_role", "notes", "memory_context", "search")},
+    **{tool: tool for tool in (*_server._WRITE_TOOLS, *ops_tools.SUMMARIES, "standup_material", "my_role", "notes", "memory_context", "search")},
     "core_attach message": "core_attach",
 }
 
@@ -513,7 +522,9 @@ def _mcp_rows(ctx: Ctx) -> tuple[dict[str, dict[str, str]], list[tuple[str, str,
         calls = len(ctx.tr.api.calls)
         result = ctx.tr.call(tool, args)
         wrote = _stored(ctx.root, before, "\0")[0]
-        if tool == "my_role":
+        if tool == "ops_read":
+            assert result["team_mode"] and not wrote
+        elif tool == "my_role":
             assert result["role"] == "critic" and not wrote
         elif tool == "notes":
             # The chat's read is kept in the server's memory, not on disk.
@@ -696,7 +707,28 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
     with monkeypatch.context() as patch:
         patch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
         assert c.post("/api/roles/assign", json={"to": A, "role": "critic"}).status_code == 200
+    from backend.agentops import commands, spawn
+    from tests.test_agentops_spawn import CLI
+
+    adapter = CLI()
+    adapter.fail = "open"
+    monkeypatch.setattr(spawn, "Terminal", lambda *_: adapter)
+    commands.run(c.app.state.store, "operator", "ops_access", {
+        "project": "ALPHA", "request_id": "rights", "to": A, "grant": {
+            "scope": {"projects": ["ALPHA"]}, "actions": ["graph", "catalog", "spawn", "connect"]}})
+    team = commands.run(c.app.state.store, "operator", "ops_graph", {
+        "project": "ALPHA", "request_id": "team", "name": "Atlas", "changes": [
+            {"op": "hub", "key": "lead", "name": "Atlas", "purpose": "coordinate"},
+            {"op": "join", "hub_id": "lead", "to": A},
+            {"op": "hub", "key": "work", "name": "Vega", "purpose": "work", "manager_id": "lead"}]})
+    ctx.ids.update(team=team["team_id"], hub=team["ids"]["work"])
     mcp_rows, posted = _mcp_rows(ctx)
+    for tool in ops_tools.SUMMARIES:
+        path = f"/api/agentops/{tool}"
+        body, = [body for case, p, body in posted if case == tool and p == path]
+        assert body["agent_id"] == A and body["session_id"] == "session-a"
+        forged = {**body, "agent_id": "operator"}
+        assert c.post(path, json=forged, headers={mcp.VIA_HEADER: mcp.VIA_VALUE}).status_code == 403
     http_rows = _http_rows(ctx, monkeypatch)
     core_links = {body["kind"] for case, _path, body in posted if WALKED[case] == "core_attach"}
     assert core_links == {"task", "message"}
@@ -734,7 +766,7 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
             field = key.split("@")[0]
             assert got != "PASSED THROUGH", (tool, key)
             assert mcp_args.IDENTITY[field] == "refuse"
-            if field == "project" and key.endswith("@top") and tool in mcp_args.PROJECT_TOOLS:
+            if field == "project" and key.endswith("@top") and tool in (mcp_args.PROJECT_TOOLS | ops_tools.SUMMARIES.keys()):
                 # A real argument there: a project the chat is not in is the gate's refusal.
                 assert got.startswith("refused (server)") and "not a member of GAMMA" in got, (tool, key, got)
             else:

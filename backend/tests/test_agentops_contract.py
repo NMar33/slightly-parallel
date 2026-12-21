@@ -78,12 +78,37 @@ def test_loss_of_runtime(tmp_path, damaged):
     assert path.is_file()
 
 
+def source_names(root):
+    return {path.relative_to(root).as_posix() for path, _ in backup.walk_source(root)}
+
+
+def test_windows_sources(monkeypatch):
+    from pathlib import PureWindowsPath
+    from backend.agentops import runtime
+
+    class WindowsFile(PureWindowsPath):
+        def is_file(self):
+            return True
+
+        def is_symlink(self):
+            return False
+
+    root = WindowsFile("Atlas")
+    folder = root / "agentops"
+    monkeypatch.setattr(runtime, "Path", PureWindowsPath)
+    assert backup._excluded(PureWindowsPath(r"agentops\agentops.sqlite"))
+    assert not backup._excluded(PureWindowsPath(r"agentops\commands.csv"))
+    monkeypatch.setattr(backup, "_entries", lambda _: [folder / "commands.csv", folder / "agentops.sqlite"])
+    assert list(backup.walk_source(root)) == [(folder / "commands.csv", "sp-data/agentops/commands.csv")]
+    assert source_names(root) == {"agentops/commands.csv"}
+
+
 def test_restore(tmp_path):
     root, archives = tmp_path / "data", tmp_path / "archives"
     root.mkdir()
     first = send(root)
     key = seed(root)
-    sources = {str(path.relative_to(root)) for path, _ in backup.walk_source(root)}
+    sources = source_names(root)
     assert {"agentops/commands.csv", "agentops/roles.json", "agentops/settings.json"} <= sources
     assert "agentops/agentops.sqlite" not in sources
     snapshot = backup.create(root, archives, kind="manual")

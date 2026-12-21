@@ -54,9 +54,14 @@ SECOND_MAP = {**MAP, "notes": {"shape": "A new map"}}
 def test_every_mcp_write_and_lens_has_a_retry_decision():
     assert KEYED | {"write_entry"} == mcp_args.WRITE_KEY_TOOLS
     assert KEYED | UNKEYED | {"write_entry", "task_update"} == set(server_module._WRITE_TOOLS)
+    # AgentOps stores command receipts in its own journal. Reads never take a retry key.
+    from backend.agentops import tools as ops_tools
+
+    journaled = {"ops_graph", "ops_access", "ops_spawn"}
+    assert set(ops_tools.SUMMARIES) == journaled | {"ops_read"}
     # The comment and one-shot story have request IDs outside WRITE_KEY_TOOLS.
     assert {name for name, args in mcp_args.TOOL_ARGS.items() if "request_id" in args} == (
-        mcp_args.WRITE_KEY_TOOLS | {"task_update", "task_story"}
+        mcp_args.WRITE_KEY_TOOLS | journaled | {"task_update", "task_story"}
     )
     assert set(LENSES) == {lens["name"] for lens in build_schema()["lenses"] if lens["agent_write"]}
 
