@@ -124,7 +124,7 @@ def test_missing_record(setup, monkeypatch):  # noqa: F811
     monkeypatch.setattr(reconcile.hookshared, "process_runs", lambda *_: True)
     assert not reconcile.missing(terminal, saved)
     monkeypatch.setattr(reconcile.hookshared, "process_runs", lambda *_: False)
-    monkeypatch.setattr(reconcile.hookshared, "process_started", lambda *_: None)
+    monkeypatch.setattr(reconcile.hookshared, "process_run_start", lambda *_: None)
     monkeypatch.setattr(psutil, "pid_exists", lambda _: True)
     assert not reconcile.missing(terminal, saved)
     monkeypatch.setattr(psutil, "pid_exists", lambda _: False)
@@ -287,11 +287,36 @@ def test_reaped_plain(setup, monkeypatch):  # noqa: F811
     assert e.run(**retry(item))["reason"] == "Terminal process changed"
     row.update(state="ended", shell_pid=0, shell_pid_started=0.0)
     monkeypatch.setattr(reconcile.hookshared, "process_runs", lambda *_: False)
-    monkeypatch.setattr(reconcile.hookshared, "process_started", lambda *_: None)
+    monkeypatch.setattr(reconcile.hookshared, "process_run_start", lambda *_: None)
     monkeypatch.setattr(psutil, "pid_exists", lambda _: True)
     assert not e.run(**retry(item))["retry"] and e.records(c.Item) == [item]
     monkeypatch.setattr(psutil, "pid_exists", lambda _: False)
     assert e.run(**retry(item))["retry"] and not e.cli.briefs
+
+
+def test_an_unreadable_live_shell_has_not_ended(monkeypatch):
+    """macOS: ps prints whole seconds, and the system may refuse the state."""
+    import math
+    import os
+
+    import psutil
+
+    shared, pid = reconcile.hookshared, os.getpid()
+    if os.name != "nt":
+        exact = shared.process_started
+        monkeypatch.setattr(shared, "_has_procfs", lambda: False)
+        monkeypatch.setattr(shared, "process_started", lambda n: (got := exact(n)) and float(math.floor(got)) - 1)
+    start = shared.process_run_start(pid)
+
+    def ended(at):
+        return reconcile.plain_ended({"backend": "plain", "shell_pid": pid, "shell_pid_started": at})
+
+    assert not ended(start)
+    monkeypatch.setattr(psutil.Process, "status", Mock(side_effect=psutil.AccessDenied(pid)))
+    assert not ended(start)
+    assert ended(start - 5)      # the number now belongs to another process
+    monkeypatch.setattr(shared, "process_run_start", lambda _: None)
+    assert not ended(start - 5)      # nothing says which process it is
 
 
 def test_lost_socket_and_stale_agent(setup, monkeypatch):  # noqa: F811

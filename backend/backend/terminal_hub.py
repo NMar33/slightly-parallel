@@ -551,7 +551,7 @@ class TerminalHub:
                 if started_pid:
                     with self.lock:
                         self._plain_roots[sid] = root
-                    self._note_shell(root, sid, session)
+                    self._note_shell(root, row, session)
                 return session, True
             raise _NoScreen("ended")
         except BaseException:
@@ -564,22 +564,26 @@ class TerminalHub:
             raise
 
     @staticmethod
-    def _shell_of(session: PtySession) -> dict[str, Any]:
-        """Which process holds a plain tab: AgentOps proves a live agent by the
-        pair. Empty when the start cannot be read, so that a known one stays."""
+    def _unproved_shell(row: dict[str, Any], session: PtySession) -> dict[str, Any]:
+        """The process that holds a plain tab, by pid and start, when ``row``
+        does not prove it yet: AgentOps confirms a live agent by the pair.
+        Empty when the start cannot be read, so that a known one stays."""
         pid = int(getattr(session, "pid", 0) or 0)
-        started = hookshared.process_started(pid) if pid else None
+        known = row.get("shell_pid_started")
+        if not pid or (row.get("shell_pid") == pid and known and hookshared.process_runs(pid, known)):
+            return {}
+        started = hookshared.process_run_start(pid)
         return {"shell_pid": pid, "shell_pid_started": started} if started else {}
 
-    def _note_shell(self, root: Path, sid: str, session: PtySession) -> None:
+    def _note_shell(self, root: Path, row: dict[str, Any], session: PtySession) -> None:
         # The row and its shell are both there: a note that could not be
         # written is no reason to take them away. The next view writes it.
-        shell = self._shell_of(session)
+        shell = self._unproved_shell(row, session)
         try:
             if shell:
-                termlib.update(root, sid, shell)
+                termlib.update(root, row["id"], shell)
         except FileSafetyError as exc:
-            log.warning("terminal %s: its shell's pid was not recorded: %s", sid, exc)
+            log.warning("terminal %s: its shell's pid was not recorded: %s", row["id"], exc)
 
     def _plain_command(self, root: Path, row: dict[str, Any], session: PtySession) -> str:
         pending = _pending(row)
@@ -587,7 +591,7 @@ class TerminalHub:
             return ""
         # Claim the pending command while the row and its PTY still belong
         # together. A late socket must not write a row after Close removed it.
-        changed = termlib.update(root, row["id"], {"typed": True, **self._shell_of(session)}, opening=True)
+        changed = termlib.update(root, row["id"], {"typed": True, **self._unproved_shell(row, session)}, opening=True)
         return pending if changed is not None else ""
 
     def note_opened(self, root: Path, sid: str) -> None:
@@ -643,8 +647,8 @@ class TerminalHub:
                 self.reap_dead(sid)
                 session, fresh = self.hold_plain(root, row, cols, rows)
                 pending = self._plain_command(root, row, session)
-                if not fresh and not pending and any(row.get(k) != v for k, v in self._shell_of(session).items()):
-                    self._note_shell(root, sid, session)
+                if not fresh and not pending:
+                    self._note_shell(root, row, session)
                 # Count this attachment for Close as soon as it has claimed
                 # the PTY. Subscribe to output only after taking the replay.
                 with self.lock:

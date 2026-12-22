@@ -2340,6 +2340,21 @@ def _win_started(pid: int) -> float | None:
         k32.CloseHandle(handle)
 
 
+def process_run_start(pid: int) -> float | None:
+    """The start to keep for a later ``process_runs``. On macOS process_started
+    has only the whole seconds ps prints, and process_runs refuses those."""
+    if os.name == "nt" or _has_procfs():
+        return process_started(pid)
+    try:
+        import psutil
+    except ImportError:
+        return process_started(pid)
+    try:
+        return psutil.Process(pid).create_time()
+    except (psutil.Error, OSError, ValueError):
+        return None
+
+
 def process_runs(pid: int, started: float) -> bool:
     """True when ``pid`` is still running (not a zombie or a terminated Windows
     process held by an open handle) and is the very run started at ``started``."""

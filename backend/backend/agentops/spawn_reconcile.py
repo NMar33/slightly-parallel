@@ -82,8 +82,10 @@ def plain_ended(marker):
         return False
     if hookshared.process_runs(pid, start):
         return False
-    now = hookshared.process_started(pid)
-    return not psutil.pid_exists(pid) or (now is not None and now != start and not hookshared.process_runs(pid, start))
+    # A process that could not be read is not a process that ended.
+    now = hookshared.process_run_start(pid)
+    return not psutil.pid_exists(pid) or (now is not None and abs(now - start) >= 0.01
+                                          and not hookshared.process_runs(pid, start))
 
 
 def original(item, row):

@@ -1173,7 +1173,8 @@ def test_a_busy_disk_after_the_shell_started_keeps_the_tab_and_its_command(env, 
             assert hub.sessions[sid].alive()
     with c.websocket_connect(f"/ws/terminal/{sid}?token={token}"):
         deadline = time.time() + 10
-        while not marker.exists() and time.time() < deadline:
+        # The shell makes the file before the command writes into it.
+        while not (marker.exists() and marker.read_text()) and time.time() < deadline:
             time.sleep(0.05)
         time.sleep(0.5)
     assert marker.read_text() == "ran\n"      # once
@@ -1183,7 +1184,7 @@ def test_a_busy_disk_after_the_shell_started_keeps_the_tab_and_its_command(env, 
     from backend.agentops import spawn_reconcile
 
     row = termlib.get(root, sid)
-    assert row["shell_pid"] == hub.sessions[sid].pid and row["shell_pid_started"] == hookshared.process_started(row["shell_pid"])
+    assert row["shell_pid"] == hub.sessions[sid].pid and hookshared.process_runs(row["shell_pid"], row["shell_pid_started"])
     agent = "codex-aabbccdd"
     monkeypatch.setattr(tablink, "chat_meta", lambda *_: {"terminal": sid, "tool": "codex"})
     monkeypatch.setattr(tablink, "recorded_tab_holds", lambda *_args, **_kwargs: "process")
@@ -1202,7 +1203,7 @@ def test_a_view_completes_the_shell_note_and_never_spoils_it(env, monkeypatch) -
         _busy_when(disk, "update", lambda fields: "shell_pid" in fields)
         sid = _open(c)["id"]      # no command: nothing to claim, the note goes alone
     pid = c.app.state.terminal_hub.sessions[sid].pid
-    known = {"shell_pid": pid, "shell_pid_started": hookshared.process_started(pid)}
+    known = {"shell_pid": pid, "shell_pid_started": hookshared.process_run_start(pid)}
     token = c.get("/api/terminal/state").json()["token"]
 
     def after_a_view() -> dict:
@@ -1215,8 +1216,24 @@ def test_a_view_completes_the_shell_note_and_never_spoils_it(env, monkeypatch) -
     termlib.update(root, sid, {"shell_pid_started": 0.0})
     assert after_a_view() == known
     with monkeypatch.context() as unreadable:
-        unreadable.setattr(hookshared, "process_started", lambda _pid: None)
+        unreadable.setattr(hookshared, "process_run_start", lambda _pid: None)
         assert after_a_view() == known
+
+
+def test_a_plain_tab_proves_its_shell_where_ps_prints_whole_seconds(env, monkeypatch) -> None:
+    """macOS: the start came from ps without a fraction, and the exact check of
+    the same process then never matched."""
+    import math
+
+    from backend import hookshared
+
+    c, root, _work = env
+    assert c.post("/api/settings", json={"values": {"terminal.enabled": True, "terminal.keep": "plain"}}).status_code == 200
+    exact = hookshared.process_started
+    monkeypatch.setattr(hookshared, "_has_procfs", lambda: False)
+    monkeypatch.setattr(hookshared, "process_started", lambda pid: (got := exact(pid)) and float(math.floor(got)) - 1)
+    row = termlib.get(root, _open(c)["id"])
+    assert hookshared.process_runs(row["shell_pid"], row["shell_pid_started"])
 
 
 @pytest.mark.skipif(not TMUX, reason="tmux is not installed")
@@ -1245,7 +1262,7 @@ def test_a_command_that_may_have_run_is_never_sent_again_blindly(env, monkeypatc
         if ("woken_at" if entry == "wake" else "server") not in fields:
             return False
         deadline = time.time() + 10
-        while runs and not marker.exists() and time.time() < deadline:
+        while runs and not (marker.exists() and marker.read_text()) and time.time() < deadline:
             time.sleep(0.05)
         return True
 
