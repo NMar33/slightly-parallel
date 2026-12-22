@@ -10,13 +10,14 @@
  * plain shell, nothing is asleep, every terminal lives in its project.
  */
 
+import type { TeamFacts } from '../../agentops/view'
 import type { TermSession, TermState } from '../../../lib/terminal'
 import { waitsForYou } from '../../terminal/stall'
 
 export type Role = 'chat' | 'server' | 'shell'
 
 /** A terminal row as the server sends it, with the optional additions. */
-export interface AquaSession extends Omit<TermSession, 'state'> {
+export interface AquaSession extends Omit<TermSession, 'state'>, TeamFacts {
   state: TermState | 'asleep'
   role?: Role
   /** A custom workspace or tab group id. */

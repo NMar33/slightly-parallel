@@ -1,9 +1,11 @@
+import { registryData, type Scan } from './registryData'
 import type { LaunchItem } from './commands'
 import { graphData, rowsByType, type AssignmentView } from './graphData'
 import { useQuery } from '@tanstack/react-query'
 import { postJson } from '../../lib/getJson'
 import { useSettingsValues } from '../../lib/settings'
-import type { HubView, Member, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
+import { helperRecords } from './helperRecords'
+import type { HubView, Member, TeamFacts, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
 
 interface Block { reason: string; next_step?: string | null }
 interface TerminalSession {
@@ -24,8 +26,10 @@ interface Snapshot {
   version: number
   project: string
   team_mode: boolean
+  registry?: boolean
+  scan?: Scan
   objects: Record<string, unknown>[]
-  agents: { agent_id: string; name?: string | null; session_ref: string }[]
+  agents: (TeamFacts & { agent_id: string; name?: string | null; session_ref: string })[]
   sessions: TerminalSession[]
   actions: Record<string, { allowed: string[]; blocked: Record<string, Block> }>
   states: Record<string, { status: string; source: string; at: string }>
@@ -38,11 +42,13 @@ export function projectView(data: Snapshot): ProjectView {
   const { project, objects, actions } = data
   const rows = rowsByType(objects)
   const settings: ProjectSettings = rows('ProjectSettings').find(o => o.project === project) ?? {}
+  const registry = data.registry === true ? registryData(rows, project, data.agents, data.scan) : undefined
   const permission = (id: string, action: string) => ({
     allowed: !!actions[id]?.allowed.includes(action) && !actions[id]?.blocked[action], reason: blocked(id, action),
   })
-  if (data.team_mode !== true) return { project, enabled: false, settings, permission, graph: graphData([]),
+  if (data.team_mode !== true) return { project, enabled: false, settings, registry, permission, graph: graphData([]),
     teams: [], pending: [], agents: [], roles: [] }
+  const helpers = helperRecords(rows, project)
   const byId = new Map(objects.map(row => [row.id, row]))
   function blocked(id: string, action = 'open_terminal') {
     const block = actions[id]?.blocked[action]
@@ -79,8 +85,9 @@ export function projectView(data: Snapshot): ProjectView {
         return { reason: word(a.reason), target: name || address?.id }
       })
       return [{
+        helpers: helpers(p, role?.effective as Values | undefined),
         seat: { id: String(p.id), version: Number(p.version), workspaceVersion: workspace && Number(workspace.version) },
-        id, name: agent.name || id, availability: word(p.availability),
+        id, name: agent.name || id, replacement: agent.replacement, availability: word(p.availability),
         busy: typeof p.busy === 'number' ? p.busy : undefined, capacity: Number(p.capacity) || undefined, role: word(role?.role_name) ?? word(template?.name), cli: session?.cli, model: session?.model ?? undefined,
         workspaceId: word(workspace?.id),
         workspaceKind: (kind === 'project' || kind === 'worktree') && word(workspace?.directory) ? kind : undefined,
@@ -130,7 +137,7 @@ export function projectView(data: Snapshot): ProjectView {
   const pending = objects.filter(o => (o.type === 'Item' && !['ready', 'failed'].includes(String(o.stage)))
     || (o.type === 'Request' && !['completed', 'cancelled', 'replaced'].includes(String(o.status))))
     .map(o => ({ id: String(o.id), label: [o.name ?? o.id, o.stage ?? o.status].join(' · ') }))
-  return { project, cursor: data.cursor, enabled: true, settings, permission, graph: graphData(objects, active), pending, teams, roles, agents }
+  return { project, cursor: data.cursor, enabled: true, settings, registry, permission, graph: graphData(objects, active), pending, teams, roles, agents }
 }
 
 export const MODE = 'agents.multi_agent_development'

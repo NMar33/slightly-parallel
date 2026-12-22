@@ -133,7 +133,7 @@ def transfer(store: Store, old_seat: c.Participation, new_seat: c.Participation,
     for key in place.owned:
         resource = store.find(c.Resource, key)
         uses = [u for u in active if u.resource_id == key]
-        if (not resource or resource.project != place.project or resource.status != "active"
+        if (not resource or resource.project != place.project or resource.status not in c.LIVE_STATUSES
                 or resource.owner != old_seat.agent_id or resource.discrepancy or store.needs_reconciliation(resource)
                 or len(uses) != 1 or uses[0].agent_id != old_seat.agent_id or uses[0].workspace_id != place.id):
             uncertain("Resource ownership or use changed")
@@ -141,7 +141,7 @@ def transfer(store: Store, old_seat: c.Participation, new_seat: c.Participation,
     for resource, use in moves:
         store.edit(use, "transferred", ended_at=c.timestamp())
         store.add(c.Use, "transferred", resource_id=resource.id, workspace_id=place.id, agent_id=new_seat.agent_id)
-        store.edit(resource, "transferred", owner=new_seat.agent_id)
+        store.edit(resource, "transferred", owner=new_seat.agent_id, status="active", notification_key=None)
     return store.edit(place, "transferred", writer_id=new_seat.agent_id)
 
 

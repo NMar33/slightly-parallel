@@ -10,7 +10,7 @@ from .store import refuse
 def available(store, item):
     from .registry_transfer import uncertain
 
-    if item.status not in ("active", "review") or store.needs_reconciliation(item):
+    if item.status not in c.LIVE_STATUSES or store.needs_reconciliation(item):
         uncertain("Check resource before editing")
 
 
@@ -77,7 +77,7 @@ def change(store, data):
             participant(store, target, project)
             if item.owner == target:
                 raise HTTPException(422, "Choose another owner")
-            saved = store.edit(item, "transferred", owner=target, notification_key=None)
+            saved = store.edit(item, "transferred", owner=target, status="active", notification_key=None)
         else:
             reason = name(data.get("reason"))
             own = releasable(store, project, uses, count)

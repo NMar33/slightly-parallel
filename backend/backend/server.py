@@ -673,7 +673,9 @@ PING_TICK_SECONDS = 60.0
 async def _ping_loop(app: FastAPI) -> None:
     """Try keep-alives once a minute without blocking the server."""
     from . import msgdeliver
+    from .agentops.scan_tick import Schedule
 
+    scans = Schedule()
     while True:
         await asyncio.sleep(PING_TICK_SECONDS)
         try:
@@ -682,6 +684,10 @@ async def _ping_loop(app: FastAPI) -> None:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
             log.exception("keep-alives not tried")
+        try:
+            await scans.run(app.state)
+        except Exception:  # noqa: BLE001 — retry next minute
+            log.exception("Registry scans not completed")
 
 
 RESURFACE_INTERVAL_SECONDS = 60

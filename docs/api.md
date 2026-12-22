@@ -1954,7 +1954,8 @@ Every backup endpoint requires the operator’s authenticated page.
   `agent_work=true` adds `today_agent_min`.
 - `GET /api/time/auto` — the smart timer: idle seconds and where they are read
   from (`idle_source`), the away settings, each project's mode
-  (`remind`/`auto`/`manual`), the auto spans counting now, the away notices,
+  (`remind`/`auto`/`manual`), `default_mode` for a project without one (`auto`
+  unless changed in Settings), the auto spans counting now, the away notices,
   and `signals`: the last beat per project (`source`, `task_id`, `sec_ago`).
 - `POST /api/time/auto/beat` — `{project, task_id?, source?}`: a page says
   someone is working on this project now (sent every 20 s while there is
@@ -2931,6 +2932,13 @@ The tool list reflects the setting when the MCP session opens. Each call checks 
 
 ### AgentOps team snapshot
 
+When team mode is on, ops_read includes active_member and replacement for each
+visible agent session. A paused team still counts. Replacement records the
+successor_id, optional successor_name and time (at) of a committed transfer.
+MCP returns only the caller and masks successors outside the project.
+A new participation or workspace assignment clears the previous replacement.
+
+
 The operator page calls `POST /api/agentops/ops_read` with `project` and optional
 `team_id`. It returns the project, `team_mode`, `registry`, version, event cursor,
 objects, agents, sessions and available or blocked actions. When team mode is
@@ -2999,18 +3007,18 @@ project, team_id, request_id and items. Each item has a distinct key.
 Use defaults for shared values. Each item can override name, role_id,
 hub_id, cli, mode, start and workspace. Read the outcome of each item.
 To retry one eligible failure, send its ID in retry, expected_version,
-one matching item and a fresh request_id. After a workspace or worktree
-failure you can change workspace.path. Keep every other parameter
-unchanged. Replaying an existing
-request_id returns the same launch.
+one matching item and a fresh request_id. If failed_step is workspace,
+worktree or directory, you can change workspace.path. Keep every other
+parameter unchanged. Replaying an existing request_id returns the same launch.
 
 When actions for the team include preview_spawn, set preview to true
 for a new batch to check permissions and see each item's parameters,
 model_source and preflight errors. This does not reserve or start a chat.
 Preview is unavailable on retry.
 SP guards against parent directory renames and substitution before and
-during git worktree add, but a process running as the same user that
-deliberately changes a directory in place is outside this protection.
+during git worktree add. For both worktrees and new directories, protection
+during creation and launch excludes deliberate directory substitution
+by another process running as the same user.
 
 `POST /api/agentops/ops_replace` takes participation_id, expected_version
 and to. Use preview before transferring. A workspace transfers by default
@@ -3040,6 +3048,11 @@ With Registry enabled, ops_read includes project resources, active uses and
 workspaces, even when team mode is off. Each resource includes owner history
 and remaining_users. The count includes people hidden from this reader.
 The scan field reports the latest published check. Reading never starts one.
+With configured scan roots, the operator or a current project coordinator
+can send ops_resource with action scan and a request_id, even at interval
+zero. Preview does not inspect files. A successful check returns observation_id.
+Only these readers see scan.candidates, limited to continuously approved roots.
+A candidate does not assign ownership or register a resource.
 
 The same route accepts register with kind environment, address, purpose,
 expires_at (timestamp with offset or null for permanent) and optional work_ids.
@@ -3066,7 +3079,7 @@ selection. The server stores these preferences separately from grants.
 
 For ops_access with an explicit role_id, send expected_role_version
 to check the template as well as expected_version for the binding.
-Operator ops_read marks each Workspace with workspace_type (project or worktree).
+Operator ops_read marks each Workspace with workspace_type (project, worktree or directory).
 Older records use matching visible launch parameters or null when uncertain.
 
 The operator's ops_read returns the pinned role_name, effective fields

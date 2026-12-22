@@ -106,11 +106,8 @@ def notices(store, project):
             if recipients:
                 target = min(recipients, key=lambda p: (p.agent_id != request.author, p.id))
                 yield key, work.project, target.agent_id, f"{request.id} cancelled. Team archived."
-    for hub in store.all(c.Hub):
-        if hub.purpose != "coordinate" or not hub.manager_id:
-            continue
-        team = store.get(c.Team, hub.team_id)
-        if team.status == "archived":
+    for hub, team in pool.coordinating_hubs(store):
+        if not hub.manager_id:
             continue
         manager = store.get(c.Hub, hub.manager_id)
         parent = store.get(c.Team, manager.team_id)

@@ -238,12 +238,6 @@ def _archive_path(log_file: Path) -> Path:
     return log_file.with_name(f"{log_file.stem}-{stamp}-{os.getpid()}-{_archive_seq}{log_file.suffix}")
 
 
-def _number(found: os.stat_result) -> tuple[int, int]:
-    """What tells one file from another: the device and the file's number.
-    On Windows the number alone — ``stat`` and ``fstat`` spell the volume apart there."""
-    return (0 if os.name == "nt" else found.st_dev, found.st_ino)
-
-
 def _open_append(path: Path) -> int:
     """A descriptor that can only append to ``path``: every write goes to
     the end of the file as one piece, whoever else writes."""
@@ -448,11 +442,13 @@ class ArchivingFileHandler(logging.Handler):
 
     def _live_size(self) -> int:
         """The live file's size, after making sure the open file is the live one."""
+        from .file_safety import file_number
+
         try:
             now = os.stat(self.path)
         except OSError:
             now = None
-        if self._fd is None or now is None or _number(now) != self._file:
+        if self._fd is None or now is None or file_number(now) != self._file:
             self._reopen()
             assert self._fd is not None
             return os.fstat(self._fd).st_size
@@ -473,6 +469,8 @@ class ArchivingFileHandler(logging.Handler):
         raise FileKeptChanging(f"cannot open {self.path} for appending: it was cut on each of {_REOPEN_TRIES} tries")
 
     def _open_held(self, *, cut_will_do: bool) -> bool:
+        from .file_safety import file_number
+
         fd = _open_append(self.path)
         _stage("opened")   # opening and holding are two steps: the file can be cut, compressed and removed between them
         if _hold_shared(fd):
@@ -480,7 +478,7 @@ class ArchivingFileHandler(logging.Handler):
             if found is None and cut_will_do:
                 found = _still_named(fd)
             if found is not None:
-                self._fd, self._file = fd, _number(found)
+                self._fd, self._file = fd, file_number(found)
                 return True
         os.close(fd)   # cut, and compressed or being compressed: the path names a new file by now
         return False
@@ -490,12 +488,14 @@ class ArchivingFileHandler(logging.Handler):
         now. Asked while holding it: from here on nobody compresses it, so
         a file that passes takes lines that stay. One that was cut before
         the hold — removed already, or about to be compressed — does not."""
+        from .file_safety import file_number
+
         try:
             named = os.stat(self.path)
         except OSError:
             return None
         found = _still_named(fd)
-        return found if found is not None and _number(found) == _number(named) else None
+        return found if found is not None and file_number(found) == file_number(named) else None
 
     def _close_fd(self) -> None:
         fd, self._fd, self._file = self._fd, None, None
@@ -510,6 +510,8 @@ class ArchivingFileHandler(logging.Handler):
     def _cut(self) -> None:
         """Rename the full live file into an archive. Skipped when somebody
         else is at maintenance, or cut it already; the next line tries again."""
+        from .file_safety import file_number
+
         with _maintenance(self.path) as held:
             if not held:
                 return
@@ -517,7 +519,7 @@ class ArchivingFileHandler(logging.Handler):
                 now = os.stat(self.path)
             except OSError:
                 return
-            if _number(now) != self._file or now.st_size < self.max_bytes:
+            if file_number(now) != self._file or now.st_size < self.max_bytes:
                 return
             # Not the patient replace: a line being written never waits. A cut that
             # Windows refuses (a reader has the file open without sharing) is tried

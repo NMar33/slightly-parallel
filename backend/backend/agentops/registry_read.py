@@ -35,6 +35,7 @@ def options(store, item, places, uses, count, can_stop):
 
 def project_records(store, project, objects, actions):
     from .snapshot import wire
+    from . import registry_scan
 
     @cache
     def visible(agent):
@@ -49,7 +50,14 @@ def project_records(store, project, objects, actions):
     stoppable = set()
     work = ({w.id for w in store.all(c.Work) if w.project == project} if operator
             else {r["id"] for r in objects if r["type"] == "Work"})
-    actions.setdefault("project", c.Actions()).allowed.append("register")
+    project_actions = actions.setdefault("project", c.Actions())
+    project_actions.allowed.append("register")
+    try:
+        registry_scan.authorize(store, project)
+    except HTTPException as exc:
+        project_actions.blocked["scan"] = action_block(exc.detail)
+    else:
+        project_actions.allowed.append("scan")
     existing = {r["id"]: r for r in objects if r["type"] == "Workspace"}
     managed = defaultdict(list)
     for place in places.values():

@@ -293,7 +293,7 @@ def test_b_undo_vs_review_outbox_sender_race_atomic_in_sqlite(tmp_path: Path, mo
 
 
 # ---------------------------------------------------------------------------
-# Test C: Clock fallback (AEDT -> AEST) and TZ shift without double-counting returns_n
+# Test C: Clock fallback (CEST -> CET) and TZ shift without double-counting returns_n
 # ---------------------------------------------------------------------------
 
 
@@ -314,7 +314,7 @@ def test_c_returns_n_deduplicates_by_event_id_across_dst_fallback_and_tz_shift(
             {
                 "event_id": "ev_legacy_ret1",
                 "task_id": tid,
-                "timestamp": "2027-04-04T02:50:00",  # before DST fallback (AEDT +11)
+                "timestamp": "2027-10-31T02:50:00",  # before DST fallback (CEST +2)
                 "actor": "operator",
                 "field": "status",
                 "old_value": "review",
@@ -322,9 +322,9 @@ def test_c_returns_n_deduplicates_by_event_id_across_dst_fallback_and_tz_shift(
             },
         )
 
-        # Agent submits report at 02:55 AEDT, then clocks fall back to 02:20 AEST (+10)
+        # Agent submits report at 02:55 CEST, then clocks fall back to 02:20 CET (+1)
         # and TZ shifts to -05:00 when operator sends back via Control Center verdict!
-        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-04-04T02:55:00+11:00")
+        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-10-31T02:55:00+02:00")
         rep = client.post(
             f"/api/tasks/{tid}/report",
             headers=_mcp_headers(),
@@ -335,7 +335,7 @@ def test_c_returns_n_deduplicates_by_event_id_across_dst_fallback_and_tz_shift(
 
         # Move board status to review, then send back with fallen-back/shifted wall clock.
         assert client.post(f"/api/tasks/{tid}/update", json={"status": "review"}).status_code == 200
-        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-04-03T11:20:00-05:00")
+        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-10-30T20:20:00-05:00")
         verdict = client.post(
             f"/api/tasks/{tid}/verdict",
             json={
@@ -357,13 +357,13 @@ def test_c_returns_n_deduplicates_by_event_id_across_dst_fallback_and_tz_shift(
 
         # Without the legacy event, returns_n is strictly 1 (never 2 from double-counting).
         tid_only_4d = make_task(client, "Pure 4D DST task", project="ALPHA", status="review")
-        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-04-04T02:50:00")
+        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-10-31T02:50:00")
         rep2 = client.post(
             f"/api/tasks/{tid_only_4d}/report",
             headers=_mcp_headers(),
             json={"agent_id": "cc-worker1", "request_id": "rep-dst-2", "summary": "Done"},
         )
-        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-04-04T02:20:00")
+        monkeypatch.setattr(taskreview, "now_iso", lambda: "2027-10-31T02:20:00")
         v2 = client.post(
             f"/api/tasks/{tid_only_4d}/verdict",
             json={

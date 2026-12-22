@@ -45,6 +45,7 @@ class Fold:
         self.notified = set()
         self.returns = {}
         self.owners = {}
+        self.replacements = {}
 
     def apply(self, cells):
         actor, at, operation, request, digest, result, changes, reason = cells
@@ -55,6 +56,7 @@ class Fold:
             if key in self.receipts:
                 raise ValueError("Duplicate command")
             self.receipts[key] = digest, result
+        successors = {}
         for event_id, kind, record, why in decode(changes):
             key, version = record["id"], record["version"]
             records = self.latest.setdefault(kind, {})
@@ -73,8 +75,17 @@ class Fold:
                 owner = record.get("owner")
                 if (history[-1][1] if history else None) != owner:
                     history.append((at, owner, version))
-            elif kind == "Participation" and why in ("replacement", "replaced"):
-                self.seat_notices[f"ao:seat:{key}:{version}"] = (key, version)
+            elif kind == "Participation":
+                session = record["agent_id"], record.get("session_ref")
+                hub = record["hub_id"]
+                if version == 1 or (why == "workspace" and record.get("workspace_id")):
+                    self.replacements.pop(session, None)
+                if why in ("replacement", "replaced"):
+                    self.seat_notices[f"ao:seat:{key}:{version}"] = (key, version)
+                    if why == "replacement":
+                        successors[hub] = record["agent_id"]
+                    elif hub in successors:
+                        self.replacements[session] = (hub, successors.pop(hub), at)
             elif kind == "Assignment":
                 if why == "handover" and version == 1:
                     self.handovers["ao:deliver:handover:" + key] = key
@@ -96,6 +107,14 @@ class Fold:
             if records or path.exists():
                 snapshot = {k: [decode(v) for v in (*self.history.get(k, ()), records[k])] for k in records}
                 file_safety.edit_json(path, lambda _, data=snapshot: data)
+
+
+def read_projection(folder, kind):
+    """Return the latest record per ID from the version lists written by Fold.project."""
+    projection = file_safety.safe_read_json(folder / PROJECTIONS[kind])
+    if not isinstance(projection, dict):
+        raise ValueError("Invalid projection")
+    return [history[-1] for history in projection.values()]
 
 
 def load(path):

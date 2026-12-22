@@ -14,6 +14,7 @@
  * comes from the window's own live terminal list (`liveOf`).
  */
 
+import { replacementLabel } from '../../../agentops/Display'
 import { Fragment, useMemo, useState, type MouseEvent } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Check, ChevronDown, ChevronRight, Play, Search, Sun, X } from 'lucide-react'
@@ -83,7 +84,8 @@ function ResultLine({ r }: { r: BatchResult }) {
   return <span className="inline-flex items-start gap-4 text-11 whitespace-normal" style={{ color: 'var(--aq-down)' }}><X size={11} className="mt-[2px] shrink-0" />{t('didn’t start: {reason}', { reason: r.reason })}</span>
 }
 
-export function AgentsPage({ project, now, liveOf, onGo, onWake, onResume, many }: {
+export function AgentsPage({ teamMode, project, now, liveOf, onGo, onWake, onResume, many }: {
+  teamMode?: boolean
   project: string
   /** Epoch milliseconds: the index's «today». */
   now: number
@@ -95,7 +97,7 @@ export function AgentsPage({ project, now, liveOf, onGo, onWake, onResume, many 
   many?: ResumeMany
 }) {
   const q = useQuery({
-    queryKey: ['terminal', 'project-agents', project],
+    queryKey: teamMode ? ['terminal', 'project-agents', project, 'teams'] : ['terminal', 'project-agents', project],
     queryFn: ({ signal }) => getJson<{ agents: ProjectAgent[] }>(`/api/terminal/project-agents?project=${encodeURIComponent(project)}`, signal).then((d) => d.agents ?? []),
     staleTime: 15_000, retry: false, enabled: !!project,
   })
@@ -213,6 +215,7 @@ export function AgentsPage({ project, now, liveOf, onGo, onWake, onResume, many 
                             </button>
                             <span className="flex flex-col min-w-0">
                               <span className="font-medium truncate max-w-[280px]" title={name}>{name}</span>
+                              {teamMode && r.replacement && <span className="text-11">{replacementLabel(r.replacement)}</span>}
                               <span className="flex items-center gap-6 text-11 aq-ink3">
                                 <span>{r.toolName}</span><span className="font-mono">{r.agent_id}</span>
                               </span>

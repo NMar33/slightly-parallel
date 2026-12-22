@@ -950,7 +950,7 @@ class TerminalHub:
             return {"status": status, "reason": reason}
 
     def restore(self, root: Path, cfg: dict[str, Any], row: dict[str, Any], store: ViewStore,
-                refs: dict[str, str]) -> dict[str, Any] | None:
+                refs: dict[str, str], *, active_only: bool = False) -> dict[str, Any] | None:
         sid = row["id"]
         agent_id = str(row.get("agent_id") or "")
         agent_change = self._change_lock(self.resume_changes, agent_id) if agent_id else nullcontext()
@@ -958,6 +958,10 @@ class TerminalHub:
             current = next((r for r in self.lost(root, refs) if r["id"] == sid), None)
             if current is None or (current.get("agent_id") or "") != agent_id:
                 return None
+            if active_only:
+                from .agentops.restore_active import skipped
+                if skip := skipped(store, current, refs):
+                    return skip
             role = termlib.role_of(current)
             service = role == "server"
             chat = not service and (bool(agent_id) or role == "chat")

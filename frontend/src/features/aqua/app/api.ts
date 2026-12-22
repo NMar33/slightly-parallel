@@ -8,6 +8,7 @@
  * not drawn.
  */
 
+import type { TeamFacts } from '../../agentops/view'
 import { useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -49,19 +50,19 @@ export function useGroups() {
   })
 }
 
-export interface RestoreRow { id: string; label: string; project?: string }
+export interface RestoreRow extends TeamFacts { id: string; label: string; project?: string }
 export interface RestoreResult extends TransferNotice {
-  id: string; label: string; ok: boolean; status?: 'restored' | 'waiting' | 'failed' | 'already_open'; error?: string
+  id: string; label: string; ok: boolean; status?: 'restored' | 'waiting' | 'failed' | 'already_open' | 'skipped'; error?: string; reason?: 'replaced' | 'not_member' | 'membership_unavailable'
 }
 
 export interface RestoreProgress { total: number; current: string; results: RestoreResult[] }
 const RESTORE_POLL_MS = 1_000
 
-export function useRestoreNeeded(running = false) {
+export function useRestoreNeeded(running = false, teamMode = false) {
   return useQuery({
-    queryKey: ['terminal', 'restore'],
+    queryKey: teamMode ? ['terminal', 'restore', 'teams'] : ['terminal', 'restore'],
     queryFn: ({ signal }) => getJson<{ needed: number; sessions: RestoreRow[]; progress?: RestoreProgress | null }>('/api/terminal/restore', signal).catch(absent),
-    staleTime: Infinity,
+    staleTime: teamMode ? 0 : Infinity,
     refetchInterval: (query) => running || query.state.data?.progress ? RESTORE_POLL_MS : false,
     retry: false,
   })
@@ -194,8 +195,8 @@ export function useAquaActions() {
       await postJson(`/api/terminal/groups/${encodeURIComponent(gid)}/remove`, { actor: 'operator' }).catch(failed(t('The group was not removed')))
       refresh()
     },
-    restore: async (): Promise<RestoreResult[] | null> => {
-      const d = await postJson<{ results: RestoreResult[] }>('/api/terminal/restore', { actor: 'operator' }).catch(failed(t('Restore did not run')))
+    restore: async (activeOnly = false): Promise<RestoreResult[] | null> => {
+      const d = await postJson<{ results: RestoreResult[] }>('/api/terminal/restore', { actor: 'operator', ...(activeOnly && { active_only: true }) }).catch(failed(t('Restore did not run')))
       for (const row of d?.results ?? []) if (row?.workspace_transferred_to) void import('../../agentops/transferNotice').then(m => m.notifyTransfer(qc, row)).catch(() => undefined)
       refresh()
       return d?.results ?? null

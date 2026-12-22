@@ -42,7 +42,7 @@ def record(store, data):
             refuse(c.ErrorCode.FORBIDDEN, "Work unavailable")
     other = registry.existing(store, "environment", address)
     if other:
-        if other.project == project and other.owner == owner and other.status in ("active", "review"):
+        if other.project == project and other.owner == owner and other.status in c.LIVE_STATUSES:
             return {"resource_id": other.id, "version": other.version}
         details = {}
         if other.project == project and access.visible_agent(store.view_store, other.owner, project):

@@ -123,6 +123,17 @@ it('distinguishes a restricted direction from an empty place without filling in 
   expect(data.teams[0]!.hubs[0]!.blocked).toBe('No membership')
 })
 
+it('shows the actions and graph of a team without duplicate React keys', async () => {
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    mount(<AgentOpsPage />)
+    expect(await screen.findByRole('button', { name: 'Launch' })).toBeVisible()
+    expect(errors.mock.calls.filter(call => String(call[0]).includes('same key'))).toEqual([])
+  } finally {
+    errors.mockRestore()
+  }
+})
+
 it('previews unfinished launches before turning off team mode', async () => {
   const commands = mount(<AgentOpsPage />, { ...fixture, objects: [
     { type: 'Item', id: 'launch', name: 'Sirius', stage: 'starting' },

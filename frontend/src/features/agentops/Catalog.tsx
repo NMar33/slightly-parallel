@@ -1,3 +1,4 @@
+import { Registry } from './Registry'
 import { useState } from 'react'
 import { Button } from '../../components/primitives/Button'
 import { t } from '../../i18n/scope/aqua'
@@ -62,6 +63,7 @@ export function Catalog({ section, view, team }: { section: string; view: Projec
       <div><Button onClick={() => edit('tier')}>{t('Tiers')}</Button></div>
       {Object.entries(config.tiers ?? {}).map(([name, item]) => <p key={name}>{name} · {choice(item)}</p>)}
     </>}
+    {section === 'registry' && <Registry view={view} settings={() => edit('registry')} />}
     {section === 'settings' && <>
       <div><Button onClick={() => edit('registry')}>Registry</Button> {config.registry ? t('On') : t('Off')}</div>
       <p>{t('Creation roots')} · {config.create_roots?.join(', ') || '—'}</p>

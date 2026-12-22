@@ -138,9 +138,28 @@ def test_workspace_type():
         return row["workspace_type"]
 
     assert projected(original, root) == "worktree"
+    directory = c.Workspace(id=original.id, project=original.project, directory="Vega", workspace_type="directory")
+    assert projected(c.Workspace.model_validate_json(directory.model_dump_json())) == "directory"
     assert projected(legacy, root) == "project"
     assert projected(legacy, copy) == "worktree"
     assert projected(legacy, root, copy, copy) is None
     assert projected(legacy, invalid) is None
     assert projected(legacy) is None
     assert legacy.workspace_type is None
+
+
+def test_directory_identity():
+    from backend.agentops.journal import Fold
+    from backend.agentops.preview import Preview
+    from backend.agentops.snapshot import wire
+    from backend.agentops.store import Store
+
+    x = scenario()
+    item = x.records[x.items["Vega"]]
+    private = item.model_copy(update={"parameters": {**item.parameters, "directory_identity": [1, 2]}})
+    assert c.public(private) == item.model_dump(mode="json")
+    assert wire(private) == wire(item)
+    preview = Preview(Store(Fold(), "Atlas"))
+    preview._write(private, "preparing")
+    assert preview.response({}, "Atlas")["changes"][0]["after"] == c.public(item)
+    assert private.model_dump(mode="json")["parameters"]["directory_identity"] == [1, 2]

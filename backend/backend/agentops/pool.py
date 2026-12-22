@@ -41,6 +41,14 @@ def active(store, request):
     return next((a for a in store.all(c.Attempt) if a.request_id == request.id and a.status != "closed"), None)
 
 
+def coordinating_hubs(store):
+    for hub in store.all(c.Hub):
+        if hub.purpose == "coordinate":
+            team = store.get(c.Team, hub.team_id)
+            if team.status != "archived":
+                yield hub, team
+
+
 def eligible(store, project, hub, agent=None):
     seats = []
     for seat in store.all(c.Participation):

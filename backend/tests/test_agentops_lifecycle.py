@@ -539,3 +539,51 @@ def test_retired_notice_needs_project(world):  # noqa: F811
             assert lifecycle.record(store, "app", NOVA, "Vega", "ao:seat:Sol:1") == c.ErrorCode.RECONCILIATION_REQUIRED
         assert lifecycle.record(store, "app", NOVA, "Sol", "ao:seat:Sol:2") is None
     assert len(msgledger.read_rows(world.data_root)) == 1
+
+
+def test_replacement_snapshot(world, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from backend.agentops import access, commands
+    from backend.agentops.journal import journal
+
+    world.view_mtime = 1
+    world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
+    ids, old = setup_team(world)
+
+    def atlas():
+        return next(a for a in snapshot.read(world, "app").agents if a.agent_id == ATLAS)
+
+    assert atlas().active_member and atlas().replacement is None
+    move = dict(participation_id=old, expected_version=1, to=NOVA)
+    call(world, "ops_replace", "move", preview=True, **move)
+    assert atlas().replacement is None
+    call(world, "ops_replace", "move", **move)
+    journal.cache_clear()
+    prior = atlas()
+    assert not prior.active_member and prior.replacement.successor_id == NOVA
+    assert prior.replacement.successor_name is None and prior.replacement.at
+    with monkeypatch.context() as patch:
+        member = access.member
+        patch.setattr(access, "member", lambda v, a, p: {"agent_name": "Nova"} if a == NOVA else member(v, a, p))
+        with Store.open(world.data_root, "operator", world) as store:
+            assert store.replacement(ATLAS, "Atlas", "app").successor_name == "Nova"
+        with Store.open(world.data_root, ATLAS, world) as store:
+            assert store.replacement(ATLAS, "Atlas", "app").successor_name is None
+    with monkeypatch.context() as patch:
+        patch.setattr(access, "visible_agent", lambda *args: None)
+        own = commands.read_own(world, ATLAS, {"project": "app", "session_id": "Atlas"})
+        row, = own["agents"]
+        assert row["replacement"]["successor_id"] is row["replacement"]["successor_name"] is None
+        assert atlas().replacement.successor_id == NOVA
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        assert store.replacement(ATLAS, "Vega", "app") is None
+        assert store.replacement(ATLAS, "Atlas", "site") is None
+        store.add(c.Participation, "join", agent_id=ATLAS, hub_id=ids["Sol"], session_ref="Atlas",
+                  joined_at=c.timestamp())
+    journal.cache_clear()
+    assert atlas().active_member and atlas().replacement is None
+    change(world, "pause")
+    assert atlas().active_member
+    change(world, "archive")
+    assert not atlas().active_member

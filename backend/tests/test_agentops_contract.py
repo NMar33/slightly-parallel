@@ -1,7 +1,7 @@
 """The command log survives database loss, interrupted writes and restore."""
 import csv
 from datetime import datetime, timezone
-from typing import cast
+from typing import cast, get_args
 
 import pytest
 from fastapi import HTTPException
@@ -434,3 +434,9 @@ def test_owner_history(tmp_path, monkeypatch):
         assert history(store, moved) == live
         visible.discard(ATLAS)
         assert history(store, moved) == [live[0] | {"owner": None}, live[1]]
+
+
+def test_live_statuses():
+    statuses = get_args(c.Resource.model_fields["status"].annotation)
+    assert c.LIVE_STATUSES == {"active", "review"}
+    assert c.LIVE_STATUSES <= set(statuses)

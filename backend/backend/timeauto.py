@@ -161,6 +161,10 @@ class AutoTimer:
         self._last_tick: float | None = None
         self._last_suspended: float | None = None
         self._ticked_running: dict[str, int] = {}
+        # modes.json as last read or written (None: never). Its lock keeps a
+        # slow read from putting back what a write replaced; taken after _lock.
+        self._modes_seen: dict[str, str] | None = None
+        self._modes_lock = threading.RLock()
         self._load()
 
     # ------------------------------------------------------------ storage
@@ -225,17 +229,26 @@ class AutoTimer:
     def modes(self) -> dict[str, str]:
         """project → mode. A file that cannot be read now gives the modes
         last read, not none: none closed every open auto span on the tick."""
-        try:
-            got = self._read("modes.json")
-        except DamagedFile as exc:
-            log.warning("%s", exc)
-            return dict(getattr(self, "_modes_seen", {}))
-        self._modes_seen = {k: v for k, v in got.items() if v in MODES}
-        return dict(self._modes_seen)
+        with self._modes_lock:
+            try:
+                got = self._read("modes.json")
+            except DamagedFile as exc:
+                log.warning("%s", exc)
+                return dict(self._modes_seen or {})
+            self._modes_seen = {k: v for k, v in got.items() if v in MODES}
+            return dict(self._modes_seen)
 
     def mode_of(self, project: str, cfg: dict[str, Any] | None = None) -> str:
-        cfg = cfg or self._cfg()
-        return self.modes().get(project) or str(cfg.get("time.default_mode") or "remind")
+        modes, default = self._modes_and_default(cfg or self._cfg())
+        return modes.get(project) or default
+
+    def _modes_and_default(self, cfg: dict[str, Any]) -> tuple[dict[str, str], str]:
+        """The modes, and the mode of a project without one. While modes.json
+        is there but was never read, that is ``remind``: under ``auto`` a
+        project set to manual would start counting."""
+        with self._modes_lock:
+            modes = self.modes()
+            return modes, "remind" if self._modes_seen is None else str(cfg["time.default_mode"])
 
     def set_mode(self, project: str, mode: str) -> None:
         if mode not in MODES:
@@ -243,11 +256,13 @@ class AutoTimer:
         with self._lock:
             # Read strictly: a file that cannot be read is refused (409),
             # never written back holding this one project.
-            modes = {k: v for k, v in self._read("modes.json").items() if v in MODES}
-            modes[project] = mode
-            # Whole or not at all: a half-written file reads as "no modes",
-            # and the tick then closes every auto span that was open.
-            atomic_write(self.folder / "modes.json", json.dumps(modes, indent=1, sort_keys=True))
+            with self._modes_lock:
+                modes = {k: v for k, v in self._read("modes.json").items() if v in MODES}
+                modes[project] = mode
+                # Whole or not at all: a half-written file reads as "no modes",
+                # and the tick then closes every auto span that was open.
+                atomic_write(self.folder / "modes.json", json.dumps(modes, indent=1, sort_keys=True))
+                self._modes_seen = modes
             if mode != "auto":
                 self.suppress()
                 if project in self.spans:
@@ -322,8 +337,7 @@ class AutoTimer:
         folders = registered_project_dirs(self.root)
         if not folders:
             return {}
-        modes = self.modes()
-        default = str(cfg.get("time.default_mode") or "remind")
+        modes, default = self._modes_and_default(cfg)
         if not any((modes.get(project) or default) == "auto" for project in folders):
             return {}
         return {project: self._files_changed_at(project, folder) for project, folder in folders.items()}
@@ -591,8 +605,7 @@ class AutoTimer:
             # A beat during disk I/O belongs to the next tick, even if this one closes a span.
             observed_seq = self._seq
 
-        modes = self.modes()
-        default = str(cfg.get("time.default_mode") or "remind")
+        modes, default = self._modes_and_default(cfg)
         folders = registered_project_dirs(self.root)
         active = (
             self._pick_active(wall, grace, modes, default, folders, changed, beats, focus)
@@ -657,6 +670,7 @@ class AutoTimer:
 
     def status(self) -> dict[str, Any]:
         cfg = self._cfg()
+        modes, default = self._modes_and_default(cfg)
         idle_sec, how = self.read_idle()
         grace = int(cfg.get("time.grace_seconds") or 60)
         with self._lock:
@@ -668,8 +682,8 @@ class AutoTimer:
                 "idle_pause": bool(cfg.get("time.idle_pause", True)),
                 "idle_minutes": int(cfg.get("time.idle_minutes") or 10),
                 "grace_seconds": grace,
-                "default_mode": str(cfg.get("time.default_mode") or "remind"),
-                "modes": self.modes(),
+                "default_mode": default,
+                "modes": modes,
                 "working": [{"project": s.project, "entry_id": s.entry_id, "task_id": s.task_id, "top": s.top}
                             for s in self.spans.values()],
                 "away": list(self.away.values()),

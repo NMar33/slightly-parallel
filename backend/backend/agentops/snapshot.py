@@ -11,6 +11,11 @@ from . import contract as c
 from .store import Store
 
 
+def with_membership(store, project, agent):
+    facts = access.membership_facts(store, agent.agent_id, agent.session_ref, project)
+    return agent.model_copy(update=dict(facts))
+
+
 def project_agents(view, project):
     current = memberships.current(view)
     agents = {}
@@ -45,7 +50,8 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
             return c.Snapshot(project=project, version=max(1, cursor), cursor=cursor, registry=registry,
                               agents=list(project_agents(view, project).values()) if registry else [],
                               actions=config, objects=objects, scan=scan)
-        agents = project_agents(view, project)
+        agents = {key: with_membership(store, project, agent)
+                  for key, agent in project_agents(view, project).items()}
         if links is not None and finish_terminal_id:
             target = links.get(finish_terminal_id)
             if target and not target.get("helper") and target["agent_id"] in agents:
@@ -161,7 +167,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
 
 
 def wire(record) -> c.Fields:
-    return {"type": type(record).__name__, **record.model_dump(mode="json")}
+    return {"type": type(record).__name__, **c.public(record)}
 
 
 

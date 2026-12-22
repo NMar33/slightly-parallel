@@ -956,6 +956,37 @@ def test_not_typed_over_the_operators_half_typed_line(term) -> None:
 
 
 @needs_tmux
+@pytest.mark.parametrize("draft", ["", "half typed"], ids=["typed", "refused"])
+def test_a_send_reads_one_process_table_for_all_tabs(term, monkeypatch, draft) -> None:
+    """The check for a missed Stop and the reason of a refused send each list
+    every tab; walking the machine's processes once per tab held a send for seconds."""
+    import psutil
+
+    from backend import terminal_limit
+
+    c, root, work = term
+    _fake_agent(c, root, work, COORD)
+    sid, _ = _fake_agent(c, root, work, WORKER, typed=draft)
+    _chat(root, WORKER, terminal=sid, pending_turn=1, pending_started="2026-11-19T10:00:00")
+    walks, tables, listings = [], [], []
+    children, table, listing = psutil.Process.children, terminal_limit._process_parents, termlib.listing
+
+    def seen(calls, real):
+        def call(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(psutil.Process, "children", seen(walks, children))
+    monkeypatch.setattr(terminal_limit, "_process_parents", seen(tables, table))
+    monkeypatch.setattr(termlib, "listing", seen(listings, listing))
+    sent = _send(c, COORD, WORKER, "look")
+    assert sent.status_code == 201 and sent.json()["typed"] is not bool(draft), sent.text
+    assert sent.json()["message"]["wait_reason"] == ("draft" if draft else "")
+    assert len(listings) == 2 and len(tables) == 2 and not walks
+
+
+@needs_tmux
 def test_a_shell_in_front_gets_nothing(term) -> None:
     c, root, work = term
     got = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha", "label": "sh"})

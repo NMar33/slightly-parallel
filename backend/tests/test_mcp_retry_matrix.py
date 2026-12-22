@@ -62,7 +62,7 @@ def test_every_mcp_write_and_lens_has_a_retry_decision():
     assert set(ops_tools.SUMMARIES) == journaled | {"ops_read"}
     from backend.agentops.registry_transfer import HANDLERS
 
-    assert set(HANDLERS) == set(ops_tools.RESOURCE_FIELDS)
+    assert set(HANDLERS) | {"scan"} == set(ops_tools.RESOURCE_FIELDS)
     assert {"extend", "transfer", "release"} <= HANDLERS.keys()
     assert set(mcp_args.TOOL_ARGS["ops_resource"]) == {
         "action", "project", "request_id", "expected_cursor", "preview",

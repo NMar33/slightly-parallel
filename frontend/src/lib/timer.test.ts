@@ -18,5 +18,6 @@ describe('what you are working on', () => {
   it('a project with no mode of its own takes the default', () => {
     const st = { modes: { alpha: 'auto' }, default_mode: 'remind' } as never
     expect([modeOf(st, 'alpha'), modeOf(st, 'beta')]).toEqual(['auto', 'remind'])
+    expect(modeOf(undefined, 'alpha')).toBe('auto')
   })
 })

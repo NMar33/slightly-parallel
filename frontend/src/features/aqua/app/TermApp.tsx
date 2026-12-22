@@ -615,7 +615,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const { data: services } = useServices(kind === 'main')
   const [restoreOut, setRestoreOut] = useState<RestoreResult[] | null>(null)
   const [restoring, setRestoring] = useState(false)
-  const restoreQ = useRestoreNeeded(restoring)
+  const restoreQ = useRestoreNeeded(restoring, teamStrip.mirrors)
   const [restoreFailed, setRestoreFailed] = useState(false)
   const [restoreShut, setRestoreShut] = useState(false)
   const [resumeResults, setResumeResults] = useState<Record<string, { pending: boolean; text: string }>>({})
@@ -638,11 +638,11 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const restoreRows = restoreQ.data?.sessions ?? []
   const restoreProgress = restoreQ.data?.progress
   const showRestore = kind === 'main' && !restoreShut && (restoreRows.length > 0 || restoreOut !== null || restoreFailed || !!restoreProgress)
-  const runRestore = async () => {
+  const runRestore = async (activeOnly = false) => {
     setRestoring(true)
     setRestoreFailed(false)
     try {
-      const results = await act.restore()
+      const results = await act.restore(activeOnly)
       if (!results) {
         setRestoreFailed(true)
       } else if (results.length) {
@@ -1027,7 +1027,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     const previous = visibleTabs[i - 1]
     const ping = pingStatuses?.[s.agent_id]
     return (
-      <StripTab key={key} s={s} mirrorCount={s.mirror ? views?.count(s.id) ?? null : undefined} title={titleOf(s)} f={factsOf(s, tabInfo?.[s.id], nowMs)} index={i} on={on}
+      <StripTab key={key} teamMode={teamStrip.mirrors} s={s} mirrorCount={s.mirror ? views?.count(s.id) ?? null : undefined} title={titleOf(s)} f={factsOf(s, tabInfo?.[s.id], nowMs)} index={i} on={on}
         marked={markedTabs.some((tab) => tab.id === s.id)} dim={on && level !== 'chat'} alt={alt}
         waiting={waitingByAgent.get(s.agent_id)}
         pingWait={ping?.state === 'waiting_draft' && ping.terminal_id === s.id ? pingDraftWait(ping, nowMs) : undefined}
@@ -1292,7 +1292,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     <NewChatPage where={status.projects?.[projectHere] || projectHere}
       options={startOptions(offeredAgents(installed.data ?? null, currentAgent), (a) => { closePage('new'); void openAgent(a) })} />
   ) : pageOn === 'agents' ? (
-    <AgentsPage project={projectHere} now={nowMs} liveOf={liveOf}
+    <AgentsPage teamMode={teamStrip.mirrors} project={projectHere} now={nowMs} liveOf={liveOf}
       onGo={(sid) => go(sid)}
       onWake={(sid) => { const x = byId.get(sid); if (x) void sleepOne(x, false).then(() => go(sid)) }}
       onResume={resumeFromPage} many={resumeMany} />
@@ -1720,7 +1720,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           }}>{agentConfirm.tab ? t('Wake terminal') : t('Resume terminal')}</button>
         </div>
       </Modal>}
-      {showRestore && <RestoreCard rows={restoreRows} results={restoreOut} progress={restoreProgress} failedRequest={restoreFailed} running={restoring || !!restoreProgress} services={services ?? undefined} onRun={() => void runRestore()} onClose={() => { setRestoreShut(true); refocus() }} />}
+      {showRestore && <RestoreCard rows={restoreRows} results={restoreOut} progress={restoreProgress} failedRequest={restoreFailed} running={restoring || !!restoreProgress} services={services ?? undefined} onRun={() => void runRestore()} onActive={teamStrip.mirrors ? () => void runRestore(true) : undefined} onClose={() => { setRestoreShut(true); refocus() }} />}
       {flashText && (
         <div key={flashText.n} role="status" className="absolute bottom-16 left-1/2 -translate-x-1/2 z-[50] rounded-[999px] px-14 py-6 text-12 aq-fade"
           style={{ background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-md)', color: 'var(--text-primary)' }}>{flashText.text}</div>

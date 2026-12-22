@@ -1,6 +1,7 @@
 """MCP descriptions and shapes. No dependency on the server or its models."""
 _USAGE = {"resource_id", "expected_version", "workspace_id", "to"}
 RESOURCE_FIELDS = {
+    "scan": set(),
     "extend": {"resource_id", "expected_version", "expires_at"},
     "release": {"resource_id", "expected_version", "reason"},
     "transfer": {"resource_id", "expected_version", "to"},
@@ -10,14 +11,14 @@ RESOURCE_FIELDS = {
     "stop_writer": {"participation_id", "expected_version"},
 }
 SUMMARIES = {
-    "ops_resource": "Register an existing environment with purpose and expiry (null for permanent), change use, extend expiry, transfer responsibility, release with a reason or confirm writing stopped.",
+    "ops_resource": "Scan configured roots, register an existing environment with purpose and expiry (null for permanent), change use, extend expiry, transfer responsibility, release with a reason or confirm writing stopped.",
     "ops_replace": "Replace one participation, preview open obligations and explicitly grant new rights.",
     "ops_team": "Pause, resume or archive a team at expected_version. Preview open assignments first.",
     "ops_intent": "Declare internal helpers for current work or link a known launch ID.",
     "ops_work": "Create work or accept, go, start, wait, revise, complete or cancel an assignment.",
     "ops_request": "Request review at a hub, cancel, replace or hand over an active request.",
     "ops_result": "Report acceptance, progress or a result against an attempt, round and exact revision.",
-    "ops_spawn": "Set preview to true to check a new launch without starting it. Launch items with shared defaults and distinct keys. To retry, send a new request_id, the failed item ID in retry, expected_version and one matching item. Only workspace.path can change after a workspace or worktree failure.",
+    "ops_spawn": "Set preview to true to check a new launch without starting it. Launch items with shared defaults and distinct keys. To retry, send a new request_id, the failed item ID in retry, expected_version and one matching item. Only workspace.path can change when failed_step is workspace, worktree or directory.",
     "ops_read": "Read your visible team hubs and assignments, or check Registry availability.",
     "ops_graph": "Create a team by name or edit team_id at expected_version. Changes use hub, join (to), manager or rename.",
     "ops_access": "Preview, assign or delegate scoped permissions. Supply to and role_id, grant or revoke_id.",

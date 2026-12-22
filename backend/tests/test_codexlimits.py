@@ -288,16 +288,16 @@ def test_saved_deadline_can_disambiguate_a_success_in_the_repeated_hour(tmp_path
     monkeypatch.setattr(codexlimits, "detect", lambda: {"found": True})
     try:
         with monkeypatch.context() as zone:
-            zone.setenv("TZ", "Australia/Melbourne")
+            zone.setenv("TZ", "Europe/Berlin")
             time.tzset()
-            at = datetime(2026, 4, 5, 2, 30, 0, 125000, fold=0).timestamp()
+            at = datetime(2025, 10, 26, 2, 30, 0, 125000, fold=0).timestamp()
             codexlimits.poll(tmp_path, _values(**{"usage.codex_poll_hours": 1}), now=at, reader=lambda: {
                 "ok": True, "limits_line": codexlimits.limits_line(LIMITS_RESULT, hookshared.epoch_local(at)),
             })
             values = _values(**{"usage.codex_poll_hours": 6})
             assert not codexlimits.due(tmp_path, values, now=at + 6 * 3600 - 1)
             assert codexlimits.due(tmp_path, values, now=at + 6 * 3600)
-            assert codexlimits.state(tmp_path, values)["next_attempt"] == "2026-04-05T07:30:00"
+            assert codexlimits.state(tmp_path, values)["next_attempt"] == "2025-10-26T07:30:00"
     finally:
         time.tzset()
 

@@ -1,3 +1,4 @@
+import { replacementLabel } from '../../../agentops/Display'
 import { PingMark, usePingDescription } from '../PingMark'
 import { StallWord, showsAlertIcon, stallLine } from '../../../terminal/stall'
 import { waitingCount, waitingTitle, type WaitingMessage } from '../../../../lib/waitingMessages'
@@ -105,6 +106,7 @@ export interface TabProps {
   /** The group's lane under the tab, or undefined. */
   under?: string
   gapBefore: boolean
+  teamMode?: boolean
   mirrorCount?: number | null
   canClose: boolean
   waiting?: WaitingMessage[]
@@ -119,7 +121,7 @@ export interface TabProps {
 
 const TAB_DRAG = 'application/x-sp-terminal-tab'
 
-export function StripTab({ s, mirrorCount, title, f, index, on, marked, dim, alt, under, gapBefore, canClose, waiting, pingWait, tabRef, onSelect, onClose, onRename, onMenu, onDropTab }: TabProps) {
+export function StripTab({ s, teamMode, mirrorCount, title, f, index, on, marked, dim, alt, under, gapBefore, canClose, waiting, pingWait, tabRef, onSelect, onClose, onRename, onMenu, onDropTab }: TabProps) {
   const settings = useStripSettings()
   const [editing, setEditing] = useState(false)
   const input = useRef<HTMLInputElement>(null)
@@ -155,7 +157,8 @@ export function StripTab({ s, mirrorCount, title, f, index, on, marked, dim, alt
   const permText = s.agent_permission?.text && s.agent_permission.text !== s.stall?.screen
     ? s.agent_permission.text
     : undefined
-  const tip = [title, word, s.stall ? stallLine(s.stall) : undefined, s.agent_error?.text, permText, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
+  const mark = teamMode && replacementLabel(s.replacement)
+  const tip = [title, mark, word, s.stall ? stallLine(s.stall) : undefined, s.agent_error?.text, permText, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
   const style: CSSProperties = {
     paddingLeft: showClose ? 26 : 10,
     background: dim ? 'var(--aq-hover)' : on ? 'var(--aq-term-bg)' : marked ? 'var(--aq-accent-soft)' : undefined,
@@ -188,7 +191,7 @@ export function StripTab({ s, mirrorCount, title, f, index, on, marked, dim, alt
           onBlur={() => finish(true)} />
       ) : (
         <button ref={tabRef} type="button" role="tab" aria-selected={on} data-nodrag draggable={!!onDropTab}
-          aria-description={description || undefined} data-group-selected={marked || undefined} aria-label={[title, word, ping].filter(Boolean).join(' · ')}
+          aria-description={description || undefined} data-group-selected={marked || undefined} aria-label={[title, mark, word, ping].filter(Boolean).join(' · ')}
           onClick={onSelect}
           onDoubleClick={(e: MouseEvent) => { e.stopPropagation(); setEditing(true) }}
           onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData(TAB_DRAG, s.id) }}
@@ -204,7 +207,7 @@ export function StripTab({ s, mirrorCount, title, f, index, on, marked, dim, alt
           onKeyDown={(e) => { if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); onMenu(e.currentTarget) } else if (e.key === 'F2') { e.preventDefault(); setEditing(true) } }}
           title={tip}
           className="h-[var(--aq-tab-height,26px)] pr-10 inline-flex items-center gap-6 text-12 rounded-t-[6px] max-w-[190px] cursor-grab active:cursor-grabbing"
-          style={{ ...style, outline: marked ? '1px solid var(--brand)' : undefined, outlineOffset: marked ? -2 : undefined }}>
+          style={{ ...style, maxWidth: mark ? 300 : undefined, outline: marked ? '1px solid var(--brand)' : undefined, outlineOffset: marked ? -2 : undefined }}>
           {mirrorCount !== undefined && <span className="text-11">{t('Mirror')} {mirrorCount}</span>}
           {!showClose && (showsAlertIcon(s) ? <CircleAlert size={12} aria-hidden style={{ color: 'var(--status-amber)' }} /> : <Dot s={s} />)}
           {alt ? (
@@ -219,6 +222,7 @@ export function StripTab({ s, mirrorCount, title, f, index, on, marked, dim, alt
           ) : (
             <span className="truncate" data-tab-title>{title}</span>
           )}
+          {mark && <span className="truncate text-11">{mark}</span>}
           {!alt && <StallWord s={s} />}
           {waiting?.length ? <span className="shrink-0 text-10 tabular-nums" style={{ color: 'var(--aq-wait)' }}
             aria-label={reason} title={reason}>{waitingCount(waiting.length)}</span> : null}

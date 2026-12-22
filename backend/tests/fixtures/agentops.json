@@ -535,18 +535,24 @@
   ],
   "agents": [
     {
+      "active_member": false,
+      "replacement": null,
       "agent_id": "ag-00000001",
       "session_ref": "session-ag-00000001",
       "home": "app",
       "name": "Atlas"
     },
     {
+      "active_member": false,
+      "replacement": null,
       "agent_id": "ag-00000002",
       "session_ref": "session-ag-00000002",
       "home": "app",
       "name": "Vega"
     },
     {
+      "active_member": false,
+      "replacement": null,
       "agent_id": "ag-00000003",
       "session_ref": "session-ag-00000003",
       "home": "app",

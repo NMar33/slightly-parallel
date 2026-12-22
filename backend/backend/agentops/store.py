@@ -40,7 +40,7 @@ class Store:
 
     @classmethod
     @contextmanager
-    def open(cls, root, actor, view_store=None, *, write=False):
+    def open(cls, root, actor, view_store=None, *, write=False, timeout_s=file_safety.FILE_LOCK_TIMEOUT_S):
         if not actor:
             raise ValueError("Actor required")
         folder = Path(root) / "agentops"
@@ -52,7 +52,7 @@ class Store:
             lock = csvio.lock_path(path)
             if write:
                 folder.mkdir(exist_ok=True)
-            guard = file_safety.acquire_flock(lock, mode="a" if write else "r")
+            guard = file_safety.acquire_flock(lock, mode="a" if write else "r", timeout_s=timeout_s)
             with guard if write or lock.exists() else nullcontext():
                 ledger = journal(path)
                 try:
@@ -116,6 +116,24 @@ class Store:
     def events(self, after=0):
         return [c.Event(cursor=i, id=e, object_id=key, version=v, actor=a, at=t, reason=r)
                 for i, (e, key, v, a, t, r) in enumerate(self._state.events[after:], after + 1)]
+
+    def replacement(self, agent_id, session_ref, project) -> c.Replacement | None:
+        from ..hookshared import agent_name
+        from .access import member, visible_agent
+
+        fact = self._state.replacements.get((agent_id, session_ref))
+        if not fact:
+            return None
+        hub, successor, at = fact
+        if project not in self.get(c.Team, self.get(c.Hub, hub).team_id).projects:
+            return None
+        if self.actor != "operator":
+            if self.actor != agent_id:
+                return None
+            successor = visible_agent(self.view_store, successor, project)
+        meta = member(self.view_store, successor, project) if self.actor == "operator" else None
+        name = agent_name(meta) or None if meta else None
+        return c.Replacement(successor_id=successor, successor_name=name, at=at)
 
     def owner_history(self, resource: c.Resource) -> list[dict]:
         """Committed transitions only, with membership checked at read time."""

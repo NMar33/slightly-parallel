@@ -24,8 +24,9 @@ export default function AgentOpsPage() {
   const codes = projects.data?.projects.map(p => p.code) ?? []
   const project = codes.includes(selected) ? selected : codes[0] ?? ''
   const [section, navigate] = useState('teams')
-  const { mode, view, error } = useProjectView(project, section === 'settings')
-  const active = mode === true ? section : section === 'settings' ? section : 'teams'
+  const standalone = section === 'settings' || section === 'registry'
+  const { mode, view, error } = useProjectView(project, standalone)
+  const active = mode === true || standalone ? section : ''
   const [review, setReview] = useState(false)
   const cancelReview = () => setReview(false)
   if (review && mode !== true) cancelReview()
@@ -48,7 +49,7 @@ export default function AgentOpsPage() {
         <Switch on={mode === true} disabled={mode === undefined || change.isPending}
           label={t('Team mode')} onChange={enabled => enabled ? change.mutate(true) : setReview(true)} />
       }>
-        {(mode === true || active === 'settings') && <select aria-label={t('Project')} className={FIELD} value={project}
+        {(mode === true || standalone) && <select aria-label={t('Project')} className={FIELD} value={project}
           onChange={e => { select(e.target.value); pick('') }}>
           {codes.map(code => <option key={code}>{code}</option>)}
         </select>}
@@ -70,9 +71,9 @@ export default function AgentOpsPage() {
       <PillGroup label="AgentOps" wrap value={active} clearable={false} onChange={navigate}
         options={mode === true ? [
           ['teams', t('Teams')], ['roles', t('Roles')], ['types', t('Connection types')],
-          ['models', t('Models and tiers')], ['settings', t('Settings')],
-        ] : [['teams', t('Team mode')], ['settings', t('Settings')]]} />
-      {view && (active === 'settings' || (mode === true && view.enabled)) && <>
+          ['models', t('Models and tiers')], ['registry', 'Registry'], ['settings', t('Settings')],
+        ] : [['registry', 'Registry'], ['settings', t('Settings')]]} />
+      {view && (standalone || (mode === true && view.enabled)) && <>
         {(active === 'teams' || (team && ['models', 'types'].includes(active))) && (
           team ? <select className={FIELD} aria-label={t('Team')} value={team.id} onChange={e => pick(e.target.value)}>
             {view.teams.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -80,8 +81,8 @@ export default function AgentOpsPage() {
         {active !== 'teams'
           ? <Catalog key={JSON.stringify([project, team?.id, active])} section={active} view={view} team={team} />
           : <>
-              <TeamActions key={JSON.stringify([project, team?.id])} view={view} team={team} pick={pick} />
-              {team && <TeamGraph key={JSON.stringify([project, team.id])} view={view} team={team} open={showTerminal} />}
+              <TeamActions key={JSON.stringify(['actions', project, team?.id])} view={view} team={team} pick={pick} />
+              {team && <TeamGraph key={JSON.stringify(['graph', project, team.id])} view={view} team={team} open={showTerminal} />}
           </>}
       </>}
     </div>

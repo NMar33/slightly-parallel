@@ -1,4 +1,4 @@
-import { label, placeLabel, Revision } from './Display'
+import { label, placeLabel, replacementLabel, Revision } from './Display'
 import { t } from '../../i18n/scope/aqua'
 import { TH } from '../../components/ui'
 import { memberGroups } from './graphData'
@@ -91,7 +91,7 @@ export function WorkTable({ team }: { team: TeamView }) {
         const { name, id, cli, model, state } = group[0]!
         const waits = group.flatMap(m => m.waits ?? [])
         // Neither the workspace base nor the submitted revision describes current HEAD.
-        const cells = [[name, id], [cli, model], group.map(m => {
+        const cells = [[name, replacementLabel(group[0]!.replacement), id].filter(Boolean), [cli, model], group.map(m => {
           if (!m.workspace) return
           const kind = placeLabel(m.workspaceKind, sharing.get(m.workspace)?.size)
           return kind ? <><span>{kind}</span><div>{m.workspace}</div></> : m.workspace

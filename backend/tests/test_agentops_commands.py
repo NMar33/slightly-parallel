@@ -575,3 +575,35 @@ def test_registry_snapshot(page, world, monkeypatch):  # noqa: F811
                 store.edit(use, "ended", ended_at=c.timestamp())
     stale = post(page, "ops_read", "read").json()
     assert "stop_use" not in stale["actions"][key]["allowed"]
+
+
+def test_scan_route(page, world):  # noqa: F811
+    from backend.agentops import contract as c
+    from backend.agentops.store import Store
+
+    def actions():
+        return post(page, "ops_read", "Atlas").json()["actions"]["project"]
+
+    def scan(**kwargs):
+        return post(page, "ops_resource", "Sol", action="scan", **kwargs)
+
+    assert scan().status_code == 409
+    assert post(page, "ops_config", "Vega", settings={"registry": True}).is_success
+    assert "scan" in actions()["blocked"]
+    assert scan().status_code == 409
+    folder = world.data_root.resolve() / "Sirius"
+    (folder / "Nova").mkdir(parents=True)
+    assert post(page, "ops_config", "Astra", expected_version=1,
+                settings={"scan_roots": [str(folder)], "scan_interval_minutes": 0}).is_success
+    assert "scan" in actions()["allowed"]
+    assert scan(address="Atlas").status_code == 422
+    assert scan(expected_cursor=False).status_code == 409
+    assert scan(preview=True).is_success
+    with Store.open(world.data_root, "operator", world) as store:
+        assert not store.all(c.Observation)
+    result = scan()
+    assert result.is_success and scan().json() == result.json()
+    with Store.open(world.data_root, "operator", world) as store:
+        assert len(store.all(c.Observation)) == 1
+    row, = post(page, "ops_read", "Sol").json()["scan"]["candidates"]
+    assert row["address"] == str(folder / "Nova")

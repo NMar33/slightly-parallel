@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { ApiError, newRequestId, postJson } from '../../lib/getJson'
 
-type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace'
+type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace' | 'ops_resource'
 
 export interface Edit {
   op: Operation
@@ -31,6 +31,9 @@ export interface LaunchItem {
 }
 
 export interface Result {
+  resource_id?: string
+  remaining_users?: number
+  status?: string
   cursor?: number
   awaiting_acceptance?: boolean
   next_step?: string

@@ -90,6 +90,13 @@ def admit(root, operation, body, *, store=None):
         refuse(c.ErrorCode.TEAM_STOPPED, "Team mode is off", 409)
 
 
+def check_cursor(store, body):
+    if "expected_cursor" in body:
+        expected = body["expected_cursor"]
+        if type(expected) is not int or expected != store.cursor:
+            refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh the preview", 409, fields=["cursor"])
+
+
 def execute(view, actor, operation, body, *, hub=None):
     from . import registry
 
@@ -100,6 +107,10 @@ def execute(view, actor, operation, body, *, hub=None):
         # Validate first use before opening a write transaction, then check again under lock.
         run(view, actor, operation, body | {"preview": True})
     try:
+        # Unlike the transactional resource HANDLERS, a scan releases the journal during filesystem I/O.
+        if operation == "ops_resource" and body.get("action") == "scan":
+            from . import registry_scan
+            return registry_scan.run(view, actor, body)
         if "revision" in body:
             requests.revision(body["revision"])
         guard = (replacement.barrier(view, actor, body, hub)
@@ -120,9 +131,7 @@ def execute(view, actor, operation, body, *, hub=None):
                            else requests.withdraw}[operation]
                 def perform():
                     cursor = store.cursor
-                    if "expected_cursor" in body and (
-                            type(body["expected_cursor"]) is not int or body["expected_cursor"] != cursor):
-                        refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh the preview", 409, fields=["cursor"])
+                    check_cursor(store, body)
                     result = handler(store, body)
                     if body.get("preview") and operation in ("ops_replace", "ops_team", "ops_resource"):
                         result["cursor"] = cursor
@@ -139,7 +148,7 @@ def execute(view, actor, operation, body, *, hub=None):
 
 
 def read_own(view, actor, body):
-    from .snapshot import summarize, wire
+    from .snapshot import summarize, wire, with_membership
     project, team = body["project"], body.get("team_id")
     with Store.open(view.data_root, actor, view) as store:
         check_actor(store, body)
@@ -148,7 +157,13 @@ def read_own(view, actor, body):
             refuse(c.ErrorCode.TEAM_STOPPED, "Team mode and Registry are off", 409)
         records = []
         actions = {}
+        agents = []
         if enabled:
+            binding = memberships.agent_view(view, actor, for_write=True)
+            if not binding or project not in binding.members:
+                refuse(c.ErrorCode.NO_MEMBERSHIP, "Current project member required")
+            current = c.Agent(agent_id=actor, session_ref=body["session_id"], home=binding.home)
+            agents.append(with_membership(store, project, current))
             teams = {t.id: t for t in store.all(c.Team) if project in t.projects and (not team or team == t.id)}
             hubs = {h.id: h for h in store.all(c.Hub) if h.team_id in teams}
             seats = [p for p in access.active_seats(store, actor, body["session_id"]) if p.hub_id in hubs]
@@ -185,7 +200,7 @@ def read_own(view, actor, body):
             objects.extend(writer_places(store, project, body["session_id"], team))
             scan = registry_read.project_records(store, project, objects, actions)
         return c.Snapshot(project=project, scan=scan, version=max(1, store.cursor), team_mode=enabled, registry=registry,
-                          cursor=store.cursor, actions=actions, objects=objects).model_dump(mode="json")
+                          cursor=store.cursor, actions=actions, objects=objects, agents=agents).model_dump(mode="json")
 
 
 def review_records(store, project, hubs, works, actor=None):

@@ -12,9 +12,46 @@ def visible_agent(view, agent_id, project):
     return agent_id if agent_id and member(view, agent_id, project) else None
 
 
-def active_seats(store: Store, agent_id: str, session_ref: str) -> list[c.Participation]:
-    return [p for p in store.all(c.Participation)
+def seat_index(store: Store):
+    index = {}
+    for seat in store.all(c.Participation):
+        index.setdefault((seat.agent_id, seat.session_ref), []).append(seat)
+    return index
+
+
+def active_seats(store: Store, agent_id: str, session_ref: str, *, index=None) -> list[c.Participation]:
+    seats = store.all(c.Participation) if index is None else index.get((agent_id, session_ref), ())
+    return [p for p in seats
             if p.agent_id == agent_id and p.session_ref == session_ref and p.left_at is None]
+
+
+def active_member(store: Store, agent_id: str, session_ref: str, project: str, *, index=None) -> bool:
+    seats = active_seats(store, agent_id, session_ref, index=index)
+    if not seats:
+        return False
+    binding = member_binding(store.view_store, agent_id, project)
+    if not binding or binding[0]["session_ref"] != session_ref:
+        return False
+    for seat in seats:
+        team = store.get(c.Team, store.get(c.Hub, seat.hub_id).team_id)
+        if project in team.projects and team.status != "archived":
+            return True
+    return False
+
+
+class MembershipFacts(c.Model):
+    active_member: bool = False
+    replacement: c.Replacement | None = None
+
+
+def membership_facts(store: Store, agent: str, session: str, project: str, *, index=None) -> MembershipFacts:
+    active = active_member(store, agent, session, project, index=index)
+    replacement = store.replacement(agent, session, project)
+    if replacement:
+        binding = member_binding(store.view_store, agent, project)
+        if not binding or binding[0]["session_ref"] != session:
+            replacement = None
+    return MembershipFacts(active_member=active, replacement=replacement)
 
 
 def member(view_store, agent_id, project):

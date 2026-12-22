@@ -1573,6 +1573,18 @@ def find_git_root_fast(path: Path) -> Path | None:
 _MAX_SYMREF_DEPTH = 4
 
 
+def packed_refs(lines, *, strict: bool = False):
+    """Yield names and normalized OIDs. HEAD lookup tolerates unrelated malformed lines."""
+    for line in lines:
+        if not line or line[0] in ("#", "^"):
+            continue
+        parts = (line if strict else line.strip()).split(" ", 1)
+        if len(parts) == 2 and _FULL_SHA_RE.fullmatch(parts[0].lower()):
+            yield parts[1], parts[0].lower()
+        elif strict:
+            raise ValueError("Invalid packed ref")
+
+
 def _fast_head(repo: Path) -> str:
     """Resolve HEAD to a commit SHA purely from .git files (including worktrees and packed-refs)."""
     try:
@@ -1618,14 +1630,10 @@ def _fast_head(repo: Path) -> str:
                 continue
             packed = common_dir / "packed-refs"
             if packed.is_file():
-                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not line or line[0] in ("#", "^"):
-                        continue
-                    parts = line.strip().split(" ", 1)
-                    if len(parts) == 2 and parts[1] == cur_ref:
-                        oid = parts[0].lower()
-                        if _FULL_SHA_RE.fullmatch(oid):
-                            return oid
+                lines = packed.read_text(encoding="utf-8", errors="replace").splitlines()
+                for name, oid in packed_refs(lines):
+                    if name == cur_ref:
+                        return oid
             return ""
     except (MirrorError, OSError, UnicodeDecodeError, ValueError):
         return ""

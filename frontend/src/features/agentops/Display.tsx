@@ -1,10 +1,30 @@
 import type { ReactNode } from 'react'
 import { t, tc } from '../../i18n/scope/aqua'
-import type { Values } from './view'
+import { agentLabel } from '../../utils/agentLabel'
+import type { TeamFacts, Values } from './view'
 
 const labels = new Map([
   ['connected', tc('ops', 'connected')],
   ['started', tc('ops', 'started')],
+  ['branch', t('Branch')],
+  ['directory', t('Directory')],
+  ['environment', t('Environment')],
+  ['registry_register', t('Register environment')],
+  ['registry_use', t('Use environment')],
+  ['registry_stop_use', t('Stop using')],
+  ['registry_transfer', t('Transfer responsibility')],
+  ['registry_extend', t('Change expiry')],
+  ['registry_release', t('Release resource')],
+  ['candidate', t('Candidate')],
+  ['resource_review', t('Needs review')],
+  ['released', t('Released')],
+  ['missing', t('Resource missing')],
+  ['not_run', t('No scan performed')],
+  ['ok', t('Scan completed')],
+  ['partial', t('Partial scan')],
+  ['error', t('Scan failed')],
+  ['scan_interval_minutes', t('Scan interval (minutes)')],
+  ['escalation_minutes', t('Escalation delay (minutes)')],
   ['waiting', tc('ops', 'waiting')],
   ['available', tc('ops', 'available')],
   ['unavailable', tc('ops', 'unavailable')],
@@ -28,6 +48,7 @@ const labels = new Map([
   ['starting', tc('ops', 'starting')],
   ['withdrawn', tc('ops', 'withdrawn')],
   ['transferred', tc('ops', 'transferred')],
+  ['participant_replaced', tc('participant', 'replaced')],
   ['replaced', tc('ops', 'replaced')],
   ['cancelled', tc('ops', 'cancelled')],
   ['archived', tc('ops', 'archived')],
@@ -36,6 +57,9 @@ const labels = new Map([
   ['unknown', tc('ops', 'unknown')],
   ['cli', tc('ops', 'cli')],
   ['agent', tc('ops', 'agent')],
+  ['declared', t('Declared')],
+  ['observed', t('Observed by CLI')],
+  ['parent', t('Confirmed by parent')],
   ['timer', tc('ops', 'timer')],
   ['server', tc('ops', 'server')],
   ['workspace_project', t('Shared project directory')],
@@ -87,6 +111,12 @@ const labels = new Map([
 
 export function label(code?: string) {
   return code ? labels.get(code) ?? t('Unknown') + ' · ' + code : t('Unknown')
+}
+
+export function replacementLabel(fact: TeamFacts['replacement']) {
+  if (!fact) return ''
+  const next = fact.successor_id && agentLabel({ agent_id: fact.successor_id, agent_name: fact.successor_name })
+  return [label('participant_replaced'), next].filter(Boolean).join(' → ')
 }
 
 export function PermissionNames({ actions }: { actions: string[] }) {

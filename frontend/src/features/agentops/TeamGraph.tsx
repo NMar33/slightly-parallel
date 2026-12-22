@@ -1,4 +1,5 @@
-import { label, PermissionNames, placeLabel } from './Display'
+import { label, PermissionNames, placeLabel, replacementLabel } from './Display'
+import { Observations } from './Observations'
 import { Queue, WorkTable } from './Activity'
 import { useState } from 'react'
 import { PillGroup } from '../../components/PillGroup'
@@ -19,6 +20,7 @@ function AgentCard({ member, open, named }: { member: Member; open: Open; named:
       {!named && (terminal
         ? <Button variant="link" size="bare" className="self-start font-semibold" onClick={() => open(terminal)}>{name}</Button>
         : <strong>{name}</strong>)}
+      {member.replacement && <span>{replacementLabel(member.replacement)}</span>}
       <code className="text-11 text-tertiary">{id}</code>
       <span>{[role, cli, model].filter(Boolean).join(' · ')}</span>
       {!state && !member.wait && <span>{t('Unknown')}</span>}
@@ -34,6 +36,7 @@ function AgentCard({ member, open, named }: { member: Member; open: Open; named:
           {state && <time dateTime={state.at}>{new Date(state.at).toLocaleString()}</time>}
         </div>
       </details>
+      {member.helpers && <Observations helpers={member.helpers} />}
       {reason && <span className="text-secondary">{reason}</span>}
     </div>
   )

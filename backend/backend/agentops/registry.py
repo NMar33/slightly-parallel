@@ -1,4 +1,5 @@
 """Registry policy and ownership transitions inside the launch transaction."""
+from itertools import chain
 from pathlib import Path
 
 from . import contract as c
@@ -61,9 +62,9 @@ def handover(store: Store, item: c.Item, agent: c.Agent, place: c.Workspace) -> 
         store.edit(place, "ready", writer_id=agent.agent_id)
     for key in place.owned:
         resource = store.get(c.Resource, key)
-        if resource.owner != item.coordinator_id or resource.status != "active":
+        if resource.owner != item.coordinator_id or resource.status not in c.LIVE_STATUSES:
             raise InvalidWorkspace("Resource ownership changed")
-        store.edit(resource, "ready", owner=agent.agent_id)
+        store.edit(resource, "ready", owner=agent.agent_id, status="active", notification_key=None)
         store.add(c.Use, "ready", resource_id=key, agent_id=agent.agent_id, workspace_id=place.id)
 
 
@@ -91,21 +92,71 @@ def remaining_users(uses) -> dict[str, int]:
     return {key: len(agents) for key, agents in users.items()}
 
 
-def scan_state(store: Store, project: str) -> dict:
+def scan_recipients(store: Store, project: str) -> set[str]:
+    """Use the same current coordinator sessions for Soft and candidate visibility."""
+    from . import pool
+
+    if not store.view_store:
+        return set()
+    enabled = flags(store.view_store.data_root, project, store=store)
+    if not enabled.team or not enabled.registry:
+        return set()
+    return {seat.agent_id for hub, team in pool.coordinating_hubs(store) if project in team.projects
+            for seat in pool.eligible(store, project, hub)}
+
+
+def _scans(store: Store, project: str, *, visible_roots: set[str] | None = None):
     """Use publication order, including when two checks share the same timestamp."""
     scans = {o.id: o for o in store.all(c.Observation)
              if o.source == "timer" and o.external_id == project and o.fact.startswith("scan:")}
     if scans:
+        config = settings(store, project) if visible_roots is not None else None
         for event in reversed(store.events()):
-            row = scans.get(event.object_id)
-            if row is None:
-                continue
-            status, _, count = row.fact.removeprefix("scan:").partition(":")
-            try:
-                errors = int(count)
-            except ValueError:
-                errors = -1
-            if status not in ("ok", "partial", "error", "not_run") or errors < 0:
-                status, errors = "error", 1
-            return {"at": row.at.isoformat(), "status": status, "errors": errors}
-    return {"at": None, "status": "not_run", "errors": 0}
+            # Do not reinterpret an older inventory under a newly allowed parent.
+            if config and event.object_id == config.id and visible_roots is not None:
+                previous = store.find(c.ProjectSettings, config.id, event.version - 1)
+                visible_roots.intersection_update(previous.scan_roots if previous else ())
+            if event.object_id in scans:
+                yield scans[event.object_id]
+
+
+def scan_candidates(store: Store, project: str, *, scans=None) -> list[c.ScanCandidate] | None:
+    rows = _scans(store, project) if scans is None else scans
+    return next((row.candidates for row in rows if row.candidates is not None), None)
+
+
+def in_scan_roots(item: c.ScanCandidate, roots: list[str]) -> bool:
+    """Inventory examines the root itself or its immediate children. Never follow paths on read."""
+    def covered(value):
+        if not value:
+            return False
+        path = Path(value)
+        return (path.is_absolute() and ".." not in path.parts
+                and any(root in (path, path.parent) for root in map(Path, roots)))
+
+    if item.kind == "branch":
+        return covered(item.repository)
+    return covered(item.address) and (item.repository is None or covered(item.repository))
+
+
+def scan_state(store: Store, project: str) -> dict:
+    config = settings(store, project)
+    roots = set(config.scan_roots if config else ())
+    scans = _scans(store, project, visible_roots=roots)
+    row = next(scans, None)
+    if row is None:
+        return {"at": None, "status": "not_run", "errors": 0}
+    status, _, count = row.fact.removeprefix("scan:").partition(":")
+    try:
+        errors = int(count)
+    except ValueError:
+        errors = -1
+    if status not in c.SCAN_STATUSES or errors < 0:
+        status, errors = "error", 1
+    result: dict = {"at": row.at.isoformat(), "status": status, "errors": errors}
+    if store.actor == "operator" or store.actor in scan_recipients(store, project):
+        candidates = scan_candidates(store, project, scans=chain((row,), scans))
+        if candidates is not None:
+            allowed = list(roots)
+            result["candidates"] = [item.model_dump(mode="json") for item in candidates if in_scan_roots(item, allowed)]
+    return result

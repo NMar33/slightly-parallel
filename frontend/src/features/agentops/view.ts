@@ -1,3 +1,4 @@
+import type { RegistryData } from './registryData'
 import type { LaunchItem } from './commands'
 import type { GraphData } from './graphData'
 
@@ -7,7 +8,13 @@ export interface Seat {
   workspaceVersion?: number
 }
 
-export interface Member {
+export interface TeamFacts {
+  active_member?: boolean
+  replacement?: { successor_id: string | null; successor_name?: string | null; at: string } | null
+}
+
+export interface Member extends TeamFacts {
+  helpers?: import('./helperRecords').HelperRecords
   seat?: Seat
   id: string
   name: string
@@ -49,6 +56,9 @@ export interface ProjectSettings {
   registry?: boolean
   create_roots?: string[]
   scan_roots?: string[]
+  scan_active?: boolean
+  scan_interval_minutes?: number
+  escalation_minutes?: number
   base?: string | null
   tiers?: Record<string, ModelChoice>
   model_defaults?: ModelChoice
@@ -72,6 +82,7 @@ export interface ProjectView {
   pending: { id: string; label: string }[]
   teams: TeamView[]
   settings: ProjectSettings
+  registry?: RegistryData
   roles: RoleOption[]
   agents: AgentOption[]
   permission: (id: string, action: string) => Permission

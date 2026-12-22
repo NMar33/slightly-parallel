@@ -203,9 +203,9 @@ def test_task_note_window_uses_elapsed_seconds_across_dst(client, monkeypatch):
         monkeypatch.setattr(story, "_note_now", lambda: stamp)
 
     start = {"type": "article", "body": "Spring clock change"}
-    clock("2026-10-04T01:59:59+10:00")
+    clock("2026-03-29T01:59:59+01:00")
     first = client.post(path, json=start)
-    clock("2026-10-04T03:00:01+11:00")
+    clock("2026-03-29T03:00:01+02:00")
     again = client.post(path, json=start)
     assert first.status_code == 201 and again.status_code == 200
     assert again.json()["note"]["id"] == first.json()["note"]["id"]
@@ -216,9 +216,9 @@ def test_task_note_window_distinguishes_the_repeated_dst_hour(client, monkeypatc
 
     path = f"/api/tasks/{_task(client)}/notes"
     body = {"type": "article", "body": "Autumn clock change"}
-    monkeypatch.setattr(story, "_note_now", lambda: datetime.fromisoformat("2026-04-05T02:10:00+11:00"))
+    monkeypatch.setattr(story, "_note_now", lambda: datetime.fromisoformat("2025-10-26T02:10:00+02:00"))
     first = client.post(path, json=body)
-    monkeypatch.setattr(story, "_note_now", lambda: datetime.fromisoformat("2026-04-05T02:10:00+10:00"))
+    monkeypatch.setattr(story, "_note_now", lambda: datetime.fromisoformat("2025-10-26T02:10:00+01:00"))
     second = client.post(path, json=body)
     assert first.status_code == second.status_code == 201
     assert first.json()["note"]["id"] != second.json()["note"]["id"]

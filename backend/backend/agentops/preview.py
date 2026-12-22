@@ -79,7 +79,7 @@ class Preview(Store):
     def _write(self, record, transition):
         if isinstance(record, c.Effect):
             raise HTTPException(422, "Preview cannot issue effects")
-        self._pending.append((self._id(c.Event), type(record).__name__, record.model_dump(mode="json"), transition))
+        self._pending.append((self._id(c.Event), type(record).__name__, c.public(record), transition))
         return record
 
     def once(self, operation, body, apply):

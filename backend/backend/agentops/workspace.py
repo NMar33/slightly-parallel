@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import termlib
+from .. import file_safety, termlib
 
 GIT_TIMEOUT_S = 120
 
@@ -53,11 +53,11 @@ def checked(path: Path) -> Path:
 
 def open_directory(parent: Path) -> int:
     """Open every component without following links, keeping the parent pinned for mkdirat."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(parent.anchor, flags)
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = file_safety.open_nofollow(parent.anchor, flags)
     try:
         for part in parent.parts[1:]:
-            child = os.open(part, flags, dir_fd=fd)
+            child = file_safety.open_nofollow(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
         return fd
