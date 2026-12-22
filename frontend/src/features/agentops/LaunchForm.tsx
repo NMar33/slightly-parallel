@@ -2,14 +2,14 @@ import { Place } from './Display'
 import { useRef, useState } from 'react'
 import { Confirm } from '../../components/Confirm'
 import { Button } from '../../components/primitives/Button'
-import { FIELD } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { useFormValidation } from '../../hooks/useFormValidation'
 import { t } from '../../i18n/scope/aqua'
 import { useReview } from './commands'
 import { GraphEditor } from './GraphEditor'
 import { ReviewModal } from './GraphReview'
-import { LaunchFields, launchLabel, workspace, type Options } from './LaunchFields'
-import { ItemResult } from './LaunchResults'
+import { ContextFields, creationBlock, LaunchFields, registered, workspace, type Options } from './LaunchFields'
+import { ItemResult, LaunchContext, WorkspaceUsers } from './LaunchResults'
 import { validChoice } from './ModelFields'
 import type { ProjectView, TeamView } from './view'
 
@@ -19,14 +19,19 @@ interface Draft extends Options {
   work?: string
 }
 
-function packet(team: TeamView, defaults: Options, drafts: Draft[]) {
+function packet(view: ProjectView, team: TeamView, defaults: Options, drafts: Draft[]) {
   const { model, ...fields } = defaults
+  function place(row: Draft) {
+    const chosen = row.workspace && workspace(row.workspace, defaults.workspace)
+    const resource = chosen?.resource_id && registered(view).find(r => r.id === chosen.resource_id)
+    return resource ? { ...chosen, resource_version: resource.version } : chosen
+  }
   return {
     team_id: team.id,
     defaults: { ...fields, ...model, mode: 'new' },
     items: drafts.map(({ model, ...row }) => ({
-      ...row, name: row.name.trim(), mode: 'new', ...model,
-      workspace: row.workspace && workspace(row.workspace, defaults.workspace),
+      ...row, name: row.name.trim(), mode: row.mode ?? 'new', ...(row.mode !== 'fork' && model),
+      workspace: place({ model, ...row }),
     })),
   }
 }
@@ -48,29 +53,32 @@ export function LaunchForm({ view, team, close }: {
   const versions = JSON.stringify([team.version, view.settings.version,
     drafts.map(d => view.roles.find(r => r.id === (d.role_id || defaults.role_id))?.version)])
   const stale = checked !== versions
-  const valid = !changed && (withPreview || drafts.length === 1) && validChoice(defaults.model) && drafts.every(d => validChoice(d.model))
+  const valid = !changed && (withPreview || drafts.length === 1) && validChoice(defaults.model) && drafts.every(d => (d.mode === 'fork' || validChoice(d.model)) &&
+    !creationBlock(workspace(d.workspace, defaults.workspace), view.settings))
   const result = preview.data?.preview === true ? preview.data.items : undefined
   const matching = result && result.length === drafts.length &&
     drafts.every(d => result.some(r => r.key === d.key && r.parameters?.name === d.name.trim() &&
       r.expected && typeof r.expected === 'object' && !Array.isArray(r.expected)))
   const shared = drafts.length > 1
   const hasDefaults = !!(defaults.hub_id || defaults.role_id || defaults.start ||
-    Object.keys(defaults.model).length || defaults.workspace?.type === 'worktree')
+    Object.keys(defaults.model).length || (defaults.workspace && defaults.workspace.type !== 'project'))
   const canCreate = view.permission(team.id, 'ops_graph').allowed
   const title = t('Launch')
   const heading = <h2>{title} · {view.project} · {team.name}</h2>
   const confirmed = save.data?.items?.map(item =>
     team.launches.flatMap(l => l.items).find(row => row.id === item.id && Number(row.version) >= Number(item.version)) ?? item)
   const confirmation = confirmed ? <div role="status">
-    {confirmed.map(item => <ItemResult key={item.key} item={item} />)}
+    {confirmed.map(item => <div key={item.key}><ItemResult item={item} /><LaunchContext view={view} item={item} /><WorkspaceUsers view={view} item={item} /></div>)}
   </div> : <>
     {preview.isPending && <p role="status">{t('Checking changes')}</p>}
     {preview.refusal && <p role="alert">{preview.refusal}</p>}
     {preview.isSuccess && !matching && <p role="alert">{t('Launch settings could not be verified. Preview again.')}</p>}
     {matching && result.map(item => <div key={item.key}>
       <ItemResult item={item} />
+      <LaunchContext view={view} item={item} />
       <p>{t('Start')} · {item.parameters.start === 'go' ? t('Start now') : t('Wait')}</p>
       <Place value={item.parameters.workspace} />
+      <WorkspaceUsers view={view} item={item} />
     </div>)}
     {save.refusal && <p role="alert">{save.refusal}</p>}
     {save.isPending && <p role="status">{t('Saving')}</p>}
@@ -96,10 +104,10 @@ export function LaunchForm({ view, team, close }: {
         if (missing) {
           const group = event.currentTarget.querySelector(`[data-launch="${missing.key}"]`)
           validation.reject(event.currentTarget, missing.key + '-start', [missing.name.trim(), t('Start'), t('Fill in this field.')].join(' · '))
-          group?.querySelector<HTMLButtonElement>('[role="radio"]')?.focus()
+          group?.querySelector<HTMLButtonElement>(`[role="radiogroup"][aria-label="${t('Start')}"] [role="radio"]`)?.focus()
           return
         }
-        const body = packet(team, defaults, drafts)
+        const body = packet(view, team, defaults, drafts)
         if (withPreview) {
           record(versions)
           review({ op: 'ops_spawn', body })
@@ -112,14 +120,6 @@ export function LaunchForm({ view, team, close }: {
       }}>
       <fieldset className="flex flex-col gap-12 min-w-0" disabled={save.isPending || save.isError}>
         <div className="flex items-center gap-10 flex-wrap">
-          <label className={launchLabel}>{t('Context')}
-            <select className={FIELD} value="new" disabled>
-              <option value="new">New</option>
-              <option disabled>Fork</option>
-              <option disabled>Inherit</option>
-            </select>
-          </label>
-          <p>{t('This server has not enabled Fork or Inherit.')}</p>
           {canCreate && <Button className="self-start" onClick={() => create(true)}>{t('New hub')}</Button>}
         </div>
         {(shared || hasDefaults) && <fieldset className="flex flex-col gap-10 min-w-0">
@@ -134,15 +134,16 @@ export function LaunchForm({ view, team, close }: {
           return <fieldset key={draft.key} data-launch={draft.key} className="flex flex-col gap-10 min-w-0 border-t border-border-default">
             <legend className="text-13 font-semibold py-8 pr-8 break-words">{draft.name.trim() || `${t('Agent')} ${index + 1}`}</legend>
             <div className="grid grid-cols-2 gap-12">
-              <label className={launchLabel}>{t('Name')} <input className={FIELD} required maxLength={80} pattern=".*\S.*"
+              <label className={FIELD_LABEL}>{t('Name')} <input className={FIELD} required maxLength={80} pattern=".*\S.*"
                 {...validation.field(draft.key)} value={draft.name} onChange={e => update({ name: e.target.value })} /></label>
-              {view.graph.works.length > 0 && <label className={launchLabel}>{t('Work')}
+              {view.graph.works.length > 0 && <label className={FIELD_LABEL}>{t('Work')}
                 <select className={FIELD} value={draft.work ?? ''} onChange={e => update({ work: e.target.value || undefined })}>
                   <option value="">—</option>
                   {view.graph.works.map(w => <option key={w.id} value={w.id}>{w.goal} · {w.id}</option>)}
                 </select>
               </label>}
             </div>
+            <ContextFields view={view} value={draft} change={update} />
             <LaunchFields view={view} team={team} value={draft} change={update} defaults={defaults} />
             {shared && <Button className="self-start" onClick={() =>
               setDrafts(all => all.filter(row => row.key !== draft.key))}>{t('Remove')}</Button>}

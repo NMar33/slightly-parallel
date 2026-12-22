@@ -913,6 +913,12 @@ The server stores messages in `<data root>/sp.sqlite`. Each message has `id` (`m
 `landed_at` and `landed_turn` (the prompt the marker came in as),
 `read_at`. Each message is taken once, by the first way that reaches it.
 
+The first startup after upgrading needs write access to sp.sqlite. It adds
+`delivery` and `team_id` to messages and keeps schema version 1. After a
+downgrade, the older server delivers pending Soft and Hard messages as
+normal messages. If the original row has been removed but its request key
+remains in retired_requests, retrying with that key can return a conflict.
+
 On first startup the server imports the old ledger and its monthly archives,
 checks the row counts, and renames the source files to `*.csv.imported`.
 Capture hooks leave delivery receipts beside their chat for the server to
@@ -2951,6 +2957,32 @@ The agent's `home` is independent. On a session, `last_write_source` of `capture
 identifies `last_write_project` and `last_write_at` as the last recorded chat
 turn. This timestamp says nothing about task updates. Unknown facts are null.
 
+With `overview` true, each visible Participation also has `overview`. Without
+it the answer is unchanged. The operator sees every seat. An agent sees its own
+seats, and every seat of an active or paused team where it holds a coordinating
+seat, with that team's assignments, work, declared revisions and checks.
+Each fact has `value`, `source` (agent, cli, timer or server) and `at`.
+A null value means the fact is unknown, not that all is well.
+
+- `last_event`: the latest command on this seat's work, or a recorded chat turn.
+- `quiet_s`: seconds since that event, present from 30 minutes. It does not say
+  that the agent is stuck.
+- `waiting` and `reviews`: whom the seat waits for, since when and why, and its
+  open review attempts. The reason is null for a waiting review.
+- `place`: the workspace directory and repository, with the branch recorded when
+  it was created. Without `directory` no place is known.
+- `head`: the commit on disk now, and `ref`, its branch, or null when detached.
+  The commit is not compared with the declared revision.
+- `delivery`: how many messages are undelivered, with `oldest_at` and the
+  `reason` code of the oldest. A coordinator counts only messages from its own
+  team (`scope` team). Message texts are never included.
+- `terminal`: why the CLI stands still, or `no_known_stall`. It repeats the
+  latest inspection from the last two minutes and never starts one. For a
+  prompt, `text` holds up to 1000 characters as shown on the screen, or null
+  when the server cannot read them. `decides` says that only the operator can
+  answer it in the terminal.
+- `error`: the last launch or brief delivery error, when there is one.
+
 For a termination confirmation, the operator can send `finish_terminal_id`
 instead of `terminal_id`. The linked session returns `affected_teams` with
 team_id, name and project for each active participation in an accessible
@@ -2988,6 +3020,10 @@ for each command. Use preview to check changes without reserving a place.
   goal. The assigned agent can accept, start, wait or complete it using
   assignment and expected_version. A waiting start needs go. Revise the
   work with its own version. A coordinator can decide an escalated request.
+  The participant gets one ordinary message when someone else creates the
+  job, allows it to start, revises the work or cancels the job. Messages
+  wait while team mode is off or the team is paused. A cancel is sent even
+  while the team is paused.
 - `POST /api/agentops/ops_request` submits a work revision from one hub
   to another with a connection_id or an approved one-time type_id. The
   expected_version is the work version on submission and the request
@@ -2998,6 +3034,9 @@ for each command. Use preview to check changes without reserving a place.
 - `POST /api/agentops/ops_team` uses team_id, expected_version and action
   (pause, resume or archive). A graph grant must cover the whole team.
   Preview includes the issuer, grant ID, pending requests and assignments.
+  A resume also lists under missing the participants without a live session.
+  Turning team mode on through POST /api/settings pauses every active team.
+  Resume each team to let it issue work again.
 - `POST /api/agentops/ops_intent` takes work, purpose, role, round and
   optional model and count. Link a known launch by work, intent_id and
   external_id. A declaration alone does not confirm a launch.
@@ -3008,8 +3047,18 @@ Use defaults for shared values. Each item can override name, role_id,
 hub_id, cli, mode, start and workspace. Read the outcome of each item.
 To retry one eligible failure, send its ID in retry, expected_version,
 one matching item and a fresh request_id. If failed_step is workspace,
-worktree or directory, you can change workspace.path. Keep every other
+worktree or directory, you can change workspace.path for a new folder or worktree. Keep every other
 parameter unchanged. Replaying an existing request_id returns the same launch.
+
+With Registry enabled, set workspace.type to existing and access to reader
+or writer. Supply resource_id and resource_version for a registered folder,
+or root, relative path and purpose to select a folder under a creation or
+scan root. Use "." for the root itself. Select the project directory through
+type project. Omit branch and base. Keep the selection unchanged on retry.
+A new registration belongs to the initiator. Reuse preserves the owner.
+Preview and launch show owner_id when visible and remaining_users for
+other users. One writer may work alongside readers. A second writer gets
+occupied. Reader access is a work instruction. SP does not restrict shell writes.
 
 When actions for the team include preview_spawn, set preview to true
 for a new batch to check permissions and see each item's parameters,
@@ -3054,12 +3103,41 @@ zero. Preview does not inspect files. A successful check returns observation_id.
 Only these readers see scan.candidates, limited to continuously approved roots.
 A candidate does not assign ownership or register a resource.
 
+Action create_branch makes a local branch and registers it without checking it
+out or changing any working copy. Send branch (a short name), purpose and
+expires_at (a timestamp with offset, or null for permanent). repository is an
+absolute path and defaults to the project's own repository. Another repository
+must be inside create_roots. base defaults to the project's base. The caller
+needs create_resource and becomes the owner. A branch made by the operator has
+the owner operator. An existing branch is refused as occupied and is never
+taken over. Repeating the request_id returns the recorded outcome and does not
+run Git again: resource_id, or status pending while Git is running. After an
+unclear outcome, such as a server stop, that request_id keeps answering
+reconciliation_required and registers nothing. Send the command again with a
+new request_id: it cancels the unclear attempt, then creates the branch, or
+answers occupied when the name exists on disk. Such a branch stays unregistered.
+Choose another name, or delete the branch in Git to free this one.
+Preview changes nothing on disk and cancels nothing.
+
 The same route accepts register with kind environment, address, purpose,
 expires_at (timestamp with offset or null for permanent) and optional work_ids.
 It records the existing environment and the owner's use. A member can register
 for themselves. Acting for another owner requires create_resource or operator
 access. A 409 occupied response can include owner_id for a currently visible
 owner. Stored launch items omit this ID because access can change.
+
+register also accepts an existing branch, directory or worktree, without
+launching an agent. Give the address as a scan reports it: a full ref with its
+repository for a branch, an absolute path for the others. repository is
+optional for a worktree. The path must be inside create_roots or scan_roots.
+The project's own folder is refused and never listed as a candidate: it belongs
+to nobody. Branches in its repository are fine.
+SP reads the disk again before it saves and changes nothing there. The operator
+and current project coordinators can do this, and so can a member with
+create_resource who knows the exact address. An address already in use answers
+occupied. A registered address leaves scan.candidates at once. Registering a
+released resource again makes a new one and keeps the old history.
+
 Use actions use and stop_use with resource_id, expected_version and optional
 workspace_id to change your own use. The operator identifies the member with
 to on each of these environment actions. Each command requires request_id.
@@ -3079,7 +3157,7 @@ selection. The server stores these preferences separately from grants.
 
 For ops_access with an explicit role_id, send expected_role_version
 to check the template as well as expected_version for the binding.
-Operator ops_read marks each Workspace with workspace_type (project, worktree or directory).
+Operator ops_read marks each Workspace with workspace_type (project, worktree, directory or existing).
 Older records use matching visible launch parameters or null when uncertain.
 
 The operator's ops_read returns the pinned role_name, effective fields

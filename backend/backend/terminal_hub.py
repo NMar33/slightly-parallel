@@ -710,7 +710,7 @@ class TerminalHub:
     def open_agent(self, root: Path, store: ViewStore, sid: str, project: str, label: str,
                    folder: termlib.ConfirmedFolder, command: str) -> None:
         """Internal New launch with a reserved ID and a server-confirmed directory."""
-        body = dict(project=project, label=label, cwd=folder.path, command=command)
+        body = dict(project=project, label=label, cwd=folder.path, command=command, role="chat")
         result = self._open(root, body, store, "shell", "", reserved_sid=sid, confirmed=folder)
         if isinstance(result, Response):
             raise HTTPException(status_code=429, detail="Terminal limit reached")

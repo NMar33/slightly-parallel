@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Button } from '../../components/primitives/Button'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { useReview } from './commands'
 import { ReviewModal } from './GraphReview'
@@ -29,7 +29,7 @@ export function RoleEditor({ view, role, close }: {
     <h2>{title} {base && ' · ' + base.name + ' · ' + t('Version') + ' ' + base.version}</h2>
     <p>{t('Saving a template leaves current assignments and permissions unchanged.')}</p>
   </>}>
-    <label className={LABEL}>{t('Name')} <input className={FIELD} value={name} onChange={e => rename(e.target.value)} /></label>
+    <label className={FIELD_LABEL}>{t('Name')} <input className={FIELD} value={name} onChange={e => rename(e.target.value)} /></label>
     <RoleFields values={fields} template={fields} change={change} tiers={Object.keys(view.settings.tiers ?? {})} />
     <div className="flex flex-wrap gap-8">
       <Button variant="primary" disabled={!access.allowed || !name.trim() || !validChoice(fields)}

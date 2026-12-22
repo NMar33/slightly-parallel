@@ -1,6 +1,5 @@
 import { t } from '../../i18n/scope/aqua'
-import { relativeTime } from '../../utils/dateUtils'
-import { label } from './Display'
+import { label, Stamp } from './Display'
 import type { HelperRecords } from './helperRecords'
 
 export function Observations({ helpers }: { helpers: HelperRecords }) {
@@ -16,7 +15,7 @@ export function Observations({ helpers }: { helpers: HelperRecords }) {
       {facts.map(f => <p key={f.id}>
         {label(f.source === 'cli' ? 'observed' : f.source)}
         {f.source !== 'parent' && f.fact && ' · ' + f.fact}
-        {' · '}<time title={f.at} dateTime={f.at}>{relativeTime(new Date(f.at))}</time>
+        {' · '}<Stamp at={f.at} ago />
       </p>)}
       {!facts.some(f => f.source === 'cli') && <p>{t('CLI data')} · {t('Unknown')}</p>}
     </div>)}

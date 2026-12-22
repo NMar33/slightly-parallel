@@ -70,8 +70,24 @@ BUILTINS = {
 }
 
 
-SETTING = "agents.multi_agent_development"
+SETTING = mode.SETTING
 ASSIGNMENTS = "chat-roles.json"
+
+
+def assignments(root, store=None):
+    """Roles assigned outside AgentOps. One read serves a whole Store transaction:
+    without the file, every read pauses to look again, and a snapshot asks twice
+    for each participant while it holds the journal lock."""
+    if store is None:
+        return safe_read_json(root / ASSIGNMENTS)
+
+    def read():
+        try:
+            return safe_read_json(root / ASSIGNMENTS) or {}
+        except (OSError, ValueError):
+            return {}
+
+    return store.chat_roles(read)
 
 
 def current_role(root, agent_id: str, project: str, session_ref: str, *, store=None) -> dict:
@@ -84,10 +100,10 @@ def current_role(root, agent_id: str, project: str, session_ref: str, *, store=N
             key = binding["role_id"]
             fields = {**saved["fields"], "name": saved["name"]} if saved else asdict(BUILTINS[key])
             return role_reader.render(key, fields, binding["overrides"], RULES)
-        assignments = safe_read_json(root / ASSIGNMENTS)
+        rows = assignments(root, store)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return {}
-    assignment = assignments.get(agent_id, {}) if isinstance(assignments, dict) else {}
+    assignment = rows.get(agent_id, {}) if isinstance(rows, dict) else {}
     if not isinstance(assignment, dict):
         return {}
     if not session_ref or assignment.get("session_ref") != session_ref:

@@ -1,6 +1,6 @@
 import { Button } from '../../components/primitives/Button'
 import { PillGroup } from '../../components/PillGroup'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { cliOptions, FreeChoice } from './ModelFields'
 import type { AgentOption, Values } from './view'
@@ -25,7 +25,7 @@ export function RoleFields({ template, values, change, agent, tiers }: {
       if (key === 'enabled' || typeof value === 'boolean') return <PillGroup label={label}
         options={[[ 'true', t('On') ], [ 'false', t('Off') ]]} value={text}
         onChange={next => set(next === '' ? null : next === 'true')} />
-      if (key === 'count' || typeof value === 'number') return <label className={LABEL}>{label}
+      if (key === 'count' || typeof value === 'number') return <label className={FIELD_LABEL}>{label}
         <input className={FIELD} type="number" value={text} min={key === 'count' ? 0 : undefined}
           onChange={e => set(e.target.value === '' ? null : e.target.valueAsNumber)} />
       </label>
@@ -34,8 +34,8 @@ export function RoleFields({ template, values, change, agent, tiers }: {
       if (Array.isArray(value) || ['actions', 'duties', 'boundaries'].includes(key)) {
         const lines = key === 'duties' || key === 'boundaries'
         const contents = Array.isArray(value) ? value.join(lines ? '\n' : ', ') : text
-        return <label className={LABEL}>{label}
-          <textarea className={FIELD + ' w-full'} defaultValue={contents} key={values[key] === null ? 'reset:' + contents : 'draft'}
+        return <label className={FIELD_LABEL}>{label}
+          <textarea className={FIELD} defaultValue={contents} key={values[key] === null ? 'reset:' + contents : 'draft'}
             onChange={e => {
               const parts = e.target.value.split(lines ? '\n' : ',').map(s => s.trim()).filter(Boolean)
               set(parts.length ? parts : null)
@@ -43,8 +43,8 @@ export function RoleFields({ template, values, change, agent, tiers }: {
         </label>
       }
       if (typeof value === 'object' && value !== null) return <div>{label} · <code>{JSON.stringify(value)}</code></div>
-      return <label className={LABEL}>{label}
-        <input className={FIELD + ' w-full'} value={text} onChange={e => set(e.target.value || null)} />
+      return <label className={FIELD_LABEL}>{label}
+        <input className={FIELD} value={text} onChange={e => set(e.target.value || null)} />
       </label>
     }
     return <div className="flex flex-col gap-4" key={key}>

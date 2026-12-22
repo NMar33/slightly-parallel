@@ -60,27 +60,27 @@ def _ref(name: str) -> str:
     return name
 
 
-def _packed(git: Path) -> set[str]:
+def _packed(git: Path) -> dict[str, str]:
     with folders.directory(git) as fd:
         try:
             os.lstat(git / "packed-refs" if fd is None else "packed-refs", dir_fd=fd)
         except FileNotFoundError:
-            return set()
+            return {}
     data = metadata(git / "packed-refs", PACKED_LIMIT)
-    names = set()
-    for name, _ in gitwork.packed_refs(data.decode().split("\n"), strict=True):
+    names: dict[str, str] = {}
+    for name, oid in gitwork.packed_refs(data.decode().split("\n"), strict=True):
         _ref(name)
         if name.startswith("refs/heads/"):
-            names.add(name)
+            names[name] = oid
             if len(names) > folders.NAME_LIMIT:
                 raise ValueError("Too many branches")
     return names
 
 
-def _loose(git: Path) -> set[str]:
-    names = set()
+def _loose(git: Path, *, all_refs=False) -> dict[str, str]:
+    names: dict[str, str] = {}
     remaining = folders.NAME_LIMIT
-    pending = [git / "refs" / "heads"]
+    pending = [git / "refs" if all_refs else git / "refs" / "heads"]
     while pending:
         path = pending.pop()
         with folders.directory(path) as fd, os.scandir(path if fd is None else fd) as entries:
@@ -91,17 +91,29 @@ def _loose(git: Path) -> set[str]:
                 if remaining < 0 or len(relative.parts) > DEPTH_LIMIT:
                     raise ValueError("Too many Git entries")
                 info = child.lstat() if fd is None else entry.stat(follow_symlinks=False)
+                if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise ValueError("Unsafe Git ref")
                 if stat.S_ISDIR(info.st_mode):
                     pending.append(child)
-                elif stat.S_ISREG(info.st_mode) and gitmirror.parse_head_bytes(metadata(child)):
-                    names.add(_ref(relative.as_posix()))
+                elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Unsafe Git ref")
+                elif all_refs and relative.parts[:2] != ("refs", "heads"):
+                    continue
+                elif value := gitmirror.parse_head_bytes(metadata(child)):
+                    names[_ref(relative.as_posix())] = value[1] if value[0] == "oid" else ""
                 else:
                     raise ValueError("Invalid loose ref")
     return names
 
 
-def branches(repository: Path) -> set[str]:
+def branches(repository: Path, *, all_refs=False) -> set[str]:
     """Return a complete set or raise. An error cannot establish absence."""
+    return set(revisions(repository, all_refs=all_refs))
+
+
+def revisions(repository: Path, *, all_refs=False) -> dict[str, str]:
+    """Loose refs override packed ones. Symbolic branches have no direct OID.
+    ``all_refs`` also checks that tags and remote refs are safe to read."""
     git = repository / ".git"
     if not repository.is_absolute() or ".." in repository.parts:
         raise ValueError("Invalid repository")
@@ -118,7 +130,7 @@ def branches(repository: Path) -> set[str]:
             except FileNotFoundError:
                 continue
             raise ValueError("Unsupported ref storage")
-        names = _loose(git) | _packed(git)
+        names = _packed(git) | _loose(git, all_refs=all_refs)
         with folders.directory(git) as current:
             if fd is not None and (current is None or not os.path.samestat(os.fstat(fd), os.fstat(current))):
                 raise OSError("Repository changed")

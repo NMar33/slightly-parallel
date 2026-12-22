@@ -4,9 +4,7 @@ from types import SimpleNamespace
 
 from .. import csvio, file_safety, memberships, tablink
 from ..msgledger import REQUEST_PREFIX as PREFIX
-from .journal import decode, journal
-
-HANDOVER = PREFIX + "handover:"
+from .journal import NOTICES, decode, journal, work_notice
 
 
 def allowed(root, return_key, to):
@@ -32,16 +30,19 @@ def _current(root, return_key, to):
         def row(kind, key):
             return decode(rows[kind][key])
 
-        if return_key.startswith(HANDOVER):
-            job = row("Assignment", return_key[len(HANDOVER):])
+        if about := work_notice(return_key):
+            kind, key = about
+            job = row("Assignment", key)
             seat = row("Participation", job["participation_id"])
             work = row("Work", job["work_id"])
             team = row("Team", row("Hub", seat["hub_id"])["team_id"])
             meta = tablink.chat_meta(root, to)
             view = SimpleNamespace(data_root=root, captured_agents=lambda _: [])
             member = memberships.agent_view(view, to, for_write=True)
-            return bool(job["status"] == "sent" and work["status"] == "open" and not seat["left_at"]
-                        and seat["agent_id"] == to and team["status"] == "active" and member and meta
+            stop = kind == "cancel"
+            return bool(job["status"] in NOTICES[kind] and (stop or work["status"] == "open") and not seat["left_at"]
+                        and seat["agent_id"] == to and member and meta
+                        and (team["status"] == "active" or stop and team["status"] == "paused")
                         and work["project"] in member.members and work["project"] in team["projects"]
                         and meta.get("session_ref") == seat["session_ref"])
         attempt = row("Attempt", return_key[len(PREFIX):])
@@ -93,12 +94,13 @@ def cancelled(root, return_key, to):
             if not team_enabled(root):
                 return False
             rows = journal(path).current().latest
-            if return_key.startswith(HANDOVER):
-                job = decode(rows["Assignment"][return_key[len(HANDOVER):]])
+            if about := work_notice(return_key):
+                kind, key = about
+                job = decode(rows["Assignment"][key])
                 seat = decode(rows["Participation"][job["participation_id"]])
                 team_id = decode(rows["Hub"][seat["hub_id"]])["team_id"]
                 team = decode(rows["Team"][team_id])
-                return seat["agent_id"] == to and (job["status"] != "sent" or team["status"] == "archived")
+                return seat["agent_id"] == to and (job["status"] not in NOTICES[kind] or team["status"] == "archived")
             attempt = decode(rows["Attempt"][return_key[len(PREFIX):]])
             return attempt["executor"] == to and attempt["status"] == "closed"
     except (OSError, ValueError, TypeError, KeyError):
@@ -107,8 +109,8 @@ def cancelled(root, return_key, to):
 
 def retry(view):
     """Use the existing SP message tick after a restart or a change in membership."""
-    from . import lifecycle, replacement
     from . import contract as c
+    from . import lifecycle, work
     from .mode import team_enabled
     from .store import Store
 
@@ -117,7 +119,7 @@ def retry(view):
         return
     with Store.open(root, "operator", view) as store:
         if (not any(r.status in ("assigned", "queued") for r in store.all(c.Request))
-                and not any(responses(store, None)) and not any(replacement.pending(store, None))
+                and not any(responses(store, None)) and not any(work.pending(store, None))
                 and not any(lifecycle.notices(store, None))):
             return
     flush(view, None)
@@ -126,9 +128,8 @@ def retry(view):
 def flush(view, project):
     """The committed reservation is the intent. Confirm by SP return key on recovery."""
     from .. import msgledger
-    from . import lifecycle, pool
-    from . import replacement
     from . import contract as c
+    from . import lifecycle, pool, work as assignments
     from .mode import team_enabled
     from .store import Store
 
@@ -147,7 +148,7 @@ def flush(view, project):
         if not team_enabled(root):
             return
         lifecycle.notify(store, project)
-        replacement.notify(store, project)
+        assignments.notify(store, project)
         if project is None:
             pool.dispatch(store, None)
         if claims:

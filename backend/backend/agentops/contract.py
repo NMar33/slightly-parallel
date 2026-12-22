@@ -45,7 +45,7 @@ Operation = Literal[
 ]
 Start = Literal["go", "wait"]
 Delivery = Literal["soft", "normal", "hard"]
-WorkspaceType = Literal["project", "worktree", "directory"]
+WorkspaceType = Literal["project", "worktree", "directory", "existing"]
 Mode = Literal["new", "fork", "inherit"]
 Action = Literal[
     "graph", "manage", "spawn", "delegate", "redelegate", "catalog",

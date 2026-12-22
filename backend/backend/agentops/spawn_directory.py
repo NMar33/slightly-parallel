@@ -18,6 +18,10 @@ def _current(path):
         raise DirectoryChanged() from error
 
 
+def same_directory(saved, current):
+    return bool(current[1]) and saved == list(current)
+
+
 def verify(path, reserved):
     if not os.path.samestat(_current(path), reserved):
         raise DirectoryChanged()
@@ -32,7 +36,7 @@ def prepare(runner, root: Path, place):
         if path != root / request.path:
             raise DirectoryChanged()
         reserved = _current(path)
-        if not reserved.st_ino or runner.identity != list(file_number(reserved)):
+        if not same_directory(runner.identity, file_number(reserved)):
             raise DirectoryChanged()
         return place, reserved
 

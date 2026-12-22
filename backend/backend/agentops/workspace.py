@@ -120,11 +120,16 @@ def reserve(path: Path) -> os.stat_result:
         raise UncertainWorkspace(f"Verify the directory and its parent: {path}") from exc
 
 
-def destination(root: Path, relative: str) -> Path:
+def relative_directory(relative: str) -> Path:
     child = Path(relative)
     if (not child.parts or child.anchor or ".." in child.parts or ":" in relative
             or termlib.cwd_has_controls(relative) or "\x00" in relative):
         raise InvalidWorkspace("Choose a relative directory under the creation root")
+    return child
+
+
+def destination(root: Path, relative: str) -> Path:
+    child = relative_directory(relative)
     parent = checked(root)
     for part in child.parts[:-1]:
         parent = checked(parent / part)
@@ -132,6 +137,42 @@ def destination(root: Path, relative: str) -> Path:
     if os.path.lexists(target):
         raise Occupied("Directory already exists")
     return target
+
+
+def branch_sha(repository: Path, branch: str, base: str) -> str:
+    if not branch or branch.startswith("-") or branch == "HEAD" or not base or base.startswith("-"):
+        raise InvalidWorkspace("Invalid branch or base")
+    try:
+        if Path(git(checked(repository), "rev-parse", "--show-toplevel")) != repository:
+            raise InvalidWorkspace("Select the repository root")
+        git(repository, "check-ref-format", "refs/heads/" + branch)
+        sha = git(repository, "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
+    except (subprocess.CalledProcessError, ValueError) as exc:
+        raise InvalidWorkspace("Invalid repository, branch or base") from exc
+    return sha
+
+
+def branch_head(repository: Path, ref: str) -> str:
+    return git(checked(repository), "rev-parse", "--verify", "--end-of-options", ref)
+
+
+def check_branch(ref, refs):
+    if ref in refs:
+        raise Occupied("Branch already exists")
+    if any(r.startswith(ref + "/") or ref.startswith(r + "/") for r in refs):
+        raise Occupied("Branch conflicts with nested refs")
+
+
+def create_branch(repository: Path, branch: str, sha: str) -> None:
+    ref = "refs/heads/" + branch
+    try:
+        git(checked(repository), "branch", "--no-track", "--", branch, sha)
+    except subprocess.CalledProcessError:
+        # Include the top-level component: a racing parent ref also blocks a nested name.
+        prefix = "refs/heads/" + branch.split("/", 1)[0]
+        refs = git(repository, "for-each-ref", "--format=%(refname)", prefix).splitlines()
+        check_branch(ref, refs)
+        raise
 
 
 @dataclass(frozen=True)
@@ -156,30 +197,15 @@ class Worktree:
         if os.name != "nt" and (os.mkdir not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")
                                 or not hasattr(os, "O_DIRECTORY")):
             raise InvalidWorkspace("Secure worktree creation is unavailable on this platform")
-        if not branch or branch.startswith("-") or branch == "HEAD" or not base or base.startswith("-"):
-            raise InvalidWorkspace("Invalid branch or base")
-        try:
-            if Path(git(checked(repository), "rev-parse", "--show-toplevel")) != repository:
-                raise InvalidWorkspace("Select the repository root")
-            git(repository, "check-ref-format", "refs/heads/" + branch)
-            sha = git(repository, "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
-        except (subprocess.CalledProcessError, ValueError) as exc:
-            raise InvalidWorkspace("Invalid repository, branch or base") from exc
+        sha = branch_sha(repository, branch, base)
         return cls(repository, root, relative, branch, sha)
 
     def create_branch(self) -> None:
         destination(self.root, self.relative)
-        try:
-            git(checked(self.repository), "branch", "--no-track", "--", self.branch, self.sha)
-        except subprocess.CalledProcessError:
-            refs = git(self.repository, "for-each-ref", "--format=%(refname)", self.ref).splitlines()
-            if refs:
-                reason = "Branch already exists" if self.ref in refs else "Branch conflicts with nested refs"
-                raise Occupied(reason) from None
-            raise
+        create_branch(self.repository, self.branch, self.sha)
 
     def reserve_directory(self) -> os.stat_result:
-        if git(checked(self.repository), "rev-parse", "--verify", self.ref) != self.sha:
+        if branch_head(self.repository, self.ref) != self.sha:
             raise InvalidWorkspace("Branch has changed")
         path = destination(self.root, self.relative)
         # Git accepts existing empty folders. Reserve the leaf exclusively first.

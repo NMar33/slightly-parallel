@@ -1,4 +1,6 @@
 """One workspace handover inside the replacement transaction. Never stop a process."""
+from typing import get_args
+
 from fastapi import HTTPException
 
 from .. import tablink
@@ -71,6 +73,11 @@ def check_actor(store, data):
     return None
 
 
+def existing_writer(store, place):
+    return place.workspace_type == "existing" and (place.writer_id or any(
+        store.get(c.Workspace, place.id, v).writer_id for v in range(1, place.version)))
+
+
 def release_writer(store, data):
     seat = store.get(c.Participation, data["participation_id"])
     if store.actor != seat.agent_id:
@@ -82,7 +89,7 @@ def release_writer(store, data):
     place = checked(store, seat, data.get("expected_version"))
     if not place.writer_id and latest(store, seat) != "operator_input":
         refuse(c.ErrorCode.OCCUPIED, "No active writer", 409)
-    if not place.owned:
+    if not place.owned and not existing_writer(store, place):
         refuse(c.ErrorCode.OCCUPIED, "No managed copy", 409)
     saved = store.edit(place, "stopped", writer_id=None)
     store.add(c.Observation, "stopped", source="cli", at=c.timestamp(), external_id=seat.id, fact="writer_stopped")
@@ -101,7 +108,7 @@ def stopped(root, hub, seat, place):
 
 def stop_writer(store: Store, seat: c.Participation, *, expected_version: int, hub) -> c.Workspace:
     place = checked(store, seat, expected_version)
-    if not place.owned and not place.writer_id:
+    if not place.owned and not existing_writer(store, place) and not place.writer_id:
         return place
     fact = latest(store, seat)
     if fact == "operator_input":
@@ -118,7 +125,7 @@ def transfer(store: Store, old_seat: c.Participation, new_seat: c.Participation,
     place = checked(store, old_seat, expected_version)
     if place.writer_id is not None:
         refuse(c.ErrorCode.OCCUPIED, "Writer still active", 409)
-    if not place.owned:
+    if not place.owned and place.workspace_type != "existing":
         return place
     if (new_seat.hub_id != old_seat.hub_id or new_seat.agent_id == old_seat.agent_id or new_seat.left_at
             or new_seat.workspace_id or store.get(c.Participation, new_seat.id) != new_seat
@@ -129,6 +136,9 @@ def transfer(store: Store, old_seat: c.Participation, new_seat: c.Participation,
     from .registry import active_uses
 
     active = active_uses(store)
+    if place.workspace_type == "existing":
+        from .spawn_existing import replace_user
+        return replace_user(store, place, old_seat, new_seat, active, bool(existing_writer(store, place)))
     moves = []
     for key in place.owned:
         resource = store.find(c.Resource, key)
@@ -137,6 +147,9 @@ def transfer(store: Store, old_seat: c.Participation, new_seat: c.Participation,
                 or resource.owner != old_seat.agent_id or resource.discrepancy or store.needs_reconciliation(resource)
                 or len(uses) != 1 or uses[0].agent_id != old_seat.agent_id or uses[0].workspace_id != place.id):
             uncertain("Resource ownership or use changed")
+        if resource.kind in ("directory", "worktree"):
+            from .spawn_existing import transfer_free
+            transfer_free(store, resource, place)
         moves.append((resource, uses[0]))
     for resource, use in moves:
         store.edit(use, "transferred", ended_at=c.timestamp())
@@ -145,6 +158,15 @@ def transfer(store: Store, old_seat: c.Participation, new_seat: c.Participation,
     return store.edit(place, "transferred", writer_id=new_seat.agent_id)
 
 
+# These read folders or run Git, so their modules open the journal only for short steps.
+OUTSIDE = {"scan": "registry_scan", "create_branch": "registry_branch"}
 HANDLERS = {"extend": lifetime.change, "release": lifetime.change, "transfer": lifetime.change,
             "stop_writer": release_writer, "register": environment.record,
             "use": environment.usage, "stop_use": environment.usage}
+
+
+def outside(data):
+    """The module of a command that reads folders or runs Git. None: one journal transaction is enough."""
+    if data["action"] == "register" and data.get("kind") in get_args(c.ScanKind):
+        return "registry_candidate"
+    return OUTSIDE.get(data["action"])

@@ -190,14 +190,15 @@ TestClient.websocket_connect = _loopback_socket
 
 
 def make_chat(root: Path, project: str, agent: str, turns: list[tuple[str, str, str]], *,
-              session_ref: str = "", stamp_session: bool = False) -> None:
-    """Write a chat.md the way the capture hook does; turns are (at, user, agent)."""
+              session_ref: str = "", stamp_session: bool = False, **meta: str) -> None:
+    """Write a chat.md the way the capture hook does; turns are (at, user, agent).
+    ``meta``: more fields of meta.json, or other values for the usual ones."""
     d = root / "projects" / project / "chats" / agent
     d.mkdir(parents=True, exist_ok=True)
     (d / "meta.json").write_text(json.dumps({
         "agent_id": agent, "agent_name": agent, "project": project,
         "created_date": "2609-01", "last_active": "2026-09-01T10:00:00",
-        **({"session_ref": session_ref} if session_ref else {}),
+        **({"session_ref": session_ref} if session_ref else {}), **meta,
     }), encoding="utf-8")
     from backend.hookshared import turn_session_marker
 

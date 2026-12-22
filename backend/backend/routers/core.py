@@ -3,7 +3,6 @@ search, timeline, heatmap."""
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import time
@@ -13,12 +12,12 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import app_settings, memberships, notelib
+from .. import app_settings, chatstore, memberships, notelib
 from ..sessions import helper_ids, is_helper
 from ..date_utils import format_yymm_dd
 from ..db import ViewStore
 from ..entities import DONE_STATUSES
-from ..file_safety import acquire_flock, atomic_write_json, given_path
+from ..file_safety import given_path
 from ..models import (
     Activity,
     LoadError,
@@ -692,26 +691,19 @@ def rename_agent(
     references it — so a rename is pure presentation and can never orphan
     history. Duplicate names are allowed; the id disambiguates.
     """
-    name = str(body.get("name") or "").strip()
-    if not name or len(name) > 80:
-        raise HTTPException(
-            status_code=422, detail="name must be 1-80 characters"
-        )
+    try:
+        name = chatstore.checked_name(body.get("name"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     raw = next(
         (a for a in store.agents() if a.get("agent_id") == agent_id), None
     )
     if raw is None:
         raise not_found("agent", agent_id)
 
-    meta_path = agent_meta_path(raw)
-    # Under the sidecar lock the capture hook takes for its own writes, so a
-    # rename landing mid-turn cannot revert pending_turn and drop a reply.
-    with acquire_flock(meta_path.with_name("meta.json.lock")):
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise HTTPException(status_code=422, detail=f"cannot read meta.json: {exc}")
-        meta["agent_name"] = name
-        atomic_write_json(meta_path, meta)
+    try:
+        chatstore.set_name(agent_meta_path(raw), name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"cannot read meta.json: {exc}")
     store.rebuild()
     return {"agent_id": agent_id, "agent_name": name}

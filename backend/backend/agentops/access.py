@@ -8,7 +8,10 @@ from .store import Store, refuse
 
 
 def visible_agent(view, agent_id, project):
-    """Project-scoped identity for Registry conflicts, previews and reads."""
+    """Project-scoped identity for Registry conflicts, previews and reads.
+    The operator is no project member, yet a resource of theirs is not ownerless."""
+    if agent_id == "operator":
+        return agent_id
     return agent_id if agent_id and member(view, agent_id, project) else None
 
 
@@ -145,6 +148,13 @@ def covers(grant, action, team_id, role_id, model, count):
     return True
 
 
+def stopped(team: c.Team, action: str) -> str | None:
+    """Why a team's own state rules out an action, whoever asks."""
+    if team.status == "archived":
+        return "Team is archived"
+    return "Team is paused" if team.status == "paused" and action == "spawn" else None
+
+
 def require(store: Store, project: str, action: c.Action, *, team_id=None,
             role_id=None, model=None, count=1, work_only=False, team_wide=False, replacing=None) -> c.Grant | None:
     view = store.view_store
@@ -160,8 +170,8 @@ def require(store: Store, project: str, action: c.Action, *, team_id=None,
         team = store.find(c.Team, team_id)
         if not team or project not in team.projects:
             refuse(c.ErrorCode.FORBIDDEN, "Team unavailable")
-        if team.status == "archived" or team.status == "paused" and action == "spawn":
-            refuse(c.ErrorCode.TEAM_STOPPED, "Team is not active", 409)
+        if reason := stopped(team, action):
+            refuse(c.ErrorCode.TEAM_STOPPED, reason, 409)
     if store.actor == "operator":
         return None
     now = clocktime.now().astimezone(timezone.utc)

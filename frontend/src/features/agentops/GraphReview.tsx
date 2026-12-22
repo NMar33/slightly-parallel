@@ -1,4 +1,4 @@
-import { label, PermissionNames } from './Display'
+import { label, PermissionNames, Stamp } from './Display'
 import type { ReactNode } from 'react'
 import { Modal } from '../../components/Modal'
 import { Confirm } from '../../components/Confirm'
@@ -45,6 +45,7 @@ function matches(project: string, edit: Edit, row: NonNullable<Result['changes']
     case 'manager': return row.id === change.hub_id && after.manager_id === change.manager_id
     case 'rename': return row.id === change.hub_id && after.name === change.name
     case 'join': return row.type === 'Participation' && after.hub_id === change.hub_id && after.agent_id === change.to
+    case 'availability': return row.type === 'Participation' && row.id === change.participation_id && after.availability === change.availability
     case 'connect': return row.type === 'Connection' && after.from_hub === change.from_hub &&
       after.to_hub === change.to_hub && after.type_id === change.type_id
     case 'connection_type': return row.type === 'ConnectionType' && includesFields(after, change.rules)
@@ -66,7 +67,7 @@ const labels: Record<string, string> = {
   type_id: t('Connection type'), trigger: t('Trigger'), sender_instruction: t('Sender instruction'),
   receiver_instruction: t('Receiver instruction'), expected_result: t('Expected result'),
   max_rounds: t('Round limit'), escalation_hub_id: t('Escalate to'), revision: t('Revision'),
-  executor: t('Executor'), status: t('Status'), round: t('Round'), reason: t('Reason'),
+  executor: t('Executor'), status: t('Status'), availability: t('Status'), round: t('Round'), reason: t('Reason'),
   assignment_id: t('Assignment'), connection_id: t('Route'), request_id: t('Request'),
   work_id: t('Work'), author: t('Sender'), rules: t('Rules'), inbound: t('One-time requests'),
 }
@@ -95,8 +96,8 @@ export function Affected({ changes, view }: { changes: NonNullable<Result['chang
             <div className="contents" key={key}>
               <dt className="text-secondary">{labels[key]}</dt>
               <dd className="break-words">{key === 'expires_at' ? value
-                ? <time dateTime={String(value)}>{new Date(String(value)).toLocaleString()}</time>
-                : t('Until revoked') : key === 'status' ? label(String(value)) :
+                ? <Stamp at={String(value)} />
+                : t('Until revoked') : key === 'status' || key === 'availability' ? label(String(value)) :
                   (key === 'actions' || key === 'delegable') && Array.isArray(value)
                     ? <PermissionNames actions={value} /> : display(value)}</dd>
             </div>)}
@@ -124,7 +125,7 @@ export function GraphReview({ edit, team, view, close, back, preview, save }: {
   if (saved) {
     const actual = view.agents.find(a => a.id === edit.body.to)?.grants.find(g => g.id === saved)
     return <p role="status">{t('Saved')} · {saved} · {actual
-      ? actual.expires ? <time dateTime={actual.expires}>{new Date(actual.expires).toLocaleString()}</time> : t('Until revoked')
+      ? actual.expires ? <Stamp at={actual.expires} /> : t('Until revoked')
       : t('Refreshing')}</p>
   }
   const failure = preview.error ?? save.error

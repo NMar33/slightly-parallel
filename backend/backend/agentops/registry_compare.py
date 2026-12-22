@@ -18,6 +18,7 @@ def candidates(store: Store, project: str, facts: Facts, resources, roots):
     previous = registry.scan_candidates(store, project, scans=scans)
     old = {address_key(item): item for item in previous or ()}
     live = {address_key(r) for r in resources if r.status != "released"}
+    live.add(("directory", registry.shared_directory(store, project)))
     released = {r.id: address_key(r) for r in resources if r.status == "released"}
     dates = {}
     if released:

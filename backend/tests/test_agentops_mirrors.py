@@ -86,7 +86,8 @@ def test_switch(screen):
             second.send_json(dict(type="blur", generation=now["generation"]))
             assert receive(first) == receive(second)
             assert e.writes == [b"Vega"] and e.sizes == [(80, 30), (120, 30)]
-            assert focus(first, 90)["generation"] > now["generation"]
+            last = focus(first, 90)
+            assert last["generation"] > now["generation"] and receive(second) == last  # Served before it leaves.
         assert not e.session.closed
     with e.connect(e.first) as reopened:
         assert receive(reopened)["type"] == "terminal-ready"
@@ -364,3 +365,42 @@ def test_binding_before_rebuild(screen, change):
         e.handler.on_any_event(watcher.FileModifiedEvent(str(path)))
         with pytest.raises(WebSocketDisconnect):
             view.portal.call(peer.send_bytes, b"Nova")
+
+
+def test_live_shell_role(tmp_path, monkeypatch):
+    from backend import termlib
+
+    sid = "a0000001"
+    row = dict(id=sid, backend="plain", project="Atlas", kind="shell", role="shell")
+    plain = {sid: dict(fg="codex", activity=1.0)}
+    links = {sid: {"agent_id": "codex-00000001", "by": "mark"}}
+    monkeypatch.setattr(termlib, "_registered", lambda *_: ([row], plain, set(), {}))
+    monkeypatch.setattr(termlib, "agent_links", lambda *a, **kw: links)
+    enabled = False
+    monkeypatch.setattr(mirrors.mode, "team_enabled", lambda _: enabled)
+
+    def listed():
+        return termlib.listing(tmp_path)[0]
+
+    before = listed()
+    assert before["role"] == "shell" and before["agent_id"] == "codex-00000001"
+    enabled = True
+    assert listed() == before | {"role": "chat"}
+    assert row["role"] == "shell"
+    enabled = False
+    assert listed() == before
+    enabled = True
+    row["role"] = "server"
+    assert listed()["role"] == "server"
+    row["role"] = "shell"
+    plain[sid]["fg"] = "bash"
+    assert listed()["role"] == "shell"
+    for program in ("sleep", "claude"):
+        plain[sid]["fg"] = program
+        links[sid]["by"] = "remembered"
+        assert listed()["role"] == "shell"
+    plain.clear()
+    assert listed()["role"] == "shell"
+    plain[sid] = dict(fg="codex", activity=1.0)
+    links.clear()
+    assert listed()["role"] == "shell"

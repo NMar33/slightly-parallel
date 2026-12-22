@@ -33,6 +33,7 @@ class Store:
         self._pending = []
         self._receipt = None
         self.input_guard: tuple[str, int, str] | None = None
+        self._chat_roles = None
 
     @staticmethod
     def exists(root):
@@ -134,6 +135,16 @@ class Store:
         meta = member(self.view_store, successor, project) if self.actor == "operator" else None
         name = agent_name(meta) or None if meta else None
         return c.Replacement(successor_id=successor, successor_name=name, at=at)
+
+    def chat_roles(self, read):
+        """Roles assigned outside AgentOps, read at most once in this transaction."""
+        if self._chat_roles is None:
+            self._chat_roles = read()
+        return self._chat_roles
+
+    def transitions(self, key: str) -> list[tuple[str, str]]:
+        """Time and actor of each committed version, the first version first."""
+        return self._state.times.get(key, [])
 
     def owner_history(self, resource: c.Resource) -> list[dict]:
         """Committed transitions only, with membership checked at read time."""

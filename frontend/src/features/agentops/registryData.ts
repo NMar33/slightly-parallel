@@ -1,12 +1,17 @@
 import type { rowsByType } from './graphData'
 
+export interface Candidate { kind: 'directory' | 'worktree' | 'branch'; address: string; repository?: string | null; released_at?: string | null }
+
 /** Null while Registry is off. */
 export type Scan = {
   status: 'not_run' | 'ok' | 'partial' | 'error'
   at: string | null
   errors: number
-  candidates?: { kind: 'directory' | 'worktree' | 'branch'; address: string; repository?: string | null; released_at?: string | null }[]
+  candidates?: Candidate[]
 } | null
+
+/** Statuses of a resource that is still in use, as the server counts them. */
+export const LIVE_STATUSES = ['active', 'review'] as const
 
 export interface Resource {
   id: string

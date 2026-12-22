@@ -138,8 +138,10 @@ def test_workspace_type():
         return row["workspace_type"]
 
     assert projected(original, root) == "worktree"
-    directory = c.Workspace(id=original.id, project=original.project, directory="Vega", workspace_type="directory")
-    assert projected(c.Workspace.model_validate_json(directory.model_dump_json())) == "directory"
+    kinds: tuple[c.WorkspaceType, ...] = ("directory", "existing")
+    for kind in kinds:
+        place = c.Workspace(id=original.id, project=original.project, directory="Vega", workspace_type=kind)
+        assert projected(c.Workspace.model_validate_json(place.model_dump_json())) == kind
     assert projected(legacy, root) == "project"
     assert projected(legacy, copy) == "worktree"
     assert projected(legacy, root, copy, copy) is None

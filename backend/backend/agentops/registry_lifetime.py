@@ -24,17 +24,28 @@ def authorize(store, item, action, version):
     available(store, item)
 
 
+def needs_stop(store, place, *, writer=True):
+    from .registry_transfer import latest
+
+    return writer and any(seat.workspace_id == place.id and not seat.left_at
+                          and latest(store, seat) == "operator_input" for seat in store.all(c.Participation))
+
+
 def movable(store, item, places):
-    from .registry_transfer import latest, uncertain
+    from .registry_transfer import uncertain
 
     for place in places:
-        if item.id not in place.owned:
+        if (place.workspace_type == "existing" and item.id in place.shared
+                and item.kind in ("directory", "worktree") and item.address == place.directory):
+            from .spawn_existing import pending
+            if pending(store, place):
+                refuse(c.ErrorCode.OCCUPIED, "Workspace in use", 409)
+        elif item.id not in place.owned:
             continue
         if place.writer_id or store.needs_reconciliation(place):
             refuse(c.ErrorCode.OCCUPIED, "Hand over the managed workspace first", 409)
-        for seat in store.all(c.Participation):
-            if seat.workspace_id == place.id and not seat.left_at and latest(store, seat) == "operator_input":
-                uncertain("Confirm writer shutdown after operator input")
+        if needs_stop(store, place):
+            uncertain("Confirm writer shutdown after operator input")
 
 
 def releasable(store, project, uses, count):

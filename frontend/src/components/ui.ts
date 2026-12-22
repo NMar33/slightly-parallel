@@ -19,3 +19,7 @@ export const TH_BUTTON = 'uppercase tracking-wide hover:text-primary'
 /** The shared text input on editing surfaces. */
 export const FIELD =
   'bg-elevated text-primary border border-border-default rounded-input px-8 py-4 text-12 font-mono'
+
+/** A field with its label above it (on <label>), and the grid such fields stand in. */
+export const FIELD_LABEL = `${LABEL} flex flex-col gap-3 min-w-0`
+export const FIELD_GRID = 'grid grid-cols-2 md:grid-cols-4 gap-8'

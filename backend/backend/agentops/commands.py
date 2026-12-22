@@ -98,7 +98,7 @@ def check_cursor(store, body):
 
 
 def execute(view, actor, operation, body, *, hub=None):
-    from . import registry
+    from . import registry, registry_transfer
 
     root = view.data_root
     admit(root, operation, body)
@@ -107,10 +107,12 @@ def execute(view, actor, operation, body, *, hub=None):
         # Validate first use before opening a write transaction, then check again under lock.
         run(view, actor, operation, body | {"preview": True})
     try:
-        # Unlike the transactional resource HANDLERS, a scan releases the journal during filesystem I/O.
-        if operation == "ops_resource" and body.get("action") == "scan":
-            from . import registry_scan
-            return registry_scan.run(view, actor, body)
+        if operation == "ops_resource" and (outside := registry_transfer.outside(body)):
+            from . import registry_branch, registry_candidate, registry_scan
+
+            modules = {"registry_branch": registry_branch, "registry_candidate": registry_candidate,
+                       "registry_scan": registry_scan}
+            return modules[outside].run(view, actor, body)
         if "revision" in body:
             requests.revision(body["revision"])
         guard = (replacement.barrier(view, actor, body, hub)
@@ -149,7 +151,9 @@ def execute(view, actor, operation, body, *, hub=None):
 
 def read_own(view, actor, body):
     from .snapshot import summarize, wire, with_membership
+    from .overview import Overview, coordinated_teams
     project, team = body["project"], body.get("team_id")
+    facts = None
     with Store.open(view.data_root, actor, view) as store:
         check_actor(store, body)
         enabled, registry = mode.flags(view.data_root, project, store=store)
@@ -184,12 +188,27 @@ def read_own(view, actor, body):
                 records.append(role)
             objects = [wire(r) for r in records]
             from . import pool
+            shown = list(seats)
+            leading = coordinated_teams(store, project, actor) & visible if body.get("overview") else ()
             for peer in store.all(c.Participation):
                 hub = hubs.get(peer.hub_id)
                 if (hub and hub.team_id in visible and peer.agent_id != actor
                         and pool.valid(store, project, peer)):
+                    if hub.team_id in leading:
+                        shown.append(peer)
                     objects.append({"type": "Participation", **peer.model_dump(
                         mode="json", include={"id", "version", "agent_id", "hub_id", "capacity"})})
+            if body.get("overview"):
+                facts = Overview(store, project, shown, hubs)
+                known = {str(row["id"]) for row in objects}
+                for job in store.all(c.Assignment):
+                    if job.participation_id in facts.seats and job.work_id in works and job.id not in known:
+                        # The address and reason of a wait are in the overview, with its mask.
+                        objects.append({"type": "Assignment", **job.model_dump(
+                            mode="json", exclude={"waiting_for", "reason", "result"})})
+                        if job.work_id not in known:
+                            known.add(job.work_id)
+                            objects.append(wire(works[job.work_id]))
             summarize(store, objects, actions)
         else:
             objects = []
@@ -199,8 +218,11 @@ def read_own(view, actor, body):
             from .snapshot import writer_places
             objects.extend(writer_places(store, project, body["session_id"], team))
             scan = registry_read.project_records(store, project, objects, actions)
-        return c.Snapshot(project=project, scan=scan, version=max(1, store.cursor), team_mode=enabled, registry=registry,
-                          cursor=store.cursor, actions=actions, objects=objects, agents=agents).model_dump(mode="json")
+        cursor = store.cursor
+    if facts:
+        facts.complete(view, objects)
+    return c.Snapshot(project=project, scan=scan, version=max(1, cursor), team_mode=enabled, registry=registry,
+                      cursor=cursor, actions=actions, objects=objects, agents=agents).model_dump(mode="json")
 
 
 def review_records(store, project, hubs, works, actor=None):

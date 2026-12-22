@@ -86,3 +86,20 @@ def test_file_link(repo):
         path.symlink_to(outside)
     with pytest.raises((OSError, ValueError)):
         scan.branches(repo)
+
+
+def test_unsafe_tag_blocks_only_a_check_of_all_refs(tmp_path):
+    """An inventory reads branches. Creating a branch must also trust the refs around it."""
+    from backend.agentops.workspace import git
+    from tests.conftest import symlink_or_need
+
+    repo = tmp_path.resolve() / "Vega"
+    repo.mkdir()
+    git(repo, "init", "-b", "trunk")
+    git(repo, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid", "commit", "--allow-empty", "-m", "Atlas")
+    sha = git(repo, "rev-parse", "HEAD")
+    assert scan.revisions(repo, all_refs=True) == scan.revisions(repo) == {"refs/heads/trunk": sha}
+    symlink_or_need(repo / ".git/refs/tags/Nova", repo / ".git/HEAD")
+    assert scan.branches(repo) == {"refs/heads/trunk"}
+    with pytest.raises((ValueError, OSError)):
+        scan.branches(repo, all_refs=True)

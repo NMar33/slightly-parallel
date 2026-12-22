@@ -5,6 +5,8 @@ from typing import NamedTuple
 
 from .. import app_settings
 
+SETTING = "agents.multi_agent_development"
+
 
 class Flags(NamedTuple):
     team: bool
@@ -12,7 +14,22 @@ class Flags(NamedTuple):
 
 
 def team_enabled(root):
-    return app_settings.load(root)["agents.multi_agent_development"]
+    return app_settings.load(root)[SETTING]
+
+
+def pause_before_enabling(root, view, updates):
+    """Teams saved while the mode was off come back paused, so nothing starts before
+    a person looks. Runs before the setting is written: a failure in between leaves
+    paused teams under a mode that is still off."""
+    from . import contract as c
+    from .store import Store
+
+    if not updates.get(SETTING) or team_enabled(root) or not Store.exists(root):
+        return
+    with Store.open(root, "operator", view, write=True) as store:
+        for team in store.all(c.Team):
+            if team.status == "active":
+                store.edit(team, "mode enabled", status="paused")
 
 
 def flags(root, project, *, store=None):

@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from fastapi import HTTPException
 
 from .. import file_safety, memberships
-from . import commands, contract as c, preview, registry, registry_compare, registry_facts
+from . import commands, contract as c, existing_folder, preview, registry, registry_compare, registry_facts, scan_notice
 from .store import Store, refuse
 
 
@@ -73,19 +73,31 @@ def run(view, actor, body, *, run_current=None, scheduled=None):
                 return json.loads(receipt[1])
             commands.check_cursor(store, body)
             _reserve(stack, view.data_root, project)
-            return settings, registry_compare.tracked(store, project)
+            return settings, registry_compare.tracked(store, project), registry.shared_directory(store, project)
 
     with ExitStack() as stack:
         prepared = _current(run_current, prepare)
         if not isinstance(prepared, tuple):
             return prepared
-        settings, resources = prepared
+        settings, resources, shared = prepared
         # Only registered paths permit deeper probes. Candidates come from this inventory.
         facts = registry_facts.compare(settings.scan_roots, resources)
+
+        if shared:
+            try:
+                info = shared.stat()
+            except (OSError, ValueError):
+                info = None
+            for path, actual in facts.inventory.identities.items():
+                if existing_folder.is_project(path, shared, actual if info else None, info):
+                    facts.found.pop(("directory", path), None)
+
+        notify = False
 
         def commit(*, overflow=False):
             with _session(view, actor, body, write=True) as (current, latest):
                 def apply():
+                    nonlocal notify
                     commands.check_cursor(current, body)
                     if latest != settings or resources != registry_compare.tracked(current, project):
                         refuse(c.ErrorCode.VERSION_CONFLICT, "Registry changed during scan", 409)
@@ -95,14 +107,19 @@ def run(view, actor, body, *, run_current=None, scheduled=None):
                     else:
                         row = registry_compare.publish(current, project, facts)
                     assert row is not None
+                    notify = row.scan_notice is not None
                     return {"observation_id": row.id}
 
                 return current.once("ops_resource", body, apply)
 
         try:
-            return _current(run_current, commit)
+            result = _current(run_current, commit)
         except HTTPException as exc:
             if exc.status_code != 413:
                 raise
             # No partial publication. Preserve the previous candidate list and record the failure.
             return _current(run_current, lambda: commit(overflow=True))
+
+    if notify:
+        scan_notice.send(view, run_current=run_current, observation=result["observation_id"])
+    return result

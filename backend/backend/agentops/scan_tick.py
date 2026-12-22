@@ -7,7 +7,7 @@ from functools import partial
 from typing import NamedTuple
 
 from .. import clocktime, csvio, file_safety
-from . import registry_expiry, registry_timer
+from . import registry_expiry, registry_timer, scan_notice
 from .contract import ProjectSettings
 from .journal import PROJECTIONS, journal, read_projection
 
@@ -17,6 +17,7 @@ log = logging.getLogger(__name__)
 class Plan(NamedTuple):
     scan: bool = False
     deadline: datetime | None = None
+    notices: bool = False
 
     def due(self, now):
         return self.deadline is not None and self.deadline <= now
@@ -33,7 +34,9 @@ def _plan(ledger, now):
     guard = file_safety.acquire_flock(lock, mode="r", timeout_s=0)
     with guard if lock.exists() else nullcontext():
         before = ledger.mark
-        latest = ledger.current().latest
+        state = ledger.current()
+        latest = state.latest
+        notices = bool(state.scan_notices)
         try:
             deadline = registry_expiry.nearest(latest)
         except (ValueError, TypeError, KeyError, OverflowError):
@@ -43,18 +46,18 @@ def _plan(ledger, now):
         # A crash after append can leave a valid but stale disabled projection.
         scan = any(ProjectSettings.model_validate_json(row).scan_active for row in rows.values())
         if scan or (before is not None and before == ledger.mark):
-            return Plan(scan, deadline)
+            return Plan(scan, deadline, notices)
         if not rows and not (path.parent / PROJECTIONS["ProjectSettings"]).exists():
-            return Plan(False, deadline)
+            return Plan(False, deadline, notices)
     try:
         records = read_projection(path.parent, "ProjectSettings")
         # A valid projection may also lag a disable. The journal wins both ways.
         for row in records:
             ProjectSettings.model_validate(row)
-        return Plan(scan, deadline)
+        return Plan(scan, deadline, notices)
     except (OSError, TypeError, KeyError, IndexError, ValueError):
         log.warning("Registry settings unavailable, checking the command journal")
-        return Plan(True, deadline)
+        return Plan(True, deadline, notices)
 
 
 class Schedule:
@@ -69,7 +72,7 @@ class Schedule:
         ledger = journal(root / "agentops" / "commands.csv")
         key = (epoch, ledger, ledger.mark)
         now = clocktime.now()
-        if key == self.key and not self.plan.scan and not self.plan.due(now):
+        if key == self.key and not (self.plan.scan or self.plan.notices or self.plan.due(now)):
             return
         guard = partial(state.run_background_write, expected_root=root, expected_epoch=epoch, blocking=False)
 
@@ -90,6 +93,8 @@ class Schedule:
                     registry_expiry.tick(view, now, run_current=guard)
                 except Exception:  # noqa: BLE001 — independent scans must still run
                     log.exception("Registry deadlines not checked")
+            if self.plan.notices:
+                scan_notice.send(view, run_current=guard)
             if self.plan.scan:
                 registry_timer.tick(view, now, run_current=guard)
 

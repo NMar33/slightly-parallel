@@ -3499,8 +3499,10 @@ GROUPS = "groups.json"
 TYPING = "typing.csv"
 
 
-def role_of(row: dict[str, Any]) -> str:
+def role_of(row: dict[str, Any], *, live_agent: bool = False) -> str:
     role = str(row.get("role") or "")
+    if live_agent and role != "server":
+        return "chat"
     if role in ROLES:
         return role
     return "chat" if row.get("kind") in ("resume", "start") or row.get("agent_id") else "shell"
@@ -4281,6 +4283,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     out = []
     probes: list[tuple[dict[str, Any], tuple[str, str, str, float]]] = []
     having: Any = ... if parents is None else (set(parents.values()) or None)  # pids with a child
+    team_mode = None
     for r, sid, _link, p, st, fg, last, current_agent in prepared:
         # A shell at its prompt that runs nothing at all: what «Close unneeded» may call empty.
         # One process-table scan per listing, only when a shell row needs it (tk_c904e54a: the hot path).
@@ -4305,7 +4308,15 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 dest = owner_tab.get(rec["agent_id"]) or rec["to"]
                 if dest and dest != sid and dest in live_ids:
                     moved_agent, moved_to = rec["agent_id"], dest
-        item = {**r, "role": role_of(r), "state": st, "program": fg, "last_output": last, "idle_shell": idle,
+        # The capture link can outlive its CLI in an ordinary shell.
+        name = fg.split("/")[-1].lstrip("-").lower()
+        linked = (bool(current_agent) and st in ("working", "waiting", "running")
+                  and name in AGENT_PROGRAMS and TOOL_EXECUTABLE.get(hookshared.agent_tool_of(current_agent), name) == name)
+        if linked and team_mode is None and role_of(r) == "shell":
+            from .agentops.mode import team_enabled
+            team_mode = team_enabled(data_root)
+        role = role_of(r, live_agent=linked and bool(team_mode))
+        item = {**r, "role": role, "state": st, "program": fg, "last_output": last, "idle_shell": idle,
                 "agent_id": current_agent or saved_agent}
         if r.get("backend") == "tmux" and p and p.get("pid") and st in ("working", "waiting"):
             agent = item["agent_id"]

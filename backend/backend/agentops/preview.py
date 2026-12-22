@@ -45,6 +45,8 @@ def validate(operation, body):
         if not isinstance(action, str) or action not in RESOURCE_FIELDS:
             raise HTTPException(422, "Unknown resource action")
         shape(body, (COMMON - {"expected_version"}) | {"expected_cursor", "action"} | RESOURCE_FIELDS[action])
+        if action == "register" and "repository" in body and body.get("kind") == "environment":
+            raise HTTPException(422, "An environment has no repository")
         if "expires_at" in body:
             expiry = body["expires_at"]
             try:

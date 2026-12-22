@@ -1288,7 +1288,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       {loaded && kind !== 'chat' && <button type="button" className="aq-btn solid" onClick={() => void newTerminal('shell')}><Plus size={12} />{t('New terminal')}</button>}
     </div>
   )
-  const pageEl = graph && teamStrip.view ? <TeamGraph key={JSON.stringify([teamStrip.view.project, graph.id])} view={teamStrip.view} team={graph} open={go} /> : pageOn === 'new' ? (
+  const pageEl = graph && teamStrip.view ? <TeamGraph key={JSON.stringify([teamStrip.view.project, graph.id])} view={teamStrip.view} team={graph} open={go} watch={teamStrip.watch} /> : pageOn === 'new' ? (
     <NewChatPage where={status.projects?.[projectHere] || projectHere}
       options={startOptions(offeredAgents(installed.data ?? null, currentAgent), (a) => { closePage('new'); void openAgent(a) })} />
   ) : pageOn === 'agents' ? (

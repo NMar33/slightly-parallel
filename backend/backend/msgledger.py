@@ -250,7 +250,27 @@ def _public_message(row):
 _CANCELLED = "request_cancelled"
 
 
-def _eligible(root, row):
+def _delivery_mode(row):
+    # Capture may read a pre-upgrade database before the server initializes it.
+    try:
+        return row["delivery"], row["team_id"]
+    except (IndexError, KeyError):
+        return "normal", ""
+
+
+def _eligible(root, row, kind="wake"):
+    delivery, team_id = _delivery_mode(row)
+    if delivery != "normal" and kind not in ("hook", "inbox"):
+        if delivery != "hard" or kind in ("stop", "codex"):
+            return False
+        if kind != "waiting":
+            if not __package__:
+                return False
+            from .agentops.delivery_modes import admission
+            with admission(root, row["project"], row["from_agent"], row["to_agent"], team_id) as reason:
+                if reason:
+                    row["wait_reason"] = reason
+                    return False
     if not row[_RETURN_KEY].startswith(REQUEST_PREFIX):
         return True
     if not __package__:  # Capture loads this module by path.
@@ -272,7 +292,12 @@ class WakeGuard:
         self._row = None
 
     def bind(self, row):
-        self._row = dict(row) if row[_RETURN_KEY].startswith(REQUEST_PREFIX) else None
+        self._row = dict(row) if (_delivery_mode(row)[0] != "normal"
+                                  or row[_RETURN_KEY].startswith(REQUEST_PREFIX)) else None
+
+    @property
+    def delivery(self):
+        return _delivery_mode(self._row)[0] if self._row is not None else "normal"
 
     @property
     def bound(self):
@@ -289,12 +314,12 @@ def _no_stage(name):
 stage = _no_stage
 
 
-def _rows(data_root, where, *, archive_first=False):
+def _rows(data_root, where, args=(), *, archive_first=False):
     if not ledger_path(data_root).exists():
         return []
     with messagedb.connection(data_root) as db:
         order = "archived DESC, rowid" if archive_first else "rowid"
-        return [_public_message(row) for row in db.execute(f"SELECT * FROM messages WHERE {where} ORDER BY {order}")]
+        return [_public_message(row) for row in db.execute(f"SELECT * FROM messages WHERE {where} ORDER BY {order}", args)]
 
 
 def read_rows(data_root):
@@ -438,8 +463,11 @@ def _request_hash(text):
     return hashlib.sha256(text.encode("utf-8")).digest()
 
 
-def _payload_hash(sender, recipient, text, reply_to):
-    return _request_hash(json.dumps([sender, recipient, text, reply_to], ensure_ascii=False))
+def _payload_hash(sender, recipient, text, reply_to, delivery="normal", team_id=""):
+    fields = [sender, recipient, text, reply_to]
+    if delivery != "normal":
+        fields.extend((delivery, team_id))
+    return _request_hash(json.dumps(fields, ensure_ascii=False))
 
 
 def remember_retired_requests(db):
@@ -449,7 +477,7 @@ def remember_retired_requests(db):
     rows = db.execute("SELECT * FROM messages WHERE id IN (SELECT id FROM retiring) AND _return_key!=''")
     db.executemany("INSERT OR IGNORE INTO retired_requests VALUES(?,?,?,?)",
                    ((row["id"], _request_hash(row["_return_key"]),
-                     _payload_hash(row["from_agent"], row["to_agent"], row["text"], row["reply_to"]),
+                     _payload_hash(row["from_agent"], row["to_agent"], row["text"], row["reply_to"], *_delivery_mode(row)),
                      row["delivered_via"]) for row in rows))
 
 
@@ -486,12 +514,31 @@ class SendRefused(Exception):
     """``record``'s check refused the message; nothing was written."""
 
 
-def record(data_root, *, project, from_agent, to_agent, text, reply_to="", return_key="", check=None):
-    with transaction(data_root) as db:
+class HardDenied(SendRefused):
+    """The sender cannot make an urgent delivery attempt."""
+
+
+def record(data_root, *, project, from_agent, to_agent, text, reply_to="", return_key="", check=None,
+           delivery="normal", team_id=""):
+    if delivery != "normal":
+        from typing import get_args
+        from .agentops.contract import Delivery
+        if delivery not in get_args(Delivery):
+            raise SendRefused("Invalid message delivery mode")
+    elif team_id:
+        raise SendRefused("Unexpected team for normal delivery")
+    if delivery == "hard":
+        from .agentops.delivery_modes import admission
+        gate = admission(data_root, project, from_agent, to_agent, team_id, sending=True)
+    else:
+        gate = contextlib.nullcontext("")
+    with gate as refusal_reason, transaction(data_root) as db:
         has_retired = _has_retired_requests(db)
         if return_key:
             existing = db.execute("SELECT * FROM messages WHERE _return_key=?", (return_key,)).fetchone()
             if existing:
+                if _delivery_mode(existing) != (delivery, team_id):
+                    raise ValueError("return key is already in use")
                 if tuple(existing[key] for key in ("from_agent", "to_agent", "text", "reply_to")) != (
                         from_agent, to_agent, text, reply_to):
                     raise ValueError("return key is already in use")
@@ -499,10 +546,14 @@ def record(data_root, *, project, from_agent, to_agent, text, reply_to="", retur
             if has_retired:
                 retired = db.execute("SELECT * FROM retired_requests WHERE key_hash=?", (_request_hash(return_key),)).fetchone()
                 if retired:
-                    if retired["payload_hash"] != _payload_hash(from_agent, to_agent, text, reply_to):
+                    if retired["payload_hash"] != _payload_hash(from_agent, to_agent, text, reply_to, delivery, team_id):
                         raise ValueError("return key is already in use")
                     return {**_retired_message(retired), "from_agent": from_agent, "to_agent": to_agent,
                             "text": text, "reply_to": reply_to}, True
+        if refusal_reason == "hard_busy":
+            raise SendRefused("AgentOps journal busy or unavailable. Retry with the same request ID.")
+        if refusal_reason:
+            raise HardDenied("Hard delivery requires a current grant and recipient membership")
         if check:
             refusal = check([tuple(r) for r in db.execute(
                 "SELECT sent_at, reply_to FROM messages WHERE from_agent=?", (from_agent,))])
@@ -518,6 +569,8 @@ def record(data_root, *, project, from_agent, to_agent, text, reply_to="", retur
         if to_agent.startswith(PROGRAM_PREFIX):
             _deliver(row, "program", row["sent_at"])
         db.execute(messagedb.INSERT, tuple(row[key] for key in _STORAGE_COLUMNS))
+        if delivery != "normal":
+            _update(db, row, {"delivery": delivery, "team_id": team_id})
         return _public_message(row), False
 
 
@@ -653,7 +706,7 @@ def _claim_lock(root, actor, timeout):
 
 
 @contextmanager
-def _claim_message(root, mid):
+def _claim_message(root, mid, kind="wake"):
     row = find(root, mid)
     if row is None:
         yield []
@@ -661,11 +714,11 @@ def _claim_message(root, mid):
     with _claim_lock(root, row["to_agent"], MESSAGE_LEDGER_LOCK_TIMEOUT_S):
         reconcile(root, actor=row["to_agent"])
         with editing(root, "id=?", (mid,)) as rows:
-            yield [r for r in rows if _eligible(root, r)]
+            yield [r for r in rows if _eligible(root, r, kind)]
 
 
 def claim_codex(data_root: Any, msg_id: str, thread: str, guard: WakeGuard | None = None) -> bool:
-    with _claim_message(data_root, msg_id) as rows:
+    with _claim_message(data_root, msg_id, "codex") as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["delivered_via"] or row["codex_thread"] or row["terminal_state"] or row["strayed"]:
             return False
@@ -767,7 +820,7 @@ def _merge_observation(row, changes):
 
 def _issuable(root, rows, kind):
     if kind in ("hook", "waiting"):
-        return [row for row in rows if _eligible(root, row)]
+        return [row for row in rows if _eligible(root, row, kind)]
     return rows
 
 
@@ -920,7 +973,7 @@ _STOP_PENDING = messagedb.PENDING + " AND to_agent=? AND codex_thread='' AND ter
 def _stop_pending(root, rows, agent_id):
     # A capture receipt may have changed delivery state since the SQL read.
     return [r for r in rows if r["to_agent"] == agent_id and not r["delivered_via"]
-            and not r["codex_thread"] and not r["terminal_state"] and _eligible(root, r)]
+            and not r["codex_thread"] and not r["terminal_state"] and _eligible(root, r, "stop")]
 
 
 def _stop_preview(root, agent_id):
@@ -1187,7 +1240,7 @@ def inbox(data_root: Any, agent_id: str, recent: int = 10) -> dict[str, list[dic
                 if row["wait_reason"] == _CANCELLED:
                     continue
                 reason = row["wait_reason"]
-                if not _eligible(data_root, row):
+                if not _eligible(data_root, row, "inbox"):
                     if row["wait_reason"] != reason:
                         _update(db, row, {"wait_reason": row["wait_reason"]})
                     continue
@@ -1269,6 +1322,8 @@ def waiting(data_root: Any, now: datetime | None = None) -> list[dict[str, str]]
 
 # Short, safe descriptions for the hook. The UI translates the same codes.
 WAIT_REASONS = {
+    "hard_busy": ("AgentOps journal busy or unavailable", "wait for the next delivery attempt"),
+    "hard_unavailable": ("urgent wake is unavailable", "check team mode, the grant and project membership"),
     "startup": ("the agent is waiting for an answer to its startup question", "answer the question in the recipient’s terminal"),
     "permission": ("the agent is waiting for operator permission", "approve or cancel the request in the recipient’s terminal"),
     "action": ("the agent is waiting for action in agy", "answer or close the prompt in the recipient’s terminal"),
@@ -1327,21 +1382,41 @@ def _wait_view(row: dict[str, str], now: datetime) -> dict[str, str]:
     return {**{key: row[key] for key in ("id", "from_agent", "to_agent", "sent_at")}, "reason": _wait_code(row, now)}
 
 
-def waiting_messages(data_root: Any) -> list[dict[str, str | int]]:
-    """Show draft holds immediately and other undelivered messages once overdue."""
-    at = _shared.now_epoch()
-    cutoff = at - _wait_seconds(data_root)
-    now = datetime.fromtimestamp(at)
-    waiting: list[dict[str, str | int]] = []
+_HELD = ("draft", "stall_draft_stuck", "permission", "action")
+
+
+def undelivered(data_root: Any, agents: Any = None, *, at: float | None = None,
+                overdue_s: float | None = None) -> list[tuple[dict[str, str], dict[str, str]]]:
+    """Each message no way has taken, with its public wait view, in one query.
+    ``agents``: only for these recipients. ``overdue_s``: only messages older
+    than this, and those a person must release. Unlike ``waiting``, it keeps
+    messages the terminal no longer tries, and it never writes."""
+    moment: float = _shared.now_epoch() if at is None else at
+    now = datetime.fromtimestamp(moment)
     # Sort only the partial index's matches, even with a large delivered history.
-    for row in _rows(data_root, f"rowid IN (SELECT rowid FROM messages WHERE {messagedb.PENDING})"):
+    where, args = messagedb.PENDING, ()
+    if agents is not None:
+        args = tuple(sorted(agents))
+        where += f" AND to_agent IN ({','.join('?' * len(args))})"
+    found = []
+    for row in _rows(data_root, f"rowid IN (SELECT rowid FROM messages WHERE {where})", args):
         if row["wait_reason"] == _CANCELLED:
             continue
         view = _wait_view(row, now)
-        if view["reason"] in ("draft", "stall_draft_stuck", "permission", "action"):
+        if overdue_s is None or view["reason"] in _HELD or _overdue(row, moment - overdue_s):
+            found.append((row, view))
+    return found
+
+
+def waiting_messages(data_root: Any) -> list[dict[str, str | int]]:
+    """Show draft holds immediately and other undelivered messages once overdue."""
+    at = _shared.now_epoch()
+    waiting: list[dict[str, str | int]] = []
+    for row, view in undelivered(data_root, at=at, overdue_s=_wait_seconds(data_root)):
+        if view["reason"] in _HELD:
             sent = _shared.epoch_of(row["sent_at"])
             waiting.append({**view, "age_seconds": max(0, int(at - sent)) if sent is not None else 0})
-        elif _overdue(row, cutoff):
+        else:
             waiting.append({**view})
     return waiting
 

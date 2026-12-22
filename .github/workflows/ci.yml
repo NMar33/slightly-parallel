@@ -124,14 +124,16 @@ jobs:
       # The heavy tests (the write fuzzer, the hooks at once; marker "heavy")
       # run here on Linux with Python 3.12, and on all three systems in the
       # weekly workflow (weekly.yml).
-      # The step stops before the job's hour, and the full output is kept as
+      # The step stops before the job's hour (Linux 3.12 with the heavy tests
+      # takes about 45 minutes; after a stop the rerun finds no report and
+      # ends at once), and the full output is kept as
       # an artifact: -vv names each test as it finishes (-v alone is undone
       # by the -q in addopts). Under xdist a hung test never finishes, so it
       # names itself through faulthandler's stacks (faulthandler_timeout).
       - name: "Run tests (-rs: a skipped test is named, never silent)"
         id: tests
         if: ${{ !inputs.expect_failure }}
-        timeout-minutes: 45
+        timeout-minutes: 52
         run: |
           set -o pipefail
           if [ "$RUNNER_OS" = "Windows" ]; then

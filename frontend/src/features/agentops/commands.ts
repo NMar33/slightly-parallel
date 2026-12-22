@@ -27,7 +27,12 @@ export interface LaunchItem {
   delivery_status?: string
   delivery_error?: string
   assignment_id?: string
+  /** Whether the new chat got the source's memory. Absent until the server tried. */
+  inherit?: 'inherited' | 'empty' | 'denied' | 'unknown' | null
   assignment?: string
+  /** Of a ready workspace, when the server names them. */
+  owner_id?: string | null
+  remaining_users?: number
 }
 
 export interface Result {

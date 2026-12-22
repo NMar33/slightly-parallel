@@ -2,12 +2,12 @@ import { useState } from 'react'
 import { Confirm } from '../../components/Confirm'
 import { Button } from '../../components/primitives/Button'
 import { Switch } from '../../components/Switch'
-import { FIELD } from '../../components/ui'
+import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { ApiError } from '../../lib/getJson'
 import { GrantActions, GrantInfo } from './Access'
 import { useReview } from './commands'
-import { label, PermissionNames, placeLabel } from './Display'
+import { AgentOptions, label, PermissionNames, placeLabel } from './Display'
 import { Affected, ReviewModal } from './GraphReview'
 import { impact, permission, targets, type Target, type Transition } from './lifecyclePreview'
 import type { ProjectView, TeamView } from './view'
@@ -148,23 +148,24 @@ function Change({ view, team, action, close }: Context & { action: Action; close
   </>
   return <ReviewModal {...{ view, team, state, close, heading, confirmation }} label={title}>
     {action !== 'replace' ? <p>{hints[action]}</p> : <>
-      <label>{t('Current seat')} <select className={FIELD} value={seat} onChange={e => {
-        choose(e.target.value); pick(''); promote(''); grant([]); move(true); write('')
-      }}>
-        <option value="">{t('Choose')}</option>
-        {seats.map(s => <option key={s.seat.id} value={s.seat.id}>{seatName(s)}</option>)}
-      </select></label>
-      <label>{t('New participant')} <select className={FIELD} value={to} onChange={e => {
-        pick(e.target.value); promote(''); grant([])
-      }}>
-        <option value="">{t('Choose')}</option>
-        {view.agents.filter(a => !target?.hub.members.some(m => m.id === a.id)).map(a =>
-          <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
-      </select></label>
-      <label>{t('Role')} <select className={FIELD} value={role} onChange={e => promote(e.target.value)}>
-        <option value="">{currentRole ? t('Keep role') + ' · ' + currentRole : agent ? t('No role assigned') : t('Keep role')}</option>
-        {view.roles.filter(r => r.id !== agent?.role).map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-      </select></label>
+      <div className={FIELD_GRID}>
+        <label className={FIELD_LABEL}>{t('Current seat')} <select className={FIELD} value={seat} onChange={e => {
+          choose(e.target.value); pick(''); promote(''); grant([]); move(true); write('')
+        }}>
+          <option value="">{t('Choose')}</option>
+          {seats.map(s => <option key={s.seat.id} value={s.seat.id}>{seatName(s)}</option>)}
+        </select></label>
+        <label className={FIELD_LABEL}>{t('New participant')} <select className={FIELD} value={to} onChange={e => {
+          pick(e.target.value); promote(''); grant([])
+        }}>
+          <option value="">{t('Choose')}</option>
+          <AgentOptions agents={view.agents.filter(a => !target?.hub.members.some(m => m.id === a.id))} />
+        </select></label>
+        <label className={FIELD_LABEL}>{t('Role')} <select className={FIELD} value={role} onChange={e => promote(e.target.value)}>
+          <option value="">{currentRole ? t('Keep role') + ' · ' + currentRole : agent ? t('No role assigned') : t('Keep role')}</option>
+          {view.roles.filter(r => r.id !== agent?.role).map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+        </select></label>
+      </div>
       <p>{t('The role applies to this agent in all teams and projects. Assigning a role does not grant permissions.')}</p>
       <strong>{t('New permissions')} · {team.name}</strong>
       <GrantActions actions={actions} setActions={grant} allowAnswers={false} />
@@ -172,10 +173,10 @@ function Change({ view, team, action, close }: Context & { action: Action; close
       <Switch label={t('Transfer workspace and resources')} on={transfer} disabled={!!transferBlock} onChange={move} />
       {transferBlock && <p>{transferBlock}</p>}
       {!transfer && !transferBlock && <p>{t('The previous owner keeps the workspace. Use a separate copy before writing.')}</p>}
-      <label>{t('Handover note')} <textarea className={FIELD} value={brief} onChange={e => write(e.target.value)} /></label>
+      <label className={FIELD_LABEL}>{t('Handover note')} <textarea className={FIELD} value={brief} onChange={e => write(e.target.value)} /></label>
     </>}
     {warning}
-    <Button variant="primary" disabled={!valid || !access.allowed || !!changed || preview.isPending}
+    <Button className="self-start" variant="primary" disabled={!valid || !access.allowed || !!changed || preview.isPending}
       onClick={submit}>{t('Preview')}</Button>
   </ReviewModal>
 }

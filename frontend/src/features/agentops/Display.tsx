@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react'
 import { t, tc } from '../../i18n/scope/aqua'
+import { dayMonthIn, hoursMinutes } from '../../lib/zoneTime'
 import { agentLabel } from '../../utils/agentLabel'
-import type { TeamFacts, Values } from './view'
+import { relativeTime } from '../../utils/dateUtils'
+import type { Option, TeamFacts, Values } from './view'
 
 const labels = new Map([
   ['connected', tc('ops', 'connected')],
@@ -10,6 +12,7 @@ const labels = new Map([
   ['directory', t('Directory')],
   ['environment', t('Environment')],
   ['registry_register', t('Register environment')],
+  ['registry_register_candidate', t('Register')],
   ['registry_use', t('Use environment')],
   ['registry_stop_use', t('Stop using')],
   ['registry_transfer', t('Transfer responsibility')],
@@ -30,6 +33,13 @@ const labels = new Map([
   ['unavailable', tc('ops', 'unavailable')],
   ['busy', tc('ops', 'busy')],
   ['exhausted', tc('ops', 'exhausted')],
+  ['new', 'New'], ['fork', 'Fork'], ['inherit', 'Inherit'],
+  ['inherit_inherited', t('Memory inherited')],
+  ['inherit_empty', t('Nothing to pass on')],
+  ['inherit_denied', t('Memory not passed on')],
+  ['inherit_unknown', t('Memory transfer unconfirmed')],
+  ['availability_on', t('Accept requests')],
+  ['availability_off', t('Stop accepting')],
   ['assigned', tc('ops', 'assigned')],
   ['queued', tc('ops', 'queued')],
   ['closed', tc('ops', 'closed')],
@@ -64,6 +74,10 @@ const labels = new Map([
   ['server', tc('ops', 'server')],
   ['workspace_project', t('Shared project directory')],
   ['workspace_worktree', t('Own copy')],
+  ['workspace_directory', t('Own folder')],
+  ['workspace_existing', t('Ready workspace')],
+  ['reader', tc('access', 'Read')],
+  ['writer', tc('access', 'Write')],
   ['workspace', tc('ops', 'workspace')],
   ['worktree', tc('ops', 'worktree')],
   ['delivery', tc('ops', 'delivery')],
@@ -119,6 +133,24 @@ export function replacementLabel(fact: TeamFacts['replacement']) {
   return [label('participant_replaced'), next].filter(Boolean).join(' → ')
 }
 
+/** «6 Dec, 09:05» in local time, with the year when it is not this one. Stored times carry their own zone. */
+export function localTime(at: string) {
+  const ms = Date.parse(at)
+  if (Number.isNaN(ms)) return at
+  const year = new Date(ms).getFullYear()
+  return `${dayMonthIn(ms)}${year === new Date().getFullYear() ? '' : ' ' + year}, ${hoursMinutes(ms)}`
+}
+
+/** The one way AgentOps shows a moment: exact, or `ago` with the exact time in the tooltip. */
+export function Stamp({ at, ago }: { at: string; ago?: boolean }) {
+  return <time dateTime={at} title={ago ? localTime(at) : at}>{ago ? relativeTime(new Date(at)) : localTime(at)}</time>
+}
+
+/** Agents to pick from in a select, told apart by ID when names repeat. */
+export function AgentOptions({ agents }: { agents: Option[] }) {
+  return <>{agents.map(a => <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}</>
+}
+
 export function PermissionNames({ actions }: { actions: string[] }) {
   return <span title={actions.join(', ')}>{actions.map(label).join(', ') || '—'}</span>
 }
@@ -139,11 +171,11 @@ export function Revision({ value }: { value: unknown }) {
 
 export function placeLabel(kind: unknown, count?: number) {
   if (kind === 'project') return [label('workspace_project'), count && count > 1 ? count : null].filter(Boolean).join(' · ')
-  if (kind === 'worktree') return label('workspace_worktree')
+  if (kind === 'worktree' || kind === 'directory' || kind === 'existing') return label('workspace_' + kind)
 }
 
 export function Place({ value }: { value: unknown }) {
   const p = value as Values | undefined
   const kind = placeLabel(p?.type)
-  return <Details value={value}>{[kind && t('After launch: {place}', { place: kind }), p?.root, p?.path, p?.branch, p?.base].filter(Boolean).join(' · ') || '—'}</Details>
+  return <Details value={value}>{[kind && t('After launch: {place}', { place: kind }), p?.resource_id, p?.root, p?.path, p?.branch, p?.base, p?.access && label(String(p.access))].filter(Boolean).join(' · ') || '—'}</Details>
 }

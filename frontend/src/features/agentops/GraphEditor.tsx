@@ -5,7 +5,7 @@ import { useState } from 'react'
 import { Modal } from '../../components/Modal'
 import { PillGroup } from '../../components/PillGroup'
 import { Button } from '../../components/primitives/Button'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { GraphReview } from './GraphReview'
 import type { ProjectView, TeamView } from './view'
@@ -100,7 +100,7 @@ export function GraphEditor({ view, team, initial, close }: {
         {action === 'hub' && <PillGroup label={t('Direction')} value={purpose} onChange={setPurpose} clearable={false}
           options={[[ 'work', t('Work') ], [ 'coordinate', t('Coordination') ]]} />}
         {(action === 'hub' || action === 'rename') &&
-          <label className={LABEL}>{t('Hub name')} <input className={FIELD} value={name} onChange={e => rename(e.target.value)} /></label>}
+          <label className={FIELD_LABEL}>{t('Hub name')} <input className={FIELD} value={name} onChange={e => rename(e.target.value)} /></label>}
         {action === 'join' && <>
           <PillGroup label={t('Agent')} wrap value={member} onChange={assign} options={view.agents.map(a => [a.id, a.name + ' · ' + a.id])} />
           {replace.reason && <p>{replace.reason}</p>}
@@ -124,7 +124,7 @@ export function GraphEditor({ view, team, initial, close }: {
           </>}
         </>}
         {!access.allowed && <span role="alert">{access.reason || t('Unavailable')}</span>}
-        <Button disabled={!ready} variant="primary" onClick={prepare}>{t('Review changes')}</Button>
+        <Button className="self-start" disabled={!ready} variant="primary" onClick={prepare}>{t('Review changes')}</Button>
       </>}
       <Button disabled={save.isPending} onClick={dismiss}>{t('Close')}</Button>
     </div>

@@ -35,7 +35,7 @@ def options(store, item, places, uses, count, can_stop):
 
 def project_records(store, project, objects, actions):
     from .snapshot import wire
-    from . import registry_scan
+    from . import registry_branch, registry_scan
 
     @cache
     def visible(agent):
@@ -53,6 +53,12 @@ def project_records(store, project, objects, actions):
     project_actions = actions.setdefault("project", c.Actions())
     project_actions.allowed.append("register")
     try:
+        registry_branch.authorize(store, project)
+    except HTTPException as exc:
+        project_actions.blocked["create_branch"] = action_block(exc.detail)
+    else:
+        project_actions.allowed.append("create_branch")
+    try:
         registry_scan.authorize(store, project)
     except HTTPException as exc:
         project_actions.blocked["scan"] = action_block(exc.detail)
@@ -63,6 +69,10 @@ def project_records(store, project, objects, actions):
     for place in places.values():
         for key in place.owned:
             managed[key].append(place)
+        if place.workspace_type == "existing":
+            for key in place.shared:
+                if key in resources and resources[key].address == place.directory:
+                    managed[key].append(place)
         row = existing.get(place.id)
         if not operator and not any(k in resources for k in (*place.owned, *place.shared)):
             continue

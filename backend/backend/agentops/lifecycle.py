@@ -49,7 +49,10 @@ def transition(store, data):
         pool.dispatch(store, project)
     elif action == "resume":
         pool.dispatch(store, project)
-    return {"team_id": key, "version": saved.version, "status": after,
+    # A resume names the seats whose session is gone. It does not refuse them.
+    missing = {"missing": [p.id for p in store.all(c.Participation) if p.id in seats and not p.left_at
+                           and not pool.valid(store, project, p)]} if action == "resume" else {}
+    return {"team_id": key, "version": saved.version, "status": after, **missing,
             "request_count": len(pending), "issuer": grant.issuer if grant else "operator",
             "grant_id": grant.id if grant else None,
             "assignments": [j.id for j in jobs if store.get(c.Work, j.work_id).project == project],
@@ -143,7 +146,7 @@ def notify(store, project):
         record(store, scope, target, text, key)
 
 
-def record(store, project, target, text, key):
+def record(store, project, target, text, key, *, delivery: c.Delivery = "normal"):
     """The message commits first. A lost acknowledgement replays its stable return key."""
     from .. import msgledger
 
@@ -151,7 +154,7 @@ def record(store, project, target, text, key):
     conflict = None
     try:
         message, replay = msgledger.record(root, project=project, from_agent="prog-agentops",
-                                           to_agent=target, text=text, return_key=key)
+                                           to_agent=target, text=text, return_key=key, delivery=delivery)
     except ValueError as exc:
         if str(exc) != "return key is already in use":
             raise

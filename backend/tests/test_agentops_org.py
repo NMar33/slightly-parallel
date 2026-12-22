@@ -210,3 +210,64 @@ def test_server_recovers_working_state(world):
         assert "Sol" in (folder / "roles.json").read_text()
         with Store.open(root, "operator") as store:
             assert store.get(c.Team, team.id) == team
+
+
+def test_chat_roles_are_read_once(world, monkeypatch):
+    """The cost of the shared role file must not grow with the team."""
+    from backend import agent_roles
+    from backend.agentops import commands, snapshot
+    from tests.conftest import make_chat
+
+    root = world.data_root
+    people = [ATLAS, NOVA, *(f"ag-000001{n:02d}" for n in range(10))]
+    sessions = {ATLAS: "Atlas", NOVA: "Nova"}
+    for agent in people[2:]:
+        make_chat(root, "app", agent, [], session_ref=agent)
+    world.view_mtime, world.projects = 1, [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in people]
+    app_settings.save(root, {SETTING: True})
+
+    def edit(key, changes, **team):
+        return commands.run(world, "operator", "ops_graph", {
+            "project": "app", "request_id": key, "changes": changes, **team})
+
+    def answers():
+        result = [snapshot.read(world, "app").model_dump(mode="json")]
+        for agent in (ATLAS, NOVA):
+            result.append(commands.read_own(world, agent, {"project": "app", "session_id": sessions[agent]}))
+        return result
+
+    reads = []
+    original = agent_roles.safe_read_json
+    monkeypatch.setattr(agent_roles, "safe_read_json", lambda path: reads.append(path.name) or original(path))
+    made = edit("team", [{"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Lead"},
+                         {"op": "join", "hub_id": "lead", "to": ATLAS},
+                         {"op": "hub", "key": "work", "purpose": "work", "name": "Work", "manager_id": "lead"},
+                         {"op": "join", "hub_id": "work", "to": NOVA}], name="Atlas")
+
+    def counted():
+        reads.clear()
+        got = answers()
+        return got, len(reads)
+
+    _, few = counted()
+    edit("grow", [{"op": "join", "hub_id": made["ids"]["work"], "to": agent} for agent in people[2:]],
+         team_id=made["team_id"], expected_version=1)
+    fresh, many = counted()
+    assert few == many == 3  # one for each of the three answers
+
+    with monkeypatch.context() as patch:
+        # The same answers with a separate read for each question, as before.
+        shared = agent_roles.assignments
+        patch.setattr(agent_roles, "assignments", lambda root, store=None: shared(root))
+        assert answers() == fresh and len(reads) > 2 * len(people)
+
+    file = root / agent_roles.ASSIGNMENTS
+    for role in ("critic", "worker"):
+        file.write_text(json.dumps({NOVA: {"role": role, "project": "app", "session_ref": "Nova"}}), encoding="utf-8")
+        operator, _, own = answers()
+        for answer in (operator, own):
+            bound, = (r for r in answer["objects"] if r["type"] == "AgentRole")
+            assert (bound["agent_id"], bound["role_id"]) == (NOVA, role)
+    file.write_text("{", encoding="utf-8")
+    assert answers() == fresh

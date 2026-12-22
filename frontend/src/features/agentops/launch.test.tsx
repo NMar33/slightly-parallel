@@ -17,10 +17,11 @@ const parameters = { key: 's', name: 'Sirius', cli: 'codex', tier: 'Sol', model:
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
 const fill = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } })
 
-function mount(preview = true, retry = true, patch: Values = {}) {
+function mount(preview = true, retry = true, patch: Values = {}, settings: Values = {}) {
   const calls: Values[] = []
-  const view = projectView({ ...fixture, objects: fixture.objects.map(o =>
+  const view = projectView({ ...fixture, objects: [...fixture.objects.map(o =>
     o.id === failed.id ? { ...o, parameters, ...patch } : o),
+    { type: 'ProjectSettings', id: 'settings', project: 'app', version: 1, ...settings }],
     actions: {
       [team.id]: { allowed: preview ? ['spawn', 'preview_spawn'] : ['spawn'], blocked: {} },
       [failed.id]: { allowed: retry ? ['retry'] : [], blocked: {} },
@@ -104,7 +105,7 @@ it.each([
   click('Launch')
   expect(screen.queryByRole('button', { name: 'Preview' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Add agent' })).toBeNull()
-  expect(screen.getByText(/not enabled Fork/)).toBeVisible()
+  expect(screen.getByRole('radio', { name: 'New' })).toHaveAttribute('aria-checked', 'true')
   expect(calls).toHaveLength(0)
 })
 
@@ -152,4 +153,202 @@ it.each([false, true])('requires a verified preview from the current settings (v
   expect(await dialog.findByRole('alert')).toBeVisible()
   expect(dialog.queryByRole('button', { name: 'Launch' })).toBeNull()
   expect(fetch.mock.calls.filter(([path]) => path.endsWith('ops_spawn'))).toHaveLength(1)
+})
+
+const registry = { registry: true, create_roots: ['app/one', 'app/two'] }
+
+it('sends only the root and path of a new folder, taking the root from the launch defaults', async () => {
+  const calls = mount(true, true, {}, registry)
+  click('Launch')
+  click('Add agent')
+  const dialog = within(screen.getByRole('dialog'))
+  fill(dialog.getAllByLabelText('Hub')[0], hub.id)
+  fill(dialog.getAllByLabelText('Role')[0], role.id)
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'Wait' })[0])
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'New folder' })[0])
+  expect(dialog.queryByLabelText('Base revision')).toBeNull()
+  expect(dialog.queryByLabelText('Branch')).toBeNull()
+  fill(dialog.getAllByLabelText('Creation roots')[0], 'app/two')
+  const paths = dialog.getAllByLabelText('Relative path')
+  expect(paths).toHaveLength(2)
+  paths.forEach((field, i) => fill(field, ['Vega', 'Nova'][i]))
+  dialog.getAllByLabelText('Name').forEach((field, i) => fill(field, ['Vega', 'Nova'][i]))
+  click('Preview')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect((calls[0].items as Values[]).map(item => item.workspace)).toEqual([
+    { type: 'directory', root: 'app/two', path: 'Vega' }, { type: 'directory', root: 'app/two', path: 'Nova' },
+  ])
+})
+
+it.each([
+  { ...registry, registry: false }, { ...registry, create_roots: [] },
+])('offers a new folder but blocks the launch with the reason until Registry can create it', settings => {
+  const calls = mount(true, true, {}, settings)
+  click('Launch')
+  const dialog = within(screen.getByRole('dialog'))
+  const preview = dialog.getByRole('button', { name: 'Preview' })
+  expect(preview).toBeEnabled()
+  fireEvent.click(dialog.getByRole('radio', { name: 'New folder' }))
+  expect(dialog.getByRole('alert')).toHaveTextContent('To create a new folder, turn on Registry and fill in "Creation roots".')
+  expect(preview).toBeDisabled()
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'Project directory' }).at(-1)!)
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(preview).toBeEnabled()
+  expect(calls).toHaveLength(0)
+})
+
+it('gives the reason under each agent that takes a blocked workspace from the launch defaults', () => {
+  mount()
+  click('Launch')
+  click('Add agent')
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'New folder' })[0])
+  expect(dialog.getAllByRole('alert')).toHaveLength(2)
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'Project directory' })[1])
+  expect(dialog.getAllByRole('alert')).toHaveLength(1)
+  expect(dialog.getByRole('button', { name: 'Preview' })).toBeDisabled()
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'Project directory' })[2])
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(dialog.getByRole('button', { name: 'Preview' })).toBeEnabled()
+})
+
+it.each([
+  { ...registry, registry: false }, { ...registry, create_roots: [] },
+])('blocks a new worktree with the reason until Registry can create it', settings => {
+  mount(true, true, {}, { ...settings, base: 'main' })
+  click('Launch')
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.click(dialog.getByRole('radio', { name: 'New worktree' }))
+  const field = dialog.getByRole('combobox', { name: /Creation roots/ }).closest('label')!.firstChild!.textContent
+  expect(dialog.getByRole('alert')).toHaveTextContent(`To create a new worktree, turn on Registry and fill in "${field}".`)
+  expect(dialog.getByRole('button', { name: 'Preview' })).toBeDisabled()
+})
+
+it('needs a base for a new worktree, from the agent, the launch defaults or the settings', () => {
+  mount(true, true, {}, registry)
+  click('Launch')
+  const dialog = within(screen.getByRole('dialog'))
+  const preview = dialog.getByRole('button', { name: 'Preview' })
+  fireEvent.click(dialog.getByRole('radio', { name: 'New worktree' }))
+  const base = dialog.getByLabelText('Base revision')
+  expect(dialog.getByRole('alert')).toHaveTextContent(`Fill in "${base.closest('label')!.firstChild!.textContent}" here or in "Registry settings".`)
+  expect(preview).toBeDisabled()
+  fill(base, 'main')
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(preview).toBeEnabled()
+  click('Add agent')
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'New worktree' })[0])
+  expect(dialog.getAllByRole('alert')).toHaveLength(1)
+  fill(dialog.getAllByLabelText('Base revision')[0], 'main')
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'New worktree' })[2])
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(preview).toBeEnabled()
+})
+
+it('takes the base of a new worktree from the settings', () => {
+  mount(true, true, {}, { ...registry, base: 'main' })
+  click('Launch')
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.click(dialog.getByRole('radio', { name: 'New worktree' }))
+  expect(dialog.queryByRole('alert')).toBeNull()
+  expect(dialog.getByRole('button', { name: 'Preview' })).toBeEnabled()
+})
+
+it('retries an occupied new folder with another path only', async () => {
+  const calls = mount(true, true, { failed_step: 'directory', error: 'occupied',
+    parameters: { ...parameters, workspace: { type: 'directory', root: 'app/one', path: 'Sol' } } })
+  fireEvent.click(screen.getByText(/Agents 3/))
+  click('Retry · Sirius')
+  fill(screen.getByLabelText('Relative path'), 'Astra')
+  click('Retry')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect((calls[0].items as Values[])[0].workspace).toEqual({ type: 'directory', root: 'app/one', path: 'Astra' })
+})
+
+const place = { type: 'Resource', id: 'place', project: 'app', version: 4, kind: 'worktree', address: 'app/one/Vega',
+  purpose: 'Search', owner: fixture.agents[0]!.agent_id, status: 'active' }
+
+/** One agent with a ready workspace, filled in up to the choice of the folder. */
+function ready(settings: Values = registry) {
+  const calls: Values[] = []
+  const view = projectView({ ...fixture, registry: settings.registry === true, objects: [...fixture.objects, place,
+    { ...place, id: 'gone', address: 'app/one/Gone', status: 'released' }, { ...place, id: 'env', kind: 'environment', address: 'Sol' },
+    { type: 'ProjectSettings', id: 'settings', project: 'app', version: 1, ...settings }],
+  actions: { [team.id]: { allowed: ['spawn', 'preview_spawn'], blocked: {} } } })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    if (!path.endsWith('ops_spawn')) return Response.json({ groups: [] })
+    const body = JSON.parse(String(init.body))
+    calls.push(body)
+    return Response.json({ preview: true, items: body.items.map((item: Values) => ({ key: item.key, expected: { version: 1 },
+      parameters: { ...body.defaults, ...item }, error: 'occupied', reason: 'Workspace already has a writer',
+      owner_id: place.owner, remaining_users: 2 })) })
+  })
+  render(<QueryClientProvider client={new QueryClient()}><TeamActions view={view} team={view.teams[0]!} pick={() => {}} /></QueryClientProvider>)
+  click('Launch')
+  const dialog = within(screen.getByRole('dialog'))
+  for (const [label, value] of [['Name', 'Nova'], ['Hub', hub.id], ['Role', role.id]]) fill(dialog.getByLabelText(label), value)
+  fireEvent.click(dialog.getByRole('radio', { name: 'Wait' }))
+  fireEvent.click(dialog.getByRole('radio', { name: 'Ready workspace' }))
+  return { calls, dialog }
+}
+
+it('sends a registered workspace by its current version and shows who else uses it', async () => {
+  const { calls, dialog } = ready()
+  const folder = dialog.getByLabelText('Working folder')
+  expect(within(folder).getAllByRole('option').map(o => o.textContent)).toEqual(['Choose', 'app/Vega · work', 'app/Nova · work',
+    'app/one/Vega · Search', 'Another folder'])
+  fill(folder, 'place')
+  expect(dialog.getByText('app/one/Vega')).toBeVisible()
+  click('Preview')
+  expect(calls).toHaveLength(0)
+  fill(dialog.getByLabelText('Access'), 'writer')
+  expect(dialog.queryByText(/SP does not block writes/)).toBeNull()
+  click('Preview')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect((calls[0].items as Values[])[0].workspace).toEqual({ type: 'existing', access: 'writer', resource_id: 'place', resource_version: 4 })
+  expect(await dialog.findByText('app/one/Vega · Responsible agent · Atlas · Users · 2')).toBeVisible()
+  expect(dialog.getByText(/Workspace already has a writer/)).toBeVisible()
+})
+
+it('sends another folder under an allowed root with its purpose, and says what read access means', async () => {
+  const { calls, dialog } = ready({ ...registry, scan_roots: ['app/two', 'app/three'] })
+  fill(dialog.getByLabelText('Working folder'), 'folder')
+  fill(dialog.getByLabelText('Access'), 'reader')
+  expect(dialog.getByText(/SP does not block writes/)).toBeVisible()
+  const roots = dialog.getByLabelText('Allowed roots')
+  expect(within(roots).getAllByRole('option').map(o => o.textContent)).toEqual(['app/one', 'app/two', 'app/three'])
+  fill(roots, 'app/three')
+  fill(dialog.getByLabelText('Relative path'), 'Sol')
+  click('Preview')
+  expect(calls).toHaveLength(0)
+  fill(dialog.getByLabelText('Purpose'), 'Notes')
+  click('Preview')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect((calls[0].items as Values[])[0].workspace)
+    .toEqual({ type: 'existing', access: 'reader', root: 'app/three', path: 'Sol', purpose: 'Notes' })
+})
+
+it('blocks a ready workspace without Registry and keeps it out of the launch defaults', () => {
+  const { dialog } = ready({ registry: false })
+  expect(dialog.getByRole('alert')).toHaveTextContent('To use a ready workspace, turn on Registry.')
+  expect(dialog.getByRole('button', { name: 'Preview' })).toBeDisabled()
+  click('Add agent')
+  expect(dialog.getAllByRole('radio', { name: 'Project directory' })).toHaveLength(3)
+  expect(dialog.getAllByRole('radio', { name: 'Ready workspace' })).toHaveLength(2)
+})
+
+it('offers only registered workspaces when no root is allowed', () => {
+  const { dialog } = ready({ registry: true })
+  expect(within(dialog.getByLabelText('Working folder')).queryByRole('option', { name: 'Another folder' })).toBeNull()
+})
+
+it('retries a ready workspace without offering another path', async () => {
+  const workspace = { type: 'existing', access: 'reader', resource_id: 'place', resource_version: 4 }
+  const calls = mount(true, true, { failed_step: 'workspace', parameters: { ...parameters, workspace } })
+  fireEvent.click(screen.getByText(/Agents 3/))
+  click('Retry · Sirius')
+  expect(screen.queryByLabelText('Relative path')).toBeNull()
+  click('Retry')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect((calls[0].items as Values[])[0].workspace).toEqual(workspace)
 })

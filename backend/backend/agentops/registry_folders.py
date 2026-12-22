@@ -18,6 +18,7 @@ class Inventory:
     folders: dict[Path, str] = field(default_factory=dict)
     complete: set[Path] = field(default_factory=set)
     failures: dict[Path, str] = field(default_factory=dict)
+    identities: dict[Path, os.stat_result] = field(default_factory=dict)
 
     @property
     def status(self):
@@ -53,7 +54,7 @@ def marker(path: Path, fd: int | None) -> str:
     raise OSError("Unsafe Git marker")
 
 
-def children(root, fd, folders):
+def children(root, fd, folders, identities):
     device = os.fstat(fd).st_dev if fd is not None else None
     failure = ""
     with os.scandir(root if fd is None else fd) as entries:
@@ -76,6 +77,7 @@ def children(root, fd, folders):
                     if not os.path.samestat(info, actual):
                         raise OSError("Directory changed")
                     folders[child] = marker(child, child_fd)
+                    identities[child] = actual
             except (OSError, ValueError, RuntimeError):
                 failure = "child_unavailable"
     return failure
@@ -91,11 +93,12 @@ def inspect_root(result: Inventory, root: Path):
         kind = marker(root, fd)
         folders = {}
         if kind == "absent":
-            failure = children(root, fd, folders)
+            failure = children(root, fd, folders, result.identities)
             if failure:
                 result.failures[root] = failure
         else:
             folders[root] = kind
+            result.identities[root] = os.fstat(fd) if fd is not None else root.lstat()
         if fd is not None:
             with directory(root) as current:
                 if current is None or not os.path.samestat(os.fstat(fd), os.fstat(current)):

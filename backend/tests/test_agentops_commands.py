@@ -607,3 +607,99 @@ def test_scan_route(page, world):  # noqa: F811
         assert len(store.all(c.Observation)) == 1
     row, = post(page, "ops_read", "Sol").json()["scan"]["candidates"]
     assert row["address"] == str(folder / "Nova")
+
+
+def test_create_branch_route(page, world, tmp_path, monkeypatch):  # noqa: F811
+    """The operator and an authorized agent make a branch. Nothing is checked out."""
+    from backend import termlib
+    from backend.agentops import registry_branch
+    from backend.agentops.workspace import git
+    from tests.test_codex_identity import _Api
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "trunk")
+    git(repo, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid", "commit", "--allow-empty", "-m", "Atlas")
+    monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": repo})
+    app_settings.save(world.data_root, {SETTING: True})
+    assert post(page, "ops_config", "enable", settings={"registry": True, "base": "trunk"}).is_success
+    client = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    monkeypatch.setattr(client, "_ask_identity", lambda: {
+        "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
+    fields = {"action": "create_branch", "purpose": "Search", "expires_at": None}
+    refs = lambda: set(git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines())  # noqa: E731
+
+    assert post(page, "ops_resource", "typo", **fields, branch="feat/a", chekout=True).status_code == 422
+    assert post(page, "ops_resource", "look", **fields, branch="feat/a", preview=True).is_success
+    with pytest.raises(mcp.ApiError, match="403"):
+        client.call("ops_resource", fields | {"branch": "feat/b", "request_id": "agent"})
+    assert refs() == {"trunk"}
+
+    made = post(page, "ops_resource", "operator", **fields, branch="feat/a")
+    assert made.is_success, made.text
+    assert post(page, "ops_access", "right", to=ATLAS, grant={
+        "actions": ["create_resource"], "scope": {"projects": ["app"]}}).is_success
+    assert "create_branch" in client.call("ops_read", {})["actions"]["project"]["allowed"]
+    ours = client.call("ops_resource", fields | {"branch": "feat/b", "request_id": "agent"})
+    monkeypatch.setattr(registry_branch.workspace, "create_branch", lambda *_: pytest.fail("Git ran twice"))
+    assert client.call("ops_resource", fields | {"branch": "feat/b", "request_id": "agent"}) == ours
+    assert refs() == {"trunk", "feat/a", "feat/b"} and git(repo, "symbolic-ref", "--short", "HEAD") == "trunk"
+    owners = {r["address"]: r["owner"] for r in post(page, "ops_read", "read").json()["objects"] if r["type"] == "Resource"}
+    assert owners == {"refs/heads/feat/a": "operator", "refs/heads/feat/b": ATLAS}
+    mine, = (r for r in client.call("ops_read", {})["objects"] if r.get("address") == "refs/heads/feat/a")
+    assert mine["owner"] == "operator" and [h["owner"] for h in mine["history"]] == ["operator"]
+    taken = post(page, "ops_resource", "again", **fields, branch="feat/a")
+    assert taken.status_code == 409 and taken.json()["code"] == "occupied"
+
+
+def test_register_existing_route(page, world, tmp_path, monkeypatch):  # noqa: F811
+    """What a check finds can be recorded without launching an agent."""
+    from backend import termlib
+    from backend.agentops.workspace import git
+    from tests.test_codex_identity import _Api
+
+    trees = tmp_path / "trees"
+    repo = trees / "repo"
+    repo.mkdir(parents=True)
+    (trees / "Notes").mkdir()
+    git(repo, "init", "-b", "trunk")
+    git(repo, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid", "commit", "--allow-empty", "-m", "Atlas")
+    monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": repo})
+    app_settings.save(world.data_root, {SETTING: True})
+    assert post(page, "ops_config", "enable", settings={
+        "registry": True, "scan_roots": [str(trees)], "scan_interval_minutes": 0}).is_success
+    client = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    monkeypatch.setattr(client, "_ask_identity", lambda: {
+        "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
+    common = {"action": "register", "purpose": "Search", "expires_at": None}
+    folder = common | {"kind": "directory", "address": str(trees / "Notes")}
+    branch = common | {"kind": "branch", "address": "refs/heads/trunk", "repository": str(repo)}
+
+    def found():
+        rows = post(page, "ops_read", "read").json()["scan"]["candidates"]
+        return {(row["kind"], row["address"]) for row in rows}
+
+    assert post(page, "ops_resource", "scan", action="scan").is_success
+    before = found()
+    assert {("directory", folder["address"]), ("branch", branch["address"])} <= before
+    environment = common | {"kind": "environment", "address": "Sandbox", "to": ATLAS}
+    assert post(page, "ops_resource", "odd", **environment, repository=str(repo)).status_code == 422
+    assert post(page, "ops_resource", "plain", **environment).is_success
+    assert post(page, "ops_resource", "none", **common, kind="unknown", address="Sandbox").status_code == 422
+    assert post(page, "ops_resource", "gone", **folder | {"address": str(trees / "Absent")}).status_code == 422
+    with pytest.raises(mcp.ApiError, match="403"):
+        client.call("ops_resource", branch | {"request_id": "agent"})
+    assert found() == before
+
+    assert post(page, "ops_resource", "look", **folder, preview=True).is_success
+    assert found() == before
+    assert post(page, "ops_resource", "folder", **folder).is_success
+    assert post(page, "ops_access", "right", to=ATLAS, grant={
+        "actions": ["create_resource"], "scope": {"projects": ["app"]}}).is_success
+    saved = client.call("ops_resource", branch | {"request_id": "agent"})
+    assert client.call("ops_resource", branch | {"request_id": "agent"}) == saved
+    assert found() == before - {("directory", folder["address"]), ("branch", branch["address"])}
+    owners = {r["address"]: r["owner"] for r in post(page, "ops_read", "read").json()["objects"] if r["type"] == "Resource"}
+    assert owners == {"Sandbox": ATLAS, folder["address"]: "operator", branch["address"]: ATLAS}
+    assert post(page, "ops_resource", "twice", **folder).json()["code"] == "occupied"
+    assert git(repo, "status", "--porcelain") == "" and git(repo, "symbolic-ref", "--short", "HEAD") == "trunk"

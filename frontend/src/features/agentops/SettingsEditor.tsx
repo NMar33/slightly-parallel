@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { PillGroup } from '../../components/PillGroup'
 import { Button } from '../../components/primitives/Button'
 import { Switch } from '../../components/Switch'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { FREE_CHOICE_RE } from '../settings/autosave'
 import { useReview } from './commands'
@@ -59,18 +59,20 @@ export function SettingsEditor({ view, target, team, close }: {
     {target === 'registry' ? <>
       <Switch label="Registry" on={enabled} onChange={setEnabled} />
       {enabled && <p>{t('Register branches, worktrees, folders and environments you need to keep track of. Skip temporary files and one-off scripts. Releasing a resource leaves it on disk.')}</p>}
-      <label className={LABEL}>{t('Creation roots')}<textarea className={FIELD + ' w-full'} value={create}
-        onChange={e => setCreate(e.target.value)} /></label>
-      <label className={LABEL}>{t('Scan roots')}<textarea className={FIELD + ' w-full'} value={scan}
-        onChange={e => setScan(e.target.value)} /></label>
-      <p>{t('One path per line')}</p>
-      {!roots(scan).length && <p>{t('No scan performed')}</p>}
-      <label className={LABEL}>{fieldLabel('scan_interval_minutes')}
-        <input className={FIELD} type="number" min={0} value={interval} onChange={e => setIntervalMinutes(e.target.value)} /></label>
-      <p>{t('Set the interval to zero to stop automatic scans. Only scan roots are checked.')}</p>
-      <label className={LABEL}>{fieldLabel('escalation_minutes')}
-        <input className={FIELD} type="number" min={1} value={delay} onChange={e => setDelay(e.target.value)} /></label>
-      <label className={LABEL}>{t('Base revision')} <input className={FIELD} value={ref} onChange={e => setRef(e.target.value)} /></label>
+      <div className={`${FIELD_GRID} items-end`}>
+        <label className={`${FIELD_LABEL} col-span-full`}>{t('Creation roots')}<textarea className={FIELD} value={create}
+          onChange={e => setCreate(e.target.value)} /></label>
+        <label className={`${FIELD_LABEL} col-span-full`}>{t('Scan roots')}<textarea className={FIELD} value={scan}
+          onChange={e => setScan(e.target.value)} /></label>
+        <p className="col-span-full">{t('One path per line')}</p>
+        {!roots(scan).length && <p className="col-span-full">{t('No scan performed')}</p>}
+        <label className={FIELD_LABEL}>{fieldLabel('scan_interval_minutes')}
+          <input className={FIELD} type="number" min={0} value={interval} onChange={e => setIntervalMinutes(e.target.value)} /></label>
+        <p className="col-span-full">{t('Set the interval to zero to stop automatic scans. Only scan roots are checked.')}</p>
+        <label className={FIELD_LABEL}>{fieldLabel('escalation_minutes')}
+          <input className={FIELD} type="number" min={1} value={delay} onChange={e => setDelay(e.target.value)} /></label>
+        <label className={FIELD_LABEL}>{t('Base revision')} <input className={FIELD} value={ref} onChange={e => setRef(e.target.value)} /></label>
+      </div>
     </> : <>
       {target === 'tier' && <>
         {tiers.length > 0 && <PillGroup label={t('Tiers')} wrap value={tier} onChange={pick} options={tiers.map(name => [name, name])} />}
@@ -81,7 +83,7 @@ export function SettingsEditor({ view, target, team, close }: {
       </>}
       <ModelFields value={value} change={change} tiers={target === 'tier' ? undefined : tiers} />
     </>}
-    <Button variant="primary" onClick={prepare} disabled={!permission.allowed || !valid}>{t('Review changes')}</Button>
+    <Button className="self-start" variant="primary" onClick={prepare} disabled={!permission.allowed || !valid}>{t('Review changes')}</Button>
     {!permission.allowed && <p>{permission.reason ?? t('Unavailable')}</p>}
   </ReviewModal>
 }

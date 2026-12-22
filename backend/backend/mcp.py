@@ -1869,6 +1869,9 @@ class Translator:
                     allowed.update(REGISTRY_TOOLS)
             except ApiError:
                 pass
+        if "ops_graph" in allowed:
+            message = next(t for t in tools if t["name"] == "message")
+            message["inputSchema"]["properties"].update(ops_tools.message_fields())
         tools.extend(ops_tools.definitions(allowed, mcp_args.TOOL_ARGS))
         return tools
 
@@ -2108,6 +2111,9 @@ class Translator:
                 "text": _text(args, "text"), **_write_key(args)}
         if args.get("reply_to"):
             body["reply_to"] = args["reply_to"]
+        for field in ("delivery", "team_id"):
+            if args.get(field) is not None:
+                body[field] = args[field]
         try:
             return self._post_intent("/api/messages", body, who)
         except UncertainWrite as exc:

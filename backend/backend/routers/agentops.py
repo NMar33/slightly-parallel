@@ -63,15 +63,19 @@ def ops_read(request: Request, body: dict = Body(...), store: ViewStore = Depend
         selected = [body[k] for k in ("terminal_id", "finish_terminal_id") if k in body]
         if len(selected) != 1 or not isinstance(selected[0], str) or not selected[0]:
             raise HTTPException(422, "Choose a terminal")
-    if body.keys() - {"project", "agent_id", "session_id", "team_id", "request_id", "terminal_id", "finish_terminal_id"}:
+    if body.keys() - {"project", "agent_id", "session_id", "team_id", "request_id", "terminal_id", "finish_terminal_id",
+                    "overview"}:
         raise HTTPException(422, "Unknown read parameter")
+    if type(body.get("overview", False)) is not bool:
+        raise HTTPException(422, "overview must be a boolean")
     team = body.get("team_id")
     if team is not None and not isinstance(team, str):
         raise HTTPException(422, "Choose a team")
     if actor != "operator":
         return commands.read_own(store, actor, body | {"project": project})
     return snapshot.read(store, project, team, terminal_id=terminal,
-                         terminal_hub=request.app.state.terminal_hub, finish_terminal_id=finish).model_dump(mode="json")
+                         terminal_hub=request.app.state.terminal_hub, finish_terminal_id=finish,
+                         overview=body.get("overview", False)).model_dump(mode="json")
 
 
 @router.post("/api/agentops/ops_resource")

@@ -24,14 +24,31 @@ class Facts:
         self.found[address_key(item)] = item
 
 
-def _linked(path: Path, repositories: set[Path]) -> Path | None:
-    target = gitmirror.parse_gitdir_bytes(refs.metadata(path / ".git"), path)
+def git_path(source: Path, *, gitfile: bool = False) -> Path:
+    """Fold only leading relative hops from the known directory, never a/../b."""
+    raw = refs.metadata(source)
+    line = raw if gitfile else b"gitdir: " + raw
+    parent = source.parent
+    target = gitmirror.parse_gitdir_bytes(line, parent, source=source)
+    if ".." in target.parts and target.is_relative_to(parent):
+        parts = target.relative_to(parent).parts
+        while parts and parts[0] == "..":
+            parent, parts = parent.parent, parts[1:]
+        return parent.joinpath(*parts)
+    return target
+
+
+def linked(path: Path, *, repositories: set[Path] | None = None,
+           roots: set[Path] | None = None) -> tuple[Path, Path] | None:
+    target = git_path(path / ".git", gitfile=True)
     # Match the name only. Never dereference an address obtained from a gitfile.
     if ".." in target.parts or termlib.cwd_has_controls(str(target)):
         return None
     repo = target.parent.parent.parent
-    if repo in repositories and target.parent == repo / ".git/worktrees":
-        return repo
+    if target.parent != repo / ".git/worktrees":
+        return None
+    if (repositories is not None and repo in repositories) or (roots and inside(repo, roots)):
+        return repo, target
     return None
 
 
@@ -92,9 +109,9 @@ def compare(roots: list[str], known) -> Facts:
         if root is None:
             continue
         try:
-            repo = _linked(path, repositories) if path in discoverable else None
+            link = linked(path, repositories=repositories) if path in discoverable else None
             result.add(c.ScanCandidate(kind="worktree", address=str(path),
-                                       repository=str(repo) if repo else None))
+                                       repository=str(link[0]) if link else None))
         except _FAILURES:
             inventory.failures[root] = "git_unavailable"
     # A targeted probe can establish a registered resource's existence, but

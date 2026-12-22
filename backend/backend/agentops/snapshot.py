@@ -8,6 +8,7 @@ from .. import agent_roles, memberships, termlib
 from . import session_facts
 from . import roles
 from . import contract as c
+from .overview import Overview
 from .store import Store
 
 
@@ -30,7 +31,7 @@ def project_agents(view, project):
 
 
 def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
-         terminal_hub=None, finish_terminal_id=None) -> c.Snapshot:
+         terminal_hub=None, finish_terminal_id=None, overview: bool = False) -> c.Snapshot:
     from .commands import review_records
     from . import lifecycle, replacement, registry_read
 
@@ -84,7 +85,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         blocked = {}
         coordinated = {hubs[p.hub_id].team_id for p in seats
                        if hubs[p.hub_id].purpose == "coordinate" and not hubs[p.hub_id].manager_id
-                       and teams[hubs[p.hub_id].team_id].status == "active"}
+                       and not access.stopped(teams[hubs[p.hub_id].team_id], "spawn")}
         missing = c.Block(code=c.ErrorCode.FORBIDDEN, reason="Нужен ответственный координатор",
                           next_step="Добавьте текущего агента или назначьте координатора")
         for team in teams:
@@ -95,7 +96,11 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
                 options.allowed.append("replace")
             if teams[team].status == "active":
                 options.allowed.extend(["ops_work", "ops_request"])
-            if team in coordinated:
+            if reason := access.stopped(teams[team], "spawn"):
+                options.blocked["spawn"] = c.Block(
+                    code=c.ErrorCode.TEAM_STOPPED, reason=reason,
+                    next_step="Resume the team first" if teams[team].status == "paused" else None)
+            elif team in coordinated:
                 options.allowed.extend(["spawn", "preview_spawn"])
             else:
                 options.blocked["spawn"] = missing
@@ -147,6 +152,9 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
             if obj.get("type") == "Hub" and obj["id"] in vacant:
                 obj["vacant_seats"] = vacant[obj["id"]]
         cursor = store.cursor
+        facts = Overview(store, project, seats, hubs) if overview else None
+    if facts:
+        facts.complete(view, objects)
     sessions = []
     if links is None:
         links = termlib.agent_links(root) if agents else {}
@@ -298,6 +306,7 @@ def retry_actions(store, item):
 
 def writer_places(store, project, session, team_id):
     from . import registry
+    from .registry_transfer import existing_writer
 
     for seat in access.active_seats(store, store.actor, session):
         if not seat.workspace_id:
@@ -308,6 +317,7 @@ def writer_places(store, project, session, team_id):
         if project not in store.get(c.Team, hub.team_id).projects:
             continue
         place = registry.workspace(store, seat)
-        if place and place.project == project and place.owned and place.writer_id in (store.actor, None):
+        if place and place.project == project and place.writer_id in (store.actor, None) and (
+                place.owned or existing_writer(store, place)):
             yield {"type": "Workspace", "id": place.id, "version": place.version,
                    "participation_id": seat.id, "writer_id": place.writer_id}

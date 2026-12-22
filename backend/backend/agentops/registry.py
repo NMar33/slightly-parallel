@@ -2,6 +2,7 @@
 from itertools import chain
 from pathlib import Path
 
+from .. import termlib
 from . import contract as c
 from .mode import flags
 from .registry_transfer import edit as edit, stop_writer as stop_writer, transfer as transfer, workspace as workspace
@@ -139,6 +140,18 @@ def in_scan_roots(item: c.ScanCandidate, roots: list[str]) -> bool:
     return covered(item.address) and (item.repository is None or covered(item.repository))
 
 
+def shared_directory(store: Store, project: str) -> Path | None:
+    root = getattr(store.view_store, "data_root", None)
+    shared = termlib.registered_project_dirs(root).get(project) if root else None
+    if shared is None:
+        return None
+    # Resolve only the trusted Setup entry, never an address from a saved scan.
+    try:
+        return shared.resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return shared
+
+
 def scan_state(store: Store, project: str) -> dict:
     config = settings(store, project)
     roots = set(config.scan_roots if config else ())
@@ -158,5 +171,10 @@ def scan_state(store: Store, project: str) -> dict:
         candidates = scan_candidates(store, project, scans=chain((row,), scans))
         if candidates is not None:
             allowed = list(roots)
-            result["candidates"] = [item.model_dump(mode="json") for item in candidates if in_scan_roots(item, allowed)]
+            from .registry_facts import address_key
+            live = {address_key(r) for r in store.all(c.Resource)
+                    if r.project == project and r.status in c.LIVE_STATUSES}
+            live.add(("directory", shared_directory(store, project)))
+            result["candidates"] = [item.model_dump(mode="json") for item in candidates
+                                    if address_key(item) not in live and in_scan_roots(item, allowed)]
     return result

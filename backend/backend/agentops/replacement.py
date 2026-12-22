@@ -83,6 +83,8 @@ def project_place(store, old, project):
     place = store.get(c.Workspace, old.workspace_id)
     if place.project != project:
         refuse(c.ErrorCode.FORBIDDEN, "Workspace outside project")
+    if place.workspace_type == "existing":
+        return None
     if not place.owned and not place.writer_id and not place.repository and not place.ref and not any(
             store.get(c.Workspace, place.id, version).writer_id for version in range(1, place.version)):
         return place
@@ -211,6 +213,8 @@ def promote(store, data, hub, previous, session, old):
 
 
 def move_workspace(store, old, new, terminal, data):
+    from .registry_transfer import existing_writer
+
     api = registry_api()
     place = api.workspace(store, old)
     if not place or place.project != data["project"] or any(
@@ -218,12 +222,14 @@ def move_workspace(store, old, new, terminal, data):
             for p in store.all(c.Participation)):
         refuse(c.ErrorCode.OCCUPIED, "Separate shared workspace before transfer", 409)
     store.expect(place, data.get("workspace_version"))
+    # A reader hands over its use of an existing folder. It never had the right to write.
+    reader = place.workspace_type == "existing" and not existing_writer(store, place)
     if not data.get("preview"):
         stopped = api.stop_writer(store, old, expected_version=place.version, hub=terminal)
         if stopped.id != place.id or stopped.writer_id is not None:
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Stop unconfirmed", 409)
         place = api.transfer(store, old, new, expected_version=stopped.version)
-        if place.id != old.workspace_id or place.writer_id != new.agent_id:
+        if place.id != old.workspace_id or place.writer_id != (None if reader else new.agent_id):
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Transfer unconfirmed", 409)
     store.edit(new, "workspace", workspace_id=place.id)
     return {"id": place.id, "writer": place.writer_id, "owned": place.owned, "shared": place.shared}
@@ -252,41 +258,15 @@ def obligations(store, old, new, data):
     return jobs, returned
 
 
-def pending(store, project):
-    """A sent assignment survives a failure between the handover and delivery."""
-    for key, job_id in store._state.handovers.items():
-        job = store.get(c.Assignment, job_id)
-        if job.status != "sent":
+def handed_over(store, work, seat):
+    """What a successor needs beside the assignment itself."""
+    lines = [old.waiting_for.model_dump_json() for old in store.all(c.Assignment)
+             if old.work_id == work.id and old.reason == "Replaced" and old.waiting_for]
+    for request in store.all(c.Request):
+        if request.work_id != work.id or request.from_hub != seat.hub_id:
             continue
-        seat = store.get(c.Participation, job.participation_id)
-        work = store.get(c.Work, job.work_id)
-        if project is not None and work.project != project:
-            continue
-        hub = store.get(c.Hub, seat.hub_id)
-        team = store.get(c.Team, hub.team_id)
-        if team.status != "active" or not pool.valid(store, work.project, seat):
-            continue
-        yield key, job, work, seat
-
-
-def notify(store, project):
-    from itertools import islice
-    from . import lifecycle
-
-    for key, job, work, seat in islice(pending(store, project), 100):
-        lines = [work.goal, job.reason or "", f"Assignment {job.id}, hub {seat.hub_id}. Accept first, wait for go."]
-        if seat.workspace_id:
-            lines.append(store.get(c.Workspace, seat.workspace_id).directory)
-        if work.revision:
-            lines.append(work.revision.model_dump_json())
-        for old in store.all(c.Assignment):
-            if old.work_id == work.id and old.reason == "Replaced" and old.waiting_for:
-                lines.append(old.waiting_for.model_dump_json())
-        for request in store.all(c.Request):
-            if request.work_id != work.id or request.from_hub != seat.hub_id:
-                continue
-            lines.append(f"{request.to_hub} {request.id} R{request.round} {request.status}")
-            for attempt in store.all(c.Attempt):
-                if attempt.request_id == request.id and attempt.outcome == "changes":
-                    lines.extend(attempt.findings)
-        lifecycle.record(store, work.project, seat.agent_id, "\n".join(lines), key)
+        lines.append(f"{request.to_hub} {request.id} R{request.round} {request.status}")
+        for attempt in store.all(c.Attempt):
+            if attempt.request_id == request.id and attempt.outcome == "changes":
+                lines.extend(attempt.findings)
+    return lines

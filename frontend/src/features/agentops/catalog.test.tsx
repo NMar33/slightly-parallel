@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import AgentOpsPage from './AgentOpsPage'
 import { ModelResult } from './ModelFields'
+import { localTime } from './Display'
 import { MODE } from './snapshot'
 import type { Values } from './view'
 
@@ -95,7 +96,7 @@ it('shows sources and resets only the selected field on upgrade', async () => {
 it('shows expiry and dependencies before revoking the grant separately', async () => {
   const { commands } = mount(grant)
   await access()
-  expect(screen.getByText(new Date(expiry).toLocaleString())).toHaveAttribute('datetime', expiry)
+  expect(screen.getByText(localTime(expiry))).toHaveAttribute('datetime', expiry)
   await click('Revoke')
   expect(await screen.findByText('Dependent grants · Nova')).toBeVisible()
   await click('Revoke')
@@ -140,7 +141,7 @@ it('distinguishes the provisional expiry from the saved grant timestamp', async 
   await click('Confirm role and permissions')
   expect(await screen.findByText(/Estimated expiry/)).toBeVisible()
   await click('Save changes')
-  expect(await screen.findByRole('status')).toHaveTextContent(new Date(expiry).toLocaleString())
+  expect(await screen.findByRole('status')).toHaveTextContent(localTime(expiry))
 })
 
 it('drops the latest instructions when cancelling a template upgrade after reset', async () => {

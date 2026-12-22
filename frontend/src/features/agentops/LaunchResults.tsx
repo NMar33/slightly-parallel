@@ -1,8 +1,9 @@
 import { label } from './Display'
+import { agentLabel } from '../../utils/agentLabel'
 import { useState } from 'react'
 import { Confirm } from '../../components/Confirm'
 import { Button } from '../../components/primitives/Button'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { useCommand, type LaunchItem } from './commands'
 import { ModelResult } from './ModelFields'
@@ -19,7 +20,8 @@ function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
   if (!permission.allowed && !permission.reason) return null
   const workspace = item.parameters?.workspace as Values | undefined
   const path = String(workspace?.path ?? '')
-  const editable = workspace?.type === 'worktree' && ['workspace', 'worktree'].includes(item.failed_step ?? '')
+  const editable = ['worktree', 'directory'].includes(String(workspace?.type)) &&
+    ['workspace', 'worktree', 'directory'].includes(item.failed_step ?? '')
   const changed = draft && draft.version !== item.version
   function submit() {
     if (!permission.allowed || changed || !draft || command.isPending) return
@@ -37,7 +39,7 @@ function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
       command.reset()
       setDraft({ version: item.version, path })
     }}>{t('Retry')} · {item.name}</Button> : <>
-      {editable && <label className={LABEL}>{t('Relative path')}
+      {editable && <label className={FIELD_LABEL}>{t('Relative path')}
         <input className={FIELD} value={draft.path} disabled={command.isPending || command.isError}
           onChange={e => setDraft({ ...draft, path: e.target.value })} />
       </label>}
@@ -52,7 +54,7 @@ function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
 }
 
 export function ItemResult({ item }: { item: LaunchItem }) {
-  const reason = item.reason === 'Waiting for a turn in this batch' ? t('Waiting for a turn in this batch') : item.reason
+  const reason = item.reason && item.reason === item.parameters?.context_reason ? undefined : item.reason === 'Waiting for a turn in this batch' ? t('Waiting for a turn in this batch') : item.reason
   return <div className="text-13 break-words">
     <strong>{item.name ?? String(item.parameters?.name ?? item.key)}</strong>
     <ModelResult parameters={item.parameters} />
@@ -67,6 +69,27 @@ export function ItemResult({ item }: { item: LaunchItem }) {
   </div>
 }
 
+/** What the launch was asked to start from and what came of it. A running CLI proves no memory transfer. */
+export function LaunchContext({ view, item }: { view: ProjectView; item: LaunchItem }) {
+  const { mode, source_agent_id: source, context_reason: detail } = item.parameters ?? {}
+  if (mode !== 'fork' && mode !== 'inherit') return null
+  const name = view.agents.find(a => a.id === source)?.name
+  return <p className="text-13 break-words">{[t('Context'), label(mode), name !== source && name, source,
+    // The server's words for a refusal already say that nothing was passed on.
+    item.inherit && !(item.inherit === 'denied' && detail) ? label('inherit_' + item.inherit) : detail,
+  ].filter(Boolean).join(' · ')}</p>
+}
+
+/** Who answers for a ready workspace and how many others use it. */
+export function WorkspaceUsers({ view, item }: { view: ProjectView; item: LaunchItem }) {
+  if (item.remaining_users === undefined) return null
+  const id = (item.parameters?.workspace as Values | undefined)?.resource_id
+  const address = view.registry?.resources.find(r => r.id === id)?.address
+  return <p className="text-13 break-words">{[address, t('Responsible agent') + ' · ' + (item.owner_id
+    ? agentLabel({ agent_id: item.owner_id, agent_name: view.registry?.names.get(item.owner_id) }) : t('Unknown')),
+  t('Users') + ' · ' + item.remaining_users].filter(Boolean).join(' · ')}</p>
+}
+
 export function LaunchResults({ view, team }: Context) {
   const total = counts(team)
   if (!team.launches.length) return null
@@ -76,6 +99,7 @@ export function LaunchResults({ view, team }: Context) {
       <code>{launch.id}</code>
       {launch.items.map(item => <div key={item.id}>
         <ItemResult item={item} />
+        <LaunchContext view={view} item={item} />
         <RetryItem {...{ view, team, item }} />
       </div>)}
     </div>)}

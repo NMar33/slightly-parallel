@@ -1,5 +1,5 @@
 import { PillGroup } from '../../components/PillGroup'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import type { TeamView } from './view'
 
@@ -34,17 +34,19 @@ export function RuleFields({ team, rule, change }: {
 }) {
   return <>
     {Object.entries(fields).map(([key, label]) =>
-      <label key={key} className={LABEL}>{label}
-        <input className={FIELD + ' w-full'} value={rule[key as keyof Rule]}
+      <label key={key} className={FIELD_LABEL}>{label}
+        <input className={FIELD} value={rule[key as keyof Rule]}
           onChange={e => change({ ...rule, [key]: e.target.value })} />
       </label>)}
     <PillGroup label={t('Trigger')} value={rule.trigger} clearable={false}
       options={[[ 'manual', t('Manual') ], [ 'ready', t('When ready') ]]}
       onChange={trigger => change({ ...rule, trigger })} />
-    <label className={LABEL}>{t('Round limit')}
-      <input className={FIELD} type="number" min="1" value={rule.max_rounds}
-        onChange={e => change({ ...rule, max_rounds: e.target.value })} />
-    </label>
+    <div className={FIELD_GRID}>
+      <label className={FIELD_LABEL}>{t('Round limit')}
+        <input className={FIELD} type="number" min="1" value={rule.max_rounds}
+          onChange={e => change({ ...rule, max_rounds: e.target.value })} />
+      </label>
+    </div>
     <PillGroup label={t('Escalate to')} value={rule.escalation_hub_id} wrap
       options={team.hubs.map(h => [h.id, h.name])}
       onChange={id => change({ ...rule, escalation_hub_id: id })} />

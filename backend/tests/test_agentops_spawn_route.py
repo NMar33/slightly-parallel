@@ -11,8 +11,8 @@ from tests.test_agentops_spawn import CLI, VEGA
 from tests.test_codex_identity import _Api
 
 
-@pytest.mark.parametrize("via_mcp", [True, False])
-def test_launch_from_team(page, world, monkeypatch, via_mcp):  # noqa: F811
+@pytest.mark.parametrize(("via_mcp", "given", "shown"), [(True, "", "Vega"), (False, "Sirius", "Sirius")])
+def test_launch_from_team(page, world, monkeypatch, via_mcp, given, shown):  # noqa: F811
     root = world.data_root
     app_settings.save(root, {agent_roles.SETTING: True})
     folder = root / "projects" / "app"
@@ -24,7 +24,8 @@ def test_launch_from_team(page, world, monkeypatch, via_mcp):  # noqa: F811
             chat = folder / "chats" / VEGA
             chat.mkdir()
             (chat / "meta.json").write_text(json.dumps({
-                "agent_id": VEGA, "session_ref": agent.session_ref, "project": project, "name": "Vega", "tool": cli}))
+                "agent_id": VEGA, "session_ref": agent.session_ref, "project": project, "tool": cli,
+                "agent_name": given or VEGA, "pending_turn": 3}))
             return agent
 
     adapter = Capture()
@@ -57,6 +58,11 @@ def test_launch_from_team(page, world, monkeypatch, via_mcp):  # noqa: F811
     result = launch()
     assert result["items"][0]["stage"] == "ready", result
     assert launch() == result
+    # The chat takes the launch's name unless somebody has named it, and keeps the hook's own fields.
+    meta = json.loads((folder / "chats" / VEGA / "meta.json").read_text())
+    assert (meta["agent_name"], meta["pending_turn"]) == (shown, 3)
+    page.app.state.store.rebuild()  # this page runs without the file watcher
+    assert next(a for a in page.get("/api/snapshot").json()["agents"] if a["agent_id"] == VEGA)["agent_name"] == shown
     assert len(adapter.opened) == len(adapter.briefs) == 1
     assert "Wait" in adapter.briefs[0]
     assert agent_roles.current_role(root, VEGA, "app", "session-Vega")["role"] == "worker"
@@ -145,3 +151,21 @@ def test_mcp_retry_controls(page, world, monkeypatch):  # noqa: F811
     denied = post(page, "ops_spawn", "retry", **args, retry=key, expected_version=item["version"])
     assert denied.status_code == 403 and denied.json()["detail"] == blocked["reason"]
     assert not cli.opened
+
+
+def test_a_launch_survives_a_chat_it_cannot_name(world, monkeypatch, caplog):  # noqa: F811
+    from types import SimpleNamespace
+
+    from backend import chatstore
+
+    chat = world.data_root / "projects" / "app" / "chats" / VEGA
+    chat.mkdir()
+    (chat / "meta.json").write_text(json.dumps({"agent_id": VEGA, "session_ref": "session-Vega", "project": "app"}))
+
+    def busy(*_, **__):
+        raise TimeoutError("busy")
+
+    monkeypatch.setattr(chatstore, "set_name", busy)
+    runner = SimpleNamespace(root=world.data_root, spec=SimpleNamespace(name="Vega"), item=SimpleNamespace(id="Sol"))
+    spawn.Runner.name_chat(runner, SimpleNamespace(agent_id=VEGA, session_ref="session-Vega"))
+    assert "stays unnamed: busy" in caplog.text

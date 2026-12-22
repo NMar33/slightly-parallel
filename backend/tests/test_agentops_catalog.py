@@ -9,7 +9,8 @@ def test_catalog(page, world):  # noqa: F811
     for index, registry in enumerate([True, False, True]):
         data = post(page, "ops_read", "current").json()
         assert data["registry"] is (index == 1)
-        assert data["actions"]["project"]["allowed"] == (["ops_config", "register"] if index == 1 else ["ops_config"])
+        registered = ["register", "create_branch"] if index == 1 else []
+        assert data["actions"]["project"]["allowed"] == ["ops_config", *registered]
         versions = [row["version"] for row in data["objects"] if row["type"] == "ProjectSettings"]
         assert versions == ([index] if index else [])
         assert post(page, "ops_config", f"Sol{index}", settings={"registry": registry},

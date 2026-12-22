@@ -24,8 +24,9 @@ export default function AgentOpsPage() {
   const codes = projects.data?.projects.map(p => p.code) ?? []
   const project = codes.includes(selected) ? selected : codes[0] ?? ''
   const [section, navigate] = useState('teams')
+  const [overview, watch] = useState(false)
   const standalone = section === 'settings' || section === 'registry'
-  const { mode, view, error } = useProjectView(project, standalone)
+  const { mode, view, error } = useProjectView(project, standalone, overview)
   const active = mode === true || standalone ? section : ''
   const [review, setReview] = useState(false)
   const cancelReview = () => setReview(false)
@@ -82,7 +83,7 @@ export default function AgentOpsPage() {
           ? <Catalog key={JSON.stringify([project, team?.id, active])} section={active} view={view} team={team} />
           : <>
               <TeamActions key={JSON.stringify(['actions', project, team?.id])} view={view} team={team} pick={pick} />
-              {team && <TeamGraph key={JSON.stringify(['graph', project, team.id])} view={view} team={team} open={showTerminal} />}
+              {team && <TeamGraph key={JSON.stringify(['graph', project, team.id])} view={view} team={team} open={showTerminal} watch={watch} />}
           </>}
       </>}
     </div>

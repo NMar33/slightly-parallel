@@ -5,7 +5,8 @@ import { useQuery } from '@tanstack/react-query'
 import { postJson } from '../../lib/getJson'
 import { useSettingsValues } from '../../lib/settings'
 import { helperRecords } from './helperRecords'
-import type { HubView, Member, TeamFacts, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
+import type { HubView, Member, Overview, TeamFacts, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
+import { WORKSPACE_KINDS } from './view'
 
 interface Block { reason: string; next_step?: string | null }
 interface TerminalSession {
@@ -67,7 +68,7 @@ export function projectView(data: Snapshot): ProjectView {
       const session = data.sessions.find(s => s.agent_id === id)
       const place = byId.get(p.workspace_id)
       const workspace = place?.type === 'Workspace' && (!place.project || place.project === project) ? place : undefined
-      const kind = workspace?.workspace_type
+      const kind = WORKSPACE_KINDS.find(k => k === workspace?.workspace_type)
       const assignments = rows('Assignment').filter(a => a.participation_id === p.id && a.status !== 'cancelled' && a.status !== 'completed')
       const work = assignments.flatMap(a => {
         const job = byId.get(a.work_id)
@@ -78,11 +79,14 @@ export function projectView(data: Snapshot): ProjectView {
         })
         return [word(job.goal)]
       }).filter(Boolean).join(' · ')
-      const waits = assignments.filter(a => a.status === 'waiting').map(a => {
-        const address = a.waiting_for as { kind: string; id: string } | null
+      const overview = p.overview as Overview | undefined
+      const waiting: NonNullable<Overview['waiting']> = overview?.waiting ?? assignments.filter(a => a.status === 'waiting')
+        .map(a => ({ value: a.waiting_for as { kind: string; id: string } | null, reason: word(a.reason), source: 'agent' }))
+      const waits = waiting.map(({ value: address, reason, at, source }) => {
         const name = address?.kind === 'agent' ? data.agents.find(a => a.agent_id === address.id)?.name
-          : address && word(byId.get(address.id)?.name)
-        return { reason: word(a.reason), target: name || address?.id }
+          : address?.id && word(byId.get(address.id)?.name)
+        return { reason: reason ?? undefined, target: name || address?.id || undefined, hidden: !!address && !address.id,
+          since: at ?? undefined, source }
       })
       return [{
         helpers: helpers(p, role?.effective as Values | undefined),
@@ -90,10 +94,10 @@ export function projectView(data: Snapshot): ProjectView {
         id, name: agent.name || id, replacement: agent.replacement, availability: word(p.availability),
         busy: typeof p.busy === 'number' ? p.busy : undefined, capacity: Number(p.capacity) || undefined, role: word(role?.role_name) ?? word(template?.name), cli: session?.cli, model: session?.model ?? undefined,
         workspaceId: word(workspace?.id),
-        workspaceKind: (kind === 'project' || kind === 'worktree') && word(workspace?.directory) ? kind : undefined,
+        workspaceKind: word(workspace?.directory) ? kind : undefined,
         workspace: word(workspace?.directory) || word(session?.cwd), branch: word(workspace?.ref), work, state: data.states[id],
         terminal: !blocked(id) && actions[id]?.allowed.includes('open_terminal') ? session?.session_id : undefined,
-        waits, wait: waits[0]?.reason,
+        overview, waits, wait: waits[0]?.reason,
         reason: blocked(id),
       }]
     })
@@ -143,12 +147,12 @@ export function projectView(data: Snapshot): ProjectView {
 export const MODE = 'agents.multi_agent_development'
 const REFRESH_MS = 5000
 
-export function projectQuery(project: string) {
+export function projectQuery(project: string, overview = false) {
   return {
-    queryKey: ['agentops', project],
+    queryKey: ['agentops', project, ...(overview ? ['overview'] : [])],
     retry: false,
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
-      const data = await postJson<Snapshot>('/api/agentops/ops_read', { project }, signal)
+      const data = await postJson<Snapshot>('/api/agentops/ops_read', { project, ...(overview && { overview }) }, signal)
       if (data.project !== project) throw new Error('Project mismatch')
       return projectView(data)
     },
@@ -176,8 +180,11 @@ export function useTerminalFacts(project: string, sid: string, agentId: string,
   })
 }
 
-export function useProjectView(project: string, settingsOpen = false) {
+/** `overview` asks for the coordinator's facts in the same read, never in a second one. */
+export function useProjectView(project: string, settingsOpen = false, overview = false) {
   const mode = useSettingsValues()?.[MODE]
-  const query = useQuery({ ...projectQuery(project), enabled: (mode === true || settingsOpen) && !!project })
+  const query = useQuery({ ...projectQuery(project, overview), enabled: (mode === true || settingsOpen) && !!project,
+    // Keep the graph on screen while the read with the other set of facts arrives.
+    placeholderData: (previous?: ProjectView) => previous?.project === project ? previous : undefined })
   return { mode, view: (mode === true || settingsOpen) && query.isSuccess ? query.data : null, error: query.error }
 }

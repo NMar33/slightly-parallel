@@ -1,7 +1,8 @@
-import { label, PermissionNames, placeLabel, replacementLabel } from './Display'
+import { label, PermissionNames, placeLabel, replacementLabel, Stamp } from './Display'
+import { Availability } from './Availability'
 import { Observations } from './Observations'
 import { Queue, WorkTable } from './Activity'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { PillGroup } from '../../components/PillGroup'
 import { GraphEditor, type Selection } from './GraphEditor'
 import { Routes } from './Routes'
@@ -33,7 +34,7 @@ function AgentCard({ member, open, named }: { member: Member; open: Open; named:
           {placeLabel(member.workspaceKind)}
           {workspace && <code>{workspace}</code>}
           {branch && <code>{branch}</code>}
-          {state && <time dateTime={state.at}>{new Date(state.at).toLocaleString()}</time>}
+          {state && <Stamp at={state.at} />}
         </div>
       </details>
       {member.helpers && <Observations helpers={member.helpers} />}
@@ -43,6 +44,7 @@ function AgentCard({ member, open, named }: { member: Member; open: Open; named:
 }
 
 interface Controls {
+  team: TeamView
   hub: HubView
   open: Open
   edit?: (selection: Selection) => void
@@ -50,7 +52,7 @@ interface Controls {
   activity?: ProjectView
 }
 
-function Direction({ hub, open, edit, permissions, activity }: Controls) {
+function Direction({ hub, team, open, edit, permissions, activity }: Controls) {
   return (
     <Card data-direction={hub.id} className="mx-8 w-[224px] flex flex-col gap-8" padding="sm">
       {hub.members.length === 1 && hub.members[0].name === hub.name && hub.members[0].terminal
@@ -67,13 +69,13 @@ function Direction({ hub, open, edit, permissions, activity }: Controls) {
       {activity && <Queue view={activity} hub={hub.id} />}
       {hub.members.map(member => <div key={member.id}>
         <AgentCard named={hub.members.length === 1 && member.name === hub.name} member={member} open={open} />
-        {activity && <p className="text-12">{label(member.availability)} · {t('Busy slots')} · {member.busy ?? t('Unknown')} / {member.capacity ?? '—'}</p>}
+        {activity && <Availability member={member} team={team} view={activity} />}
         {permissions?.agents.find(a => a.id === member.id)?.grants.map(grant =>
           <div key={grant.id} className="text-12 break-words mt-4">
             <strong><PermissionNames actions={grant.actions} /></strong>
             <p>{t('Granted by')} · {grant.issuer}</p>
             {grant.scope && <code>{grant.scope}</code>}
-            <p>{grant.expires ? new Date(grant.expires).toLocaleString() : t('Until revoked')}</p>
+            <p>{grant.expires ? <Stamp at={grant.expires} /> : t('Until revoked')}</p>
           </div>)}
       </div>)}
       {hub.blocked && <span className="text-12">{hub.blocked}</span>}
@@ -89,13 +91,22 @@ function Direction({ hub, open, edit, permissions, activity }: Controls) {
 }
 
 /** The hierarchy alone determines placement. Work routes may form cycles. */
-export function TeamGraph({ team, open, view }: { team: TeamView; open: Open; view: ProjectView }) {
+export function TeamGraph({ team, open, view, watch }: {
+  team: TeamView; open: Open; view: ProjectView
+  /** Told while the activity layer is open, so its facts are read only then. */
+  watch?: (activity: boolean) => void
+}) {
   const [layer, setLayer] = useState('structure')
+  useEffect(() => {
+    if (layer !== 'activity') return
+    watch?.(true)
+    return () => watch?.(false)
+  }, [layer, watch])
   const [layout, setLayout] = useState('graph')
   const [selection, edit] = useState<Selection>()
   const access = view.permission(team.id, 'ops_graph')
   const canOpen = access.allowed || view.permission(team.id, 'ops_request').allowed
-  const controls = { open, activity: layer === 'activity' ? view : undefined, edit: canOpen ? edit : undefined, permissions: layer === 'access' ? view : undefined }
+  const controls = { team, open, activity: layer === 'activity' ? view : undefined, edit: canOpen ? edit : undefined, permissions: layer === 'access' ? view : undefined }
   const ids = new Set(team.hubs.map(h => h.id))
   const children = new Map<string, HubView[]>()
   for (const h of team.hubs) {
@@ -152,7 +163,7 @@ export function TeamGraph({ team, open, view }: { team: TeamView; open: Open; vi
           </li>)}</ul>
         : <EmptyState title={t('Empty team')} subtitle={t('No agents assigned yet.')} />}
       <Routes graph={!!controls.activity && layout === 'graph'} activity={!!controls.activity} view={view} team={team} edit={canOpen ? edit : undefined} />
-      {controls.activity && <WorkTable team={team} />}
+      {controls.activity && <WorkTable team={team} open={open} />}
     </section>
   )
 }

@@ -1,17 +1,13 @@
-import { ResourceActions } from './ResourceActions'
+import { useState } from 'react'
+import { Editor, ResourceActions, title } from './ResourceActions'
 import { Button } from '../../components/primitives/Button'
 import { TH } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { agentLabel } from '../../utils/agentLabel'
 import { useCommand } from './commands'
-import { formatStamp, relativeTime } from '../../utils/dateUtils'
-import { label } from './Display'
-import type { RegistryData, Resource } from './registryData'
+import { label, Stamp } from './Display'
+import type { Candidate, RegistryData, Resource } from './registryData'
 import type { ProjectView } from './view'
-
-function stamp(at: string) {
-  return <time dateTime={at} title={at}>{formatStamp(at)}</time>
-}
 
 function Details({ data, resource, who }: {
   data: RegistryData; resource: Resource; who: (id: string | null) => string
@@ -24,7 +20,7 @@ function Details({ data, resource, who }: {
     {resource.purpose && <p>{resource.purpose}</p>}
     <code>{resource.id}</code>
     {resource.repository && <p>{t('Repository')} · {resource.repository}</p>}
-    <p>{t('Created')} · {stamp(resource.created_at)} {resource.creator && who(resource.creator)}</p>
+    <p>{t('Created')} · <Stamp at={resource.created_at} /> {resource.creator && who(resource.creator)}</p>
     {!!resource.work_ids?.length && <p>{t('Work')} · {resource.work_ids.join(', ')}</p>}
     {uses.map(use => <p key={use.id}>{t('Used by')} · {who(use.agent_id)} {use.workspace_id}</p>)}
     {places.map(w => <div key={w.id}>
@@ -35,7 +31,7 @@ function Details({ data, resource, who }: {
     </div>)}
     {!!resource.history?.length && <>
       <strong>{t('Ownership history')}</strong>
-      {resource.history.map(h => <p key={h.version}>{stamp(h.at)} · {who(h.owner)}</p>)}
+      {resource.history.map(h => <p key={h.version}><Stamp at={h.at} /> · {who(h.owner)}</p>)}
     </>}
   </details>
 }
@@ -53,20 +49,29 @@ function ScanControl({ view }: { view: ProjectView }) {
   </>
 }
 
-function Candidates({ scan }: { scan: NonNullable<RegistryData['scan']> }) {
-  if (!scan.candidates?.length) return null
-  return <div className="overflow-x-auto">
-    <table className="w-full text-12 tabular text-left">
-      <caption className="text-13 text-left font-medium">{t('Unregistered resources')}</caption>
-      <thead className={TH + " [&_th]:px-10 [&_th]:py-6"}><tr>
-        <th>{t('Type')}</th><th>{t('Resource')}</th><th>{t('Repository')}</th><th>{t('Last released')}</th>
-      </tr></thead>
-      <tbody>{scan.candidates.map((row, i) => <tr key={i} className="border-t border-border-subtle align-top [&_td]:px-10 [&_td]:py-6 [overflow-wrap:anywhere]">
-        <td>{label(row.kind)}</td><td>{row.address}</td><td>{row.repository || '—'}</td>
-        <td>{row.released_at ? stamp(row.released_at) : '—'}</td>
-      </tr>)}</tbody>
-    </table>
-  </div>
+function Candidates({ scan, view, who }: {
+  scan: NonNullable<RegistryData['scan']>; view: ProjectView; who: (id: string | null) => string
+}) {
+  const [chosen, choose] = useState<Candidate>()
+  const access = view.permission('project', 'register')
+  return <>
+    {/* The row leaves the list once it is saved. The window stays in place to say so. */}
+    {chosen && <Editor view={view} who={who} candidate={chosen} action="register" close={() => choose(undefined)} />}
+    {!!scan.candidates?.length && <div className="overflow-x-auto">
+      <table className="w-full text-12 tabular text-left">
+        <caption className="text-13 text-left font-medium">{t('Unregistered resources')}</caption>
+        <thead className={TH + " [&_th]:px-10 [&_th]:py-6"}><tr>
+          <th>{t('Type')}</th><th>{t('Resource')}</th><th>{t('Repository')}</th><th>{t('Last released')}</th>
+          {access.allowed && <th>{t('Actions')}</th>}
+        </tr></thead>
+        <tbody>{scan.candidates.map((row, i) => <tr key={i} className="border-t border-border-subtle align-top [&_td]:px-10 [&_td]:py-6 [overflow-wrap:anywhere]">
+          <td>{label(row.kind)}</td><td>{row.address}</td><td>{row.repository || '—'}</td>
+          <td>{row.released_at ? <Stamp at={row.released_at} /> : '—'}</td>
+          {access.allowed && <td><Button onClick={() => choose(row)}>{title('register_candidate')}</Button></td>}
+        </tr>)}</tbody>
+      </table>
+    </div>}
+  </>
 }
 
 export function Registry({ view, settings }: { view: ProjectView; settings: () => void }) {
@@ -85,11 +90,11 @@ export function Registry({ view, settings }: { view: ProjectView; settings: () =
       {!data && t('Off')}
       {data && view.settings.scan_active === false && t('Automatic scans are off')}
       {scan && <span role={scan.status === 'error' ? 'alert' : 'status'}>
-        {label(scan.status)} {scan.at && <time dateTime={scan.at} title={scan.at}>{relativeTime(new Date(scan.at))}</time>}
+        {label(scan.status)} {scan.at && <Stamp at={scan.at} ago />}
         {scan.errors > 0 && <> · {t('Scan errors')} · {scan.errors}</>}
       </span>}
     </div>
-    {scan && <Candidates scan={scan} />}
+    {scan && <Candidates key={view.project} scan={scan} view={view} who={who} />}
     {data && (!data.resources.length ? <p>{t('No resources registered')}</p> :
       <div className="overflow-x-auto">
         <table className="w-full text-12 tabular text-left">
@@ -104,7 +109,7 @@ export function Registry({ view, settings }: { view: ProjectView; settings: () =
               {r.discrepancy && <p>{r.discrepancy === 'missing' ? label(r.discrepancy) : r.discrepancy}</p>}</td>
             <td>{r.owner ? who(r.owner) : r.status === 'candidate' ? '—' : t('Unknown')}</td>
             <td>{r.remaining_users}</td>
-            <td>{r.expires_at ? stamp(r.expires_at) : r.status !== 'candidate' && r.expires_at === null && '∞'}</td>
+            <td>{r.expires_at ? <Stamp at={r.expires_at} /> : r.status !== 'candidate' && r.expires_at === null && '∞'}</td>
             <td><ResourceActions view={view} resource={r} who={who} /></td>
           </tr>)}</tbody>
         </table>

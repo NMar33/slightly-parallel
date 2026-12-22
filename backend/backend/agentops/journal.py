@@ -11,6 +11,7 @@ except ImportError:  # The capture hook reads pinned roles with the standard lib
 
 
 from .. import csvio, file_safety
+from ..msgledger import REQUEST_PREFIX
 
 COLUMNS = ("actor", "at", "operation", "request_id", "digest", "result", "changes", "reason")
 PROJECTIONS = {"Team": "teams.json", "Role": "roles.json", "ProjectSettings": "settings.json", "AgentRole": "agents.json"}
@@ -31,6 +32,20 @@ class BadCommand(ValueError):
     """The command cannot be trusted. Do not fold beyond it."""
 
 
+UNTOLD = ("sent", "delivered", "accepted")
+# The states of an assignment in which each notice still tells its participant something new.
+NOTICES = {"handover": ("sent",), "assigned": ("sent",), "go": UNTOLD,
+           "revision": (*UNTOLD, "started", "waiting"), "cancel": ("cancelled",)}
+
+
+def work_notice(return_key):
+    """Kind and assignment of a notice about work, or None for another message."""
+    if not return_key or not return_key.startswith(REQUEST_PREFIX):
+        return None
+    kind, _, rest = return_key.removeprefix(REQUEST_PREFIX).partition(":")
+    return (kind, rest.partition(":")[0]) if kind in NOTICES else None
+
+
 class Fold:
     def __init__(self):
         self.latest = {}
@@ -40,12 +55,15 @@ class Fold:
         self.receipts = {}
         self.ids = set()
         self.rows = 0
+        self.scan_notices = {}
         self.seat_notices = {}
-        self.handovers = {}
+        self.work_notices = {}
+        self.work_jobs = {}
         self.notified = set()
         self.returns = {}
         self.owners = {}
         self.replacements = {}
+        self.times = {}
 
     def apply(self, cells):
         actor, at, operation, request, digest, result, changes, reason = cells
@@ -70,6 +88,7 @@ class Fold:
             self.versions[key] = version
             records[key] = pydantic_core.to_json(record) if pydantic_core else encode(record).encode()
             self.events.append((event_id, key, version, actor, at, why))
+            self.times.setdefault(key, []).append((at, actor))
             if kind == "Resource":
                 history = self.owners.setdefault(key, [])
                 owner = record.get("owner")
@@ -87,18 +106,56 @@ class Fold:
                     elif hub in successors:
                         self.replacements[session] = (hub, successors.pop(hub), at)
             elif kind == "Assignment":
-                if why == "handover" and version == 1:
-                    self.handovers["ao:deliver:handover:" + key] = key
-                elif record["status"] != "sent":
-                    self.handovers.pop("ao:deliver:handover:" + key, None)
-            elif kind == "Observation" and record["fact"] in ("notice_recorded", "notice_conflict"):
+                if version == 1:
+                    self.work_jobs.setdefault(record["work_id"], []).append(key)
+                self.announce(record, why, actor)
+            elif kind == "Work" and why == "revised":
+                for job in self.work_jobs.get(key, ()):
+                    self.announce(decode(self.latest["Assignment"][job]), why, actor, version)
+            elif kind == "Observation" and record.get("scan_notice"):
+                for target in record["scan_notice"]["recipients"]:
+                    self.scan_notices[f"ao:scan:{key}:{target}"] = (key, target)
+            elif kind == "Observation" and record["fact"] in ("notice_recorded", "notice_conflict", "scan_notice_skipped"):
                 notice = record["notification_key"]
-                if not self.seat_notices.pop(notice, None) and not self.handovers.pop(notice, None):
+                about = work_notice(notice)
+                if about and self.work_notices.get(about[1]) == notice:
+                    del self.work_notices[about[1]]
+                elif not self.scan_notices.pop(notice, None) and not self.seat_notices.pop(notice, None):
                     self.notified.add(notice)
             elif kind == "Observation" and record["fact"] == "coordinator_returned":
                 prefix = record["external_id"]
                 self.returns[prefix] = self.returns.get(prefix, 0) + 1
         self.rows += 1
+
+    def announce(self, job, why, actor, revision=None):
+        """Keep the one notice an assignment still owes. Its text is written when it is sent.
+
+        Journals from before these notices call the same steps "revision" and "cancelled".
+        Those are history the participant has lived through, so they owe nothing."""
+        key, status = job["id"], job["status"]
+        waiting = self.work_notices.pop(key, None)
+        old = work_notice(waiting)[0] if waiting else None
+        seat = decode(self.latest["Participation"][job["participation_id"]])
+        kind = None
+        if old and status in NOTICES[old] and not (why == "go" and old == "revision"):
+            kind = old
+        elif why in ("handover", "assigned") and job["version"] == 1:
+            kind = why
+        elif why == "stopped":
+            # A participant never told of the work has nothing to stop.
+            kind = "cancel" if old not in ("handover", "assigned") else None
+        elif why == "go" or (old and job.get("go_at")):
+            kind = "go" if status in NOTICES["go"] else None
+        elif why == "revised" and status in NOTICES["revision"]:
+            kind = "revision"
+        # Nobody is told of their own command.
+        own = why in ("assigned", "go", "revised", "stopped") and seat["agent_id"] == actor
+        if not kind or (own and kind != old):
+            return
+        if kind == old and why != "revised":
+            self.work_notices[key] = waiting
+        else:
+            self.work_notices[key] = ":".join((REQUEST_PREFIX + kind, key, *([str(revision)] if revision else [])))
 
     def project(self, folder):
         for kind, filename in PROJECTIONS.items():

@@ -276,6 +276,23 @@ def initialize(root):
                     server._open()
 
 
+def _ensure_delivery_columns(db: sqlite3.Connection) -> None:
+    """Keep v1 readable by older builds. Serialize upgrades with other writers."""
+    def missing():
+        columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+        return {"delivery", "team_id"} - columns
+
+    if not db.in_transaction:
+        if not missing():
+            return
+        db.execute("BEGIN IMMEDIATE")
+    pending = missing()
+    if "delivery" in pending:
+        db.execute("ALTER TABLE messages ADD COLUMN delivery TEXT NOT NULL DEFAULT 'normal'")
+    if "team_id" in pending:
+        db.execute("ALTER TABLE messages ADD COLUMN team_id TEXT NOT NULL DEFAULT ''")
+
+
 def _initialize(root):
     path = root / NAME
     try:
@@ -289,11 +306,13 @@ def _initialize(root):
         if version > 1:
             raise ValueError(f"Unsupported message database version: {version}")
         if version == 1:
+            _ensure_delivery_columns(db)
             return
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("BEGIN IMMEDIATE")
         columns = ", ".join(f"{field} TEXT NOT NULL DEFAULT ''" for field in FIELDS)
         db.execute(f"CREATE TABLE IF NOT EXISTS messages ({columns}, attempt INTEGER DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, exported INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))")
+        _ensure_delivery_columns(db)
         for field in ("from_agent", "to_agent", "_return_key", "sent_at", "project"):
             db.execute(f"CREATE INDEX IF NOT EXISTS messages_{field} ON messages({field})")
         db.execute("CREATE INDEX IF NOT EXISTS pending_messages ON messages(to_agent, from_agent) "
@@ -352,7 +371,7 @@ def _initialize(root):
 
 
 def check_snapshot(root):
-    """Validate the staged, private copy before it can displace live data."""
+    """Validate and upgrade only the staged private copy before the restore records its fingerprint."""
     uri = (Path(root) / NAME).resolve().as_uri() + "?mode=rw"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
@@ -364,6 +383,8 @@ def check_snapshot(root):
         db.execute("SELECT source,digest,rows FROM imports LIMIT 0")
         db.execute("SELECT id,attempt,kind FROM receipts LIMIT 0")
         db.execute("SELECT project,written,pending,rewrite,removed,cutoff FROM csv_exports LIMIT 0")
+    # Changing the installed file after fingerprinting would break interrupted restore recovery.
+    _initialize(Path(root))
 
 
 def backup(path, output):

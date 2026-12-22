@@ -1,4 +1,6 @@
 """Team transitions preserve the neighboring project, chat and assignment histories."""
+from unittest.mock import patch
+
 import pytest
 from fastapi import HTTPException
 
@@ -39,7 +41,8 @@ def test_pause_resume(world):  # noqa: F811
     with pytest.raises(HTTPException):
         call(world, "ops_work", "new", action="create", participation_id=seat, goal="Nova")
     change(world, "resume")
-    assert len(msgledger.read_rows(world.data_root)) == 1
+    # The assignment and the review request, each told once.
+    assert [r["to_agent"] for r in msgledger.read_rows(world.data_root)] == [ATLAS, NOVA]
     call(world, "ops_result", "accept", NOVA, action="accept", **fields)
     change(world, "pause")
     call(world, "ops_result", "start", NOVA, action="start", **fields)
@@ -88,9 +91,9 @@ def test_replace_writer(world):  # noqa: F811
         new = store.get(c.Assignment, moved["assignments"][0])
         assert new.status == "sent" and not new.go_at
     notices = msgledger.read_rows(world.data_root)
-    assert len(notices) == 3
-    assert sorted(r["to_agent"] for r in notices) == sorted([ATLAS, NOVA, NOVA])
-    key = delivery.HANDOVER + new.id
+    assert notices[0]["text"].startswith("Atlas\n\nAssignment " + job["assignment"])
+    assert sorted(r["to_agent"] for r in notices[1:]) == sorted([ATLAS, NOVA, NOVA])
+    key = delivery.PREFIX + "handover:" + new.id
     assert delivery.allowed(world.data_root, key, NOVA)
     change(world, "pause")
     assert not delivery.allowed(world.data_root, key, NOVA)
@@ -126,7 +129,7 @@ def test_helper_batch(world):  # noqa: F811
         assert len(store.all(c.Intent)) == 1 and store.all(c.Intent)[0].round == 2
         assert [o.intent_id for o in store.all(c.Observation) if o.source == "cli" and o.intent_id] == [result["intent_id"]]
         assert not store.all(c.Request)
-    assert not msgledger.read_rows(world.data_root)
+    assert [r["to_agent"] for r in msgledger.read_rows(world.data_root)] == [ATLAS]
 
 
 def test_replace_coordinator(world):  # noqa: F811
@@ -354,11 +357,11 @@ def test_freeze(world):  # noqa: F811
         assert conflict.value.status_code == 409
         with Store.open(world.data_root, "operator", world) as store:
             assert not store._uncertain
-            fact, = store.all(c.Observation)
+            fact, = (o for o in store.all(c.Observation) if o.fact != "notice_recorded")
             assert (fact.source, fact.external_id, fact.fact) == ("cli", seat, "operator_input")
             assert store.get(c.Participation, seat).left_at is None
             assert len(store.all(c.Assignment)) == 1
-        assert not msgledger.read_rows(world.data_root)
+        assert [r["to_agent"] for r in msgledger.read_rows(world.data_root)] == [ATLAS]
         saved = call(world, "ops_replace", "move", transfer=False, **body)
         assert call(world, "ops_replace", "move", transfer=False, **body) == saved
     assert "input_terminal" not in saved
@@ -489,11 +492,11 @@ def test_shared_directory(world):  # noqa: F811
     saved = call(world, "ops_replace", "move", **body)
     delivery.retry(world)
     with Store.open(world.data_root, "operator", world) as store:
-        assert not store._state.seat_notices and not store._state.handovers
+        assert not store._state.seat_notices and not store._state.work_notices
         assert store.get(c.Workspace, place.id) == place
         assert store.get(c.Participation, saved["participation_id"]).workspace_id == place.id
         assert len(store.all(c.Assignment)) == 2
-    assert len(msgledger.read_rows(world.data_root)) == 3
+    assert len(msgledger.read_rows(world.data_root)) == 4
 
 
 def test_notice_retry_identity(world):  # noqa: F811
@@ -587,3 +590,85 @@ def test_replacement_snapshot(world, monkeypatch):  # noqa: F811
     assert atlas().active_member
     change(world, "archive")
     assert not atlas().active_member
+
+
+@pytest.mark.parametrize(("writer", "repository"), [(True, None), (False, None), (False, "/app")])
+def test_replace_in_existing_folder(world, writer, repository):  # noqa: F811
+    """The folder keeps its owner. A reader hands over its use, a writer also the right to write."""
+    from backend.agentops import commands
+
+    ids, seat = setup_team(world)
+    job = prepare(world, ids, seat, "Atlas")
+    call(world, "ops_config", "config", settings={"registry": True})
+    folder, owner, bystander = "/trees/Vega", "operator", "ag-00000009"
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        resource = store.add(c.Resource, "register", project="app", kind="directory", address=folder, creator=owner,
+                             owner=owner, purpose="Search", created_at=c.timestamp(), status="active")
+        place = store.add(c.Workspace, "existing", project="app", workspace_type="existing", directory=folder,
+                          shared=[resource.id], repository=repository, writer_id=ATLAS if writer else None)
+        store.edit(store.get(c.Participation, seat), "ready", workspace_id=place.id)
+        store.add(c.Use, "ready", resource_id=resource.id, workspace_id=place.id, agent_id=ATLAS)
+        other = store.add(c.Use, "ready", resource_id=resource.id, agent_id=bystander)
+
+    def shown():
+        rows = commands.read_own(world, ATLAS, {"project": "app", "session_id": "Atlas"})["objects"]
+        return any(r["type"] == "Workspace" and r["id"] == place.id and r.get("participation_id") == seat for r in rows)
+
+    assert shown() == writer
+    body = dict(participation_id=seat, expected_version=2, workspace_version=1, to=NOVA, brief="Continue")
+    preview = call(world, "ops_replace", "move", preview=True, **body)
+    assert preview["stop_required"] == writer and preview["workspace"]["shared"] == [resource.id]
+    if writer:
+        with pytest.raises(HTTPException) as unconfirmed:
+            call(world, "ops_replace", "early", **body)
+        assert unconfirmed.value.status_code == 409
+        stopped = call(world, "ops_resource", "stop", ATLAS, action="stop_writer", participation_id=seat,
+                       expected_version=1)
+        assert shown()
+        body["workspace_version"] = stopped["version"]
+    moved = call(world, "ops_replace", "move", **body)
+    with Store.open(world.data_root, "operator", world) as store:
+        saved = store.get(c.Workspace, place.id)
+        assert saved.writer_id == (NOVA if writer else None) and saved.shared == [resource.id]
+        assert store.get(c.Participation, moved["participation_id"]).workspace_id == place.id
+        assert store.get(c.Resource, resource.id) == resource
+        using = {u.agent_id for u in store.all(c.Use) if u.resource_id == resource.id and not u.ended_at}
+        assert using == {NOVA, bystander} and store.get(c.Use, other.id) == other
+        assert store.get(c.Assignment, job["assignment"]).status == "cancelled"
+    new, = moved["assignments"]
+    call(world, "ops_work", "accept", NOVA, action="accept", assignment=new, expected_version=1)
+    call(world, "ops_work", "go", action="go", assignment=new, expected_version=2)
+    call(world, "ops_work", "start", NOVA, action="start", assignment=new, expected_version=3)
+
+
+def test_enabling_the_mode_pauses_saved_teams(page, world):  # noqa: F811
+    from backend import app_settings
+    from backend.agent_roles import SETTING
+    from tests import test_agentops_commands as api
+
+    def switch(value):
+        return page.post("/api/settings", json={"values": {SETTING: value}})
+
+    def team():
+        with Store.open(world.data_root, "operator", world) as store:
+            return store.all(c.Team)[0]
+
+    assert switch(True).is_success and not (world.data_root / "agentops").exists()
+    setup_team(world)
+    version = team().version
+    assert switch(True).is_success and team().version == version
+    assert switch(False).is_success and team().status == "active"
+    with patch.object(app_settings, "save", side_effect=OSError("disk")):
+        assert switch(True).status_code == 409
+    # The failed switch left a paused team under a mode that is still off.
+    assert team().status == "paused" and not app_settings.load(world.data_root)[SETTING]
+    assert switch(True).is_success and team().version == version + 1
+    (world.data_root / "projects/app/chats" / NOVA / "meta.json").unlink()
+    body = dict(team_id=team().id, action="resume", expected_version=team().version)
+    preview = api.post(page, "ops_team", "resume", preview=True, **body).json()
+    with Store.open(world.data_root, "operator", world) as store:
+        gone = [p.id for p in store.all(c.Participation) if p.agent_id == NOVA]
+    assert preview["missing"] == gone
+    assert api.post(page, "ops_team", "resume", **body).is_success and team().status == "active"
+    call(world, "ops_team", "end", action="archive", team_id=team().id, expected_version=team().version)
+    assert switch(False).is_success and switch(True).is_success and team().status == "archived"

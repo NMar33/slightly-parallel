@@ -2,22 +2,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 from dataclasses import asdict, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
-from pydantic import Field, StrictBool, StrictInt
+from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from .. import clocktime, msgledger, termlib
-from . import access, contract as c, mode, registry, roles, spawn_context, spawn_directory
+from .. import chatstore, clocktime, memberships, msgledger, termlib
+from . import access, contract as c, mode, registry, roles, spawn_context, spawn_directory, spawn_existing
 from .preview import Preview
 from .spawn_model import Selection, select
 from .spawn_terminal import Terminal, Unavailable, Unconfirmed, check_options
 from .store import Store, refuse
-from .workspace import InvalidWorkspace, Occupied, UncertainWorkspace, Worktree, checked, git
+from .workspace import InvalidWorkspace, Occupied, UncertainWorkspace, Worktree, branch_head, checked, git as git
 
 LEASE = timedelta(minutes=5)
 
@@ -28,10 +29,30 @@ class Place(c.Model):
     branch: str = ""
     root: str = ""
     base: str = ""
+    access: Literal["reader", "writer"] | None = None
+    resource_id: str = ""
+    resource_version: StrictInt | None = None
+    purpose: str = ""
+
+    @model_validator(mode="after")
+    def selection(self):
+        if self.type != "existing":
+            if self.model_fields_set & {"resource_id", "resource_version", "access", "purpose"}:
+                raise ValueError("Only existing folders take a selection")
+            return self
+        if not self.access or self.branch or self.base:
+            raise ValueError("Choose reader or writer without a branch or base")
+        if self.resource_id or self.resource_version is not None:
+            if (not self.resource_id.strip() or not self.resource_version or self.resource_version < 1
+                    or self.path or self.root or self.purpose):
+                raise ValueError("Choose one registered resource and version")
+        elif not self.root or not self.path or not self.purpose.strip():
+            raise ValueError("Choose a root, path and purpose")
+        return self
 
     @property
     def creates_resource(self):
-        return self.type in ("directory", "worktree")
+        return self.type in ("directory", "worktree") or (self.type == "existing" and not self.resource_id)
 
 
 class New(c.Model):
@@ -205,7 +226,7 @@ def observed(store: Store, item: c.Item, operation: str) -> str:
             repo = termlib.registered_project_dirs(root).get(place.project)
             if repo and str(repo) == place.repository and place.ref:
                 if operation == "branch":
-                    sha = git(checked(repo), "rev-parse", "--verify", "--end-of-options", place.ref)
+                    sha = branch_head(repo, place.ref)
                     return "branch at planned SHA" if sha == place.base_sha else "branch changed"
                 checked(Path(place.directory))
                 return "directory present"
@@ -329,7 +350,14 @@ class Runner:
         extra = {"fields": self.fields} if self.fields else {}
         if self.identity is not None:
             extra["directory_identity"] = self.identity
-        omit = {"source_agent_id"} if not self.spec.source_agent_id else set()
+        omit: dict[str, Any] = {} if self.spec.source_agent_id else {"source_agent_id": True}
+        place = self.spec.workspace
+        if place.type != "existing":
+            omit["workspace"] = {"access", "resource_id", "resource_version", "purpose"}
+        elif place.resource_id:
+            omit["workspace"] = {"root", "path", "branch", "base", "purpose"}
+        else:
+            omit["workspace"] = {"resource_id", "resource_version", "branch", "base"}
         return self.spec.model_dump(mode="json", exclude=omit) | extra | {
             "model_source": self.selection.model_source, "cli_source": self.selection.cli_source}
 
@@ -356,7 +384,7 @@ class Runner:
             self.spec = spec.model_copy(update={"workspace": spec.workspace.model_copy(
                 update={"root": previous.workspace.root})})
         allowed = previous
-        if old.failed_step in ("workspace", "worktree", "directory"):
+        if old.failed_step in ("workspace", "worktree", "directory") and previous.workspace.type != "existing":
             allowed = previous.model_copy(update={"workspace": previous.workspace.model_copy(
                 update={"path": spec.workspace.path})})
         if not old.retry or old.stage != "failed" or allowed != self.spec:
@@ -385,7 +413,7 @@ class Runner:
         if termlib.registered_project_dirs(self.root).get(self.command.project) != self.directory:
             raise InvalidWorkspace("Project directory changed")
         checked(self.directory)
-        if self.spec.workspace.creates_resource:
+        if self.spec.workspace.creates_resource or self.spec.workspace.type == "existing":
             policy = registry.settings(store, self.command.project)
             if (not mode.flags(self.root, self.command.project, store=store).registry
                     or not policy or policy.version != self.policy_version):
@@ -416,6 +444,8 @@ class Runner:
         self.tree = None
         base = root = ""
         request = spec.workspace
+        if request.type == "existing":
+            return spawn_existing.prepare(self)
         with self.transaction() as store:
             if request.creates_resource:
                 cfg = registry.settings(store, project)
@@ -441,6 +471,9 @@ class Runner:
                     raise Occupied("Workspace ownership changed")
                 for key in place.owned:
                     registry.require_owned(store, key, self.item.coordinator_id)
+                    resource = store.get(c.Resource, key)
+                    if resource.kind in ("directory", "worktree"):
+                        spawn_existing.free(store, resource, skip=place.id)
             if place and request.type != "directory":
                 if not self.tree:
                     if place.directory != str(directory):
@@ -515,6 +548,8 @@ class Runner:
         self.terminal.check(spec.cli, spec.model, spec.reasoning)
 
     def verify_directory(self, directory):
+        if self.spec.workspace.type == "existing":
+            return spawn_existing.verify(self)
         if self.reserved:
             spawn_directory.verify(directory, self.reserved)
         else:
@@ -532,6 +567,8 @@ class Runner:
         self.verify_directory(directory)
         sid = termlib.new_id()
         self.begin("session", stage="starting", session_id=sid)
+        if spec.workspace.type == "existing":
+            spawn_existing.verify(self)
         if self.reserved:
             spawn_directory.verify(directory, self.reserved)
         if self.source and self.source.command:
@@ -548,6 +585,7 @@ class Runner:
         with self.transaction() as store:
             self.item = store.edit(self.item, "connected", stage="connected",
                                    agent_id=agent.agent_id, session_ref=agent.session_ref)
+        self.name_chat(agent)
         context = ""
         if spec.mode == "inherit":
             self.begin("inherit", inherit="unknown")
@@ -579,7 +617,10 @@ class Runner:
             seat = store.add(c.Participation, "spawn", hub_id=spec.hub_id, agent_id=agent.agent_id,
                              session_ref=agent.session_ref, joined_at=c.timestamp(), workspace_id=place.id)
             roles.assign(store, agent.agent_id, agent.session_ref, spec.role_id, spec.overrides)
-            registry.handover(store, self.item, agent, place)
+            if spec.workspace.type == "existing":
+                spawn_existing.ready(store, self, place, agent)
+            else:
+                registry.handover(store, self.item, agent, place)
             job = store.add(c.Assignment, "sent", work_id=spec.work, participation_id=seat.id,
                             start=spec.start, status="sent") if spec.work else None
             self.finish(store, seat.id)
@@ -589,6 +630,8 @@ class Runner:
         self.item = ready
         self.begin("brief")
         directive = "Start now." if spec.start == "go" else "Wait for an explicit go before starting."
+        if spec.workspace.access == "reader":
+            context += "Read-only workspace. Do not change files here.\n"
         goal = ""
         if job:
             with self.transaction() as store:
@@ -612,6 +655,16 @@ class Runner:
                 store.edit(job, "delivered", status="delivered")
             self.item = store.edit(self.item, "brief", delivery_status="delivered" if delivered else "pending")
         self.effect = None
+
+    def name_chat(self, agent):
+        """The launch names the chat as Rename does. A launch never fails over its name."""
+        try:
+            # The watcher indexes the file, as it does after every hook. A rebuild here would cost one per launch.
+            for _, folder, meta in memberships.chats_on_disk(self.root, agent.agent_id):
+                if meta.get("session_ref") == agent.session_ref:
+                    chatstore.set_name(folder / "meta.json", chatstore.checked_name(self.spec.name), keep=True)
+        except (OSError, ValueError, HTTPException) as exc:
+            logging.getLogger(__name__).warning("Chat of %s stays unnamed: %s", self.item.id, exc)
 
     def failed(self, exc):
         item = self.item
@@ -638,6 +691,9 @@ class Runner:
             failure = c.LaunchFailure.WORKSPACE_FAILED
         if isinstance(exc, UncertainWorkspace):
             reason = str(exc)
+        if (self.spec.workspace.type == "existing" and item.session_id and item.stage != "ready"
+                and self.step != "session"):
+            uncertain = True
         reconciliation = item.reconciliation
         if isinstance(exc, spawn_directory.DirectoryChanged):
             uncertain = True
@@ -705,7 +761,7 @@ def run(view_store, actor, body, *, hub):
             plan(snapshot, runners)
             return Preview(current).response({"items": [
                 {"parameters": r.parameters(), "key": r.spec.key, "expected": r.selection.expected if r.selection else {},
-                 **r.problem,
+                 **r.problem, **spawn_existing.preview(current, r),
                  **({"fields": r.fields} if r.fields else {})} for r in runners]})
     # Commit recovery separately so disputed effects remain recorded on conflict.
     with runners[0].transaction() as store:
@@ -753,6 +809,10 @@ def run(view_store, actor, body, *, hub):
     for runner in runners:
         if not runner.problem:
             runner.launch()
+    if any(r.spec.workspace.type == "existing" for r in runners):
+        with Store.open(view_store.data_root, actor, view_store, write=False) as current:
+            return {"launch_id": runners[0].item.launch_id,
+                    "items": [item_result(r.item) | spawn_existing.details(current, r.item) for r in runners]}
     return {"launch_id": runners[0].item.launch_id,
             "items": [item_result(runner.item) for runner in runners]}
 
@@ -774,5 +834,5 @@ def readback(store, ids):
             if len(ids) == 1:
                 Runner.require_reconciled(store, item)
             item = item.model_copy(update={"retry": False, "error": c.ErrorCode.RECONCILIATION_REQUIRED})
-        items.append(item_result(item))
+        items.append(item_result(item) | spawn_existing.details(store, item))
     return {"launch_id": items[0]["launch_id"], "items": items}

@@ -1,6 +1,11 @@
 import type { RegistryData } from './registryData'
 import type { LaunchItem } from './commands'
 import type { GraphData } from './graphData'
+import type { TermStall } from '../../lib/terminal'
+
+/** The workspace types of the server contract, in the order of the launch form. */
+export const WORKSPACE_KINDS = ['project', 'directory', 'worktree', 'existing'] as const
+export type WorkspaceKind = typeof WORKSPACE_KINDS[number]
 
 export interface Seat {
   id: string
@@ -13,7 +18,27 @@ export interface TeamFacts {
   replacement?: { successor_id: string | null; successor_name?: string | null; at: string } | null
 }
 
+/** One observed fact. A null value is unknown: it must never read as good news. */
+export interface Fact<T> { value: T | null; source: string; at?: string | null }
+
+/** Participation.overview of the server. Free texts can be withheld, so each is optional. */
+export interface Overview {
+  last_event?: Fact<string>
+  /** Present only past the server's own threshold. */
+  quiet_s?: Fact<number>
+  waiting?: (Fact<{ kind: string; id: string | null }> & { reason?: string | null })[]
+  reviews?: (Fact<string> & { request_id: string; round: number; revision: unknown })[]
+  place?: Fact<string> & { directory?: string }
+  head?: Fact<string> & { ref?: string | null }
+  delivery?: Fact<number> & { oldest_at?: string | null; reason?: string }
+  terminal?: Fact<TermStall['code'] | 'no_known_stall'> & { since?: string | null; question?: string | null; text?: string | null }
+  error?: Fact<string>
+}
+
+export interface Wait { reason?: string; target?: string; hidden?: boolean; since?: string; source?: string }
+
 export interface Member extends TeamFacts {
+  overview?: Overview
   helpers?: import('./helperRecords').HelperRecords
   seat?: Seat
   id: string
@@ -23,11 +48,11 @@ export interface Member extends TeamFacts {
   model?: string
   workspace?: string
   workspaceId?: string
-  workspaceKind?: 'project' | 'worktree'
+  workspaceKind?: WorkspaceKind
   branch?: string
   work?: string
   wait?: string
-  waits?: { reason?: string; target?: string }[]
+  waits?: Wait[]
   busy?: number
   capacity?: number
   availability?: string

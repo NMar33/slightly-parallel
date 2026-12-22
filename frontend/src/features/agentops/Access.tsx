@@ -3,11 +3,11 @@ import type { ProjectView, AgentOption, Values } from './view'
 import { useReview } from './commands'
 import { RoleFields } from './RoleFields'
 import { validChoice } from './ModelFields'
-import { label, PermissionNames } from './Display'
+import { label, PermissionNames, Stamp } from './Display'
 import { ReviewModal } from './GraphReview'
 import { t } from '../../i18n/scope/aqua'
 import { useFormValidation } from '../../hooks/useFormValidation'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { Button } from '../../components/primitives/Button'
 import { Switch } from '../../components/Switch'
 import { PillGroup } from '../../components/PillGroup'
@@ -93,16 +93,16 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
         {advanced && <>
           <GrantActions actions={actions} setActions={setActions}
             removed={action => delegate(old => old.filter(k => k !== action))} />
-          {answers && <label className={LABEL}>{t('CLI answer classes')}
+          {answers && <label className={FIELD_LABEL}>{t('CLI answer classes')}
             <input className={FIELD} required value={classes} onChange={e => setClasses(e.target.value)} />
           </label>}
           <PillGroup label={t('Scope')} value={scope} onChange={setScope} clearable={false} wrap
             options={[[ '', view.project ], ...view.teams.map(team => [team.id, team.name] as const)]} />
           <PillGroup label={t('Role')} value={roleScope} onChange={restrictRole} clearable={false} wrap
             options={[['', t('All')], ...view.roles.map(r => [r.id, r.name] as const)]} />
-          <div className="flex flex-wrap gap-8">
-            <label className={LABEL}>{t('Models')} <input className={FIELD} value={models} onChange={e => restrict(e.target.value)} /></label>
-            <label className={LABEL}>{t('Launch limit')} <input type="number" min="0" className={FIELD}
+          <div className={FIELD_GRID}>
+            <label className={FIELD_LABEL}>{t('Models')} <input className={FIELD} value={models} onChange={e => restrict(e.target.value)} /></label>
+            <label className={FIELD_LABEL}>{t('Launch limit')} <input type="number" min="0" className={FIELD}
               {...validation.field('limit')} value={limit} onChange={e => cap(e.target.value)} /></label>
           </div>
           <p>{t('Delegable actions')}</p>
@@ -110,19 +110,21 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
             label={t('Delegable actions') + ' · ' + label(action)} title={action} text={label(action)} on={delegable.includes(action)}
             onChange={on => delegate(old => on ? [...old, action] : old.filter(k => k !== action))} />)}</div>
         </>}
-        <label className={LABEL}>{t('Duration')}
-          <select className={FIELD} value={limited ? 'limited' : ''} onChange={e => setLimited(!!e.target.value)}>
-            <option value="">{t('Until revoked')}</option>
-            <option value="limited">{t('For a limited time')}</option>
-          </select>
-        </label>
-        {limited && <label>{t('Hours')} <input className={FIELD} {...validation.field('hours')} type="number" min="1" required value={hours} onChange={e => setHours(e.target.value)} /></label>}
+        <div className={FIELD_GRID}>
+          <label className={FIELD_LABEL}>{t('Duration')}
+            <select className={FIELD} value={limited ? 'limited' : ''} onChange={e => setLimited(!!e.target.value)}>
+              <option value="">{t('Until revoked')}</option>
+              <option value="limited">{t('For a limited time')}</option>
+            </select>
+          </label>
+          {limited && <label className={FIELD_LABEL}>{t('Hours')} <input className={FIELD} {...validation.field('hours')} type="number" min="1" required value={hours} onChange={e => setHours(e.target.value)} /></label>}
+        </div>
       </>}
       {changed && <p role="alert">{t('The role changed. Reopen to review the latest version.')}</p>}
       {permission.reason && <p>{permission.reason}</p>}
       {validation.error}
       {save.refusal && <p role="alert">{save.refusal}</p>}
-      <Button type="submit" variant="primary" disabled={!valid || preview.isPending || save.isPending}>
+      <Button className="self-start" type="submit" variant="primary" disabled={!valid || preview.isPending || save.isPending}>
         {grant ? t('Confirm role and permissions') : t('Save role')}
       </Button>
     </form>
@@ -146,7 +148,7 @@ export function GrantActions({ actions, setActions, removed, allowAnswers = true
 export function GrantInfo({ grant: g }: { grant: AgentOption['grants'][number] }) {
   return <>
     <span><PermissionNames actions={g.actions} /> · {g.expires
-      ? <time dateTime={g.expires}>{new Date(g.expires).toLocaleString()}</time>
+      ? <Stamp at={g.expires} />
       : t('Until revoked')}</span>
     <span>{t('Granted by')} · {g.issuer} {g.parent && ' · ' + g.parent}</span>
     <code>{g.scope}</code>

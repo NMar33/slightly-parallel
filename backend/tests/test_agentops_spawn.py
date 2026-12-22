@@ -348,6 +348,7 @@ def test_internal_terminal_uses_reserved_id_and_external_worktree_without_goal(s
     assert item["stage"] == "ready" and opened == [item["session_id"]]
     row = termlib.get(e.root, item["session_id"])
     assert row and row["strict_cwd"] and row["cwd"] == str(e.trees / "Vega")
+    assert row["role"] == "chat" and row["kind"] == "shell"
     assert "Vega" not in row["command"] and "Wait" in row["command"]
 
 

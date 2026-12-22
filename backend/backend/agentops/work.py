@@ -3,6 +3,7 @@ from fastapi import HTTPException
 
 from . import access, pool, requests
 from . import contract as c
+from .journal import work_notice
 from .store import refuse
 
 
@@ -46,7 +47,7 @@ def edit(store, data):
             refuse(c.ErrorCode.FORBIDDEN, "Only the assigned participant can report progress")
         if action == "revise":
             store.expect(work, data.get("expected_version"))
-            work = store.edit(work, "revision", **revision_fields(store, project, data))
+            work = store.edit(work, "revised", **revision_fields(store, project, data))
         else:
             store.expect(job, data.get("expected_version"))
             if action in ("complete", "cancel") and any(
@@ -88,7 +89,7 @@ def advance(store, project, job, action, data):
     if action == "complete" and job.status == "started" and data.get("result"):
         return store.edit(job, "completed", status="completed", result=data["result"])
     if action == "cancel":
-        return store.edit(job, "cancelled", status="cancelled", reason=data.get("reason"))
+        return store.edit(job, "stopped", status="cancelled", reason=data.get("reason"))
     raise HTTPException(409, "Invalid assignment transition")
 
 
@@ -105,3 +106,48 @@ def require_writer(store, job, seat, project):
     elif job and any(key == job.id and version == 1 and reason == "handover"
              for _, key, version, _, _, reason in store._state.events):
         refuse(c.ErrorCode.OCCUPIED, "Assign a suitable workspace before go", 409)
+
+
+def pending(store, project):
+    """Notices the participants still owe a reading. They survive a failure between the command and the message."""
+    for key, notice in store._state.work_notices.items():
+        job = store.get(c.Assignment, key)
+        seat = store.get(c.Participation, job.participation_id)
+        work = store.get(c.Work, job.work_id)
+        if project is not None and work.project != project:
+            continue
+        team = store.get(c.Team, store.get(c.Hub, seat.hub_id).team_id)
+        kind = work_notice(notice)[0]
+        ready = ("active", "paused") if kind == "cancel" else ("active",)
+        if team.status in ready and pool.valid(store, work.project, seat):
+            yield notice, kind, job, work, seat
+
+
+def notify(store, project):
+    from itertools import islice
+
+    from . import lifecycle, replacement
+
+    for key, kind, job, work, seat in islice(pending(store, project), 100):
+        about = f"Assignment {job.id}, hub {seat.hub_id}."
+        lines = [work.goal, job.reason or ""]
+        if kind == "cancel":
+            lines.append(about + " Cancelled. Stop this work.")
+        else:
+            lines.append(about + " " + directive(job, kind))
+            if seat.workspace_id:
+                lines.append(store.get(c.Workspace, seat.workspace_id).directory)
+            if work.revision:
+                lines.append(work.revision.model_dump_json())
+            if kind == "handover":
+                lines.extend(replacement.handed_over(store, work, seat))
+        lifecycle.record(store, work.project, seat.agent_id, "\n".join(lines), key)
+
+
+def directive(job, kind):
+    if kind == "revision":
+        return "Revised. Check it before you continue."
+    accept = job.status in ("sent", "delivered")
+    if job.go_at:
+        return "Accept, then start now." if accept else "Start now."
+    return "Accept first, wait for go."

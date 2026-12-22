@@ -1585,27 +1585,31 @@ def packed_refs(lines, *, strict: bool = False):
             raise ValueError("Invalid packed ref")
 
 
-def _fast_head(repo: Path) -> str:
-    """Resolve HEAD to a commit SHA purely from .git files (including worktrees and packed-refs)."""
+def head_commit(repo: Path) -> tuple[str, str]:
+    """The full name of the branch HEAD points at and its commit SHA, purely from
+    .git files (including worktrees and packed-refs). A detached HEAD has no
+    branch, an unborn branch has no commit, and an unreadable HEAD has neither."""
+    branch = ""
     try:
         found = resolve_git_entry(repo)
         if found is None:
-            return ""
+            return branch, ""
         git_dir, common_dir = found
         head_raw = read_ref_bytes(git_dir / "HEAD")
         if head_raw is None:
-            return ""
+            return branch, ""
         parsed = parse_head_bytes(head_raw)
         if parsed is None:
-            return ""
+            return branch, ""
         kind, cur_ref = parsed
         if kind == "oid":
-            return cur_ref
+            return "", cur_ref
+        branch = cur_ref
         bases = (git_dir,) if git_dir == common_dir else (git_dir, common_dir)
         seen: set[str] = set()
         for _ in range(_MAX_SYMREF_DEPTH):
             if cur_ref in seen:
-                return ""
+                return branch, ""
             seen.add(cur_ref)
             loose_found = False
             for base in bases:
@@ -1614,16 +1618,16 @@ def _fast_head(repo: Path) -> str:
                     # An existing loose ref shadows packed-refs for the same name: never fall back to packed-refs.
                     loose_found = True
                     if not target.is_file():
-                        return ""
+                        return branch, ""
                     ref_raw = read_ref_bytes(target)
                     if ref_raw is None:
-                        return ""
+                        return branch, ""
                     step = parse_head_bytes(ref_raw)
                     if step is None:
-                        return ""
+                        return branch, ""
                     step_kind, step_val = step
                     if step_kind == "oid":
-                        return step_val
+                        return branch, step_val
                     cur_ref = step_val
                     break
             if loose_found:
@@ -1633,11 +1637,16 @@ def _fast_head(repo: Path) -> str:
                 lines = packed.read_text(encoding="utf-8", errors="replace").splitlines()
                 for name, oid in packed_refs(lines):
                     if name == cur_ref:
-                        return oid
-            return ""
+                        return branch, oid
+            return branch, ""
     except (MirrorError, OSError, UnicodeDecodeError, ValueError):
-        return ""
-    return ""
+        return branch, ""
+    return branch, ""
+
+
+def _fast_head(repo: Path) -> str:
+    """The commit SHA of HEAD, or ""."""
+    return head_commit(repo)[1]
 
 
 def _background_warm_repo(repo: Path, stop: threading.Event) -> None:

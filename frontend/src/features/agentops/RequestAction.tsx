@@ -1,7 +1,7 @@
 import { Revision } from './Display'
 import { useState } from 'react'
 import { Button } from '../../components/primitives/Button'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { ReviewModal } from './GraphReview'
 import { useReview } from './commands'
@@ -55,17 +55,17 @@ function RequestEditor({ view, request, action, close }: {
     {next && <div>{t('Declared revision')}<Revision value={job?.revision} /></div>}
     {replacing && <p>{t('This withdraws the old request and keeps the round.')}</p>}
   </>}>
-    {deciding && <label className={LABEL}>{t('Decision')}
-      <textarea className={FIELD + ' w-full'} value={reason} onChange={e => explain(e.target.value)} />
+    {deciding && <label className={FIELD_LABEL}>{t('Decision')}
+      <textarea className={FIELD} value={reason} onChange={e => explain(e.target.value)} />
     </label>}
-    {replacing && revision && <label className={LABEL}>{t('Revision')} · {key}
+    {replacing && revision && <label className={FIELD_LABEL}>{t('Revision')} · {key}
       <input className={FIELD} type={key === 'version' ? 'number' : 'text'} min={1}
         value={String(revision[key] ?? '')} onChange={e => update({ ...revision,
           [key]: key === 'version' ? Number(e.target.value) : e.target.value })} />
     </label>}
     {next && !job?.revision && <p>{t('Select an assignment with a revision')}</p>}
     {!permission.allowed && <p role="alert">{permission.reason ?? t('Unavailable')}</p>}
-    <Button variant="primary" disabled={!valid} onClick={prepare}>{t('Review changes')}</Button>
+    <Button className="self-start" variant="primary" disabled={!valid} onClick={prepare}>{t('Review changes')}</Button>
   </ReviewModal>
 }
 
