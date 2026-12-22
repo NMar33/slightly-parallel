@@ -803,7 +803,7 @@ def test_capture_and_brief_with_real_ledger(setup, monkeypatch):
         terminal.confirm(agent, "Vega")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Unix tmux")
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
 @pytest.mark.parametrize("shell", ["sh", "fish", "zsh", "bash"])
 def test_spawn_only_replaces_the_child_bash(tmp_path, shell):
     import base64
