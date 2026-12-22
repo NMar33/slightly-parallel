@@ -170,10 +170,12 @@ test.describe('the dark theme opens', () => {
 /**
  * Every page in Russian. The unit tests all run in English, so this is where
  * a Russian render is proved: no crash, no uncaught error, the sidebar in
- * Russian, and the page's own title in Russian unless it names data (a
+ * Russian, and the page's own title in Russian unless it is a section name kept in English or names data (a
  * project, an agent, a prompt), which stays as it was written.
  */
 const CYRILLIC = /[А-Яа-яЁё]/
+// Имя раздела, не переводится. Match both the route and the exact name.
+const LATIN_NAMES = new Map([['/agentops', 'AgentOps']])
 const DATA_TITLE = /^\/(agent|prompts|project)\b|:id|:code/
 
 test.describe('every page opens in Russian', () => {
@@ -197,12 +199,23 @@ test.describe('every page opens in Russian', () => {
       }
     }, BATCH)
   }, async (page, url, route) => {
-    const nav = await page.locator('nav').first().locator('a').allInnerTexts()
-    const english = nav.map((s) => s.trim()).filter((s) => s && !CYRILLIC.test(s))
-    expect(english, `sidebar entries not in Russian on ${url}`).toEqual([])
+    const nav = await page.locator('nav').first().locator('a').evaluateAll(links =>
+      links.map(link => ({ path: link.getAttribute('href') ?? '', text: (link as HTMLElement).innerText.trim() })))
+    const invalid = nav.filter(({ path, text }) => LATIN_NAMES.has(path)
+      ? text !== LATIN_NAMES.get(path) : text && !CYRILLIC.test(text))
+    expect(invalid, `sidebar entries not in Russian on ${url}`).toEqual([])
+    if (route === '/guide') {
+      const section = page.locator('section#agentops')
+      await expect(section.locator('a[href="/agentops"]')).toHaveText(LATIN_NAMES.get('/agentops')!)
+      await expect(section.locator('p')).toHaveText(CYRILLIC)
+    }
     if (!DATA_TITLE.test(route)) {
       const h1 = page.locator('main h1, h1').first()
-      if (await h1.count()) {
+      const name = LATIN_NAMES.get(route)
+      if (name) {
+        await expect(h1).toHaveText(name)
+        await expect(page.getByRole('switch', { name: 'Командный режим' })).toBeVisible()
+      } else if (await h1.count()) {
         const title = (await h1.innerText()).trim()
         if (title) expect(title, `page title on ${url}`).toMatch(CYRILLIC)
       }
