@@ -33,7 +33,7 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar, Union
@@ -46,7 +46,42 @@ from . import hookshared, request_profile
 from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
 
 
+class WindowsFile:
+    """CreateFileW constants for the Windows paths in the server."""
+    LIST_DIRECTORY = 0x0001
+    APPEND_DATA = 0x0004
+    READ_ATTRIBUTES = 0x0080
+    SYNCHRONIZE = 0x00100000
+    GENERIC_READ = 0x80000000
+    SHARE_READ_WRITE = 0x1 | 0x2
+    SHARE_ALL = SHARE_READ_WRITE | 0x4
+    OPEN_EXISTING = 3
+    OPEN_ALWAYS = 4
+    NORMAL = 0x80
+    BACKUP_SEMANTICS = 0x02000000
+    OPEN_REPARSE_POINT = 0x00200000
+
+
+def windows_open(path: Path, handles: ExitStack, *, access: int, share: int, disposition: int, flags: int) -> int:
+    """Register the native handle for cleanup until the caller transfers ownership."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.CreateFileW(str(path), access, share, None, disposition, flags, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+    handles.callback(kernel.CloseHandle, handle)
+    return handle
+
+
 __all__ = [
+    "WindowsFile",
+    "windows_open",
     "DATA_BACKUP_FOLDER",
     "GIT_BACKUP_FOLDER",
     "atomic_write",

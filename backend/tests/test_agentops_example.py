@@ -119,3 +119,28 @@ def test_golden_turn_shape_for_adapter():
     assert "advice" not in json.dumps(data) and "Only the operator" not in json.dumps(data)
     assert turn(legacy=True, human="continue")["human"] == "continue"
     assert "inbox" not in turn(recipient=SOL)
+
+
+def test_workspace_type():
+    from backend.agentops.snapshot import operator_objects
+
+    x = scenario()
+    item = x.records[x.items["Vega"]]
+    original = x.records[item.workspace_id]
+    legacy = c.Workspace.model_validate(original.model_dump(exclude={"workspace_type"}))
+    root = item.model_copy(update={"parameters": {"workspace": {"type": "project"}}})
+    copy = item.model_copy(update={"parameters": {"workspace": {"type": "worktree"}}})
+    invalid = item.model_copy(update={"parameters": {"workspace": ["project"]}})
+
+    def projected(place, *items):
+        row = operator_objects(None, [place, *items])[0]
+        assert row["type"] == "Workspace"
+        return row["workspace_type"]
+
+    assert projected(original, root) == "worktree"
+    assert projected(legacy, root) == "project"
+    assert projected(legacy, copy) == "worktree"
+    assert projected(legacy, root, copy, copy) is None
+    assert projected(legacy, invalid) is None
+    assert projected(legacy) is None
+    assert legacy.workspace_type is None

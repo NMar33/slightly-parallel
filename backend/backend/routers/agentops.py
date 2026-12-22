@@ -20,8 +20,16 @@ def refusal(status: int, data: dict):
         return None
     body = {"code": code, "reason": reason, "detail": reason,
             "reasons": [Reason(reason, status=status, code=code).wire()]}
+    if code == ErrorCode.OCCUPIED and status == 409 and data.get("owner_id") and is_agent(data["owner_id"]):
+        body["owner_id"] = data["owner_id"]
     if code == ErrorCode.VERSION_CONFLICT:
         body.update({k: data[k] for k in ("version", "changed") if k in data})
+        if data.get("fields") == ["cursor"]:
+            body["fields"] = ["cursor"]
+    if data.get("separate_copy") is True:
+        body["separate_copy"] = True
+        if isinstance(data.get("next_step"), str):
+            body["next_step"] = data["next_step"]
     return JSONResponse(body, status_code=status)
 
 
@@ -47,16 +55,32 @@ def caller(request: Request, body: dict) -> str:
 def ops_read(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
     actor = caller(request, body)
     project = known_project(store, body.get("project"))
-    if body.keys() - {"project", "agent_id", "session_id", "team_id", "request_id"}:
+    terminal = body.get("terminal_id")
+    finish = body.get("finish_terminal_id")
+    if "terminal_id" in body or "finish_terminal_id" in body:
+        if actor != "operator":
+            raise HTTPException(403, "Operator access required")
+        selected = [body[k] for k in ("terminal_id", "finish_terminal_id") if k in body]
+        if len(selected) != 1 or not isinstance(selected[0], str) or not selected[0]:
+            raise HTTPException(422, "Choose a terminal")
+    if body.keys() - {"project", "agent_id", "session_id", "team_id", "request_id", "terminal_id", "finish_terminal_id"}:
         raise HTTPException(422, "Unknown read parameter")
     team = body.get("team_id")
     if team is not None and not isinstance(team, str):
         raise HTTPException(422, "Choose a team")
     if actor != "operator":
         return commands.read_own(store, actor, body | {"project": project})
-    return snapshot.read(store, project, team).model_dump(mode="json")
+    return snapshot.read(store, project, team, terminal_id=terminal,
+                         terminal_hub=request.app.state.terminal_hub, finish_terminal_id=finish).model_dump(mode="json")
 
 
+@router.post("/api/agentops/ops_resource")
+@router.post("/api/agentops/ops_intent")
+@router.post("/api/agentops/ops_team")
+@router.post("/api/agentops/ops_replace")
+@router.post("/api/agentops/ops_work")
+@router.post("/api/agentops/ops_request")
+@router.post("/api/agentops/ops_result")
 @router.post("/api/agentops/ops_graph")
 @router.post("/api/agentops/ops_access")
 @router.post("/api/agentops/ops_config")
@@ -64,22 +88,17 @@ def command(request: Request, body: dict = Body(...), store: ViewStore = Depends
     actor = caller(request, body)
     project = known_project(store, body.get("project"))
     operation = request.url.path.rsplit("/", 1)[-1]
-    return commands.run(store, actor, operation, body | {"project": project})
+    return commands.run(store, actor, operation, body | {"project": project}, hub=request.app.state.terminal_hub)
 
 
 @router.post("/api/agentops/ops_spawn")
 def launch(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
-    from .. import mcp_args
-    from ..agentops import mode, spawn
-    from ..agentops.contract import ErrorCode
-    from ..agentops.store import Store, refuse
+    from ..agentops import spawn
+    from ..agentops.store import Store
 
     actor = caller(request, body)
     project = known_project(store, body.get("project"))
-    if not mode.team_enabled(store.data_root):
-        refuse(ErrorCode.TEAM_STOPPED, "Team mode is off", 409)
-    if not mcp_args.valid_request_id(body.get("request_id")):
-        raise HTTPException(422, mcp_args.REQUEST_ID_RULE)
+    commands.admit(store.data_root, "ops_spawn", body)
     with Store.open(store.data_root, actor, store) as current:
         commands.check_actor(current, body | {"project": project})
     payload = {k: v for k, v in body.items() if k not in ("agent_id", "session_id")}

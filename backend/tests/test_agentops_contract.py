@@ -405,3 +405,32 @@ def test_quarantine_skips_links(tmp_path, monkeypatch):
         pytest.skip("Symbolic links unavailable")
     runtime.maintain(tmp_path)
     assert link.is_symlink() and target.read_text() == "Atlas"
+
+
+def test_owner_history(tmp_path, monkeypatch):
+    from backend.agentops import access
+    from backend.agentops.store import Store
+    from tests.test_agentops_org import ATLAS, NOVA
+
+    def history(store, record):
+        monkeypatch.setattr(store, "events", lambda: pytest.fail("full journal traversal"))
+        return store.owner_history(record)
+
+    visible = {ATLAS, NOVA}
+    monkeypatch.setattr(access, "member", lambda view, agent, project: agent in visible and project == "app")
+    with Store.open(tmp_path, "operator", write=True) as store:
+        item = store.add(c.Resource, "created", project="app", kind="environment", address="Sol",
+                         purpose="Vega", owner=ATLAS, creator=ATLAS, status="active", created_at=c.timestamp())
+        updated = store.edit(item, "extended", expires_at=None)
+        moved = store.edit(updated, "transferred", owner=NOVA)
+        assert history(store, moved) == []
+    with Store.open(tmp_path, "operator") as store:
+        live = history(store, moved)
+        assert [(r["owner"], r["version"]) for r in live] == [(ATLAS, 1), (NOVA, 3)]
+        assert history(store, item) == live[:1]
+        assert [r["at"] for r in live] == [store._state.events[i][4] for i in (0, 2)]
+    journal.cache_clear()
+    with Store.open(tmp_path, "operator") as store:
+        assert history(store, moved) == live
+        visible.discard(ATLAS)
+        assert history(store, moved) == [live[0] | {"owner": None}, live[1]]

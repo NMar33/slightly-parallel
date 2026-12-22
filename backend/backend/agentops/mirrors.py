@@ -1,0 +1,363 @@
+"""One PTY per mirrored terminal. Serialize ownership changes with writes and resizes."""
+import asyncio
+import json
+from contextlib import suppress
+from itertools import count
+from functools import partial
+
+from fastapi import HTTPException, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
+
+from .. import app_settings, chatstore, memberships, memory_index, termlib
+from ..terminal_pty import _size
+from . import contract as c, mode
+from .freeze import freeze as freeze, replacing as active_replacement
+
+MEMBERSHIP_POLL_S = 0.5
+
+
+def member(store, aid, project):
+    try:
+        if not mode.team_enabled(store.data_root):
+            return False
+        current = memberships.current(store)
+        if current.skips.get("unreadable") or project not in current.members(aid):
+            return False
+        # A move reaches the watcher before the debounced store rebuild.
+        origins = current.origins(aid)
+        return not origins or set(origins) == {
+            code for code, _, _ in memberships.chats_on_disk(store.data_root, aid)
+        }
+    except (OSError, ValueError, RuntimeError, memberships.LedgerUnreadable):
+        return False
+
+
+class StaleInput(Exception):
+    """Focus changed while a worker was waiting for terminal readiness."""
+
+
+class Mirrors:
+    def __init__(self, hub, limit):
+        self.hub = hub
+        hub.mirrors = self
+        self.limit = limit
+        self.legacy = {}
+        self.rooms = {}
+        self.views = set()
+        self.generation = count(1)
+        self.handlers = []
+        self.change = object()
+
+    def subscribe(self, app):
+        root = app.state.store.data_root
+        self.store = app.state.store
+        self.index = memory_index.access_index(root)
+        self.ledger = memberships.ledger(root).name
+        self.handlers = [watcher._handler for watcher in app.state.watchers]
+        for handler in self.handlers:
+            handler.terminal_views = partial(self.changed, handler)
+        self.hub.mirror_listing = self.listed
+
+    def unsubscribe(self):
+        for handler in self.handlers:
+            handler.terminal_views = None
+        self.handlers = []
+        self.hub.mirror_listing = None
+
+    def changed(self, handler, event):
+        """Watch thread: mark the bindings dirty. No reads or memory invalidation."""
+        for path in (event.src_path, getattr(event, "dest_path", "")):
+            if not path:
+                continue
+            # _inside with a root also resolves symlinks. The watcher already scoped the event.
+            parts = handler._inside(path, None)[len(handler._root.parts):]
+            if not parts:
+                continue
+            if (parts == (termlib.FOLDER, termlib.REGISTRY)
+                    or parts[-1] in (self.ledger, app_settings.SETTINGS_FILENAME)
+                    or (parts[0] == chatstore.PROJECTS and (
+                        (event.is_directory and event.event_type in ("deleted", "moved") and len(parts) <= 4)
+                        or (len(parts) >= 3 and parts[-3] == chatstore.CHATS and parts[-1] == "meta.json")))):
+                self.change = object()
+                return
+
+    def listed(self, sid, agent):
+        room = self.rooms.get(sid)
+        if room and room.agent and room.agent != agent:
+            room.invalid = True
+
+    async def serve(self, socket, sid, stream):
+        query = socket.query_params
+        if active_replacement(socket.app.state.settings.data_root, sid):
+            await socket.close(code=1011, reason="replacement in progress")
+            return
+        if "view_id" not in query:
+            if sid in self.rooms:
+                await socket.close(code=4410, reason="terminal view unavailable")
+                return
+            self.legacy[sid] = self.legacy.get(sid, 0) + 1
+            try:
+                await stream(socket, sid)
+            finally:
+                self.legacy[sid] -= 1
+                if not self.legacy[sid]:
+                    del self.legacy[sid]
+            return
+        view = c.View(id=query["view_id"], session_id=sid, project=query.get("project", ""),
+                      window_id=query.get("window_id", ""), team_id=query.get("team_id"),
+                      source_view_id=query.get("source_view_id"))
+        store = socket.app.state.store
+        if (not view.id or not view.project or not view.window_id or view.id in self.views
+                or len(self.views) >= self.limit or sid in self.legacy
+                or (self.views and self.store is not store)
+                or not mode.team_enabled(store.data_root)):
+            await socket.close(code=4410, reason="terminal view unavailable")
+            return
+        if not self.views:
+            self.subscribe(socket.app)
+        room = self.rooms.setdefault(sid, Room(self))
+        self.views.add(view.id)
+        room.connections += 1
+        peer = Peer(room, socket, view)
+        try:
+            await peer.acquire()
+            await peer.require(force=True)
+            room.agent = peer.agent
+            await stream(peer, sid)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            self.views.discard(view.id)
+            if not self.views:
+                self.unsubscribe()
+            room.connections -= 1
+            if not room.connections:
+                del self.rooms[sid]
+            admitted = peer in room.peers
+            room.peers.discard(peer)
+            try:
+                if room.owner is peer:
+                    await room.change(None)
+                elif admitted and room.peers:
+                    await room.broadcast()
+            finally:
+                peer.release()
+
+
+class Room:
+    def __init__(self, service):
+        self.service = service
+        self.loop = asyncio.get_running_loop()
+        self.lock = asyncio.Lock()
+        self.peers = set()
+        self.invalid = False
+        self.connections = 0
+        self.agent = self.owner = self.shared = None
+        self.generation = 0
+        self.size = (100, 30)
+        self.ready = asyncio.Event()
+
+    async def change(self, owner):
+        self.owner = owner
+        for peer in list(self.peers):
+            if peer is not owner:
+                peer.stamp = None
+        self.generation = next(self.service.generation)
+        await self.broadcast()
+
+    async def broadcast(self, replacing=None):
+        cols, rows = self.size
+        event = dict(type="owner", view_id=self.owner.view.id if self.owner else None,
+                     generation=self.generation, cols=cols, rows=rows)
+        if replacing is not None or self.peers:
+            peer = next(iter(self.peers), None)
+            if replacing is not None:
+                event["replacing"] = replacing
+            elif peer and active_replacement(peer.store.data_root, peer.view.session_id):
+                event["replacing"] = True
+        for peer in list(self.peers):
+            with suppress(WebSocketDisconnect, RuntimeError, OSError):
+                await peer.send_json(event)
+
+
+class Peer:
+    def __init__(self, room, socket, view):
+        self.room, self.socket, self.view = room, socket, view
+        self.app, self.query_params = socket.app, socket.query_params
+        self.locked = self.closed = False
+        self.input_generation = None
+        self.redraw = None
+        self.agent = None
+        self.stamp = None
+        self.store = self.app.state.store
+
+    def revision(self, *, blocking=True):
+        service = self.room.service
+        return service.change, service.index.known_access_epoch(blocking=blocking)
+
+    def valid(self, *, blocking=False):
+        return (not self.closed and not self.room.invalid and self.store is self.app.state.store
+                and self.stamp == self.revision(blocking=blocking))
+
+    def allowed(self):
+        return not self.closed and member(self.app.state.store, self.agent, self.view.project)
+
+    def current(self):
+        if self.closed or self.room.invalid or self.app.state.store is not self.store:
+            return False
+        try:
+            while True:
+                stamp = self.revision()
+                if not self.check():
+                    return False
+                if self.closed or self.room.invalid or self.app.state.store is not self.store:
+                    return False
+                if stamp == self.revision():
+                    self.stamp = stamp
+                    return True
+        except (HTTPException, OSError, ValueError, RuntimeError):
+            return False
+
+    def check(self):
+        hub = self.room.service.hub
+        row = hub.listed(self.app.state.store.data_root, self.view.session_id, fresh_links=True)
+        agent = row.get("agent_id")
+        if not agent or self.agent not in (None, agent) or self.room.agent not in (None, agent):
+            return False
+        self.agent = agent
+        return self.allowed()
+
+    def guarded(self, write):
+        return partial(self._write, write)
+
+    def _write(self, write, data):
+        if not self.valid(blocking=True) and not self.current():
+            raise WebSocketDisconnect(4403)
+        if self.room.owner is not self or self.room.generation != self.input_generation:
+            raise StaleInput
+        return write(data)
+
+    async def acquire(self):
+        await self.room.lock.acquire()
+        self.locked = True
+
+    def release(self):
+        if self.locked:
+            self.locked = False
+            self.room.lock.release()
+
+    def attach(self, root, sid, cols, rows, socket):
+        hub = self.room.service.hub
+        if self.room.shared:
+            row, key, session = self.room.shared
+            self.redraw = session.pid
+            return row, key, session, False, ""
+        if (termlib.get(root, sid) or {}).get("backend") == "tmux":
+            size = termlib.pane_pos(root, sid)
+            cols, rows = size["cols"], size["rows"]
+            if min(cols, rows) <= 0:
+                raise RuntimeError("terminal size unavailable")
+        elif self.room.peers:
+            cols, rows = self.room.size
+        else:
+            size = hub.plain_size(sid)
+            if size:
+                cols, rows = size["cols"], size["rows"]
+        self.room.size = _size(cols, rows)
+        result = hub.attach(root, sid, cols, rows, socket)
+        if result[0].get("backend") == "tmux":
+            self.room.shared = result[:3]
+        return result
+
+    def detach(self, key, session, socket, *, in_tmux):
+        if in_tmux:
+            session.subscribers.discard(socket)
+            if session.subscribers:
+                return
+            self.room.shared = None
+        self.room.service.hub.detach(key, session, socket, in_tmux=in_tmux)
+
+    async def close(self, code=1000, reason=""):
+        if not self.closed:
+            self.closed = True
+            with suppress(RuntimeError, OSError):
+                await self.socket.close(code=code, reason=reason)
+
+    async def require(self, *, force=False):
+        while force or not self.valid():
+            if not await run_in_threadpool(self.current):
+                await self.close(4403, "membership required")
+                raise WebSocketDisconnect(4403)
+            force = False
+
+    async def send_bytes(self, data):
+        await self.require()
+        await self.socket.send_bytes(data)
+
+    async def send_json(self, data):
+        await self.require()
+        # A peer may have left during the access check.
+        if data.get("type") == "owner":
+            data = data | {"view_count": len(self.room.peers)}
+        await self.socket.send_json(data)
+
+    def refresh_client(self):
+        root = self.store.data_root
+        clients = termlib.tmux_read(root, "list-clients", "-t", termlib.PREFIX + self.view.session_id,
+                                    "-F", "#{client_pid} #{client_tty}")
+        for line in clients.stdout.splitlines():
+            pid, _, tty = line.partition(" ")
+            if pid == str(self.redraw) and tty.startswith("/dev/"):
+                return termlib.tmux_read(root, "refresh-client", "-t", tty).returncode == 0
+        return False
+
+    async def receive(self):
+        room = self.room
+        if self not in room.peers:
+            if self.redraw and not await run_in_threadpool(self.refresh_client):
+                await self.close(1011, "terminal redraw unavailable")
+                raise WebSocketDisconnect(1011)
+            room.peers.add(self)
+            await room.broadcast()
+        while True:
+            # A resize is serialized. An input releases the lock before waiting for the worker.
+            self.release()
+            try:
+                frame = await asyncio.wait_for(self.socket.receive(), MEMBERSHIP_POLL_S)
+            except TimeoutError:
+                await self.require(force=not room.service.handlers)
+                continue
+            await self.acquire()
+            if frame["type"] == "websocket.disconnect":
+                return frame
+            await self.require()
+            try:
+                data = json.loads(frame.get("text") or "")
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            kind = data.get("type")
+            if kind != "focus":
+                if (room.owner is not self or type(data.get("generation")) is not int
+                        or data["generation"] != room.generation):
+                    continue
+                if kind == "input" and isinstance(data.get("data"), str):
+                    self.input_generation = room.generation
+                    self.release()
+                    return frame
+                if kind == "blur":
+                    await room.change(None)
+                if kind != "resize":
+                    continue
+            cols, rows = data.get("cols"), data.get("rows")
+            if type(cols) is not int or type(rows) is not int or min(cols, rows) <= 0:
+                continue
+            room.size = _size(cols, rows)
+            if kind == "focus":
+                await self.require(force=True)
+                await room.change(self)
+            else:
+                await room.broadcast()
+            await self.require()
+            return {"text": json.dumps(dict(type="resize", cols=cols, rows=rows))}

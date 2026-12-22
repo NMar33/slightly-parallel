@@ -618,6 +618,8 @@ async def _message_loop(app: FastAPI) -> None:
         try:
             await asyncio.to_thread(_run_storage_job, app, lambda root: notesubs.flush_due_root(root, deadlines=deadlines))
             await asyncio.to_thread(_run_storage_job, app, msgdeliver.retry_waiting)
+            from .agentops.delivery import retry
+            await asyncio.to_thread(_run_storage_job, app, lambda _: retry(app.state.store))
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
@@ -900,7 +902,7 @@ _MCP_WRITE_PATHS = (
     r"/api/messages",
     r"/api/messages/inbox",
     r"/api/roles/current",
-    r"/api/agentops/ops_(?:read|graph|access|spawn)",
+    r"/api/agentops/ops_(?:read|graph|access|work|request|result|spawn|team|intent|replace|resource)",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/mark",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/context",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/observe",

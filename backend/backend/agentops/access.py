@@ -7,14 +7,29 @@ from . import contract as c
 from .store import Store, refuse
 
 
+def visible_agent(view, agent_id, project):
+    """Project-scoped identity for Registry conflicts, previews and reads."""
+    return agent_id if agent_id and member(view, agent_id, project) else None
+
+
+def active_seats(store: Store, agent_id: str, session_ref: str) -> list[c.Participation]:
+    return [p for p in store.all(c.Participation)
+            if p.agent_id == agent_id and p.session_ref == session_ref and p.left_at is None]
+
+
 def member(view_store, agent_id, project):
+    binding = member_binding(view_store, agent_id, project)
+    return binding[0] if binding else None
+
+
+def member_binding(view_store, agent_id, project):
     current = memberships.agent_view(view_store, agent_id, for_write=True)
     if not current or project not in current.members:
         return None
     meta = msgdeliver.chat_meta(view_store.data_root, agent_id)
-    if not meta or meta.get("agent_id") != agent_id or not meta.get("session_ref"):
+    if not meta or meta.get("helper") or meta.get("agent_id") != agent_id or not meta.get("session_ref"):
         return None
-    return meta
+    return meta, current.members
 
 
 def authentic(store: Store, grant: c.Grant) -> bool:
@@ -34,10 +49,14 @@ def authentic(store: Store, grant: c.Grant) -> bool:
     return True
 
 
-def live(store: Store, grant: c.Grant, project: str, now, *, required=None, proposed=False) -> bool:
+def live(store: Store, grant: c.Grant, project: str, now, *, required=None, proposed=False, team_wide=False, replacing=None) -> bool:
     seen = set()
     while True:
         if grant.id in seen or grant.revoked_at or project not in grant.scope.projects:
+            return False
+        if team_wide and grant.scope.role_ids is not None:
+            return False
+        if replacing and (grant.participation_id == replacing.id or grant.issuer == replacing.agent_id):
             return False
         if proposed:
             if grant.issuer != store.actor:
@@ -57,6 +76,9 @@ def live(store: Store, grant: c.Grant, project: str, now, *, required=None, prop
             seat = store.find(c.Participation, grant.participation_id)
             if (not seat or seat.left_at or seat.agent_id != grant.agent_id
                     or seat.session_ref != grant.session_ref):
+                return False
+            bound = store.get(c.Hub, seat.hub_id)
+            if store.get(c.Team, bound.team_id).status == "archived":
                 return False
         if not grant.parent_id:
             return grant.issuer == "operator"
@@ -87,12 +109,12 @@ def covers(grant, action, team_id, role_id, model, count):
 
 
 def require(store: Store, project: str, action: c.Action, *, team_id=None,
-            role_id=None, model=None, count=1) -> c.Grant | None:
+            role_id=None, model=None, count=1, work_only=False, team_wide=False, replacing=None) -> c.Grant | None:
     view = store.view_store
     if view is None:
         refuse(c.ErrorCode.FORBIDDEN, "Project unavailable")
     enabled = flags(view.data_root, project, store=store)
-    registry_action = action in ("create_resource", "transfer")
+    registry_action = action == "create_resource" or action == "transfer" and not work_only
     if not (enabled.registry if registry_action else enabled.team):
         refuse(c.ErrorCode.TEAM_STOPPED, "Registry is off" if registry_action else "Team mode is off", 409)
     if store.actor != "operator" and not member(view, store.actor, project):
@@ -108,7 +130,8 @@ def require(store: Store, project: str, action: c.Action, *, team_id=None,
     now = clocktime.now().astimezone(timezone.utc)
     for grant in store.all(c.Grant):
         if (grant.agent_id == store.actor and live(
-                store, grant, project, now, required=(action, team_id, role_id, model, count))):
+                store, grant, project, now, team_wide=team_wide, replacing=replacing,
+                required=(action, team_id, role_id, model, count))):
             return grant
-    refuse(c.ErrorCode.FORBIDDEN, "An active grant is required")
+    refuse(c.ErrorCode.FORBIDDEN, f"An active {action} grant is required")
     return None

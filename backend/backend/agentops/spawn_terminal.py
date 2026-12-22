@@ -1,4 +1,4 @@
-"""Terminal and message adapters for New. The prompt contains no assignment."""
+"""Terminal and message adapters for Spawn. The prompt contains no assignment."""
 from __future__ import annotations
 
 import shutil
@@ -22,20 +22,26 @@ class Unconfirmed(Exception):
     """The session may exist. Retrying must not open a second terminal."""
 
 
+def check_options(model: str, reasoning: str | int | bool) -> None:
+    if reasoning != "" or (model and not app_settings.MODEL_NAME.fullmatch(model)):
+        raise Unavailable("Unsupported model or reasoning option")
+
+
 class Terminal:
     def __init__(self, view_store, hub):
         self.view_store = view_store
         self.root = Path(view_store.data_root)
         self.hub = hub
 
-    def check(self, cli: str, model: str, reasoning: str) -> None:
+    def check(self, cli: str, model: str, reasoning: str | int | bool) -> None:
         if cli not in termlib.TOOL_EXECUTABLE or not shutil.which(termlib.TOOL_EXECUTABLE[cli]):
             raise Unavailable("CLI unavailable")
-        if reasoning or (model and not app_settings.MODEL_NAME.fullmatch(model)):
-            raise Unavailable("Unsupported model or reasoning option")
+        check_options(model, reasoning)
 
     def open(self, sid: str, project: str, name: str, directory: Path, cli: str, model: str) -> None:
-        command = termlib.start_command(cli, None, model=model)
+        self.start(sid, project, name, directory, termlib.start_command(cli, None, model=model))
+
+    def start(self, sid: str, project: str, name: str, directory: Path, command: str) -> None:
         try:
             self.hub.open_agent(self.root, self.view_store, sid, project, name,
                                 termlib.confirm_folder(str(directory)), command)

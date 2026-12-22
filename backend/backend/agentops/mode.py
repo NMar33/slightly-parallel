@@ -45,8 +45,13 @@ def recover(root, view=None, *, startup=True):
         logging.getLogger(__name__).warning("AgentOps unavailable: %s", exc.detail)
 
 
-def any_registry(root, projects=None):
+def registry_projects(store) -> set[str]:
     from . import contract as c
+
+    return {cfg.project for cfg in store.all(c.ProjectSettings) if cfg.registry}
+
+
+def any_registry(root, projects=None):
     from .store import Store
 
     from fastapi import HTTPException
@@ -55,8 +60,8 @@ def any_registry(root, projects=None):
         return False
     try:
         with Store.open(root, "operator") as store:
-            return any(cfg.registry and (projects is None or cfg.project in projects)
-                       for cfg in store.all(c.ProjectSettings))
+            enabled = registry_projects(store)
+            return bool(enabled) if projects is None else not enabled.isdisjoint(projects)
     except HTTPException:
         # Discovery must not disable unrelated tools if the journal needs repair.
         return False

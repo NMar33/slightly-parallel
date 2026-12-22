@@ -393,8 +393,11 @@ class TerminalHub:
                     self._starting_tmux_codex[root] = remaining
                 else:
                     self._starting_tmux_codex.pop(root, None)
+        mirror_listing = getattr(self, "mirror_listing", None)
         for row in rows:
             sid = row["id"]
+            if mirror_listing:
+                mirror_listing(sid, row.get("agent_id"))
             if stamp := opened.get(sid):
                 row["last_opened"] = stamp
             if (polling and row["state"] == "unknown" and row.get("backend") == "plain"
@@ -833,6 +836,28 @@ class TerminalHub:
             raise not_found("terminal", sid)
         return row
 
+    def confirmed_stopped(self, root: Path, sid: str, *, agent_id: str, project: str) -> bool:
+        """Require positive exit evidence before handing a workspace to another writer."""
+        if not agent_id or not project or not termlib.SAFE_ID.fullmatch(sid):
+            return False
+        try:
+            # listing reaps dead PTYs. Preserve the handle as evidence.
+            session = self.plain_session(sid)
+            row = self.listed(root, sid, fresh_links=True)
+            if (row.get("agent_id") != agent_id or row.get("project") != project
+                    or row.get("state") not in ("ended", "asleep")):
+                return False
+            if row.get("backend") == "tmux":
+                # tmux_ended alone also accepts a missing socket.
+                server = row.get("server")
+                return bool(server and termlib.tmux_ended(root, sid) and termlib.tmux_server_pid(root) == server)
+            if row.get("backend") == "plain" and session is not None and not session.alive():
+                current = self.plain_session(sid)
+                return current is None or current is session
+        except (HTTPException, OSError, RuntimeError, ValueError):
+            return False
+        return False
+
     def sleep(self, root: Path, sid: str, store: ViewStore) -> dict[str, Any]:
         with self.session_change(sid):
             row = self.listed(root, sid)
@@ -990,8 +1015,7 @@ class TerminalHub:
                 opened["state"] = "unknown"
             opened.update(restore_status=woken["restore_status"], restore_reason=woken["restore_reason"])
         if expected_cwd is not None and not cmd and opened.get("backend") == "tmux":
-            observed = termlib.tmux_pane_cwd(root, sid)
-            if observed and not termlib.cwd_has_controls(observed):
+            if observed := termlib.observed_cwd(root, sid):
                 opened["observed_cwd"] = observed
         return opened
 

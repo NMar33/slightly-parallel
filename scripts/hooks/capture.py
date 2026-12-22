@@ -249,11 +249,12 @@ MEMORY_RESTORE_HTTP_TIMEOUT_S = 5.0
 MEMORY_ACK_HTTP_TIMEOUT_S = 3.0
 MEMORY_RESTORE_LEASE_TTL_S = 45
 MEMORY_LINK_REFRESH_S = 60
-# Claude may copy tens of MiB, including individual records larger than 1 MiB.
-AUTO_FORK_PREFIX_BYTES = 16 * 1024 * 1024
-AUTO_FORK_COPY_BYTES = 128 * 1024 * 1024
-AUTO_FORK_COPY_ROWS = 50_000
-AUTO_FORK_MAX_PHYSICAL_LINES = 100_000  # Also bound blank lines, metadata and sidechains.
+# Keep these knobs available for capture's bounded-read probes during an upgrade.
+if hasattr(shared, "claude_fork_parent"):
+    AUTO_FORK_PREFIX_BYTES = shared.AUTO_FORK_PREFIX_BYTES
+    AUTO_FORK_COPY_BYTES = shared.AUTO_FORK_COPY_BYTES
+    AUTO_FORK_COPY_ROWS = shared.AUTO_FORK_COPY_ROWS
+    AUTO_FORK_MAX_PHYSICAL_LINES = shared.AUTO_FORK_MAX_PHYSICAL_LINES
 MEMORY_RESTORE_FAILED_NOTICE = (
     "[slightly-parallel] memory-restore-failed — контекст был сжат, но сервер SP недоступен "
     "(или вернул ошибку), память чата НЕ загружена. Сообщи оператору, дождись подъёма сервера "
@@ -3472,61 +3473,17 @@ class TurnCapture:
         def skipped(reason: str) -> str:
             return f"[slightly-parallel] auto-fork skipped {reason}. Memory not transferred."
 
-        parent_sid = msg_uuid = problem = ""
-        with tpath.open("rb") as fh:
-            size = os.fstat(fh.fileno()).st_size
-            copied = 0
-            reached_native = False
-            for _ in range(AUTO_FORK_MAX_PHYSICAL_LINES):
-                limit = AUTO_FORK_COPY_BYTES if parent_sid else AUTO_FORK_PREFIX_BYTES
-                remaining = limit - fh.tell()
-                if remaining <= 0:
-                    break
-                raw = fh.readline(min(remaining, AUTO_FORK_PREFIX_BYTES))
-                if not raw and not parent_sid:
-                    return None  # Only an early EOF can gain evidence within the probe limits.
-                if not raw or (not raw.endswith(b"\n") and fh.tell() < size):
-                    break
-                if not raw.strip():
-                    continue
-                # A native user/assistant row ends the copy even without fork metadata.
-                if not parent_sid and not any(token in raw for token in (b'"forkedFrom"', b'"user"', b'"assistant"')):
-                    continue
-                try:
-                    rec = json.loads(raw)
-                except (ValueError, RecursionError):
-                    if parent_sid:
-                        problem = "the copied history is incomplete"
-                        break
-                    continue
-                if not isinstance(rec, dict) or rec.get("isSidechain"):
-                    continue
-                if rec.get("type") not in ("user", "assistant", "attachment", "system"):
-                    continue
-                fork = rec.get("forkedFrom")
-                if not isinstance(fork, dict):
-                    if rec.get("type") in ("user", "assistant"):
-                        reached_native = True  # The first native message ends the copied block.
-                        break
-                    continue
-                copied += 1
-                if copied > AUTO_FORK_COPY_ROWS:
-                    problem = "the copied history exceeds the probe limit"
-                    break
-                sid = fork.get("sessionId")
-                if (not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", sid)
-                        or sid == session_id or (parent_sid and sid != parent_sid)):
-                    problem = "the parent session is missing or ambiguous"
-                    break
-                parent_sid = sid
-                uuid = fork.get("messageUuid")
-                msg_uuid = uuid.strip() if isinstance(uuid, str) else ""
-            if not parent_sid:
-                if problem:
-                    return skipped(f"because {problem}")
-                return ""
-            if not problem and not reached_native and fh.tell() < size:
-                problem = "the copied history exceeds the probe limit"
+        if not hasattr(shared, "claude_fork_parent"):
+            return None  # Mid-upgrade: leave the session unchecked for the next prompt.
+        probe = shared.claude_fork_parent(
+            tpath, session_id, prefix_bytes=AUTO_FORK_PREFIX_BYTES, copy_bytes=AUTO_FORK_COPY_BYTES,
+            max_rows=AUTO_FORK_COPY_ROWS, max_lines=AUTO_FORK_MAX_PHYSICAL_LINES,
+        )
+        if probe is None:
+            return None
+        parent_sid, msg_uuid, problem = probe.parent_sid, probe.msg_uuid, probe.problem
+        if not parent_sid:
+            return skipped(f"because {problem}") if problem else ""
 
         try:
             cur_lineage = lineage_mod.read_lineage_strict(self.folder)

@@ -16,7 +16,7 @@ import { t } from '../../i18n/scope/pages'
 const SAVED_BADGE_MS = 2500
 const UNDO_STACK_MAX = 50
 const TEXT_MAX_LEN = 200
-const FREE_CHOICE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/
+export const FREE_CHOICE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$/
 const QUIET_HOURS_RE = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/
 const FOLDER_PATH_KEYS = new Set(['backup.folder', 'mirror.folder'])
 

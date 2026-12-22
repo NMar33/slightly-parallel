@@ -1,0 +1,181 @@
+import { useState } from 'react'
+import { Confirm } from '../../components/Confirm'
+import { Button } from '../../components/primitives/Button'
+import { Switch } from '../../components/Switch'
+import { FIELD } from '../../components/ui'
+import { t } from '../../i18n/scope/aqua'
+import { ApiError } from '../../lib/getJson'
+import { GrantActions, GrantInfo } from './Access'
+import { useReview } from './commands'
+import { label, PermissionNames, placeLabel } from './Display'
+import { Affected, ReviewModal } from './GraphReview'
+import { impact, permission, targets, type Target, type Transition } from './lifecyclePreview'
+import type { ProjectView, TeamView } from './view'
+
+const titles = { pause: t('Pause team'), resume: t('Resume team'), archive: t('Archive team'), replace: t('Replace participant') }
+const hints = {
+  pause: t('New assignments and launches will pause. Accepted work can finish.'),
+  resume: t('The queue resumes after the server checks the team.'),
+  archive: t('Routes and team subscriptions will stop permanently. Sessions, tasks and files stay intact.'),
+}
+type Action = Transition | 'replace'
+type Context = { view: ProjectView; team: TeamView }
+
+export function Lifecycle({ view, team }: Context) {
+  const [action, select] = useState<Action>()
+  return <div className="flex flex-wrap items-center gap-8">
+    {team.status && <strong>{label(team.status)}</strong>}
+    {(Object.keys(titles) as Action[]).map(key => {
+      const access = permission(view, team, key)
+      if (!access.allowed && !access.reason) return null
+      return <div key={key}>
+        <Button disabled={!access.allowed} onClick={() => select(key)}>{titles[key]}</Button>
+        {access.reason && <p>{access.reason}</p>}
+      </div>
+    })}
+    {action && <Change {...{ view, team, action }} close={() => select(undefined)} />}
+  </div>
+}
+
+function seatName(target: Target) {
+  return [target.hub.name, target.member?.name ?? t('Vacant'), target.seat.id].join(' · ')
+}
+
+function Change({ view, team, action, close }: Context & { action: Action; close: () => void }) {
+  const state = useReview(view.project, close)
+  const { edit, review, save, back, preview } = state
+  const [version] = useState(team.version)
+  const [seat, choose] = useState('')
+  const [to, pick] = useState('')
+  const [role, promote] = useState('')
+  const [actions, grant] = useState<string[]>([])
+  const [requested, move] = useState(true)
+  const [brief, write] = useState('')
+  const seats = targets(team)
+  const target = seats.find(s => s.seat.id === seat)
+  const agent = view.agents.find(a => a.id === to)
+  const currentRole = agent?.roleName || view.roles.find(r => r.id === agent?.role)?.name || agent?.role
+  const access = permission(view, team, action, target)
+  const transferBlock = target && view.permission(target.seat.id, 'transfer').reason
+  const transfer = requested && !transferBlock
+  const title = titles[action]
+  const replacing = action === 'replace'
+  const valid = !replacing || (target && agent && !target.hub.members.some(m => m.id === to))
+  const shown = edit && impact(preview.data, edit, team)
+  const changed = team.version !== version || (shown && (shown.cursor !== view.cursor ||
+    (replacing && (edit?.body.expected_version !== target?.seat.version ||
+      edit?.body.workspace_version !== target?.seat.workspaceVersion || edit?.body.transfer !== transfer ||
+      (role && edit?.body.role_version !== agent?.roleVersion)))))
+  const incompatible = shown?.separate_copy && transfer
+  const blocked = !access.allowed || !valid || changed || incompatible
+  const committed = save.data
+  const workName = (id: string) => {
+    const work = shown?.changes?.find(row => row.type === 'Assignment' && row.id === id)?.after.work_id
+    return view.graph.assignments.find(a => a.id === id || a.work === work)?.goal ?? id
+  }
+  const failure = save.error ?? preview.error
+  const body = failure instanceof ApiError ? failure.body as { detail?: unknown } | null : null
+  const reason = (body?.detail && typeof body.detail === 'object' ? body.detail : body) as
+    { code?: string; separate_copy?: boolean } | null
+  const conflict = reason?.code === 'version_conflict'
+  const rejected = save.error instanceof ApiError && save.error.status < 500
+  const submit = () => {
+    if (!access.allowed || !valid || changed || preview.isPending) return
+    if (!replacing) review({ op: 'ops_team', body: { team_id: team.id, expected_version: version, action } })
+    else if (target && agent) review({ op: 'ops_replace', body: {
+      participation_id: target.seat.id, expected_version: target.seat.version, to, transfer,
+      workspace_version: target.seat.workspaceVersion, brief: brief.trim() || undefined,
+      role_id: role || undefined, role_version: role ? agent.roleVersion : undefined,
+      grant: actions.length ? { actions, scope: { projects: [view.project], team_ids: [team.id] } } : undefined,
+    } })
+  }
+  const heading = <h2>{title} · {team.name} · {view.project}</h2>
+  const warning = <>
+    {!access.allowed && <p role="alert">{access.reason ?? t('Unavailable')}</p>}
+    {(changed || conflict) && <p role="alert">{t('Team changed. Select the action again.')}</p>}
+  </>
+  const place = target?.member
+  const location = place && [placeLabel(place.workspaceKind), place.workspace, place.branch].filter(Boolean).join(' · ')
+  const confirmation = committed ? <div role="status">
+    {t('Saved')} · {team.name}
+    {committed.awaiting_acceptance && <p>{t('Handover awaiting acceptance')}</p>}
+    {committed.next_step && <p>{committed.next_step}</p>}
+  </div> : <>
+    {warning}
+    {preview.isPending && <p role="status">{t('Checking changes')}</p>}
+    {failure && <p role="alert">{preview.refusal ?? save.refusal}</p>}
+    {reason?.separate_copy && transfer && <p role="alert">{t('Turn off workspace transfer and review again.')}</p>}
+    {preview.isSuccess && !shown && <p role="alert">{t('No changes to confirm')}</p>}
+    {shown && <>
+      {replacing && target && agent && <>
+        <strong>{seatName(target)} → {agent.name} · {agent.id}</strong>
+        <p>{t('Role')} · {view.roles.find(r => r.id === role)?.name ?? currentRole ?? t('No role assigned')}</p>
+        {!!agent.grants.length && <details>
+          <summary>{t('Existing grants may have expired or apply to another team.')}</summary>
+          {agent.grants.map(g => <div className="flex flex-col gap-4 break-words" key={g.id}><GrantInfo grant={g} /></div>)}
+        </details>}
+        <p>{t('New permissions')} · <PermissionNames actions={actions} /></p>
+        <p>{t('Grants ending')} · {shown.ended?.join(', ') || '—'}</p>
+        <p>{t('Dependent grants')} · {shown.dependent_ids?.join(', ') || '—'}</p>
+        {shown.workspace ? <>
+          <p>{[t('Workspace'), place?.workspaceId === shown.workspace.id && location, shown.workspace.id].filter(Boolean).join(' · ')}</p>
+          <p>{t('Writer')} · {shown.workspace.writer || '—'}</p>
+          <p>{t('Owned resources')} · {shown.workspace.owned.join(', ') || '—'}</p>
+          <p>{t('Shared resources')} · {shown.workspace.shared.join(', ') || '—'}</p>
+        </> : <p>{t('No workspace transfer')}</p>}
+        <p>{t('Previous session stopped')} · {shown.session_stopped == null ? t('Unknown')
+          : shown.session_stopped ? t('Yes') : t('No')}</p>
+        {shown.stop_required && <p role="alert">{t('Writer must stop before transfer')}</p>}
+        {shown.resource_notice && <p>{shown.resource_notice}</p>}
+        {shown.next_step && <p>{shown.next_step}</p>}
+        {incompatible && <p role="alert">{t('Turn off workspace transfer and review again.')}</p>}
+      </>}
+      <p>{t('Open assignments')} · {shown.assignments.map(workName).join(', ') || '—'}</p>
+      <p>{t('Affected requests')} · {shown.request_count ?? shown.requests.length}</p>
+      {shown.requests.map(id => {
+        const request = view.graph.requests.find(r => r.id === id)
+        return <div key={id}>{request?.rules?.purpose} {request?.round && 'R' + request.round}
+          <code className="text-11 text-tertiary"> {id}</code></div>
+      })}
+      <Affected changes={shown.changes!} view={view} />
+    </>}
+    {edit && shown && !blocked && !rejected
+      ? <Confirm text={t('Confirm the changes shown above')} cancelLabel={t('Cancel')} action={title}
+        busy={save.isPending} onNo={save.isError ? close : back} onYes={() => {
+          if (!save.isPending) save.mutate({ ...edit, body: { ...edit.body, expected_cursor: shown.cursor } })
+        }} />
+      : <Button disabled={preview.isPending || save.isPending} onClick={() => { if (rejected) save.reset(); back() }}>{t('Back')}</Button>}
+  </>
+  return <ReviewModal {...{ view, team, state, close, heading, confirmation }} label={title}>
+    {action !== 'replace' ? <p>{hints[action]}</p> : <>
+      <label>{t('Current seat')} <select className={FIELD} value={seat} onChange={e => {
+        choose(e.target.value); pick(''); promote(''); grant([]); move(true); write('')
+      }}>
+        <option value="">{t('Choose')}</option>
+        {seats.map(s => <option key={s.seat.id} value={s.seat.id}>{seatName(s)}</option>)}
+      </select></label>
+      <label>{t('New participant')} <select className={FIELD} value={to} onChange={e => {
+        pick(e.target.value); promote(''); grant([])
+      }}>
+        <option value="">{t('Choose')}</option>
+        {view.agents.filter(a => !target?.hub.members.some(m => m.id === a.id)).map(a =>
+          <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
+      </select></label>
+      <label>{t('Role')} <select className={FIELD} value={role} onChange={e => promote(e.target.value)}>
+        <option value="">{currentRole ? t('Keep role') + ' · ' + currentRole : agent ? t('No role assigned') : t('Keep role')}</option>
+        {view.roles.filter(r => r.id !== agent?.role).map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+      </select></label>
+      <p>{t('The role applies to this agent in all teams and projects. Assigning a role does not grant permissions.')}</p>
+      <strong>{t('New permissions')} · {team.name}</strong>
+      <GrantActions actions={actions} setActions={grant} allowAnswers={false} />
+      {location && <p>{location}</p>}
+      <Switch label={t('Transfer workspace and resources')} on={transfer} disabled={!!transferBlock} onChange={move} />
+      {transferBlock && <p>{transferBlock}</p>}
+      {!transfer && !transferBlock && <p>{t('The previous owner keeps the workspace. Use a separate copy before writing.')}</p>}
+      <label>{t('Handover note')} <textarea className={FIELD} value={brief} onChange={e => write(e.target.value)} /></label>
+    </>}
+    {warning}
+    <Button variant="primary" disabled={!valid || !access.allowed || !!changed || preview.isPending}
+      onClick={submit}>{t('Preview')}</Button>
+  </ReviewModal>
+}

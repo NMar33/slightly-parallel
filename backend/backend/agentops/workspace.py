@@ -69,26 +69,16 @@ def open_directory(parent: Path) -> int:
 @contextmanager
 def hold_windows(directory: Path):
     """Deny renames of the directory and its ancestors until the operation exits."""
-    import ctypes
     import stat
-    from ctypes import wintypes
+    from ..file_safety import WindowsFile as win, windows_open
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                                  wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    attributes, list_directory, share_read_write, existing = 0x80, 0x01, 3, 3
-    backup_semantics, open_reparse_point = 0x02000000, 0x00200000
     with ExitStack() as handles:
         for parent in (*reversed(directory.parents), directory):
             if parent == Path(directory.anchor):
                 continue
-            handle = kernel.CreateFileW(str(parent), attributes | list_directory, share_read_write, None, existing,
-                                        backup_semantics | open_reparse_point, None)
-            if handle in (None, wintypes.HANDLE(-1).value):
-                raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
-            handles.callback(kernel.CloseHandle, handle)
+            windows_open(parent, handles, access=win.READ_ATTRIBUTES | win.LIST_DIRECTORY,
+                         share=win.SHARE_READ_WRITE, disposition=win.OPEN_EXISTING,
+                         flags=win.BACKUP_SEMANTICS | win.OPEN_REPARSE_POINT)
             if getattr(parent.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise InvalidWorkspace("Parent changed")
         checked(directory)

@@ -258,25 +258,20 @@ def _windows_open(path: Path, *, append: bool) -> int:   # pragma: no cover — 
     write, rename and delete the file — as an open file allows on POSIX.
     For compressing, a handle nobody shares: it is given only while no
     other process has the file open."""
-    import ctypes
     import msvcrt
-    from ctypes import wintypes
+    from .file_safety import WindowsFile as win, windows_open
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    file_append_data, file_read_attributes, synchronize, generic_read = 0x0004, 0x0080, 0x00100000, 0x80000000
-    share_all, open_existing, open_always, normal = 0x1 | 0x2 | 0x4, 3, 4, 0x80
-    if append:
-        handle = kernel32.CreateFileW(str(path), file_append_data | file_read_attributes | synchronize, share_all,
-                                      None, open_always, normal, None)
-    else:
-        handle = kernel32.CreateFileW(str(path), generic_read, 0, None, open_existing, normal, None)
-    if handle in (None, wintypes.HANDLE(-1).value):
-        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
-    flags = (os.O_APPEND if append else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
-    return msvcrt.open_osfhandle(handle, flags)  # type: ignore[attr-defined]
+    with ExitStack() as handles:
+        handle = windows_open(
+            path, handles,
+            access=(win.APPEND_DATA | win.READ_ATTRIBUTES | win.SYNCHRONIZE) if append else win.GENERIC_READ,
+            share=win.SHARE_ALL if append else 0,
+            disposition=win.OPEN_ALWAYS if append else win.OPEN_EXISTING, flags=win.NORMAL,
+        )
+        flags = (os.O_APPEND if append else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
+        fd = msvcrt.open_osfhandle(handle, flags)  # type: ignore[attr-defined]
+        handles.pop_all()  # The descriptor now owns the native handle.
+        return fd
 
 
 def _hold_shared(fd: int) -> bool:

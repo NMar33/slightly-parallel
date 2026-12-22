@@ -3,6 +3,7 @@ from backend/ for the JSON snapshots consumed by the graph and adapter tests.
 No git, processes, live SP data or clocks. External results are supplied explicitly.
 """
 import json
+from datetime import datetime
 
 from backend.membership_fold import DEFAULT_LEVEL
 from backend.agentops import contract as c
@@ -40,12 +41,17 @@ class Example:
                                    version=record.version, actor=actor, at=NOW, reason=reason))
         return record.id
 
+    def all(self, model):
+        return [r for r in self.records.values() if isinstance(r, model)]
+
     def frame(self, name):
+        from backend.agentops import pool, snapshot as projection
+
+        objects = [projection.wire(r) for r in self.records.values() if not isinstance(r, c.Effect)]
         snapshot = c.Snapshot(
             project="app", team_id=self.team, team_mode=True, registry=True,
             version=self.records[self.team].version, cursor=len(self.events),
-            objects=[{"type": type(r).__name__, **r.model_dump(mode="json")}
-                     for r in self.records.values() if not isinstance(r, c.Effect)],
+            objects=projection.annotate(objects, pool.load(self), self.all(c.Request), self.all(c.Attempt), self.actions),
             agents=list(self.agents.values()), sessions=list(self.sessions.values()),
             actions=self.actions, states=self.states,
         )
@@ -55,7 +61,8 @@ class Example:
         self.memberships.append(c.Membership(agent_id=agent, project="app", level=DEFAULT_LEVEL))
         self.agents[agent] = c.Agent(agent_id=agent, name=name, session_ref="session-" + agent, home="app")
         self.sessions[agent] = c.Session(session_id="terminal-" + name, agent_id=agent, cli="codex",
-                                         model="dev", working_project="app")
+                                         model="dev", last_write_project="app", last_write_source="capture",
+                                         last_write_at=datetime.fromisoformat(NOW))
         self.actions[agent] = c.Actions(allowed=["open_terminal"])
         self.states[agent] = c.State(status="connected", source="cli", at=NOW)
 
@@ -131,7 +138,7 @@ class Example:
         owned = [*item.resource_ids, self.resource("worktree", path)]
         self.edit(effect, "confirmed", status="done", result_id=owned[-1])
         place = self.add(c.Workspace, directory=path, project="app", owned=owned, writer_id=agent,
-                         repository="app", ref="refs/heads/" + name, base_sha="a"*40)
+                         workspace_type="worktree", repository="app", ref="refs/heads/" + name, base_sha="a"*40)
         sid = "terminal-" + name
         self.edit(key, "start", stage="starting", parameters=item.parameters | {"path": path},
                   retry=False, error=None, failure=None, failed_step=None, resource_ids=owned, workspace_id=place)
@@ -170,7 +177,7 @@ class Example:
             self.role(agent, reviewer)
             self.seats[agent] = self.join(agent, self.code)
         self.edit(self.seats[ASTRA], "busy", availability="busy")
-        rules = self.add(c.ConnectionType, purpose="review", trigger="manual", expected_result="PASS",
+        rules = self.add(c.ConnectionType, project="app", purpose="review", trigger="manual", expected_result="PASS",
                          sender_instruction="Send SHA", receiver_instruction="Check SHA",
                          max_rounds=3, escalation_hub_id=self.coordination)
         for target in (self.code, self.privacy):

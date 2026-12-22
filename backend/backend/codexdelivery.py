@@ -208,10 +208,14 @@ def try_delivery(root, row, meta):
             if matches != [thread]:
                 return False, "thread absent or ambiguous"
             method, params = _operation(client, thread)
-            if not msgledger.claim_codex(root, row["id"], thread):
+            guard = msgledger.WakeGuard()
+            if not msgledger.claim_codex(root, row["id"], thread, guard):
                 return False, "already claimed"
             reserved = True
             for attempt in range(2):
+                if attempt and not guard.allowed(root):
+                    msgledger.finish_codex(root, row["id"], confirmed=False)
+                    return False, "request no longer available"
                 try:
                     client.call(
                         method,

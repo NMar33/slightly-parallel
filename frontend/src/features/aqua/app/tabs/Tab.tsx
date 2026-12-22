@@ -105,6 +105,7 @@ export interface TabProps {
   /** The group's lane under the tab, or undefined. */
   under?: string
   gapBefore: boolean
+  mirrorCount?: number | null
   canClose: boolean
   waiting?: WaitingMessage[]
   pingWait?: string
@@ -118,7 +119,7 @@ export interface TabProps {
 
 const TAB_DRAG = 'application/x-sp-terminal-tab'
 
-export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapBefore, canClose, waiting, pingWait, tabRef, onSelect, onClose, onRename, onMenu, onDropTab }: TabProps) {
+export function StripTab({ s, mirrorCount, title, f, index, on, marked, dim, alt, under, gapBefore, canClose, waiting, pingWait, tabRef, onSelect, onClose, onRename, onMenu, onDropTab }: TabProps) {
   const settings = useStripSettings()
   const [editing, setEditing] = useState(false)
   const input = useRef<HTMLInputElement>(null)
@@ -128,6 +129,7 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
     input.current?.select()
   }, [editing])
   const showClose = alt && canClose
+  const closeLabel = mirrorCount === undefined ? `${t('Close the tab')} ${title}` : t('Close this view. The session will keep running.')
   const reason = waiting?.length ? waitingTitle(waiting) : undefined
   const ping = usePingDescription(s)
   const description = [marked ? t('Selected for grouping') : undefined, reason, pingWait].filter(Boolean).join('\n')
@@ -203,6 +205,7 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
           title={tip}
           className="h-[var(--aq-tab-height,26px)] pr-10 inline-flex items-center gap-6 text-12 rounded-t-[6px] max-w-[190px] cursor-grab active:cursor-grabbing"
           style={{ ...style, outline: marked ? '1px solid var(--brand)' : undefined, outlineOffset: marked ? -2 : undefined }}>
+          {mirrorCount !== undefined && <span className="text-11">{t('Mirror')} {mirrorCount}</span>}
           {!showClose && (showsAlertIcon(s) ? <CircleAlert size={12} aria-hidden style={{ color: 'var(--status-amber)' }} /> : <Dot s={s} />)}
           {alt ? (
             <span className="flex flex-col items-start min-w-0 pt-[3px]" data-alt="b">
@@ -228,7 +231,7 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
       {!editing && look === 'rhythm' && <RhythmDots f={f} chatId={f.chatId || s.id} onSelect={() => onSelect()} />}
       {showClose && !editing && (
         <button type="button" data-nodrag className="absolute top-1/2 -translate-y-1/2 left-[6px] w-[16px] h-[14px] inline-flex items-center justify-center rounded-[4px] hover:bg-[var(--aq-hover)]"
-          style={{ color }} aria-label={`${t('Close the tab')} ${title}`} title={`${t('Close the tab')} ${title}`} onClick={onClose}>
+          style={{ color }} aria-label={closeLabel} title={closeLabel} onClick={onClose}>
           <X size={11} />
         </button>
       )}

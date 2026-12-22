@@ -22,13 +22,15 @@ import websockets
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
-from backend import app_settings, chatstore, msgledger
+from backend import app_settings, chatstore, msgledger, termlib
 
 SESSION_POLL_INTERVAL_S = 2
 TIMER_READ_DELAY_S = 0.2
 DELIVERED_MESSAGE_COUNT = 12_000
 ECHO_P95_MS = 50
 MIN_ECHO_SAMPLES = 20
+#: Typed one at a time. No letter here ends an escape sequence tmux draws with.
+ECHO_KEYS = "eovwyzNOQVWYZ"
 HTTP_TIMEOUT_S = 90
 HEALTH_CHECK_ATTEMPTS = 600
 HEALTH_CHECK_INTERVAL_S = 0.1
@@ -230,8 +232,9 @@ def percentiles(samples):
     )
 
 
-async def configure(api, n, data):
-    values = {"terminal.enabled": True, "terminal.keep": "plain"}
+async def configure(api, n, data, *, working=False):
+    """``working``: tabs as an operator has them, in tmux with an agent whose turn is open."""
+    values = {"terminal.enabled": True, "terminal.keep": "tmux" if working else "plain"}
     if n > app_settings.DEFAULT_TERMINAL_SESSIONS:
         values[app_settings.TERMINAL_SESSION_LIMIT] = n
     (await api.post("/api/settings", json={"values": values})).raise_for_status()
@@ -246,6 +249,8 @@ async def configure(api, n, data):
         meta = bench_chat(data, i) / "meta.json"
         saved = json.loads(meta.read_text())
         saved["terminal"] = ids[-1]
+        if working:
+            saved.update(tool="claude-code", pending_turn=1, pending_started=saved["last_active"])
         tmp = meta.with_suffix(".tmp")
         tmp.write_text(json.dumps(saved))
         tmp.replace(meta)
@@ -328,7 +333,7 @@ async def measure(api, base, process, sid, windows, seconds, *, routes=ROUTES):
             due = start
             while due < end:
                 await asyncio.sleep(max(0, due - clock()))
-                key = chr(ord("a") + i % 26)
+                key = ECHO_KEYS[i % len(ECHO_KEYS)]
                 t = clock()
                 lag["pty_echo"].append((t - due) * 1000)
                 await send(key)
@@ -355,7 +360,10 @@ async def main():
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--json", type=Path, required=True)
     parser.add_argument("--message-load", action="store_true", help="Check p95 PTY echo during Stop, inbox and slow timer polls")
+    parser.add_argument("--working-agent", action="store_true",
+                        help="Check p95 echo of keys typed into a tmux tab whose agent is working")
     args = parser.parse_args()
+    gated = args.message_load or args.working_agent
     if args.seconds < 5:
         parser.error("use at least five seconds")
     routes = ROUTES.copy()
@@ -371,7 +379,8 @@ async def main():
         "sessions": 24,
         "tasks": 300,
         "captured_turns": 3000,
-        "condition": "warm, staggered visible windows; linked plain PTYs with chat facts",
+        "condition": ("warm, staggered visible windows; linked tmux tabs, every agent's turn open" if args.working_agent
+                      else "warm, staggered visible windows; linked plain PTYs with chat facts"),
         "cases": [],
     }
     if args.message_load:
@@ -380,15 +389,19 @@ async def main():
         "windows  metric                    n     p50 ms     p95 ms     p99 ms    CPU %",
         flush=True,
     )
-    for n in ([5] if args.message_load else [1, 5, 10, 20]):
+    for n in ([5] if gated else [1, 5, 10, 20]):
         with tempfile.TemporaryDirectory(prefix="sp-poll-") as tmp:
             work = Path(tmp)
             data = seed(work, 24, 300, 3000)
             headers = message_load(data) if args.message_load else {}
-            async with server(work, data, slow_timer=args.message_load) as (api, base, proc):
-                api.headers.update(headers)
-                ids = await configure(api, 24, data)
-                case = await measure(api, base, proc, ids[0], n, args.seconds, routes=routes)
+            try:
+                async with server(work, data, slow_timer=args.message_load) as (api, base, proc):
+                    api.headers.update(headers)
+                    ids = await configure(api, 24, data, working=args.working_agent)
+                    case = await measure(api, base, proc, ids[0], n, args.seconds, routes=routes)
+            finally:
+                if args.working_agent:
+                    termlib.tmux(data, "kill-server")
         report["cases"].append(case)
         for route, x in case["milliseconds"].items():
             p, q, r = percentiles(x)
@@ -397,7 +410,7 @@ async def main():
                 flush=True,
             )
         args.json.write_text(json.dumps(report, indent=2) + "\n")
-        if args.message_load:
+        if gated:
             echo = case["milliseconds"]["pty_echo"]
             if len(echo) < MIN_ECHO_SAMPLES or percentiles(echo)[1] > ECHO_P95_MS:
                 raise SystemExit(f"PTY echo needs at least {MIN_ECHO_SAMPLES} samples and p95 <= {ECHO_P95_MS} ms")

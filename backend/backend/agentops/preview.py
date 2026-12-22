@@ -1,16 +1,32 @@
 """Validate command shapes and evaluate previews on a read-only snapshot."""
 from fastapi import HTTPException
+from pydantic import AwareDatetime, TypeAdapter
 
-from . import contract as c
+from . import access, contract as c
 from .store import Store
+from .tools import RESOURCE_FIELDS
 
+EXPIRY = TypeAdapter(AwareDatetime | None)
 COMMON = {"request_id", "project", "session_id", "agent_id", "expected_version", "preview"}
 FIELDS = {
+    "ops_replace": {"expected_cursor", "participation_id", "to", "transfer", "workspace_version", "grant", "role_id", "role_version", "brief"},
+    "ops_team": {"expected_cursor", "action", "team_id"},
+    "ops_intent": {"work", "purpose", "role", "round", "model", "count", "intent_id", "external_id"},
+    "ops_work": {"action", "request", "goal", "task_id", "participation_id", "start", "revision", "required_hubs", "assignment", "waiting_for", "reason", "result"},
+    "ops_request": {"action", "work", "assignment", "from_hub", "to_hub", "type_id", "connection_id", "trigger", "revision", "request"},
+    "ops_result": {"request", "attempt", "round", "revision", "action", "waiting_for", "evidence", "findings", "outcome", "reason"},
     "ops_graph": {"name", "team_id", "changes", "language", "model_defaults"},
     "ops_config": {"settings"},
-    "ops_access": {"to", "team_id", "role_id", "overrides", "catalog", "grant", "revoke_id"},
+    "ops_access": {"expected_role_version", "to", "team_id", "role_id", "overrides", "catalog", "grant", "revoke_id"},
 }
 CHANGES = {
+    "connection_type": {"type_id", "key", "rules", "expected_version"},
+    "connect": {"from_hub", "to_hub", "type_id", "key"},
+    "disconnect": {"connection_id"},
+    "inbound": {"hub_id", "type_id", "allow"},
+    "subscribe": {"key", "recipient", "delivery", "events"},
+    "unsubscribe": {"subscription_id"},
+    "availability": {"participation_id", "availability", "capacity", "expected_version"},
     "hub": {"key", "name", "purpose", "role_ids", "manager_id"},
     "join": {"hub_id", "to", "agent_id", "name"},
     "rename": {"hub_id", "name"},
@@ -24,7 +40,21 @@ def shape(value, allowed):
 
 
 def validate(operation, body):
-    shape(body, COMMON | FIELDS[operation])
+    if operation == "ops_resource":
+        action = body.get("action")
+        if not isinstance(action, str) or action not in RESOURCE_FIELDS:
+            raise HTTPException(422, "Unknown resource action")
+        shape(body, (COMMON - {"expected_version"}) | {"expected_cursor", "action"} | RESOURCE_FIELDS[action])
+        if "expires_at" in body:
+            expiry = body["expires_at"]
+            try:
+                if expiry is not None and (not isinstance(expiry, str) or "T" not in expiry):
+                    raise ValueError
+                EXPIRY.validate_python(expiry)
+            except ValueError as exc:
+                raise HTTPException(422, "Choose an expiry with a time zone or null") from exc
+    else:
+        shape(body, COMMON | FIELDS[operation])
     if type(body.get("preview", False)) is not bool:
         raise HTTPException(422, "preview must be a boolean")
     if "catalog" in body:
@@ -44,6 +74,7 @@ class Preview(Store):
     """Use the same domain actions. Stage revisions locally with no database or commit path."""
     def __init__(self, source):
         super().__init__(source._state, source.actor, source.view_store, uncertain=source._uncertain)
+        self._leases = source._leases.copy()
 
     def _write(self, record, transition):
         if isinstance(record, c.Effect):
@@ -54,7 +85,36 @@ class Preview(Store):
     def once(self, operation, body, apply):
         return apply()
 
-    def response(self, result):
+    def response(self, result, project=None):
+        if self._pending and not project:
+            raise HTTPException(422, "Project required to preview changes")
+        from .connections import visible_rule
         changes = [{"type": kind, "id": row["id"], "version": row["version"], "reason": reason, "after": row}
-                   for _, kind, row, reason in self._pending]
-        return {**result, "preview": True, "changes": changes}
+                   for _, kind, row, reason in self._pending
+                   if (kind not in ("Request", "Attempt")
+                       or row["id"] in (result.get("request"), result.get("attempt")))]
+        rules = {row["type_id"] for _, kind, row, _ in self._pending if kind == "Connection"}
+        objects = []
+        for key in sorted(rules):
+            rule = visible_rule(self, project, self.get(c.ConnectionType, key))
+            if rule:
+                objects.append({"type": "ConnectionType", **rule.model_dump(mode="json")})
+        for change in changes:
+            if change["type"] == "Resource":
+                row = change["after"].copy()
+                for field in ("owner", "creator"):
+                    if row.get(field) and not access.visible_agent(self.view_store, row[field], project):
+                        row.pop(field)
+                change["after"] = row
+            if "previous" in result and change["type"] in ("Participation", "Grant", "AgentRole"):
+                change["after"].pop("session_ref", None)
+                if not result["previous"] and change["reason"] in ("replaced", "participation ended"):
+                    change["after"].pop("agent_id", None)
+            if change["type"] == "Request":
+                req = c.Request.model_validate(change["after"])
+                shown = visible_rule(self, project, req.rules, route=req)
+                change["after"]["rules"] = shown.model_dump(mode="json") if shown else {}
+            if change["type"] == "ConnectionType":
+                shown = visible_rule(self, project, c.ConnectionType.model_validate(change["after"]))
+                change["after"] = shown.model_dump(mode="json") if shown else {}
+        return {**result, "preview": True, "changes": changes, "objects": objects}

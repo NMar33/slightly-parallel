@@ -66,8 +66,8 @@ def test_graph_race_and_cycle(page, world):  # noqa: F811
     conflict = post(page, "ops_graph", "stale", team_id=team, expected_version=1, name="Atlas")
     assert conflict.status_code == 409 and conflict.json()["changed"] == ["name"]
     result = post(page, "ops_read", "read").json()
-    assert set(result["actions"][team]["allowed"]) == {"spawn", "ops_graph"}
-    assert "replace" in result["actions"][team]["blocked"]
+    assert set(result["actions"][team]["allowed"]) == {"spawn", "preview_spawn", "ops_graph", "ops_team", "pause", "archive", "replace", "ops_work", "ops_request"}
+    assert "replace" not in result["actions"][team]["blocked"]
 
 
 def test_access_preview_and_revocation(page, world):  # noqa: F811
@@ -270,3 +270,308 @@ def test_mcp_scoped_catalog(page, world, monkeypatch):  # noqa: F811
         translator.call("ops_access", {"to": NOVA, "role_id": "worker", "expected_version": 1})
     assert post(page, "ops_graph", "graph", name="Atlas").is_success
     assert post(page, "ops_graph", "graph", name="Sol", preview=True).status_code == 409
+
+
+def test_registry_intervals(page, world):  # noqa: F811
+    import json
+    from backend.agentops import contract as c
+
+    import csv
+    from backend.agentops.journal import journal
+
+    path = world.data_root / "agentops" / "settings.json"
+    enabled = post(page, "ops_config", "enable", settings={"registry": True})
+    key = enabled.json()["id"]
+    data = json.loads(path.read_text())
+    old = data[key][0]
+    del old["scan_interval_minutes"], old["escalation_minutes"]
+    path.write_text(json.dumps(data))
+    ledger = path.with_name("commands.csv")
+    with ledger.open(encoding="utf-8-sig", newline="") as stream:
+        header, entry = csv.reader(stream)
+    events = json.loads(entry[header.index("changes")])
+    events[0][2] = old
+    entry[header.index("changes")] = json.dumps(events)
+    with ledger.open("w", encoding="utf-8-sig", newline="") as stream:
+        csv.writer(stream).writerows([header, entry])
+    journal.cache_clear()
+    original = post(page, "ops_read", "read").json()["objects"][0]
+    assert original["scan_interval_minutes"] == original["escalation_minutes"] == 60
+    legacy = c.ProjectSettings.model_validate(json.loads(path.read_text())[key][0])
+    assert legacy.scan_interval_minutes == legacy.escalation_minutes == 60
+    assert not legacy.scan_active
+    assert legacy.model_copy(update={"scan_roots": ["Vega"]}).scan_active
+    for field, bad in (("scan_interval_minutes", -1), ("escalation_minutes", 0),
+                       ("scan_interval_minutes", False), ("escalation_minutes", "60")):
+        assert post(page, "ops_config", "bad", expected_version=1, settings={field: bad}).status_code == 422
+    assert post(page, "ops_config", "stop", expected_version=1, settings={
+        "scan_interval_minutes": 0, "escalation_minutes": 30, "scan_roots": ["Vega"]}).is_success
+    assert post(page, "ops_config", "edit", expected_version=2, settings={"base": "Sol"}).is_success
+    latest = c.ProjectSettings.model_validate(json.loads(path.read_text())[key][-1])
+    assert not latest.scan_active and latest.scan_interval_minutes == 0 and latest.escalation_minutes == 30
+
+
+def test_environment_receipts(page, world, monkeypatch):  # noqa: F811
+    from backend.agentops import contract as c
+    from backend.agentops.store import Store
+    from tests.test_codex_identity import _Api
+
+    root = world.data_root
+    translator = mcp.Translator(_Api(page), cwd=str(root))
+    monkeypatch.setattr(translator, "_ask_identity", lambda: {
+        "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
+    args = {"action": "register", "kind": "environment", "address": "Sol", "purpose": "Vega",
+            "work_ids": [], "expires_at": None}
+    assert post(page, "ops_resource", "off", to=ATLAS, **args).status_code == 409
+    assert post(page, "ops_config", "enable", settings={"registry": True}).is_success
+    translator.schema = page.get("/api/schema").json()
+    schema = next(t["inputSchema"] for t in translator._tool_definitions() if t["name"] == "ops_resource")
+    assert "register" in schema["properties"]["action"]["enum"]
+    assert schema["properties"]["expires_at"]["type"] == ["string", "null"]
+    assert post(page, "ops_resource", "extra", to=ATLAS, resource_id="Nova", **args).status_code == 422
+    for expiry in (12, "2030-01-01T01:02:03"):
+        assert post(page, "ops_resource", "bad", to=ATLAS, **(args | {"expires_at": expiry})).status_code == 422
+
+    def replay(body):
+        body = {**body, "request_id": body["action"]}
+        preview = translator.call("ops_resource", body | {"preview": True})
+        body["expected_cursor"] = preview["cursor"]
+        saved = translator.call("ops_resource", body)
+        assert translator.call("ops_resource", body) == saved
+        return saved
+
+    saved = replay(args)
+    for expiry in ("T", "2030-01-01T01:02:03"):
+        assert post(page, "ops_resource", "repeat", to=ATLAS, **(args | {"expires_at": expiry})).status_code == 422
+    other = post(page, "ops_resource", "occupied", to=NOVA, **args)
+    assert other.status_code == 409 and other.json()["owner_id"] == ATLAS
+    for action in ("stop_use", "use"):
+        saved = replay({"action": action, "resource_id": saved["resource_id"], "expected_version": saved["version"]})
+    with Store.open(root, "operator", world) as store:
+        assert len(list(store.all(c.Resource))) == 1
+        assert len([u for u in store.all(c.Use) if not u.ended_at]) == 1
+
+    from backend.agentops import access
+    current = access.member
+    monkeypatch.setattr(access, "member", lambda v, a, p: None if a == ATLAS else current(v, a, p))
+    conflict = post(page, "ops_resource", "hidden", to=NOVA, **args)
+    assert conflict.status_code == 409 and "owner_id" not in conflict.json()
+    preview = post(page, "ops_resource", "share", action="use", to=NOVA, preview=True,
+                   resource_id=saved["resource_id"], expected_version=saved["version"])
+    assert preview.is_success and ATLAS not in preview.text
+    resource, = [r["after"] for r in preview.json()["changes"] if r["type"] == "Resource"]
+    assert "owner" not in resource and "creator" not in resource
+
+
+def test_visible_registry_owner_in_mcp_error(monkeypatch):
+    import io
+    import json
+    import urllib.error
+    from email.message import Message
+
+    def conflict(req, **kwargs):
+        wire = json.dumps({"detail": "Occupied", "owner_id": ATLAS}).encode()
+        raise urllib.error.HTTPError(req.full_url, 409, "Conflict", Message(), io.BytesIO(wire))
+
+    monkeypatch.setattr(mcp._DIRECT, "open", conflict)
+    with pytest.raises(mcp.ApiError, match=f"owner_id: {ATLAS}"):
+        mcp.Api("http://127.0.0.1").post("/api/agentops/ops_resource", {})
+
+
+def test_registry_lifetime_routes(page, world, monkeypatch):  # noqa: F811
+    from tests.test_codex_identity import _Api
+
+    assert post(page, "ops_config", "enable", settings={"registry": True}).is_success
+    translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    monkeypatch.setattr(translator, "_ask_identity", lambda: {
+        "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
+    translator.schema = page.get("/api/schema").json()
+
+    def command(**args):
+        return translator.call("ops_resource", args)
+
+    def preview_and_save(action, key, resource, **kwargs):
+        args = {"action": action, "request_id": key, "resource_id": resource["resource_id"],
+                "expected_version": resource["version"], **kwargs}
+        draft = command(**args, preview=True)
+        args["expected_cursor"] = draft["cursor"]
+        saved = command(**args)
+        assert command(**args) == saved
+        return saved
+
+    for action in ("transfer", "release"):
+        item = command(action="register", request_id=f"add-{action}", address=action,
+                       kind="environment", purpose="Atlas", expires_at=None)
+        common = {"resource_id": item["resource_id"], "expected_version": item["version"]}
+        no_zone = post(page, "ops_resource", "bad", action="extend", expires_at="2030-01-01T01:02:03", **common)
+        assert no_zone.status_code == 422
+        extra = {"to": NOVA} if action == "transfer" else {"reason": "Vega"}
+        before = command(action=action, request_id=f"old-{action}", preview=True, **common, **extra)
+        dated = preview_and_save("extend", f"dated-{action}", item, expires_at="2030-01-01T01:02:03Z")
+        assert dated["version"] == item["version"] + 1
+        stale = post(page, "ops_resource", f"conflict-{action}", action=action, expected_cursor=before["cursor"],
+                     resource_id=item["resource_id"], expected_version=dated["version"], **extra)
+        assert stale.status_code == 409 and stale.json()["fields"] == ["cursor"]
+        assert stale.json()["code"] == "version_conflict"
+        forever = preview_and_save("extend", f"forever-{action}", dated, expires_at=None)
+        changed = preview_and_save(action, f"save-{action}", forever, **extra)
+        assert changed["version"] == forever["version"] + 1
+        assert changed["status"] == ("active" if action == "transfer" else "released")
+        if action == "transfer":
+            with pytest.raises(mcp.ApiError):
+                command(action="extend", request_id="former", resource_id=item["resource_id"],
+                        expected_version=changed["version"], expires_at=None)
+
+
+def test_session_facts(page, world, monkeypatch):  # noqa: F811
+    import json
+    from backend import termlib
+    from backend.agentops import session_facts, terminal_cwd
+
+    root = world.data_root
+    path = root / "projects/app/chats" / ATLAS / "meta.json"
+    stamp = "2030-01-01T01:02:03"
+    meta = json.loads(path.read_text()) | {"message_count": 2, "last_active": stamp,
+                                          "last_answer_at": stamp, "cwd": "ignored"}
+    path.write_text(json.dumps(meta))
+    links = {"Atlas": {"agent_id": ATLAS}, "Nova": {"agent_id": NOVA}}
+    monkeypatch.setattr(termlib, "agent_links", lambda *a, **kw: links)
+    seen = []
+    folder = root / "Nova"
+    folder.mkdir()
+    monkeypatch.setattr(terminal_cwd, "observed",
+                        lambda root, hub, sid, agent: seen.append((sid, agent)) or str(folder))
+    assert post(page, "ops_read", "off", terminal_id="Atlas").json()["sessions"] == []
+    app_settings.save(root, {SETTING: True})
+    denied = page.post("/api/agentops/ops_read", headers={"x-merkhet-via": "mcp"},
+                       json={"project": "app", "agent_id": ATLAS, "session_id": "Atlas", "terminal_id": "Atlas"})
+    assert denied.status_code == 403
+    assert post(page, "ops_read", "bad", terminal_id=1).status_code == 422
+    initial = post(page, "ops_read", "read").json()
+    atlas = initial["sessions"][0]
+    assert not seen and atlas["cwd"] is None and atlas["working_project"] is None
+    assert atlas["last_write_project"] == "app" and atlas["last_write_source"] == "capture"
+    assert atlas["last_write_at"].startswith(stamp)
+    for delta in ({"message_count": 0}, {"pending_turn": 3}, {"last_ping_turn": 2},
+                  {"pending_chat_gap": True}, {"synthetic_closes": [{"turn": 2}]},
+                  {"capture_warnings": ["Turn 2: chat.md unconfirmed"]},
+                  {"last_answer_at": ""}, {"project": "Nova"}, {"last_active": "T", "last_answer_at": "T"}):
+        assert not session_facts.capture(meta | delta, {"app"})
+
+    assert session_facts.capture(meta | {"synthetic_closes": [{"turn": 1}]}, {"app"})
+
+    def read():
+        return post(page, "ops_read", "focus", terminal_id="Atlas").json()["sessions"]
+
+    integrations = root / "integrations.csv"
+    integrations.write_text(f"project,path\napp,{root}\nNova,{folder}\n")
+    atlas, nova = read()
+    assert seen == [("Atlas", ATLAS)] and nova["cwd"] is None
+    assert atlas["cwd"] == str(folder) and atlas["working_project"] is None
+    integrations.write_text(f"project,path\napp,{root}\n")
+    assert read()[0]["working_project"] == "app"
+    monkeypatch.setattr(terminal_cwd, "observed",
+                        lambda *args: path.write_text(json.dumps(meta | {"session_ref": "Vega"})) and str(folder))
+    assert [session["agent_id"] for session in read()] == [NOVA]
+
+
+def test_finish_teams(page, world, monkeypatch):  # noqa: F811
+    from backend import termlib
+    from backend.agentops import contract as c, terminal_cwd
+    from backend.agentops.store import Store
+
+    root = world.data_root
+    links = {"Atlas": {"agent_id": ATLAS}, "Nova": {"agent_id": NOVA}}
+    monkeypatch.setattr(termlib, "agent_links", lambda *a, **kw: links)
+    monkeypatch.setattr(terminal_cwd, "observed", lambda *a: pytest.fail("unexpected cwd query"))
+    app_settings.save(root, {SETTING: True})
+    with Store.open(root, "operator", world, write=True) as store:
+        def join(name, status="active", session="Atlas", left=False):
+            team = store.add(c.Team, "create", name=name, projects=["app", "Sol"], status=status)
+            hub = store.add(c.Hub, "open", team_id=team.id, name=name, purpose="work")
+            store.add(c.Participation, "join", agent_id=ATLAS, hub_id=hub.id, session_ref=session,
+                      joined_at=c.timestamp(), left_at=c.timestamp() if left else None)
+            return team.id
+
+        active = join("Atlas")
+        paused = join("Nova", "paused")
+        join("Sirius", "archived")
+        join("Vega", session="Vega")
+        join("Astra", left=True)
+    query = {"finish_terminal_id": "Atlas"}
+    assert post(page, "ops_read", "both", terminal_id="Atlas", **query).status_code == 422
+    assert post(page, "ops_read", "read").json()["sessions"][0]["affected_teams"] is None
+    atlas, nova = post(page, "ops_read", "confirm", team_id=active, **query).json()["sessions"]
+    assert nova["affected_teams"] is None
+    assert {tuple(x[k] for k in ("team_id", "name", "project")) for x in atlas["affected_teams"]} == {
+        (active, "Atlas", "app"), (paused, "Nova", "app")}
+    assert post(page, "ops_read", "empty", finish_terminal_id="Nova").json()["sessions"][1]["affected_teams"] == []
+    body = {"project": "app", "agent_id": ATLAS, "session_id": "Atlas"}
+    headers = {"x-merkhet-via": "mcp"}
+    assert page.post("/api/agentops/ops_read", json=body | query, headers=headers).status_code == 403
+    own = page.post("/api/agentops/ops_read", json=body, headers=headers)
+    assert own.is_success and "affected_teams" not in own.text
+
+    from backend import memberships
+    (root / "projects/Sol").mkdir()
+    memberships.write(root, ATLAS, "join", "Sol")
+    affected = post(page, "ops_read", "joined", **query).json()["sessions"][0]["affected_teams"]
+    assert {(t["team_id"], t["project"]) for t in affected} == {
+        (team, project) for team in (active, paused) for project in ("app", "Sol")}
+    memberships.write(root, ATLAS, "leave", "Sol")
+    assert post(page, "ops_read", "left", **query).json()["sessions"][0] == atlas
+
+
+def test_registry_snapshot(page, world, monkeypatch):  # noqa: F811
+    from backend.agentops import access, contract as c
+    from backend.agentops.store import Store
+    from tests.test_codex_identity import _Api
+
+    assert post(page, "ops_config", "enable", settings={"registry": True}).is_success
+    translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    monkeypatch.setattr(translator, "_ask_identity", lambda: {
+        "agent_id": NOVA, "project": "app", "session_id": "Nova", "identity_source": "thread", "registry": True})
+    translator.schema = page.get("/api/schema").json()
+    item = post(page, "ops_resource", "record", action="register", kind="environment",
+                to=ATLAS, address="Vega", purpose="Sol", expires_at=None).json()
+    key = item["resource_id"]
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        store.add(c.Workspace, "place", project="site", directory="Sirius")
+        place = store.add(c.Workspace, "place", project="app", directory="Astra", shared=[key], writer_id=ATLAS)
+        store.add(c.Use, "use", resource_id=key, agent_id=ATLAS, workspace_id=place.id)
+
+    def check(snapshot, hidden):
+        assert snapshot["scan"] == {"at": None, "errors": 0, "status": "not_run"}
+        assert "register" in snapshot["actions"]["project"]["allowed"]
+        rows = snapshot["objects"]
+        resource, = [r for r in rows if r["type"] == "Resource"]
+        workspace, = [r for r in rows if r["type"] == "Workspace"]
+        assert workspace["directory"] == "Astra"
+        assert "notification_key" not in resource and resource["remaining_users"] == 1
+        assert resource["purpose"] == (None if hidden else "Sol")
+        owner = None if hidden else ATLAS
+        assert resource["owner"] == workspace["writer_id"] == resource["history"][0]["owner"] == owner
+        assert len([r for r in rows if r["type"] == "Use"]) == (0 if hidden else 2)
+        assert "release" in snapshot["actions"][key]["blocked"]
+
+    for enabled in (False, True):
+        app_settings.save(world.data_root, {SETTING: enabled})
+        operator = post(page, "ops_read", "read").json()
+        check(operator, False)
+        assert operator["objects"][0]["scan_active"] is False
+        assert "extend" in operator["actions"][key]["allowed"]
+        agent = translator.call("ops_read", {})
+        check(agent, False)
+        assert "extend" in agent["actions"][key]["blocked"]
+        assert agent["cursor"] == operator["cursor"]
+        with monkeypatch.context() as patch:
+            member = access.member
+            patch.setattr(access, "member", lambda v, a, p, member=member: None if a == ATLAS else member(v, a, p))
+            check(translator.call("ops_read", {}), True)
+            check(post(page, "ops_read", "read").json(), True)
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        for use in store.all(c.Use):
+            if not use.workspace_id:
+                store.edit(use, "ended", ended_at=c.timestamp())
+    stale = post(page, "ops_read", "read").json()
+    assert "stop_use" not in stale["actions"][key]["allowed"]

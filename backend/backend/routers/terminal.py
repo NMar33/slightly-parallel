@@ -59,6 +59,8 @@ from .. import (
 )
 from ..config import Settings
 from ..db import ViewStore
+from ..agentops.freeze import replacing
+from ..agentops.wake_warning import warn_transfers
 from ..terminal_hub import (
     MAX_TERMINAL_VIEWS, PLAIN_POLL_CACHE_S, TerminalHub, _NoScreen, _TooMany, _cfg, _confirm_folder, _group_or_422,
     _pending as _pending, _resume_agent, _resume_of, _resume_revision,
@@ -649,7 +651,11 @@ def _register_terminal_sessions(router: APIRouter, hub: TerminalHub) -> None:
             if s is None:
                 raise HTTPException(status_code=409, detail="the terminal is not open")
             data = (text + ("\r" if enter else "")).encode()
-            outcome = s.write(data)
+            if replacing(root, sid):
+                with termlib.operator_intent(root, sid, typed=bool(data)):
+                    outcome = s.write(data)
+            else:
+                outcome = s.write(data)
             if outcome != "written":
                 log.warning("terminal input %s: %s (%d bytes)", outcome, sid, len(data))
                 raise HTTPException(status_code=409, detail=f"terminal input {outcome}")
@@ -710,7 +716,10 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
         root = request.app.state.settings.data_root
         aid = str(body.get("agent") or "")
         try:
-            return hub.resume_tab_agent(root, sid, aid, store)
+            result = hub.resume_tab_agent(root, sid, aid, store)
+            if result["status"] != "failed":
+                warn_transfers(store, [(aid, result)])
+            return result
         except termlib.TmuxError as exc:
             raise _tmux_503(exc, "the agent could not be resumed.") from None
 
@@ -720,7 +729,11 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
         _need_on(request)
         operator_only(body, "Waking a terminal")
         root = request.app.state.settings.data_root
-        return {"session": hub.wake(root, sid, store, body)}
+        session = hub.wake(root, sid, store, body)
+        result = {"session": session}
+        if termlib.role_of(session) != "server" and session.get("restore_status") != "failed":
+            warn_transfers(store, [(session.get("agent_id") or session.get("remembered_agent"), result)])
+        return result
 
     def _restore_refs(store: ViewStore) -> dict[str, str]:
         return {str(agent["agent_id"]): str(agent["session_ref"]) for agent in store.agents()
@@ -837,6 +850,9 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
                     result = _restore_one(root, cfg, store, refs, row)
                     with restore_change:
                         batch["results"].append(result)
+                warn_transfers(store, [(row.get("agent_id"), result)
+                                       for row, result in zip(rows, batch["results"])
+                                       if result["status"] == "restored" and termlib.role_of(row) != "server"])
             except Exception as exc:
                 batch["error"] = exc
                 raise
@@ -974,6 +990,9 @@ def _register_terminal_typing(router: APIRouter) -> None:
 def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
     # Input and reconnect attaches each have their own bound. A burst from
     # connected or reconnecting views cannot starve independent HTTP requests.
+    from ..agentops.mirrors import Mirrors, Peer, StaleInput
+
+    views = Mirrors(hub, MAX_TERMINAL_VIEWS)
     write_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
     attach_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
 
@@ -1007,7 +1026,13 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         if not termlib.SAFE_ID.match(session_id):
             await websocket.close(code=4400, reason="bad terminal id")
             return
-        root = boot.data_root
+        await views.serve(websocket, session_id, stream)
+
+    async def stream(websocket: Any, session_id: str) -> None:
+        app = websocket.app
+        root = app.state.settings.data_root
+        mirror = isinstance(websocket, Peer)
+        attachment = websocket if mirror else hub
         cols = _to_int(websocket.query_params.get("cols"), 100)
         rows = _to_int(websocket.query_params.get("rows"), 30)
 
@@ -1015,7 +1040,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         # off the event loop, including when two views attach together.
         try:
             row, key, session, fresh, pending = await to_thread.run_sync(
-                hub.attach, root, session_id, cols, rows, websocket, limiter=attach_workers,
+                attachment.attach, root, session_id, cols, rows, websocket, limiter=attach_workers,
             )
             hub.note_opened(root, session_id)
         except asyncio.CancelledError:
@@ -1040,11 +1065,11 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
             else:
                 session.resize(width, height)
 
-        if not fresh:
+        if not fresh and not mirror:
             await resize_view(cols, rows)
         live, replay = hub.subscribe(
             key, session, websocket, in_tmux=in_tmux,
-            read_replay=None if fresh else lambda: _QUERIES.sub(b"", bytes(session.buffer[-_REPLAY_BYTES:])),
+            read_replay=None if fresh or mirror else lambda: _QUERIES.sub(b"", bytes(session.buffer[-_REPLAY_BYTES:])),
         )
         if not live:
             await websocket.close(code=4000, reason="ended")
@@ -1056,7 +1081,10 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                 pass
         tmux_ready = asyncio.Event() if in_tmux else None
         if tmux_ready is not None:
-            session.pump_task = asyncio.create_task(_pump(session, tmux_ready))
+            if mirror:
+                tmux_ready = websocket.room.ready
+            if fresh:
+                session.pump_task = asyncio.create_task(_pump(session, tmux_ready))
         else:
             _run_plain(session, pending, enter=row.get("launch") == "run")
 
@@ -1073,11 +1101,17 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         # that does not say is read by its bytes.
         async def write(b: bytes, marked: Any = None) -> None:
             typed = bool(b) and (marked is True or (marked is not False and not termlib.is_terminal_reply(b)))
-            if in_tmux:
+            if in_tmux or replacing(root, session_id):
                 with termlib.operator_intent(root, session_id, typed=typed):
-                    outcome = await write_input(b, typed)
+                    try:
+                        outcome = await write_input(b, typed)
+                    except StaleInput:
+                        return
             else:
-                outcome = await write_input(b, typed)
+                try:
+                    outcome = await write_input(b, typed)
+                except StaleInput:
+                    return
             if outcome != "written":
                 log.warning("terminal input %s: %s (%d bytes)", outcome, session_id, len(b))
                 # A close can race the pump or a remote disconnect. This
@@ -1134,11 +1168,16 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                     await run_in_threadpool(hub.stamp_enter, root, session_id)
             # Timed for the terminal log (termlog.py): a slow write is a stall.
             with termlog.timed("write", session_id, len(b)):
-                if in_tmux:
-                    write = partial(termlib.write_operator, root, session_id, session.write, b, typed=typed)
-                    outcome = await to_thread.run_sync(write, limiter=write_workers)
-                else:
-                    outcome = await to_thread.run_sync(session.write, b, limiter=write_workers)
+                writer = websocket.guarded(session.write) if mirror else session.write
+                try:
+                    if in_tmux:
+                        write = partial(termlib.write_operator, root, session_id, writer, b)
+                        outcome = await to_thread.run_sync(write, limiter=write_workers)
+                    else:
+                        outcome = await to_thread.run_sync(writer, b, limiter=write_workers)
+                except WebSocketDisconnect:
+                    await websocket.close(code=4403, reason="membership required")
+                    raise
             if typed and outcome == "written":
                 hub.mark_input(session_id)
                 timer.beat(str(row.get("project") or ""), str(row.get("task_id") or ""), "terminal")
@@ -1184,7 +1223,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         except WebSocketDisconnect:
             pass
         finally:
-            hub.detach(key, session, websocket, in_tmux=in_tmux)
+            attachment.detach(key, session, websocket, in_tmux=in_tmux)
 
 
 async def _pump(session: PtySession, ready: asyncio.Event | None = None) -> None:

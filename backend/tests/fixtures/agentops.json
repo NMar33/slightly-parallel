@@ -10,13 +10,13 @@
       "type": "Team",
       "id": "aot_00000001",
       "version": 1,
+      "model_defaults": {},
       "name": "Программа",
       "projects": [
         "app"
       ],
       "status": "active",
-      "language": null,
-      "model_defaults": {}
+      "language": null
     },
     {
       "type": "Hub",
@@ -41,7 +41,8 @@
       "availability": "available",
       "capacity": 1,
       "idle_since": null,
-      "workspace_id": "aows_00000009"
+      "workspace_id": "aows_00000009",
+      "busy": 0
     },
     {
       "type": "Role",
@@ -129,6 +130,7 @@
       "type": "Workspace",
       "id": "aows_00000009",
       "version": 1,
+      "workspace_type": null,
       "project": "app",
       "directory": "app/atlas",
       "writer_id": "ag-00000001",
@@ -201,6 +203,7 @@
       "id": "aors_0000000d",
       "version": 2,
       "project": "app",
+      "repository": null,
       "kind": "branch",
       "address": "app:refs/heads/Vega",
       "purpose": "work",
@@ -218,6 +221,7 @@
       "id": "aors_00000010",
       "version": 2,
       "project": "app",
+      "repository": null,
       "kind": "worktree",
       "address": "app/Vega",
       "purpose": "work",
@@ -234,6 +238,7 @@
       "type": "Workspace",
       "id": "aows_00000011",
       "version": 1,
+      "workspace_type": "worktree",
       "project": "app",
       "directory": "app/Vega",
       "writer_id": "ag-00000002",
@@ -258,7 +263,8 @@
       "availability": "available",
       "capacity": 1,
       "idle_since": null,
-      "workspace_id": "aows_00000011"
+      "workspace_id": "aows_00000011",
+      "busy": 1
     },
     {
       "type": "AgentRole",
@@ -283,7 +289,8 @@
         "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "required_hubs": null,
-      "status": "open"
+      "status": "open",
+      "checks": {}
     },
     {
       "type": "Assignment",
@@ -353,6 +360,7 @@
       "id": "aors_0000001a",
       "version": 2,
       "project": "app",
+      "repository": null,
       "kind": "branch",
       "address": "app:refs/heads/Nova",
       "purpose": "work",
@@ -370,6 +378,7 @@
       "id": "aors_0000001d",
       "version": 2,
       "project": "app",
+      "repository": null,
       "kind": "worktree",
       "address": "app/Nova",
       "purpose": "work",
@@ -386,6 +395,7 @@
       "type": "Workspace",
       "id": "aows_0000001e",
       "version": 1,
+      "workspace_type": "worktree",
       "project": "app",
       "directory": "app/Nova",
       "writer_id": "ag-00000003",
@@ -410,7 +420,8 @@
       "availability": "available",
       "capacity": 1,
       "idle_since": null,
-      "workspace_id": "aows_0000001e"
+      "workspace_id": "aows_0000001e",
+      "busy": 1
     },
     {
       "type": "AgentRole",
@@ -435,7 +446,8 @@
         "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "required_hubs": null,
-      "status": "open"
+      "status": "open",
+      "checks": {}
     },
     {
       "type": "Assignment",
@@ -507,6 +519,7 @@
       "id": "aors_00000027",
       "version": 1,
       "project": "app",
+      "repository": null,
       "kind": "branch",
       "address": "app:refs/heads/Sirius",
       "purpose": "work",
@@ -547,8 +560,11 @@
       "cli": "codex",
       "model": "dev",
       "cwd": null,
-      "working_project": "app",
-      "last_write_project": null
+      "working_project": null,
+      "last_write_project": "app",
+      "last_write_at": "2030-01-01T00:00:00Z",
+      "last_write_source": "capture",
+      "affected_teams": null
     },
     {
       "session_id": "terminal-Vega",
@@ -556,8 +572,11 @@
       "cli": "codex",
       "model": "dev",
       "cwd": null,
-      "working_project": "app",
-      "last_write_project": null
+      "working_project": null,
+      "last_write_project": "app",
+      "last_write_at": "2030-01-01T00:00:00Z",
+      "last_write_source": "capture",
+      "affected_teams": null
     },
     {
       "session_id": "terminal-Nova",
@@ -565,8 +584,11 @@
       "cli": "codex",
       "model": "dev",
       "cwd": null,
-      "working_project": "app",
-      "last_write_project": null
+      "working_project": null,
+      "last_write_project": "app",
+      "last_write_at": "2030-01-01T00:00:00Z",
+      "last_write_source": "capture",
+      "affected_teams": null
     }
   ],
   "actions": {
@@ -625,5 +647,6 @@
       "source": "agent",
       "at": "2030-01-01T00:00:00Z"
     }
-  }
+  },
+  "scan": null
 }

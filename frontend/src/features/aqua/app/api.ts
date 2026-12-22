@@ -12,6 +12,7 @@ import { useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
+import type { TransferNotice } from '../../agentops/transferNotice'
 import { getJson, postJson } from '../../../lib/getJson'
 import { useTerminals, type TermSession } from '../../../lib/terminal'
 import { markNamed } from './tabs/facts'
@@ -49,7 +50,7 @@ export function useGroups() {
 }
 
 export interface RestoreRow { id: string; label: string; project?: string }
-export interface RestoreResult {
+export interface RestoreResult extends TransferNotice {
   id: string; label: string; ok: boolean; status?: 'restored' | 'waiting' | 'failed' | 'already_open'; error?: string
 }
 
@@ -153,18 +154,21 @@ export function useAquaActions() {
       return error
     },
     wake: async (id: string, expected?: { expected_agent: string; wake_revision: string; expected_cwd: string }, onFailure?: (reason: string) => void) => {
-      const result = await postJson<{ session: AquaSession }>(`${sid(id)}/wake`, { actor: 'operator', ...expected }).catch((error: unknown) => {
+      const result = await postJson<TransferNotice & { session: AquaSession }>(`${sid(id)}/wake`, { actor: 'operator', ...expected }).catch((error: unknown) => {
         const reason = said(!!onFailure, t('The chat did not wake'))(error)
         onFailure?.(reason)
         return null
       })
+      if (result?.workspace_transferred_to) void import('../../agentops/transferNotice').then(m => m.notifyTransfer(qc, result)).catch(() => undefined)
       refresh()
       return result?.session ?? null
     },
     resumeAgent: async (id: string, agent: string) => {
       try {
-        return await postJson<{ status: 'restored' | 'waiting'; reason: string }>(
+        const result = await postJson<TransferNotice & { status: 'restored' | 'waiting'; reason: string }>(
           `${sid(id)}/resume-agent`, { actor: 'operator', agent })
+        if (result?.workspace_transferred_to) void import('../../agentops/transferNotice').then(m => m.notifyTransfer(qc, result)).catch(() => undefined)
+        return result
       } finally { refresh() }
     },
     setGroup: async (id: string, group: string) => {
@@ -192,6 +196,7 @@ export function useAquaActions() {
     },
     restore: async (): Promise<RestoreResult[] | null> => {
       const d = await postJson<{ results: RestoreResult[] }>('/api/terminal/restore', { actor: 'operator' }).catch(failed(t('Restore did not run')))
+      for (const row of d?.results ?? []) if (row?.workspace_transferred_to) void import('../../agentops/transferNotice').then(m => m.notifyTransfer(qc, row)).catch(() => undefined)
       refresh()
       return d?.results ?? null
     },

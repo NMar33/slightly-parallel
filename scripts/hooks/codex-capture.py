@@ -16,6 +16,8 @@ Codex calls ``notify`` legacy now; its hooks system (``UserPromptSubmit``
 and ``Stop`` on stdin, the same shape as Claude Code's) is served by
 ``claude-code-capture.py --tool codex`` and installed per project by the
 Setup page. This adapter stays for installs that predate hooks.
+If project_dir.py cannot load, legacy notify skips the turn and logs a
+capture error without the turn text.
 
 The event carries only the turn's end: its start and its shell calls that
 may make a commit are read from the session file (rollout-…-<thread>.jsonl
@@ -27,47 +29,20 @@ from the same file.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture import TurnCapture, record_failure, shared  # noqa: E402
+from capture import TurnCapture, _backend_module, record_failure, shared  # noqa: E402
 
 
 def resolve_project(data_root: Path, cwd: str) -> str:
-    """Project code whose registered folder contains ``cwd`` (longest wins)."""
-    if not cwd:
-        return ""
     try:
-        cwd_path = Path(cwd).resolve()
-    except (OSError, RuntimeError, ValueError):
-        return ""
-    best_code, best_len = "", -1
-    try:
-        # Read as backend csvio.read_rows does (it cannot be imported here):
-        # a BOM and spaced header cells name the same columns, else every
-        # event resolved to no project and was dropped.
-        with open(data_root / "integrations.csv", encoding="utf-8-sig", newline="") as fh:
-            rd = csv.DictReader(fh)
-            rd.fieldnames = [f.strip() for f in rd.fieldnames or []]
-            for row in rd:
-                raw = (row.get("path") or "").strip()
-                code = (row.get("project") or "").strip()
-                if not raw or not code:
-                    continue
-                try:
-                    folder = Path(raw).resolve()
-                except (OSError, RuntimeError, ValueError):
-                    continue
-                if (
-                    cwd_path == folder or folder in cwd_path.parents
-                ) and len(str(folder)) > best_len:
-                    best_code, best_len = code, len(str(folder))
-    except OSError:
-        return ""
-    return best_code
+        resolve = _backend_module("project_dir").resolve_project
+    except Exception as exc:  # Missing or damaged installation.
+        raise ImportError("project_dir unavailable") from exc
+    return resolve(data_root, cwd)
 
 
 def joined(value) -> str:
@@ -93,7 +68,12 @@ def main() -> int:
         return 0
 
     data_root = Path(args.data_root).expanduser()
-    project = resolve_project(data_root, str(event.get("cwd") or ""))
+    try:
+        project = resolve_project(data_root, str(event.get("cwd") or ""))
+    except ImportError:
+        if data_root.is_dir():
+            record_failure(data_root, "?", "?", "codex", "project_dir не найден, ход не записан")
+        return 0
     if not project:
         return 0  # not a Slightly Parallel-registered folder
 

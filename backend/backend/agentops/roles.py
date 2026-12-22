@@ -5,7 +5,7 @@ from .. import msgdeliver
 from ..agent_roles import BUILTINS
 from fastapi import HTTPException
 
-from . import contract as c
+from . import access, contract as c
 from .store import Store
 
 
@@ -47,11 +47,10 @@ def assign(store: Store, agent_id: str, session_ref: str, role_id: str, override
         role = store.get(c.Role, role.id, pinned_version)
     if role is None:
         raise HTTPException(404, "Role unavailable")
-    for seat in store.all(c.Participation):
-        if seat.agent_id == agent_id and seat.session_ref == session_ref and seat.left_at is None:
-            hub = store.get(c.Hub, seat.hub_id)
-            if hub.role_ids and role_id not in hub.role_ids:
-                raise HTTPException(409, "Role incompatible with an active hub")
+    for seat in access.active_seats(store, agent_id, session_ref):
+        hub = store.get(c.Hub, seat.hub_id)
+        if hub.role_ids and role_id not in hub.role_ids:
+            raise HTTPException(409, "Role incompatible with an active hub")
     old = current(store, agent_id, session_ref)
     values = old.overrides.copy() if old else {}
     for key, value in overrides.items():

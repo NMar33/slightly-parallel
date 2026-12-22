@@ -1,13 +1,49 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useRef } from 'react'
-import { ApiError, postJson } from '../../lib/getJson'
+import { useRef, useState } from 'react'
+import { ApiError, newRequestId, postJson } from '../../lib/getJson'
 
-type Operation = 'ops_graph' | 'ops_access' | 'ops_spawn'
+type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace'
 
-interface Result {
+export interface Edit {
+  op: Operation
+  body: Record<string, unknown>
+}
+
+export interface LaunchItem {
+  id?: string
+  key: string
+  version?: number
+  name?: string
+  stage?: string
+  start?: string
+  failed_step?: string
+  expected?: Record<string, unknown>
+  fields?: string[]
+  parameters: Record<string, unknown>
+  reason?: string
+  error?: string
+  failure?: string
+  reconciliation?: string
+  delivery_status?: string
+  delivery_error?: string
+  assignment_id?: string
+  assignment?: string
+}
+
+export interface Result {
+  cursor?: number
+  awaiting_acceptance?: boolean
+  next_step?: string
+  effective?: Record<string, unknown>
+  sources?: Record<string, unknown>
+  grant_id?: string
+  dependent_ids?: string[]
+  preview?: boolean
+  objects?: Record<string, unknown>[]
+  changes?: { type: string; id: string; version: number; reason: string; after: Record<string, unknown> }[]
   version?: number
   team_id?: string
-  items?: { name: string; stage: string; reason?: string; error?: string; failure?: string }[]
+  items?: LaunchItem[]
 }
 
 export function useCommand(project: string) {
@@ -16,7 +52,7 @@ export function useCommand(project: string) {
   const requestId = useRef<string | null>(null)
   const command = useMutation({
     mutationFn: ({ op, body }: { op: Operation; body: Record<string, unknown> }) =>
-      postJson<Result>('/api/agentops/' + op, { ...body, project, request_id: requestId.current ??= crypto.randomUUID() }),
+      postJson<Result>('/api/agentops/' + op, { ...body, project, request_id: requestId.current ??= newRequestId() }),
     retry: false,
     onSuccess: () => { requestId.current = null },
     onSettled: () => client.invalidateQueries({ queryKey: ['agentops', project] }),
@@ -33,4 +69,17 @@ export function useCommand(project: string) {
     ? [detail.reason, detail.next_step].filter(value => typeof value === 'string' && value).join(' · ')
     : error?.message
   return { ...command, reset, refusal }
+}
+
+export function useReview(project: string, close: () => void) {
+  const [edit, setEdit] = useState<Edit>()
+  const preview = useCommand(project)
+  const save = useCommand(project)
+  function review(input: Edit) {
+    setEdit(input)
+    preview.mutate({ op: input.op, body: { ...input.body, preview: true } })
+  }
+  const dismiss = () => { if (!save.isPending) close() }
+  const back = () => { preview.reset(); setEdit(undefined) }
+  return { edit, preview, save, review, dismiss, back }
 }

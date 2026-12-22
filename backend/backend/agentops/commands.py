@@ -1,9 +1,11 @@
 """Server-side checks shared by the page and identified MCP calls."""
+from contextlib import nullcontext
+
 from fastapi import HTTPException
 from pydantic import ValidationError
 
 from .. import mcp_args, memberships
-from . import access, graph, mode, permissions, preview, roles
+from . import access, connections, graph, lifecycle, mode, observations, permissions, preview, replacement, requests, roles, work
 from . import contract as c
 from .store import Store, refuse
 
@@ -15,7 +17,9 @@ def config(store, body):
 
     def apply():
         settings = body.get("settings")
-        if not isinstance(settings, dict) or set(settings) - {"registry", "create_roots", "scan_roots", "base", "tiers", "model_defaults"}:
+        if not isinstance(settings, dict) or set(settings) - {
+                "registry", "create_roots", "scan_roots", "base", "tiers", "model_defaults",
+                "scan_interval_minutes", "escalation_minutes"}:
             raise HTTPException(422, "Invalid Registry settings")
         if {"tiers", "model_defaults"} & settings.keys() and not mode.team_enabled(store.view_store.data_root):
             refuse(c.ErrorCode.TEAM_STOPPED, "Team mode is off", 409)
@@ -68,33 +72,74 @@ def check_actor(store, body):
             refuse(c.ErrorCode.NO_MEMBERSHIP, "Current captured session required")
 
 
-def run(view, actor, operation, body):
+def run(view, actor, operation, body, *, hub=None):
+    result = execute(view, actor, operation, body, hub=hub)
+    if operation in ("ops_graph", "ops_work", "ops_request", "ops_result", "ops_team", "ops_replace") and not body.get("preview"):
+        from .delivery import flush
+        flush(view, body["project"])
+    return result
+
+
+def admit(root, operation, body, *, store=None):
     if not mcp_args.valid_request_id(body.get("request_id")):
         raise HTTPException(422, mcp_args.REQUEST_ID_RULE)
-    root = view.data_root
-    if operation != "ops_config" and not mode.team_enabled(root):
+    if operation == "ops_resource":
+        if not mode.flags(root, body["project"], store=store).registry:
+            refuse(c.ErrorCode.TEAM_STOPPED, "Registry is off", 409)
+    elif operation != "ops_config" and not mode.team_enabled(root):
         refuse(c.ErrorCode.TEAM_STOPPED, "Team mode is off", 409)
+
+
+def execute(view, actor, operation, body, *, hub=None):
+    from . import registry
+
+    root = view.data_root
+    admit(root, operation, body)
     preview.validate(operation, body)
     if not body.get("preview") and not Store.exists(root):
         # Validate first use before opening a write transaction, then check again under lock.
         run(view, actor, operation, body | {"preview": True})
     try:
-        with memberships.locked(root), Store.open(root, actor, view, write=not body.get("preview")) as current:
+        if "revision" in body:
+            requests.revision(body["revision"])
+        guard = (replacement.barrier(view, actor, body, hub)
+                 if operation == "ops_replace" and not body.get("preview") else nullcontext())
+        with guard as token, memberships.locked(root), Store.open(root, actor, view, write=not body.get("preview")) as current:
+            if token is not None:
+                current.input_guard = token
             check_actor(current, body)
             if body.get("preview"):
                 current.check_receipt(operation, {k: v for k, v in body.items() if k != "preview"})
             store = preview.Preview(current) if body.get("preview") else current
-            if operation != "ops_config" and not mode.team_enabled(root):
-                refuse(c.ErrorCode.TEAM_STOPPED, "Team mode is off", 409)
+            admit(root, operation, body, store=store)
+            if operation in ("ops_resource", "ops_intent", "ops_work", "ops_request", "ops_result", "ops_team", "ops_replace"):
+                handler = {"ops_resource": registry.edit, "ops_replace": lambda s, d: replacement.replace(s, d, hub, token[0] if token else None),
+                           "ops_intent": observations.declare, "ops_team": lifecycle.transition,
+                           "ops_work": work.edit, "ops_result": requests.report,
+                           "ops_request": requests.submit if body.get("action", "submit") in ("submit", "resubmit")
+                           else requests.withdraw}[operation]
+                def perform():
+                    cursor = store.cursor
+                    if "expected_cursor" in body and (
+                            type(body["expected_cursor"]) is not int or body["expected_cursor"] != cursor):
+                        refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh the preview", 409, fields=["cursor"])
+                    result = handler(store, body)
+                    if body.get("preview") and operation in ("ops_replace", "ops_team", "ops_resource"):
+                        result["cursor"] = cursor
+                    return result
+
+                result = store.once(operation, body, perform)
+                return store.response(result, body["project"]) if isinstance(store, preview.Preview) else result
             handler = {"ops_config": config, "ops_graph": graph.graph,
                        "ops_access": catalog if "catalog" in body else permissions.change}[operation]
             result = handler(store, body)
-            return store.response(result) if isinstance(store, preview.Preview) else result
-    except (ValidationError, TypeError, OverflowError) as exc:
+            return store.response(result, body["project"]) if isinstance(store, preview.Preview) else result
+    except (ValidationError, TypeError, OverflowError, KeyError) as exc:
         raise HTTPException(422, "Invalid command parameters") from exc
 
 
 def read_own(view, actor, body):
+    from .snapshot import summarize, wire
     project, team = body["project"], body.get("team_id")
     with Store.open(view.data_root, actor, view) as store:
         check_actor(store, body)
@@ -102,11 +147,11 @@ def read_own(view, actor, body):
         if not enabled and not registry:
             refuse(c.ErrorCode.TEAM_STOPPED, "Team mode and Registry are off", 409)
         records = []
+        actions = {}
         if enabled:
             teams = {t.id: t for t in store.all(c.Team) if project in t.projects and (not team or team == t.id)}
             hubs = {h.id: h for h in store.all(c.Hub) if h.team_id in teams}
-            seats = [p for p in store.all(c.Participation) if not p.left_at and p.agent_id == actor
-                     and p.session_ref == body["session_id"] and p.hub_id in hubs]
+            seats = [p for p in access.active_seats(store, actor, body["session_id"]) if p.hub_id in hubs]
             visible = {hubs[p.hub_id].team_id for p in seats}
             records.extend(t.model_copy(update={"projects": [project]}) for t in teams.values() if t.id in visible)
             records.extend(h for h in hubs.values() if h.team_id in visible)
@@ -115,10 +160,54 @@ def read_own(view, actor, body):
             works = {w.id: w for w in store.all(c.Work) if w.project == project}
             jobs = [j for j in store.all(c.Assignment) if j.participation_id in own and j.work_id in works]
             records.extend(jobs)
+            records.extend(observations.records(store, {j.work_id for j in jobs}, {actor}))
             records.extend(works[j.work_id] for j in jobs)
+            addresses = {seat.hub_id for seat in seats}
+            records.extend(review_records(store, project, addresses, works, actor))
             role = roles.visible(store, project, actor, body["session_id"])
             if role:
                 records.append(role)
-        return c.Snapshot(project=project, version=max(1, store.cursor), team_mode=enabled, registry=registry,
-                          cursor=store.cursor, objects=[{"type": type(r).__name__, **r.model_dump(mode="json")}
-                                                       for r in records]).model_dump(mode="json")
+            objects = [wire(r) for r in records]
+            from . import pool
+            for peer in store.all(c.Participation):
+                hub = hubs.get(peer.hub_id)
+                if (hub and hub.team_id in visible and peer.agent_id != actor
+                        and pool.valid(store, project, peer)):
+                    objects.append({"type": "Participation", **peer.model_dump(
+                        mode="json", include={"id", "version", "agent_id", "hub_id", "capacity"})})
+            summarize(store, objects, actions)
+        else:
+            objects = []
+        scan = None
+        if registry:
+            from . import registry_read
+            from .snapshot import writer_places
+            objects.extend(writer_places(store, project, body["session_id"], team))
+            scan = registry_read.project_records(store, project, objects, actions)
+        return c.Snapshot(project=project, scan=scan, version=max(1, store.cursor), team_mode=enabled, registry=registry,
+                          cursor=store.cursor, actions=actions, objects=objects).model_dump(mode="json")
+
+
+def review_records(store, project, hubs, works, actor=None):
+    routes = [edge for edge in store.all(c.Connection) if edge.from_hub in hubs or edge.to_hub in hubs]
+    types = {edge.type_id for edge in routes}
+    types.update(key for hub in hubs for key in store.get(c.Hub, hub).inbound)
+    yield from routes
+    for rule in store.all(c.ConnectionType):
+        visible = connections.visible_rule(store, project, rule, addresses=hubs)
+        if visible and (rule.id in types or rule.project == project):
+            yield visible
+    from . import pool
+    for request in pool.in_order(store):
+        if request.work_id not in works:
+            continue
+        if not hubs.intersection((request.from_hub, request.to_hub, request.rules.escalation_hub_id)):
+            continue
+        attempts = [a for a in store.all(c.Attempt) if a.request_id == request.id]
+        if (actor and request.from_hub not in hubs and request.rules.escalation_hub_id not in hubs
+                and not any(a.executor == actor for a in attempts)):
+            continue
+        visible = connections.visible_rule(store, project, request.rules, addresses=hubs, route=request)
+        if visible:
+            yield request.model_copy(update={"rules": visible})
+            yield from attempts

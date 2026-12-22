@@ -42,6 +42,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -77,6 +78,7 @@ WAIT_REMINDER_S = 30 * 60
 _STORAGE_COLUMNS = messagedb.FIELDS
 COLUMNS = _STORAGE_COLUMNS[:-1]
 _RETURN_KEY = "_return_key"
+REQUEST_PREFIX = "ao:deliver:"
 
 #: The sender of a message written on Slightly Parallel's own page.
 OPERATOR = "operator"
@@ -245,6 +247,41 @@ def _public_message(row):
     return {key: row[key] for key in COLUMNS}
 
 
+_CANCELLED = "request_cancelled"
+
+
+def _eligible(root, row):
+    if not row[_RETURN_KEY].startswith(REQUEST_PREFIX):
+        return True
+    if not __package__:  # Capture loads this module by path.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    try:
+        from backend.agentops.message_gate import eligible
+        return eligible(root, row, row[_RETURN_KEY], _CANCELLED)
+    except (ImportError, OSError, ValueError, RuntimeError):
+        row["wait_reason"] = "request_unavailable"
+        return False
+    finally:
+        if not __package__:
+            sys.path.pop(0)
+
+
+class WakeGuard:
+    """Carry a request check across screen/network I/O without exposing the private key."""
+    def __init__(self):
+        self._row = None
+
+    def bind(self, row):
+        self._row = dict(row) if row[_RETURN_KEY].startswith(REQUEST_PREFIX) else None
+
+    @property
+    def bound(self):
+        return self._row is not None
+
+    def allowed(self, root):
+        return self._row is None or _eligible(root, self._row)
+
+
 def _no_stage(name):
     return contextlib.nullcontext()
 
@@ -358,8 +395,8 @@ def clean_text(text: str) -> str:
 BATCH_FIND_IDS_LIMIT = 500
 
 
-def find(data_root: Any, msg_id: str, *, for_write: bool = False) -> dict[str, str] | None:
-    return _find(data_root, "id", msg_id)
+def find(data_root: Any, msg_id: str, guard: WakeGuard | None = None, *, for_write: bool = False) -> dict[str, str] | None:
+    return _find(data_root, "id", msg_id, guard)
 
 
 def find_many(data_root: Any, msg_ids: Any) -> dict[str, dict[str, str]]:
@@ -380,11 +417,13 @@ def find_many(data_root: Any, msg_ids: Any) -> dict[str, dict[str, str]]:
     return out
 
 
-def _find(root, column, value):
+def _find(root, column, value, guard=None):
     if not ledger_path(root).exists():
         return None
     with messagedb.connection(root) as db:
         row = db.execute(f"SELECT * FROM messages WHERE {column}=?", (value,)).fetchone()
+        if guard and row:
+            guard.bind(row)
         return _public_message(row) if row else None
 
 
@@ -622,15 +661,17 @@ def _claim_message(root, mid):
     with _claim_lock(root, row["to_agent"], MESSAGE_LEDGER_LOCK_TIMEOUT_S):
         reconcile(root, actor=row["to_agent"])
         with editing(root, "id=?", (mid,)) as rows:
-            yield rows
+            yield [r for r in rows if _eligible(root, r)]
 
 
-def claim_codex(data_root: Any, msg_id: str, thread: str) -> bool:
+def claim_codex(data_root: Any, msg_id: str, thread: str, guard: WakeGuard | None = None) -> bool:
     with _claim_message(data_root, msg_id) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["delivered_via"] or row["codex_thread"] or row["terminal_state"] or row["strayed"]:
             return False
         row["attempt"] += 1
+        if guard:
+            guard.bind(row)
         row["codex_thread"] = thread
         return True
 
@@ -674,7 +715,7 @@ def begin_terminal(data_root: Any, msg_id: str) -> bool:
     """Before any input reaches the pane, make a later resend unsafe."""
     with editing(data_root, "id=?", (msg_id,)) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
-        if row is None or row["terminal_state"] != "reserved":
+        if row is None or row["terminal_state"] != "reserved" or not _eligible(data_root, row):
             return False
         row["terminal_state"] = "sending"
         return True
@@ -724,13 +765,19 @@ def _merge_observation(row, changes):
     return result
 
 
+def _issuable(root, rows, kind):
+    if kind in ("hook", "waiting"):
+        return [row for row in rows if _eligible(root, row)]
+    return rows
+
+
 @contextmanager
 def _observation(root, folder, where, args, kind, *, timeout: float | None = None):
     if folder is None:
         if not __package__:
             raise ValueError("capture must provide its chat folder for message receipts")
         with editing(root, where, args) as rows:
-            yield rows
+            yield _issuable(root, rows, kind)
         return
     if not (Path(root) / messagedb.RESTORE_LOCK).exists() or not ledger_path(root).exists():
         yield []
@@ -754,7 +801,7 @@ def _observation(root, folder, where, args, kind, *, timeout: float | None = Non
             if row and row["attempt"] == receipt["attempt"]:
                 row.update(_merge_observation(row, receipt["changes"]))
         before = {key: dict(row) for key, row in indexed.items()}
-        yield rows
+        yield _issuable(root, rows, kind)
         for row in rows:
             changes = {key: row[key] for key in _HOOK_FIELDS if row[key] != before[row["id"]][key]}
             if not changes:
@@ -866,31 +913,33 @@ def claim_for_hook(data_root: Any, agent_id: str, folder=None, *, timeout: float
     return out
 
 
-def _stop_pending(rows: list[dict[str, str]], agent_id: str) -> list[dict[str, str]]:
-    return [r for r in rows if r["to_agent"] == agent_id and not r["delivered_via"] and not r["codex_thread"]
-            and not r["terminal_state"]]
-
-
+_STOP_ROWS = "to_agent=? AND delivered_via=''"
 _STOP_PENDING = messagedb.PENDING + " AND to_agent=? AND codex_thread='' AND terminal_state=''"
 
 
+def _stop_pending(root, rows, agent_id):
+    # A capture receipt may have changed delivery state since the SQL read.
+    return [r for r in rows if r["to_agent"] == agent_id and not r["delivered_via"]
+            and not r["codex_thread"] and not r["terminal_state"] and _eligible(root, r)]
+
+
+def _stop_preview(root, agent_id):
+    if not ledger_path(root).exists():
+        return []
+    with messagedb.connection(root) as db:
+        rows = db.execute(f"SELECT * FROM messages WHERE {_STOP_PENDING}", (agent_id,))
+        return _stop_pending(root, map(dict, rows), agent_id)
+
+
 def stop_waiting(data_root: Any, agent_id: str) -> bool:
-    """Would the Stop hook have a message to hand over now? A read only: the
-    hook asks the terminal first (msgdeliver.stop_leaves) only when it would."""
-    if not ledger_path(data_root).exists():
-        return False
-    with messagedb.connection(data_root) as db:
-        return bool(db.execute(f"SELECT 1 FROM messages WHERE {_STOP_PENDING} LIMIT 1", (agent_id,)).fetchone())
+    """Would the Stop hook have a message to hand over now?"""
+    return bool(_stop_preview(data_root, agent_id))
 
 
 def stop_needs_wake(data_root: Any, agent_id: str) -> bool:
     """A pending message the terminal retry loop will not pick up."""
     now = _shared.now_dt()
-    if not ledger_path(data_root).exists():
-        return False
-    with messagedb.connection(data_root) as db:
-        rows = db.execute(f"SELECT * FROM messages WHERE {_STOP_PENDING}", (agent_id,))
-        return any(not retryable(_public_message(row), now) for row in rows)
+    return any(not retryable(row, now) for row in _stop_preview(data_root, agent_id))
 
 
 def stop_opening(row: dict[str, str]) -> str:
@@ -911,8 +960,8 @@ def stop_notice(data_root: Any, agent_id: str, *, opening: bool = False, folder=
     ``opening``: the reason opens with stop_opening's line (Claude Code)."""
     if not ledger_path(data_root).exists():
         return ""
-    with _observation(data_root, folder, "to_agent=? AND delivered_via=''", (agent_id,), "stop", timeout=timeout) as rows:
-        pending = _stop_pending(rows, agent_id)
+    with _observation(data_root, folder, _STOP_ROWS, (agent_id,), "stop", timeout=timeout) as rows:
+        pending = _stop_pending(data_root, rows, agent_id)
         if not pending:
             return ""
         at = now_local()
@@ -1135,6 +1184,13 @@ def inbox(data_root: Any, agent_id: str, recent: int = 10) -> dict[str, list[dic
                 (agent_id,),
             )]
             for row in rows:
+                if row["wait_reason"] == _CANCELLED:
+                    continue
+                reason = row["wait_reason"]
+                if not _eligible(data_root, row):
+                    if row["wait_reason"] != reason:
+                        _update(db, row, {"wait_reason": row["wait_reason"]})
+                    continue
                 if row["codex_thread"] and not row["codex_checked"]:
                     flying.append({k: row[k] for k in ("id", "from_agent", "sent_at", "delivered_at")})
                     continue
@@ -1186,14 +1242,29 @@ def waiting(data_root: Any, now: datetime | None = None) -> list[dict[str, str]]
         return []
     now = now or _shared.now_dt()
     with messagedb.connection(data_root) as db:
-        rows = [_public_message(row) for row in db.execute(
+        rows = [dict(row) for row in db.execute(
             "SELECT * FROM messages WHERE id IN ("
             f"SELECT id FROM messages WHERE {messagedb.PENDING} "
             "UNION "
             "SELECT id FROM messages WHERE archived=0 AND terminal_state IN ('reserved','sending')"
             ") ORDER BY rowid"
         )]
-    return [row for row in rows if row["terminal_state"] in _TERMINAL_IN_FLIGHT or retryable(row, now)]
+    pending = []
+    deferred = []
+    for row in rows:
+        reason = row["wait_reason"]
+        if reason == _CANCELLED:
+            continue
+        if not _eligible(data_root, row):
+            if row["wait_reason"] != reason:
+                deferred.append((row["wait_reason"], row["id"], reason))
+        elif row["terminal_state"] in _TERMINAL_IN_FLIGHT or retryable(row, now):
+            pending.append(_public_message(row))
+    if deferred:
+        with transaction(data_root) as db:
+            db.executemany("UPDATE messages SET wait_reason=? WHERE id=? AND wait_reason=? AND delivered_via=''",
+                           deferred)
+    return pending
 
 
 # Short, safe descriptions for the hook. The UI translates the same codes.
@@ -1264,6 +1335,8 @@ def waiting_messages(data_root: Any) -> list[dict[str, str | int]]:
     waiting: list[dict[str, str | int]] = []
     # Sort only the partial index's matches, even with a large delivered history.
     for row in _rows(data_root, f"rowid IN (SELECT rowid FROM messages WHERE {messagedb.PENDING})"):
+        if row["wait_reason"] == _CANCELLED:
+            continue
         view = _wait_view(row, now)
         if view["reason"] in ("draft", "stall_draft_stuck", "permission", "action"):
             sent = _shared.epoch_of(row["sent_at"])
@@ -1279,7 +1352,8 @@ def remember_waiting(data_root: Any, reasons: dict[str, str]) -> None:
         return
     with transaction(data_root) as db:
         db.executemany("UPDATE messages SET wait_reason=:reason "
-                       "WHERE id=:id AND archived=0 AND delivered_via='' AND wait_reason<>:reason", changes)
+                       "WHERE id=:id AND archived=0 AND delivered_via='' AND wait_reason<>:reason "
+                       "AND wait_reason<>:cancelled", (dict(change, cancelled=_CANCELLED) for change in changes))
 
 
 def claim_wait_notices(data_root: Any, sender: str, folder=None, *, timeout: float | None = None) -> list[dict[str, str]]:

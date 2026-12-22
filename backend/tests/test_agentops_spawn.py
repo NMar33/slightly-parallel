@@ -229,8 +229,7 @@ def test_initial_occupied_path_retries_same_item(setup):
 def test_coordinator_seat_is_not_a_worker_slot(setup):
     e = setup
     e.spec["hub_id"] = e.records(c.Participation)[0].hub_id
-    with pytest.raises(HTTPException):
-        e.run()
+    assert e.run()["error"] == "forbidden"
     assert not e.cli.opened
 
 
@@ -257,8 +256,8 @@ def test_unconfirmed_live_session_still_consumes_capacity(setup):
                   scope=c.Scope(projects=["app"], limits={"spawn": 1}))
     e.cli.fail = "identity"
     assert spawn.run(e.view, ATLAS, e.body, hub=None)["items"][0]["stage"] == "failed"
-    with pytest.raises(HTTPException):
-        spawn.run(e.view, ATLAS, e.body | {"request_id": "L8"}, hub=None)
+    result = spawn.run(e.view, ATLAS, e.body | {"request_id": "L8"}, hub=None)
+    assert result["items"][0]["error"] == "forbidden"
     assert len(e.cli.opened) == 1
 
 

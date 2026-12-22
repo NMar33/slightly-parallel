@@ -6,9 +6,17 @@ Use model_dump(mode="json") for snapshots and model_validate for reads.
 from typing import Literal
 from enum import StrEnum
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, PositiveInt, StrictInt, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, PositiveInt, StrictInt, field_validator
 
 from .. import app_settings, clocktime, membership_fold, msgledger
+
+
+class Check(StrEnum):
+    PASS = "pass"
+    ANSWER = "answer"
+    FINDINGS = "findings"
+    PENDING = "pending"
+    UNKNOWN = "unknown"
 
 
 class ErrorCode(StrEnum):
@@ -37,6 +45,7 @@ Operation = Literal[
 ]
 Start = Literal["go", "wait"]
 Delivery = Literal["soft", "normal", "hard"]
+WorkspaceType = Literal["project", "worktree"]
 Mode = Literal["new", "fork", "inherit"]
 Action = Literal[
     "graph", "manage", "spawn", "delegate", "redelegate", "catalog",
@@ -66,6 +75,12 @@ class Agent(Model):
     name: str | None = None
 
 
+class AffectedTeam(Model):
+    team_id: str
+    name: str
+    project: str
+
+
 class Session(Model):
     session_id: str
     agent_id: str | None
@@ -74,6 +89,9 @@ class Session(Model):
     cwd: str | None = None
     working_project: str | None = None
     last_write_project: str | None = None
+    last_write_at: AwareDatetime | None = None
+    last_write_source: Literal["capture"] | None = None
+    affected_teams: list[AffectedTeam] | None = None
 
 
 class Membership(Model):
@@ -130,7 +148,13 @@ class ProjectSettings(ModelSettings):
     registry: bool = False
     create_roots: list[str] = []
     scan_roots: list[str] = []
+    scan_interval_minutes: StrictInt = Field(default=60, ge=0)
+    escalation_minutes: StrictInt = Field(default=60, gt=0)
     base: str | None = None
+
+    @property
+    def scan_active(self) -> bool:
+        return self.registry and bool(self.scan_roots) and self.scan_interval_minutes > 0
 
 
 class View(Record):
@@ -206,6 +230,7 @@ class Grant(Record):
 
 
 class ConnectionType(Record):
+    project: str | None = None
     purpose: str
     sender_instruction: str
     receiver_instruction: str
@@ -342,9 +367,11 @@ class Attempt(Record):
     outcome: str | None = None
     evidence: str | None = None
     findings: list[str] = []
+    late_results: list[Fields] = []
 
 
 class Workspace(Record):
+    workspace_type: WorkspaceType | None = None
     project: str
     directory: str
     writer_id: str | None = None
@@ -357,6 +384,7 @@ class Workspace(Record):
 
 class Resource(Record):
     project: str
+    repository: str | None = None
     kind: Literal["branch", "worktree", "directory", "environment"]
     address: str
     purpose: str
@@ -473,3 +501,4 @@ class Snapshot(Model):
     sessions: list[Session] = []
     actions: dict[str, Actions] = {}
     states: dict[str, State] = {}
+    scan: Fields | None = None

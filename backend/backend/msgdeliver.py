@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from . import ultralog
+from .agentops.freeze import replacing, socket_delivery
 from . import app_settings, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, stall, tablink, termlib
 from .file_safety import FileSafetyError, acquire_flock
 from .hookshared import agent_tool_of, epoch_of, process_started
@@ -377,10 +378,24 @@ WHY_WORKING = "the agent is working or is a helper"
 _PASSING = (WHY_INPUT, WHY_COPY_MODE, WHY_BUSY)
 
 
+def _close_missed_stop(data_root: Path, agent_id: str, meta: dict[str, Any]) -> bool:
+    """Close the chat's open turn when its Stop was missed. Reads every tab and its
+    processes, seconds on a busy server: never under a terminal's input lock,
+    where the operator's next key waits."""
+    if meta.get("pending_turn") is None or meta.get("helper"):
+        return False
+    stuck = stall.stuck_turn(data_root, agent_id)
+    if stuck is None:
+        return False
+    # A replacement may have begun during the search. It and the close exclude each other.
+    with socket_delivery(data_root, str(stuck["sid"])) as available:
+        return available and close_stuck_turn(data_root, stuck)
+
+
 def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
-           columns: int = 0, terminal_sid: str = "", recording: bool = False,
+           columns: int = 0, terminal_sid: str = "",
            draft_text: str | None = None, reject_stash: bool = False,
-           draft_probe: bool = False) -> tuple[str, dict[str, str] | None, str]:
+           draft_probe: bool = False, input_locked: bool = False) -> tuple[str, dict[str, str] | None, str]:
     if termlib.tmux_path() is None:
         return "", None, "no tmux"
     meta = chat_meta(data_root, agent_id)
@@ -389,17 +404,10 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     tool = str(meta.get("tool") or "")
     if terminal_sid and tool != "codex":
         return "", None, WHY_NO_TERMINAL
-    if (
-        not draft_probe
-        and draft_text is None
-        and meta.get("pending_turn") is not None
-        and not meta.get("helper")
-    ):
-        stuck = stall.stuck_turn(data_root, agent_id)
-        if stuck is not None and close_stuck_turn(data_root, stuck):
-            meta = chat_meta(data_root, agent_id)
-            if meta is None:
-                return "", None, "no such chat"
+    if not input_locked and _close_missed_stop(data_root, agent_id, meta):
+        meta = chat_meta(data_root, agent_id)
+        if meta is None:
+            return "", None, "no such chat"
     if idle_only and (meta.get("pending_turn") is not None or meta.get("helper")):
         return "", None, WHY_WORKING
     if idle_only and tool == "codex" and not meta.get("prompt_hook"):
@@ -439,7 +447,7 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         return sid, None, WHY_COPY_MODE
     if pane["in_mode"] != "0":
         return sid, None, WHY_FOREIGN
-    if not recording and termlib.operator_editing(data_root, sid):
+    if termlib.operator_editing(data_root, sid):
         return sid, None, WHY_BUSY
     try:
         return _check_screen(
@@ -607,6 +615,7 @@ def _guarded_pane_action(data_root: Path, sid: str, pane: dict[str, str], action
 
 def _submit_checked(data_root: Path, sid: str, pinned: dict[str, str], agent: str, buf: str, *,
                     idle_only: bool = False, columns: int = 0,
+                    guard: msgledger.WakeGuard | None = None,
                     submit: Callable[[dict[str, str]], bool | None] | None = None) -> tuple[bool | None, str]:
     # A message fallback pins the tab found by process proof. Keep-alive
     # already selected its tab through its own idle-only check.
@@ -617,15 +626,18 @@ def _submit_checked(data_root: Path, sid: str, pinned: dict[str, str], agent: st
         return False, why if current == sid else ""
     try:
         with acquire_flock(termlib.input_lock(data_root, sid), timeout_s=0):
-            if termlib.operator_editing(data_root, sid):
+            if replacing(data_root, sid) or termlib.operator_editing(data_root, sid):
                 return False, WHY_BUSY
+            if guard and not guard.allowed(data_root):
+                return False, "request no longer available"
             result = _submit(data_root, sid, pane, buf) if submit is None else submit(pane)
             return result, ""
     except FileSafetyError:
         return False, WHY_BUSY
 
 
-def _type(data_root: Path, sid: str, pinned: dict[str, str], row: dict[str, str]) -> tuple[bool | None, str]:
+def _type(data_root: Path, sid: str, pinned: dict[str, str], row: dict[str, str],
+          guard: msgledger.WakeGuard | None = None) -> tuple[bool | None, str]:
     """Type one message into the pane we hold the lock of: its text goes
     into a tmux buffer first (no input reaches the pane), then one ledger
     write claims it and marks a resend unsafe, then the paste and Enter.
@@ -646,7 +658,8 @@ def _type(data_root: Path, sid: str, pinned: dict[str, str], row: dict[str, str]
             sent = False
             return False, "taken by another way meanwhile"
         try:
-            sent, why = _submit_checked(data_root, sid, pinned, claimed["to_agent"], buf)
+            options: dict[str, Any] = {"guard": guard} if guard else {}
+            sent, why = _submit_checked(data_root, sid, pinned, claimed["to_agent"], buf, **options)
         except termlib.TmuxError as exc:
             sent, why = None, str(exc)
         _in_stage("ledger", msgledger.finish_terminal)(data_root, row["id"], sent=sent is True, untouched=sent is False)
@@ -716,7 +729,9 @@ def _clear_draft_stuck(root: Path, sid: str) -> None:
 
 
 def _draft_check(root: Path, sid: str, agent: str, **kwargs: Any) -> dict[str, str] | None:
-    current, pane, _ = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "", **kwargs)
+    """The pane for a draft's next step. Its callers hold the input lock."""
+    current, pane, _ = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "",
+                              input_locked=True, **kwargs)
     return pane if current == sid else None
 
 
@@ -900,6 +915,8 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
     """
     try:
         with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
+            if replacing(root, sid):
+                return None, None
             if draftdelivery.saved(root, sid):
                 _note_draft_stuck(root, sid, agent, "saved_draft_pending")
                 return None, None
@@ -1240,7 +1257,14 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
     """Recover into a proved empty editor, leaving the saved copy on any ambiguity."""
     record: dict[str, Any] | None = None
     try:
+        if automatic is not None and replacing(root, sid):
+            return False
+        if waiting := draftdelivery.saved(root, sid):
+            owner = str(waiting.get("agent_id") or "")
+            _close_missed_stop(root, owner, chat_meta(root, owner) or {})
         with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
+            if automatic is not None and replacing(root, sid):
+                return False
             record = draftdelivery.saved(root, sid)
             if not record:
                 draftdelivery.manual(root, sid)
@@ -1275,7 +1299,8 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
                     if time.monotonic() >= automatic.settle_until:
                         _retire_automatic(root, sid, record)
                     return False
-            current, pane, why = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "")
+            current, pane, why = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "",
+                                        input_locked=True)
             if pane is None or current != sid:
                 if automatic is not None:
                     mapped = _pane(root, sid)
@@ -1440,7 +1465,8 @@ def _verify_codex_draft(root: Path, sid: str, agent: str, identity: tuple[str, .
 
 
 def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
-    row = _in_stage("ledger", msgledger.find)(data_root, msg_id)
+    guard = msgledger.WakeGuard()
+    row = _in_stage("ledger", msgledger.find)(data_root, msg_id, guard)
     if row is None or row["delivered_via"]:
         return False, "taken by another way meanwhile"
     if row["codex_thread"]:
@@ -1459,6 +1485,8 @@ def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
     current, pane, why = _check(data_root, agent, idle_only=codex, terminal_sid=sid if codex else "")
     moved = None
     if current == sid and pane is None and why == WHY_INPUT:
+        if not guard.allowed(data_root):
+            return False, "request no longer available"
         pane, moved = _move_draft(data_root, sid, agent)
     else:
         _clear_draft_stuck(data_root, sid)
@@ -1468,7 +1496,10 @@ def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
         return False, "the chat's terminal changed"
     ok: bool | None = False
     try:
-        ok, why = _type(data_root, sid, pane, row)
+        if guard.bound:
+            ok, why = _type(data_root, sid, pane, row, guard)
+        else:
+            ok, why = _type(data_root, sid, pane, row)
     finally:
         if moved is not None:
             draftdelivery.keep_for_automatic_restore(data_root, sid, moved)
@@ -1577,7 +1608,11 @@ def _try_delivery(data_root: Path, msg_id: str, seen: dict[str, str] | None = No
     if row["delivered_via"]:
         return False, "already delivered"
     try:
-        return _in_stage("codex", codexdelivery.try_delivery)(data_root, row, chat_meta(data_root, row["to_agent"]) or {})
+        meta = chat_meta(data_root, row["to_agent"]) or {}
+        with socket_delivery(data_root, meta.get("terminal")) as available:
+            if not available:
+                return False, WHY_BUSY
+            return _in_stage("codex", codexdelivery.try_delivery)(data_root, row, meta)
     except codexdelivery.SocketUnavailable:
         sent, why = try_terminal(data_root, msg_id)
         return (False, codexdelivery.SOCKET_UNAVAILABLE) if why == WHY_NO_TERMINAL else (sent, why)

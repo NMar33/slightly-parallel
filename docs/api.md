@@ -1691,6 +1691,8 @@ not apply here because agents never call these.
   `shortcut`, each true or false. Answers: `changed` (the files written or
   removed), `computer`. A test server (`SP_SANDBOX=1`) answers 409.
 - `POST /api/setup/codex` — install or remove the global Codex notify hook.
+  If legacy Codex notify cannot load `project_dir.py`, it skips the turn
+  and logs a capture error without the turn text.
   Body: `action`, `dry_run`. Answers: `action`, `file`, `file_action`,
   `line`, `status`. This route and integration with `write_codex_hooks`
   return 422 when they read an unreadable Codex config. The error names
@@ -2934,6 +2936,20 @@ The operator page calls `POST /api/agentops/ops_read` with `project` and optiona
 objects, agents, sessions and available or blocked actions. When team mode is
 off, no team or role is returned. The page requires the operator cookie.
 
+Only the operator can include `terminal_id` in ops_read to observe that one linked
+terminal's absolute `cwd`. The longest matching registered directory gives
+`working_project` only for a unique project where the chat still has membership.
+The agent's `home` is independent. On a session, `last_write_source` of `capture`
+identifies `last_write_project` and `last_write_at` as the last recorded chat
+turn. This timestamp says nothing about task updates. Unknown facts are null.
+
+For a termination confirmation, the operator can send `finish_terminal_id`
+instead of `terminal_id`. The linked session returns `affected_teams` with
+team_id, name and project for each active participation in an accessible
+project. Paused teams are included and archived teams are omitted. An empty
+list means no affected teams. Null means the list was unavailable or not
+requested. This read does not stop the session.
+
 The operator can send a project and a unique request_id with these commands.
 A retry uses the same body. A changed body needs a new request_id.
 
@@ -2957,17 +2973,101 @@ under after. Submit the original body without preview to commit. The
 server rechecks permissions and versions. A version conflict includes
 version and changed, an ordered list of change reasons.
 
-`POST /api/agentops/ops_spawn` starts one new chat in a named team and hub.
-Send project, team_id, request_id and one item in items with key, name,
-role_id, hub_id, cli, mode (new), start (wait or go), and workspace.
-A retry of an eligible failed item supplies its ID in retry and a fresh
-request_id. Replaying an existing request_id returns the same launch.
+Team mode adds three project commands to HTTP and MCP. Send a request_id
+for each command. Use preview to check changes without reserving a place.
+
+- `POST /api/agentops/ops_work` creates a job for a participation_id and
+  goal. The assigned agent can accept, start, wait or complete it using
+  assignment and expected_version. A waiting start needs go. Revise the
+  work with its own version. A coordinator can decide an escalated request.
+- `POST /api/agentops/ops_request` submits a work revision from one hub
+  to another with a connection_id or an approved one-time type_id. The
+  expected_version is the work version on submission and the request
+  version on cancel, replace or handover. Omit to_hub to list routes.
+- `POST /api/agentops/ops_result` identifies the exact request, attempt,
+  round and revision. The executor can accept, start, wait or record an
+  outcome with evidence. A late result stays in the attempt history.
+- `POST /api/agentops/ops_team` uses team_id, expected_version and action
+  (pause, resume or archive). A graph grant must cover the whole team.
+  Preview includes the issuer, grant ID, pending requests and assignments.
+- `POST /api/agentops/ops_intent` takes work, purpose, role, round and
+  optional model and count. Link a known launch by work, intent_id and
+  external_id. A declaration alone does not confirm a launch.
+
+`POST /api/agentops/ops_spawn` launches a batch for one team. Supply
+project, team_id, request_id and items. Each item has a distinct key.
+Use defaults for shared values. Each item can override name, role_id,
+hub_id, cli, mode, start and workspace. Read the outcome of each item.
+To retry one eligible failure, send its ID in retry, expected_version,
+one matching item and a fresh request_id. After a workspace or worktree
+failure you can change workspace.path. Keep every other parameter
+unchanged. Replaying an existing
+request_id returns the same launch.
+
+When actions for the team include preview_spawn, set preview to true
+for a new batch to check permissions and see each item's parameters,
+model_source and preflight errors. This does not reserve or start a chat.
+Preview is unavailable on retry.
 SP guards against parent directory renames and substitution before and
 during git worktree add, but a process running as the same user that
 deliberately changes a directory in place is outside this protection.
+
+`POST /api/agentops/ops_replace` takes participation_id, expected_version
+and to. Use preview before transferring. A workspace transfers by default
+and needs workspace_version, transfer authority and a verified writer stop.
+If the stop cannot be verified, keep the current assignment or explicitly
+set transfer to false and prepare a separate copy. Unsaved changes may
+remain in the old copy. The successor needs a workspace before go.
+Replacement notifies both participants without stopping their sessions.
+Only the operator or a member of the managing hub with independent graph
+authority can replace a coordinator. For ops_team and ops_replace,
+send the preview cursor as expected_cursor to reject intervening edits.
+A cursor conflict identifies cursor in fields, while launch items use
+expected settings and report which settings changed.
+The shared project directory stays available to both participants.
+Omit transfer or set it to false for that directory. SP cannot prevent
+the former participant from continuing to write there.
+A replacement can receive a new role_id with role_version, a scoped grant
+and a brief. The new assignment requires fresh acceptance and go.
+
+With Registry enabled, the current writer can confirm a voluntary stop
+using `POST /api/agentops/ops_resource` with action stop_writer,
+participation_id, expected_version of the workspace and request_id.
+Preview checks the same command without releasing the writer. A stop
+leaves ownership in place and blocks go and start until reassignment.
+
+With Registry enabled, ops_read includes project resources, active uses and
+workspaces, even when team mode is off. Each resource includes owner history
+and remaining_users. The count includes people hidden from this reader.
+The scan field reports the latest published check. Reading never starts one.
+
+The same route accepts register with kind environment, address, purpose,
+expires_at (timestamp with offset or null for permanent) and optional work_ids.
+It records the existing environment and the owner's use. A member can register
+for themselves. Acting for another owner requires create_resource or operator
+access. A 409 occupied response can include owner_id for a currently visible
+owner. Stored launch items omit this ID because access can change.
+Use actions use and stop_use with resource_id, expected_version and optional
+workspace_id to change your own use. The operator identifies the member with
+to on each of these environment actions. Each command requires request_id.
+
+Use resource_id and expected_version to extend a deadline (expires_at or
+null), transfer responsibility (to), or release a resource (reason). Transfer
+does not give permission to write. With other users still active, release
+ends only the caller's use. The response includes status and remaining_users.
+Preview first and supply the returned cursor as expected_cursor to detect
+intervening changes. No action removes the physical resource.
 
 The operator sets project tiers and model_defaults in ops_config settings.
 Each tier maps a name to cli, model and optional reasoning. A team graph
 editor can set model_defaults with ops_graph. A defaults object accepts
 cli, model or tier, and reasoning. Sending an empty object clears the
 selection. The server stores these preferences separately from grants.
+
+For ops_access with an explicit role_id, send expected_role_version
+to check the template as well as expected_version for the binding.
+Operator ops_read marks each Workspace with workspace_type (project or worktree).
+Older records use matching visible launch parameters or null when uncertain.
+
+The operator's ops_read returns the pinned role_name, effective fields
+and their sources on each AgentRole.

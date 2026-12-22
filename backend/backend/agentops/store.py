@@ -32,6 +32,7 @@ class Store:
         self.view_store = view_store
         self._pending = []
         self._receipt = None
+        self.input_guard: tuple[str, int, str] | None = None
 
     @staticmethod
     def exists(root):
@@ -69,6 +70,7 @@ class Store:
                     reader._uncertain = uncertainty(folder, len(state.events), reader._leases)
                     yield reader
                     return
+                interrupted = False
                 with runtime(folder, len(state.events)) as (db, uncertain):
                     store = cls(state, actor, view_store, db, uncertain)
                     yield store
@@ -78,11 +80,34 @@ class Store:
                         values = (actor, c.timestamp(), *receipt, encode(store._pending), reason)
                         if any(len(cell) > csv.field_size_limit() for cell in values):
                             raise HTTPException(413, "Command exceeds CSV field size")
-                        ledger.append(state, values)
+                        if store.input_guard is None:
+                            ledger.append(state, values)
+                        else:
+                            from .. import termlib
+                            sid, revision, seat_id = store.input_guard
+                            if not termlib.commit_operator_action(
+                                    root, sid, revision, lambda: ledger.append(state, values)):
+                                # Still under the journal lock. Publish only the input fact,
+                                # never the rejected command, its receipt or its draft changes.
+                                db.rollback()
+                                cls._record_input(ledger, state, db, seat_id)
+                                interrupted = True
                         db.execute("UPDATE checkpoint SET cursor=?", (len(state.events),))
-                        state.project(folder)
+                        if not interrupted:
+                            state.project(folder)
+                if interrupted:
+                    refuse(c.ErrorCode.RECONCILIATION_REQUIRED,
+                           "Operator input during replacement. Confirm the writer stop again.", 409)
         except (sqlite3.Error, csvio.DamagedFile, OSError):
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "AgentOps storage unavailable", 503)
+
+    @classmethod
+    def _record_input(cls, ledger, state, db, seat_id):
+        fact = cls(state, "operator", db=db)
+        fact.add(c.Observation, "operator input", source="cli", external_id=seat_id,
+                 at=c.timestamp(), fact="operator_input")
+        ledger.append(state, ("operator", c.timestamp(), "internal", "", "", "",
+                              encode(fact._pending), "operator input"))
 
     @property
     def cursor(self):
@@ -91,6 +116,20 @@ class Store:
     def events(self, after=0):
         return [c.Event(cursor=i, id=e, object_id=key, version=v, actor=a, at=t, reason=r)
                 for i, (e, key, v, a, t, r) in enumerate(self._state.events[after:], after + 1)]
+
+    def owner_history(self, resource: c.Resource) -> list[dict]:
+        """Committed transitions only, with membership checked at read time."""
+        from .access import visible_agent
+
+        visible = {}
+        result = []
+        for at, owner, version in self._state.owners.get(resource.id, ()):
+            if version > resource.version:
+                break
+            if owner not in visible:
+                visible[owner] = visible_agent(self.view_store, owner, resource.project)
+            result.append({"at": at, "owner": visible[owner], "version": version})
+        return result
 
     def needs_reconciliation(self, record):
         if record is None:

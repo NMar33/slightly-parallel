@@ -1,0 +1,366 @@
+"""Authenticated terminal views share a fake PTY and one focus generation."""
+from types import SimpleNamespace
+
+import pytest
+from anyio import fail_after
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from backend import memory_index, watcher
+from backend.agentops import mirrors
+from backend.routers import terminal
+from backend.server import create_app
+
+
+@pytest.fixture
+def screen(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    (root / "projects" / "Atlas").mkdir(parents=True)
+    access = {"Atlas", "Nova"}
+    state = SimpleNamespace(skips={}, members=lambda _: access, origins=lambda _: ())
+    sizes, writes = [], []
+    sid = "abcd1234"
+    session = SimpleNamespace(subscribers=set(), buffer=bytearray(), fd=-1, closed=False,
+                              resize=lambda *size: sizes.append(size), write=lambda data: writes.append(data) or "written")
+    app = create_app(data_root=root, watch=False)
+    with TestClient(app) as client:
+        monkeypatch.setattr(terminal, "enabled", lambda _: True)
+        monkeypatch.setattr(terminal, "_run_plain", lambda *a, **k: None)
+        monkeypatch.setattr(mirrors.mode, "team_enabled", lambda _: True)
+        monkeypatch.setattr(mirrors.memberships, "current", lambda _: state)
+        hub = app.state.terminal_hub
+        row = dict(agent_id="ag-00000001", backend="plain", project="Atlas")
+        hub.sessions[sid] = session
+        calls = []
+        handler = watcher.DebouncedHandler(lambda: None, root=root)
+        monkeypatch.setattr(handler, "_schedule", lambda: None)
+        monkeypatch.setattr(handler, "_chat_meta_changed", lambda _: None)
+        app.state.watchers.append(SimpleNamespace(_handler=handler))
+        monkeypatch.setattr(hub, "listed", lambda *a, **k: calls.append(k["fresh_links"]) or row)
+        monkeypatch.setattr(hub, "attach", lambda *a: (row, sid, session, False, ""))
+        monkeypatch.setattr(hub, "note_opened", lambda *a: None)
+        monkeypatch.setattr(mirrors.termlib, "get", lambda *a: row)
+        token = client.get("/api/terminal/state").json()["token"]
+        path = f"/ws/terminal/{sid}?token={token}&input_ready=1"
+        first = path + "&view_id=aov_00000001&window_id=Vega&project=Atlas"
+        second = path + "&view_id=aov_00000002&window_id=Sol&project=Nova"
+        yield SimpleNamespace(connect=client.websocket_connect, first=first, second=second, path=path,
+                              sizes=sizes, writes=writes, access=access, session=session, hub=hub, row=row,
+                              root=root, calls=calls, handler=handler, state=state)
+        app.state.watchers.pop()
+        hub.sessions.pop(sid, None)
+
+
+def receive(ws):
+    async def read():
+        with fail_after(3):
+            message = await ws._send_rx.receive()
+            ws._raise_on_close(message)
+            return message
+
+    import json
+    return json.loads(ws.portal.call(read)["text"])
+
+
+def focus(ws, cols):
+    ws.send_json(dict(type="focus", cols=cols, rows=30))
+    return receive(ws)
+
+
+def test_switch(screen):
+    e = screen
+    with e.connect(e.first) as first:
+        assert receive(first)["type"] == "terminal-ready"
+        assert receive(first)["view_id"] is None
+        before = focus(first, 80)
+        with e.connect(e.second) as second:
+            assert receive(second)["type"] == "terminal-ready"
+            assert receive(second) == receive(first) == before | {"view_count": 2}
+            assert e.sizes == [(80, 30)]
+            now = focus(second, 120)
+            assert receive(first) == now and now["generation"] > before["generation"]
+            first.send_json(dict(type="input", data="Atlas", generation=before["generation"]))
+            first.send_json(dict(type="resize", cols=90, rows=30, generation=before["generation"]))
+            first.send_bytes(b"Sol")
+            second.send_json(dict(type="input", data="Vega", typed=False, generation=now["generation"]))
+            second.send_json(dict(type="blur", generation=now["generation"]))
+            assert receive(first) == receive(second)
+            assert e.writes == [b"Vega"] and e.sizes == [(80, 30), (120, 30)]
+            assert focus(first, 90)["generation"] > now["generation"]
+        assert not e.session.closed
+    with e.connect(e.first) as reopened:
+        assert receive(reopened)["type"] == "terminal-ready"
+        assert receive(reopened)["view_id"] is None
+        assert focus(reopened, 80)["generation"] > now["generation"]
+
+
+def test_revoke_quiet_owner(screen):
+    e = screen
+    with e.connect(e.first) as first, e.connect(e.second) as second:
+        receive(first)
+        receive(first)
+        receive(first)
+        receive(second)
+        receive(second)
+        current = focus(second, 100)
+        assert receive(first) == current
+        e.access.remove("Nova")
+        memory_index.bump_access_epoch(e.root)
+        with pytest.raises(WebSocketDisconnect) as error:
+            receive(second)
+        assert error.value.code == 4403
+        assert receive(first)["view_id"] is None
+        with e.connect(e.second) as retry, pytest.raises(WebSocketDisconnect) as denied:
+            receive(retry)
+        assert denied.value.code == 4403
+
+
+def test_legacy_and_duplicate(screen, monkeypatch):
+    e = screen
+    with e.connect(e.first) as mirror:
+        assert receive(mirror)["type"] == "terminal-ready"
+        for path in (e.first, e.path):
+            with e.connect(path) as blocked, pytest.raises(WebSocketDisconnect) as denied:
+                receive(blocked)
+            assert denied.value.code == 4410
+    monkeypatch.setattr(mirrors.mode, "team_enabled", lambda _: False)
+    with e.connect(e.path) as one, e.connect(e.path) as two:
+        e.calls.clear()
+        assert receive(one) == receive(two) == {"type": "terminal-ready"}
+        assert not e.calls and not getattr(e.handler, "terminal_views", None)
+
+
+def test_tmux_one_client(screen, monkeypatch):
+    e = screen
+    calls = []
+    e.row["backend"] = "tmux"
+    monkeypatch.setattr(mirrors.termlib, "pane_pos", lambda *_: {"cols": 87, "rows": 25})
+    e.session.close = lambda: calls.append("detach")
+    e.session.pid = 42
+
+    def read(root, operation, *args):
+        if operation == "list-clients":
+            return SimpleNamespace(stdout="42 /dev/pts/1")
+        assert operation == "refresh-client" and args == ("-t", "/dev/pts/1")
+        calls.append("redraw")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(mirrors.termlib, "tmux_read", read)
+
+    def attach(root, sid, cols, rows, socket):
+        calls.append((cols, rows))
+        e.hub.clients[sid] = e.session
+        return e.row, sid, e.session, True, ""
+
+    async def pump(session, ready):
+        calls.append("pump")
+        ready.set()
+
+    monkeypatch.setattr(e.hub, "attach", attach)
+    monkeypatch.setattr(terminal, "_pump", pump)
+    with e.connect(e.first) as first:
+        receive(first)
+        assert receive(first)["cols"] == 87
+        e.session.buffer.extend(b"Vega")
+        with e.connect(e.second) as second:
+            assert receive(second)["type"] == "terminal-ready"
+            assert receive(second) == receive(first)
+            assert len(e.session.subscribers) == 2
+        assert calls == [(87, 25), "pump", "redraw"]
+        assert len(e.session.subscribers) == 1
+    assert calls == [(87, 25), "pump", "redraw", "detach"]
+
+
+def test_revoked_input_and_output(screen):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        event = focus(view, 100)
+        peer, = e.session.subscribers
+        e.access.clear()
+        memory_index.bump_access_epoch(e.root)
+        with pytest.raises(WebSocketDisconnect):
+            view.portal.call(peer.send_bytes, b"Vega")
+        with pytest.raises(WebSocketDisconnect) as denied:
+            receive(view)
+        assert denied.value.code == 4403
+    e.access.add("Atlas")
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        current = focus(view, 80)
+        assert current["generation"] != event["generation"]
+        e.access.clear()
+        memory_index.bump_access_epoch(e.root)
+        view.send_json(dict(type="input", data="Vega", generation=current["generation"]))
+        with pytest.raises(WebSocketDisconnect):
+            receive(view)
+        assert not e.writes
+
+
+@pytest.mark.parametrize("change", ["meta", "listing", "moved", "deleted", "ledger"])
+def test_agent_changes_with_open_socket(screen, change):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        event = focus(view, 80)
+        e.row["agent_id"] = "ag-00000002"
+        folder = e.root / "projects" / "Atlas" / "chats" / "ag-00000001"
+        if change == "listing":
+            e.hub.mirror_listing("abcd1234", e.row["agent_id"])
+        elif change == "moved":
+            e.handler.on_any_event(watcher.DirMovedEvent(str(folder), str(folder.parent / "Nova")))
+        elif change == "deleted":
+            e.handler.on_any_event(watcher.DirDeletedEvent(str(folder)))
+        else:
+            path = folder / "meta.json" if change == "meta" else mirrors.memberships.ledger(e.root)
+            e.handler.on_any_event(watcher.FileModifiedEvent(str(path)))
+        view.send_json(dict(type="input", data="Sol", generation=event["generation"]))
+        with pytest.raises(WebSocketDisconnect) as denied:
+            receive(view)
+        assert denied.value.code == 4403 and not e.writes
+
+
+def test_revoke_after_input_was_dequeued(screen):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        focus(view, 80)
+        peer, = e.session.subscribers
+        pending = peer.guarded(e.session.write)
+        e.access.clear()
+        memory_index.bump_access_epoch(e.root)
+        with pytest.raises(WebSocketDisconnect):
+            pending(b"Sol")
+        assert not e.writes
+
+
+def test_hot_path_uses_only_epoch(screen):
+    e = screen
+    index = memory_index.access_index(e.root)
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        event = focus(view, 80)
+        peer, = e.session.subscribers
+        e.calls.clear()
+        count = index.refresh_count
+        for _ in range(4):
+            view.send_json(dict(type="input", data="Sol", generation=event["generation"]))
+            view.portal.call(peer.send_bytes, b"Sol")
+            assert view.receive_bytes() == b"Sol"
+        view.send_json(dict(type="resize", cols=99, rows=30, generation=event["generation"]))
+        assert receive(view)["cols"] == 99
+        assert e.writes == [b"Sol"] * 4 and not e.calls and index.refresh_count == count
+        memory_index.bump_access_epoch(e.root)
+        view.portal.call(peer.send_bytes, b"Sol")
+        assert view.receive_bytes() == b"Sol" and e.calls == [True]
+    assert not e.handler.terminal_views
+
+
+def test_previous_agent_screen_is_private(screen):
+    e = screen
+    with e.connect(e.first) as first:
+        receive(first)
+        receive(first)
+    e.session.buffer.extend(b"Atlas")
+    e.row["agent_id"] = "ag-00000002"
+    e.access.remove("Atlas")
+    with e.connect(e.second) as other:
+        assert receive(other) == {"type": "terminal-ready"}
+
+
+def test_slow_write_does_not_hold_focus(screen):
+    from threading import Event
+
+    e = screen
+    gate, started = Event(), Event()
+
+    def slow(data):
+        started.set()
+        assert gate.wait(8)
+        return "written"
+
+    e.session.write = slow
+    with e.connect(e.first) as first:
+        receive(first)
+        receive(first)
+        current = focus(first, 80)
+        with e.connect(e.second) as second:
+            receive(second)
+            receive(second)
+            receive(first)
+            first.send_json(dict(type="input", data="Vega", generation=current["generation"]))
+            try:
+                assert started.wait(3)
+                assert focus(second, 100)["view_id"] == "aov_00000002"
+            finally:
+                gate.set()
+
+
+def test_epoch_read_does_not_wait_for_refresh(screen):
+    from threading import Event, Thread
+
+    index = memory_index.access_index(screen.root)
+    release, ready = Event(), Event()
+
+    def hold():
+        with index._lock:
+            ready.set()
+            release.wait(5)
+
+    worker = Thread(target=hold)
+    worker.start()
+    try:
+        assert ready.wait(3)
+        assert index.known_access_epoch(blocking=False) is None
+    finally:
+        release.set()
+        worker.join()
+    assert index.known_access_epoch() is not None
+
+
+def test_access_revision_changes_in_flight(screen, monkeypatch):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        event = focus(view, 80)
+        peer, = e.session.subscribers
+        peer.input_generation = event["generation"]
+        listed = e.hub.listed
+        changes = [True]
+
+        def concurrent(*args, **kwargs):
+            if changes:
+                changes.pop()
+                memory_index.bump_access_epoch(e.root)
+            return listed(*args, **kwargs)
+
+        monkeypatch.setattr(e.hub, "listed", concurrent)
+        memory_index.bump_access_epoch(e.root)
+        peer.guarded(e.session.write)(b"Sol")
+        assert e.writes == [b"Sol"] and not changes
+        view.portal.call(peer.send_bytes, b"Vega")
+        assert view.receive_bytes() == b"Vega"
+
+
+@pytest.mark.parametrize("change", ["registry", "origin"])
+def test_binding_before_rebuild(screen, change):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        if change == "registry":
+            e.row["agent_id"] = "ag-00000002"
+            path = e.root / mirrors.termlib.FOLDER / mirrors.termlib.REGISTRY
+        else:
+            e.state.origins = lambda _: ("Atlas",)
+            path = e.root / "projects" / "Atlas" / "chats" / e.row["agent_id"] / "meta.json"
+        e.handler.on_any_event(watcher.FileModifiedEvent(str(path)))
+        with pytest.raises(WebSocketDisconnect):
+            view.portal.call(peer.send_bytes, b"Nova")

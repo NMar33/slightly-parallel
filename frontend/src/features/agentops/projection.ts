@@ -1,4 +1,7 @@
-import { useProjectView } from './snapshot'
+import { useEffect, useReducer, useState } from 'react'
+import { useSettingsValues } from '../../lib/settings'
+import type { WindowViews } from './windowViews'
+import { MODE, useProjectView } from './snapshot'
 import { useWindowPref } from '../../lib/uiPrefs'
 import { laneOf, type AquaSession, type Group } from '../aqua/app/model'
 import type { TeamView } from './view'
@@ -41,7 +44,7 @@ function parse(raw: string | null): Record<string, string> {
 
 /** Keep all layout choices on this browser, alongside the existing Aqua window layout. */
 export function useTeamStrip(project: string) {
-  const data = useProjectView(project).view
+  const { mode, view: data } = useProjectView(project)
   const enabled = !!project && data?.enabled === true && data.project === project
   const teams = enabled ? data.teams : []
   const [prefs, save] = useWindowPref('sp-aqua-window-layout-teams', parse, JSON.stringify)
@@ -55,7 +58,7 @@ export function useTeamStrip(project: string) {
     return team ? JSON.stringify([team.id, sid]) : sid
   }
   return {
-    enabled, grouped, teams, active, view: enabled ? data : null,
+    mirrors: mode === true, enabled, grouped, teams, active, view: enabled ? data : null,
     mode: (mode: 'group' | 'team') => set(key('mode'), mode),
     collapsed: (id: string) => prefs[key('open', id)] !== 'yes',
     toggle: (id: string) => save(old => {
@@ -67,4 +70,20 @@ export function useTeamStrip(project: string) {
     },
     sections: (manual: Section[], tabs: AquaSession[], sessions: AquaSession[]) => grouped ? teamSections(teams, tabs, sessions) : manual,
   }
+}
+
+export function useWindowViews(sessions: AquaSession[], loaded: boolean) {
+  const enabled = useSettingsValues()?.[MODE] === true
+  const [views, setViews] = useState<WindowViews>()
+  const [, update] = useReducer((n: number) => n + 1, 0)
+  useEffect(() => {
+    if (!enabled) { setViews(undefined); return }
+    let live = true
+    void import('./windowViews').then(({ WindowViews }) => {
+      if (live) setViews(new WindowViews(update))
+    })
+    return () => { live = false }
+  }, [enabled])
+  useEffect(() => { if (loaded) views?.prune(sessions) }, [views, loaded, sessions])
+  return enabled ? views : undefined
 }

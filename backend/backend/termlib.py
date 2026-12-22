@@ -573,9 +573,21 @@ def editor_of(settings: dict[str, Any]) -> str:
     return next((n for n in names if n in EDITORS and shutil.which(EDITORS[n][0])), "")
 
 
-def tmux_pane_cwd(data_root: Path, sid: str) -> str:
+def tmux_pane_cwd(data_root: Path, sid: str, *, expected_pid: int | None = None) -> str:
+    if expected_pid is not None:
+        out = tmux_read(data_root, "display-message", "-p", "-t", "=" + PREFIX + sid + ":",
+                        "#{pane_pid}\t#{pane_current_path}")
+        pid, _, cwd = out.stdout.removesuffix("\n").partition("\t")
+        return cwd if out.returncode == 0 and pid == str(expected_pid) else ""
     out = tmux_read(data_root, "display-message", "-p", "-t", PREFIX + sid, "#{pane_current_path}")
     return out.stdout.removesuffix("\n") if out.returncode == 0 else ""
+
+
+def observed_cwd(data_root: Path, sid: str, *, expected_pid: int | None = None) -> str | None:
+    """Report only what tmux observed, without a fallback to the startup directory."""
+    observed = (tmux_pane_cwd(data_root, sid) if expected_pid is None else
+                tmux_pane_cwd(data_root, sid, expected_pid=expected_pid))
+    return observed if observed and not cwd_has_controls(observed) else None
 
 
 def pane_dir(data_root: Path, row: dict[str, Any]) -> Path:
@@ -964,9 +976,12 @@ def codex_in_terminal() -> str:
     return "codex --no-daemon" if exe and _codex_has_no_daemon(exe) else "codex"
 
 
+_SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
+
+
 def resume_command(tool: str, session_ref: str) -> str:
     # A ref starting with "-" would be read as an option of the tool.
-    if not session_ref or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", session_ref):
+    if not session_ref or not _SAFE_REF.match(session_ref):
         return ""
     if tool == "claude-code":
         return f"claude -r {session_ref}"
@@ -984,24 +999,28 @@ def resume_command(tool: str, session_ref: str) -> str:
 FORK_PROMPT_MAX = 100_000
 
 
-def fork_command(tool: str, session_ref: str, cwd: str, prompt: str, family: str | None = None) -> str:
-    """The command that starts a copy of a chat with ``prompt`` as its first
-    message, in the chat's folder: Claude Code resumes the session into a
-    new one (``--fork-session``), Codex forks it (``codex fork``). "" for a
-    tool that cannot, or a chat with no session or folder known. The server
-    never runs it: the operator copies it, or the page types it into a
-    terminal — so it is written for the terminals' shell (``family``)."""
-    if not cwd or not prompt.strip() or not session_ref \
-            or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", session_ref):
+def fork_command(tool: str, session_ref: str, cwd: str, prompt: str | None = None,
+                 family: str | None = None) -> str:
+    """Open a copy of a chat, optionally starting it with a first message.
+
+    A first message needs the chat's folder. An interactive copy can also
+    start in the current directory when no folder was recorded.
+    """
+    if not session_ref or not _SAFE_REF.match(session_ref):
         return ""
-    family = family or command_family()
-    q = quote_for(family, prompt if family != "bash" else prompt[:FORK_PROMPT_MAX])
+    if prompt is not None and (not cwd or not prompt.strip()):
+        return ""
     if tool == "claude-code":
-        run = f"claude -r {session_ref} --fork-session {q}"
+        run = f"claude -r {session_ref} --fork-session"
     elif tool == "codex":
-        run = f"{codex_in_terminal()} fork {session_ref} {q}"
+        run = f"{codex_in_terminal()} fork {session_ref}"
     else:
         return ""
+    if not cwd:
+        return run
+    family = family or command_family()
+    if prompt is not None:
+        run += " " + quote_for(family, prompt if family != "bash" else prompt[:FORK_PROMPT_MAX])
     if family == "powershell":
         # Windows PowerShell 5.1 has no &&: the run waits on Set-Location's success.
         return f"Set-Location -LiteralPath {ps_quote(cwd, literal=True)}; if ($?) {{ {run} }}"
@@ -3364,25 +3383,14 @@ def owns_clients(data_root: Path, sid: str, pids: set[int]) -> bool:
 InputWrite = Literal["written", "failed", "uncertain"]
 
 
-def write_operator(data_root: Path, sid: str, write: Callable[[bytes], InputWrite], data: bytes, *,
-                   typed: bool = False) -> InputWrite:
-    # A received key stays queued until it can reach the PTY. Only the
-    # bounded final tmux submission holds this lock for an automatic notice.
-    from . import draftdelivery
-
+def write_operator(data_root: Path, sid: str, write: Callable[[bytes], InputWrite], data: bytes) -> InputWrite:
+    # A received key stays queued until it can reach the PTY. Under this lock
+    # there is only the write: every later key waits for what is added here.
     outcome: InputWrite = "failed"
     try:
         with acquire_flock(input_lock(data_root, sid), timeout_s=float("inf")):
-            candidate = None
-            if typed:
-                try:
-                    candidate = draftdelivery.start_input(data_root, sid, data)
-                except (OSError, ValueError, TmuxError):
-                    draftdelivery.forget_input(data_root, sid)
             outcome = "uncertain"
             outcome = write(data)
-            if outcome == "written":
-                draftdelivery.wrote_input(data_root, sid, candidate)
     except OSError:
         pass
     return outcome

@@ -1,7 +1,7 @@
 """Apply a team edit atomically. Local hub names are scoped to one command."""
 from fastapi import HTTPException
 
-from . import access, roles
+from . import access, connections, pool, roles
 from . import contract as c
 from .store import refuse
 
@@ -34,6 +34,14 @@ def graph(store, body):
         ids = {}
         for change in changes:
             op = change.get("op")
+            if op in connections.OPERATIONS:
+                saved = connections.change(store, project, team, change, ids)
+                if "key" in change:
+                    local = name(change["key"])
+                    if local in ids:
+                        raise HTTPException(422, "Duplicate local key")
+                    ids[local] = saved.id
+                continue
             if op == "hub":
                 local = name(change.get("key"))
                 if local in ids or store.find(c.Hub, local):
@@ -65,6 +73,7 @@ def graph(store, body):
             team = store.edit(team, ", ".join(reasons) or "graph", name=name(body.get("name", team.name)),
                               language=body.get("language", team.language),
                               model_defaults=body.get("model_defaults", team.model_defaults))
+        pool.dispatch(store, project)
         return {"team_id": team.id, "version": team.version, "ids": ids}
 
     return store.once("ops_graph", body, apply)

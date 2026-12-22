@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router-dom'
@@ -7,8 +7,9 @@ import fixture from '../../../../backend/tests/fixtures/agentops.json'
 import { Access } from './Access'
 import { TeamActions } from './TeamActions'
 import AgentOpsPage from './AgentOpsPage'
-import { projectView } from './snapshot'
+import { MODE, projectView } from './snapshot'
 import { counts } from './projection'
+import { useTermScheme } from '../terminal/useScheme'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
@@ -80,7 +81,8 @@ it('requires a start instruction and retries an unconfirmed launch with the same
   }
   fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
   expect(commands).toHaveLength(0)
-  fireEvent.change(screen.getByLabelText('Start'), { target: { value: 'wait' } })
+  expect(screen.getByRole('radio', { name: 'Start now' })).toHaveFocus()
+  fireEvent.click(screen.getByRole('radio', { name: 'Wait' }))
   fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
   await waitFor(() => expect(commands[0]).toMatchObject({
     path: '/api/agentops/ops_spawn', body: { team_id: team.id, items: [{ name: 'Sol', mode: 'new', start: 'wait' }] },
@@ -141,4 +143,64 @@ it('shows the expiration of a grant for this session, excluding reused short IDs
   mount(<Access agent={view.agents[0]!} view={view} close={() => {}} />)
   expect(document.querySelector('time')).toHaveAttribute('datetime', grant.expires_at)
   expect(screen.queryByText(/hard/)).toBeNull()
+})
+
+it('ends the cross-project preview when another window turns team mode off', async () => {
+  vi.useFakeTimers()
+  const events = new EventTarget()
+  vi.stubGlobal('BroadcastChannel', class {
+    addEventListener = events.addEventListener.bind(events)
+    removeEventListener = events.removeEventListener.bind(events)
+    postMessage() { events.dispatchEvent(new Event('message')) }
+    close() {}
+  })
+  let enabled = true
+  const reads: string[] = []
+  vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+    const body = JSON.parse(String(options?.body ?? '{}'))
+    if (path === '/api/settings') {
+      if (body.values) enabled = body.values[MODE]
+      return Response.json({ groups: [{ settings: [{ key: MODE, value: enabled }] }] })
+    }
+    if (path.startsWith('/api/agentops/')) {
+      reads.push(body.project)
+      return Response.json({ ...fixture, project: body.project, team_mode: enabled, objects: [] })
+    }
+    return Response.json({ projects: [{ code: 'app' }, { code: 'site' }] })
+  })
+  function WindowPage() {
+    useTermScheme()
+    return <AgentOpsPage />
+  }
+  const open = () => within(render(<QueryClientProvider client={new QueryClient()}>
+    <MemoryRouter><WindowPage /></MemoryRouter>
+  </QueryClientProvider>).container)
+  const advance = (ms = 100) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+  const confirm = { name: 'Turn off team mode' }
+  try {
+    const first = open()
+    const second = open()
+    await advance()
+    for (const page of [first, second]) fireEvent.click(page.getByRole('switch', { name: 'Team mode' }))
+    await advance()
+    expect(reads).toContain('site')
+    expect(first.getByRole('button', confirm)).toBeEnabled()
+    fireEvent.click(second.getByRole('button', confirm))
+    await advance()
+    await advance()
+    expect(enabled).toBe(false)
+    expect(first.queryByRole('button', confirm)).toBeNull()
+    reads.length = 0
+    await advance(15000)
+    expect(reads).toEqual([])
+    fireEvent.click(second.getByRole('switch', { name: 'Team mode' }))
+    await advance()
+    await advance()
+    expect(reads).toContain('app')
+    expect(reads).not.toContain('site')
+    expect(first.queryByRole('button', confirm)).toBeNull()
+  } finally {
+    cleanup()
+    vi.useRealTimers()
+  }
 })

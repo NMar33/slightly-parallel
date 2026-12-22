@@ -42,6 +42,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -414,7 +415,7 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
     from . import netcheck
     offline = netcheck.down_since()
     waits: dict[str, float] | None = None
-    stuck_seen: dict[str, dict[str, Any]] = {}
+    stuck_seen: dict[str, Callable[..., dict[str, Any] | None]] = {}
     for item in items:
         if not (item.get("agent_id") or item.get("remembered_agent")):
             continue
@@ -434,8 +435,11 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
         )
         if got:
             item["stall"] = got
-        if stuck := stop_missed(item, link=link, now=now_s, processes=proc_fn, has_pending_spool=pending_spool):
-            stuck_seen[agent] = stuck
+        if pid and stop_missed(item, link=link, now=now_s, processes=proc_fn, has_pending_spool=pending_spool):
+            # The shared table does not show a process started after it was read:
+            # whoever closes the turn asks again, and each time reads this tab's processes anew.
+            stuck_seen[agent] = partial(stop_missed, dict(item), link=link, has_pending_spool=pending_spool,
+                                        processes=partial(turn_processes, int(pid)))
     seen = {
         str(i.get("agent_id") or i.get("remembered_agent") or ""): i["stall"]
         for i in items
@@ -450,18 +454,24 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
 
 # The latest tab-list snapshot per data_root: (inspected_at, {agent: stall}).
 _LAST: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
-# The latest stuck open-turn snapshot per data_root: (inspected_at, {agent: stuck}).
-_STUCK: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+# The tabs whose open turn looked stuck, per data_root: (inspected_at, {agent: the same check, fresh}).
+_STUCK: dict[str, tuple[float, dict[str, Callable[..., dict[str, Any] | None]]]] = {}
 _LAST_LOCK = threading.Lock()
 #: An answer older than this is not used without a fresh refresh.
 LAST_FRESH_S = 120.0
 
 
+def _inspect(data_root: Any, **options: Any) -> list[dict[str, Any]]:
+    """The tab list, every tab read from one process table: a message send waits for it."""
+    from . import termlib
+    from .terminal_limit import DisplayProcesses
+    return termlib.listing(data_root, display=DisplayProcesses(), **options)
+
+
 def refresh(data_root: Any) -> dict[str, dict[str, Any]]:
     """Run one fresh tab-list inspection (the single source shared by the tab
     list, SP checkup, and message delivery) and return ``{agent_id: stall}``."""
-    from . import termlib
-    items = termlib.listing(data_root)
+    items = _inspect(data_root)
     return {
         str(item.get("agent_id") or item.get("remembered_agent") or ""): item["stall"]
         for item in items
@@ -495,11 +505,11 @@ def for_agent(data_root: Any, agent: str) -> dict[str, Any] | None:
 def stuck_turn(data_root: Any, agent: str) -> dict[str, Any] | None:
     """Fresh positive-proof answer for whether ``agent`` has a stuck open turn
     whose Stop hook was missed. Runs through ``termlib.listing`` (single source)."""
-    from . import termlib
-    termlib.listing(data_root, fresh_links=True)
+    _inspect(data_root, fresh_links=True)
     with _LAST_LOCK:
         snap = _STUCK.get(str(data_root))
-    return dict(snap[1][agent]) if snap is not None and agent in snap[1] else None
+    confirm = snap[1].get(agent) if snap is not None else None
+    return confirm(now=now()) if confirm else None
 
 
 def forget() -> None:

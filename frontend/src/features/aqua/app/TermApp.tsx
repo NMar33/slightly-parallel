@@ -30,13 +30,14 @@
  * window of one workspace.
  */
 
-import { keyOf, useTeamStrip } from '../../agentops/projection'
+import type { WindowTab } from '../../agentops/windowViews'
+import { keyOf, useTeamStrip, useWindowViews } from '../../agentops/projection'
 import { GraphTab, ViewSwitch } from '../../agentops/TeamTabs'
 import { Access } from '../../agentops/Access'
 import { TeamGraph } from '../../agentops/TeamGraph'
 import { OFFLINE_BAND_HEIGHT, OfflineBand, waitsForYou } from '../../terminal/stall'
 import { persistPref, readPref, useWindowPref } from '../../../lib/uiPrefs'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type MutableRefObject } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type MutableRefObject } from 'react'
 import { useLocation } from 'react-router-dom'
 import { ClipboardCheck, ChevronDown, ChevronRight, ChevronUp, History, LayoutGrid, ListX, Maximize, Menu, Minimize, Minus, PanelLeft, PanelRight, PanelsTopLeft, Plus, RotateCcw, Settings, SquareTerminal, Sun, X } from 'lucide-react'
 import { smoothOn } from '../../terminal/smoothScroll'
@@ -104,6 +105,8 @@ import { pingDraftWait } from '../../agents/PingStatus'
 import { useWaitingMessages, type WaitingMessage } from '../../../lib/waitingMessages'
 import { t, tc, tn } from '../../../i18n/scope/aqua'
 
+const ViewMenu = lazy(() => import('../../agentops/ViewMenu'))
+const MirrorScreen = lazy(() => import('../../agentops/MirrorScreen'))
 const CLOCK_REFRESH_INTERVAL_MS = 30_000
 const CHAT_LAYOUT_SETTLE_MS = 260
 const NOTICE_DURATION_MS = 2600
@@ -250,7 +253,11 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const groups = groupsQ.data ?? null
   const canGroup = Array.isArray(groupsQ.data)
   const projects = useMemo(() => Object.keys(status.projects ?? {}), [status.projects])
-  const workspaces = useMemo(() => deriveWorkspaces(sessions, projects, groups), [sessions, projects, groups])
+  const views = useWindowViews(sessions, loaded)
+  const links = views?.links
+  const mirrors = useMemo(() => views?.tabs(sessions, links) ?? [], [views, sessions, links])
+  const workspaces = useMemo(() => deriveWorkspaces(mirrors.length ? [...sessions, ...mirrors] : sessions, projects, groups),
+    [sessions, mirrors, projects, groups])
   const act = useAquaActions()
   const termAct = useTerminalActions()
   const marks = useMsgMarkActions()
@@ -305,7 +312,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   }, [setCollapsedGroups])
   const [wsSel, setWsSel] = useState(() => kind === 'main' ? readPref(WORKSPACE_KEY) || '' : '')
   const byId = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions])
-  const pickedS = byId.get(picked)
+  const pickedS = views?.inWorkspace(wsSel, byId.get(picked)) ?? byId.get(picked)
   // At first: the workspace of a chat waiting on you, else of the newest terminal.
   const firstWs = useMemo(() => {
     const all = workspaces.flatMap((w) => w.sessions.map((s) => ({ w, s })))
@@ -415,20 +422,24 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     }
   }, [kind])
 
+  const visit = useCallback((workspace: string, id: string) => {
+    pageOnRef.current = null
+    setPageOn(null)
+    select(workspace, id)
+    setLevel('chat')
+    setMenu(null)
+    refocus()
+  }, [select, refocus])
+
   // `fresh`: a terminal just opened, which the list read before it does not have yet.
   const go = useCallback((id: string, fresh?: AquaSession) => {
-    const s = byId.get(id) ?? fresh
+    const s = views?.inWorkspace(ws, byId.get(id)) ?? byId.get(id) ?? fresh
     if (!s) return
     if (kind === 'chat' && id !== fixedChat) return
     if (kind === 'ws' && wsIdOf(s, groups) !== fixedWs) { openWindow(detachUrl('chat', id)); return }
     if (!grouped && s.group && collapsedGroups.includes(s.group)) collapseGroup(s.group, false)
-    pageOnRef.current = null
-    setPageOn(null)
-    select(wsIdOf(s, groups), id)
-    setLevel('chat')
-    setMenu(null)
-    refocus()
-  }, [byId, kind, fixedChat, fixedWs, groups, grouped, collapsedGroups, collapseGroup, select, refocus])
+    visit(wsIdOf(s, groups), id)
+  }, [views, ws, byId, kind, fixedChat, fixedWs, groups, grouped, collapsedGroups, collapseGroup, visit])
 
   const goWs = useCallback((id: string, to: Level = 'chat') => {
     if (fixedWs || kind === 'chat') return
@@ -915,7 +926,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const visibleTabs = sections.flatMap(({ group, tabs }) => group && collapsedOf(group.id) ? [] : tabs)
   const tabPositions = new Map(visibleTabs.map((s, i) => [keyOf(s), i]))
   const selection = !grouped && tabSelection?.ws === ws ? tabSelection : undefined
-  const markedTabs = visibleTabs.filter((s) => selection?.ids.includes(s.id))
+  const markedTabs = visibleTabs.filter((s: WindowTab) => !s.mirror && selection?.ids.includes(s.id))
   const markRange = (start: string, end: string) => {
     const anchor = [selection?.anchor, start, end].find((id) => id && tabPositions.has(id))!
     const first = tabPositions.get(anchor)!
@@ -994,16 +1005,29 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   /** A terminal that can show its screen: not asleep, not ended (unless a shell was opened in it). */
   const screenable = (x: AquaSession) => !isAsleep(x) && (x.state !== 'ended' || reopened === x.id || x.restore_screen === true)
   const front = active && screenable(active) ? active : undefined
-  const splitSession = byId.get(splitId)
+  const splitSession = views?.inWorkspace(ws, byId.get(splitId)) ?? byId.get(splitId)
   const right = splitSession && screenable(splitSession) && wsIdOf(splitSession, groups) === ws ? splitSession : undefined
-  const renderTab = (s: AquaSession, under?: string) => {
+  const sourceOf = (s: WindowTab) => views?.source(s, [...sessions, ...mirrors])
+  const closeView = (s: WindowTab) => {
+    const source = sourceOf(s)
+    if (s.mirror) views?.close(s.mirror)
+    setMenu(null)
+    if (source && s.id === activeId) visit(wsIdOf(source, groups), source.id)
+    else {
+      if (s.id === activeId) select(ws, lastTabIn(wsObj, lastTabs, id => id === s.id)?.id ?? '')
+      refocus()
+    }
+  }
+  const renderTab = (row: WindowTab, under?: string) => {
+    const via = views?.inWorkspace(ws, row)
+    const s = via ? { ...row, ...via } : row
     const key = keyOf(s)
     const on = key === activeKey && !pageOn
     const i = tabPositions.get(key)!
     const previous = visibleTabs[i - 1]
     const ping = pingStatuses?.[s.agent_id]
     return (
-      <StripTab key={key} s={s} title={titleOf(s)} f={factsOf(s, tabInfo?.[s.id], nowMs)} index={i} on={on}
+      <StripTab key={key} s={s} mirrorCount={s.mirror ? views?.count(s.id) ?? null : undefined} title={titleOf(s)} f={factsOf(s, tabInfo?.[s.id], nowMs)} index={i} on={on}
         marked={markedTabs.some((tab) => tab.id === s.id)} dim={on && level !== 'chat'} alt={alt}
         waiting={waitingByAgent.get(s.agent_id)}
         pingWait={ping?.state === 'waiting_draft' && ping.terminal_id === s.id ? pingDraftWait(ping, nowMs) : undefined}
@@ -1012,7 +1036,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         onSelect={(e) => {
           if (s.id === right?.id && level === 'chat' && !(e?.shiftKey || e?.metaKey || e?.ctrlKey)) { focusRight(); return }
           if (grouped) { teamStrip.pick(s); go(s.id); return }
-          if (!canGroup || wsObj?.kind !== 'project' || !(e?.shiftKey || e?.metaKey || e?.ctrlKey)) { go(s.id); return }
+          if (s.mirror || !canGroup || wsObj?.kind !== 'project' || !(e?.shiftKey || e?.metaKey || e?.ctrlKey)) { go(s.id); return }
           if (e.shiftKey) {
             markRange(activeId, s.id)
           } else {
@@ -1020,7 +1044,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
             setTabSelection({ ws, anchor: s.id, ids: ids.includes(s.id) ? ids.filter((id) => id !== s.id) : [...ids, s.id] })
           }
         }}
-        onClose={() => void act.close(s.id).then(refocus)}
+        onClose={s.mirror ? () => closeView(s) : () => void act.close(s.id).then(refocus)}
         onRename={(v) => { void act.rename(s.id, v).then(refocus) }}
         onDropTab={grouped ? undefined : (source, before) => {
           const order = moveTab(sections, source, s.id, before)
@@ -1197,12 +1221,14 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     </>
   }
   // Only the terminal in front wears .aqua-screen (refocus, the tests); the others are hidden whole.
-  const screenOf = (x: AquaSession) => {
-    const on = x.id === front?.id
-    const beside = x.id === right?.id
+  const screenOf = (x: WindowTab) => {
+    const on = x.id === front?.id && x.project === front.project
+    const beside = x.id === right?.id && x.project === right.project
     const showing = on || beside
+    const agentId = tabInfo?.[x.id]?.agent_id || x.agent_id || ''
+    const Pane = teamStrip.mirrors && agentId && x.project && roleOf(x) === 'chat' ? MirrorScreen : Screen
     return (
-      <div key={x.id} className={`absolute inset-0 min-w-0 flex flex-col ${on ? 'aqua-screen' : beside ? 'aqua-right-pane border-l border-border-default' : 'aqua-kept'}`}
+      <div key={x.mirror?.viewId ?? x.id} className={`absolute inset-0 min-w-0 flex flex-col ${on ? 'aqua-screen' : beside ? 'aqua-right-pane border-l border-border-default' : 'aqua-kept'}`}
         style={beside ? { left: '50%' } : on && right ? { right: '50%' } : showing ? undefined : { display: 'none' }}
         role={beside ? 'region' : undefined} aria-label={beside ? t('Terminal on the right') : undefined} aria-hidden={showing ? undefined : true}>
         {beside && <div className="flex shrink-0 items-center justify-between gap-6 px-6 text-11" style={{ background: 'var(--r2-strip)' }}>
@@ -1214,15 +1240,19 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         <div className="relative flex-1 min-h-0">
         {/* A right click on a message opens its menu; ids are links (messageMenu/). */}
         {x.state === 'ended' && x.restore_screen ? <FailedRestoreScreen session={x} visible={showing} /> : (
-        <MessageLayer agentId={tabInfo?.[x.id]?.agent_id || x.agent_id || ''} project={x.project} say={flash} refocus={beside ? focusRight : refocus} goTo={kind === 'chat' ? undefined : go}>
+        <MessageLayer agentId={agentId} project={x.project} say={flash} refocus={beside ? focusRight : refocus} goTo={kind === 'chat' ? undefined : !views ? go : id => {
+          const target = views.inWorkspace(ws, byId.get(id)) ?? byId.get(id)
+          if (target && (kind !== 'ws' || wsIdOf(target, groups) === fixedWs)) views.remember(x, target)
+          go(id)
+        }}>
           {(layer) => (
-            <Screen key={x.woken_at} sid={x.id} token={status.token} fontSize={status.font_size} scrollback={status.scrollback} smooth={smoothOn(status.smooth_scroll)} editor={status.editor}
+            <Suspense fallback={null}><Pane agentId={agentId} link={x.mirror} views={views} key={x.woken_at} sid={x.id} token={status.token} fontSize={status.font_size} scrollback={status.scrollback} smooth={smoothOn(status.smooth_scroll)} editor={status.editor}
               project={x.project} taskId={x.task_id} backend={x.backend} visible={showing} program={x.program ?? ''} autoFocus={(beside || on && !right) && level === 'chat' && !pageOn}
               onInput={() => typing.tick(x.id)}
               onEnded={() => { void restoreQ.refetch() }}
               onTitle={(title) => noteOscTitle(x.id, title)}
               hooks={layer.hooks} bind={layer.bind}
-              onZoom={(d) => void termAct.setting({ 'terminal.font_size': Math.max(10, Math.min(22, status.font_size + d)) })} />
+              onZoom={(d) => void termAct.setting({ 'terminal.font_size': Math.max(10, Math.min(22, status.font_size + d)) })} /></Suspense>
           )}
         </MessageLayer>
         )}
@@ -1258,7 +1288,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       {loaded && kind !== 'chat' && <button type="button" className="aq-btn solid" onClick={() => void newTerminal('shell')}><Plus size={12} />{t('New terminal')}</button>}
     </div>
   )
-  const pageEl = graph ? <TeamGraph team={graph} open={go} /> : pageOn === 'new' ? (
+  const pageEl = graph && teamStrip.view ? <TeamGraph key={JSON.stringify([teamStrip.view.project, graph.id])} view={teamStrip.view} team={graph} open={go} /> : pageOn === 'new' ? (
     <NewChatPage where={status.projects?.[projectHere] || projectHere}
       options={startOptions(offeredAgents(installed.data ?? null, currentAgent), (a) => { closePage('new'); void openAgent(a) })} />
   ) : pageOn === 'agents' ? (
@@ -1326,6 +1356,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         </div>}
         <div className="relative flex-1 min-h-0">
         {kept.map(screenOf)}
+        {mirrors.filter(screenable).map(screenOf)}
         {!front && <div className="absolute inset-0 aqua-screen" style={right ? { right: '50%' } : undefined}>{placeholder}</div>}
         </div>
         {pageOn && <div className="absolute inset-0 z-[5]" data-aqua-page={pageOn}>{pageEl}</div>}
@@ -1379,7 +1410,9 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   }
   const foldedToggles = kind !== 'chat' && folded && <>{toggleBtn('left')}{toggleBtn('right')}</>
 
-  const tabMenuS = menu?.kind === 'tab' ? byId.get(menu.id) : undefined
+  const tabMenuS: WindowTab | undefined = menu?.kind === 'tab'
+    ? views?.inWorkspace(ws, byId.get(menu.id)) ?? byId.get(menu.id) : undefined
+  const sourceTab = tabMenuS && sourceOf(tabMenuS)
   const accessTarget = tabMenuS && teamStrip.view?.agents.find(a =>
     a.terminal === tabMenuS.id && a.id === (tabInfo?.[tabMenuS.id]?.agent_id || tabMenuS.agent_id))
   const groupMenuWs = menu?.kind === 'group' ? workspaces.find((w) => w.id === menu.ws) : undefined
@@ -1544,8 +1577,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
               <Item autoFocus onClick={() => setMenu({ ...menu, form: 'rename' })}>{t('Rename…')}</Item>
               {accessTarget && <Item onClick={() => { setMenu(null); setAccessRef(accessTarget.sessionRef) }}>{t('Role and permissions')}</Item>}
               {canSleep && tabMenuS.state !== 'ended' && <Item onClick={() => { setMenu(null); void sleepOne(tabMenuS, !isAsleep(tabMenuS)) }}>{isAsleep(tabMenuS) ? t('Wake') : t('Sleep: the agent stops, the chat stays')}</Item>}
-              {canGroup && <Item onClick={() => setMenu({ ...menu, form: 'group' })}>{t('New group from this tab')}…</Item>}
-              {canGroup && moveTargets(tabMenuS, groups).map((g) => (
+              {!tabMenuS.mirror && canGroup && <Item onClick={() => setMenu({ ...menu, form: 'group' })}>{t('New group from this tab')}…</Item>}
+              {!tabMenuS.mirror && canGroup && moveTargets(tabMenuS, groups).map((g) => (
                 <Item key={g.id} onClick={async () => {
                   setMenu(null)
                   refocus()
@@ -1597,7 +1630,17 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
                   />
                 )
               })()}
-              <Item onClick={() => { setMenu(null); void act.close(tabMenuS.id).then(refocus) }}>{t('Close the terminal')}</Item>
+              {views && tabMenuS.agent_id && roleOf(tabMenuS) === 'chat' && (tabMenuS.mirror || screenable(tabMenuS)) ?
+                <Suspense fallback={null}><ViewMenu key={keyOf(tabMenuS)} tab={tabMenuS} count={views.count(tabMenuS.id)}
+                  open={kind !== 'main' ? undefined : project => {
+                    views.open(tabMenuS, project)
+                    const original = byId.get(tabMenuS.id)
+                    visit(original?.project === project ? wsIdOf(original, groups) : projectWs(project), tabMenuS.id)
+                  }}
+                  back={sourceTab ? () => visit(wsIdOf(sourceTab, groups), sourceTab.id) : undefined}
+                  close={() => closeView(tabMenuS)}
+                  finish={() => { setMenu(null); void act.close(tabMenuS.id).then(refocus) }} /></Suspense> :
+                <Item onClick={() => { setMenu(null); void act.close(tabMenuS.id).then(refocus) }}>{t('Close the terminal')}</Item>}
             </>
           )}
         </Float>

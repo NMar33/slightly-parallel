@@ -64,6 +64,8 @@ def dependents(store, key):
 
 def change(store, body):
     project = body["project"]
+    if "expected_role_version" in body and not body.get("role_id"):
+        raise HTTPException(422, "Choose a role to check its template version")
     revoke = body.get("revoke_id")
     old = store.get(c.Grant, name(revoke)) if revoke else None
     if old:
@@ -97,8 +99,7 @@ def change(store, body):
             access.require(store, project, "graph", team_id=team, role_id=previous.role_id)
         if team and store.actor != "operator":
             hubs = {h.id for h in store.all(c.Hub) if h.team_id == team}
-            if not any(p.hub_id in hubs and p.session_ref == session and p.agent_id == target
-                       and p.left_at is None for p in store.all(c.Participation)):
+            if not any(p.hub_id in hubs for p in access.active_seats(store, target, session)):
                 refuse(c.ErrorCode.FORBIDDEN, "Target outside team")
     spec = body.get("grant")
     if not isinstance(spec, (dict, type(None))) or not (role_id or spec):
@@ -113,6 +114,11 @@ def change(store, body):
     def apply():
         result = {}
         if role_id:
+            if "expected_role_version" in body:
+                card = next((r for r in roles.catalog(store) if r.id == role_id), None)
+                if not card:
+                    raise HTTPException(404, "Role unavailable")
+                store.expect(card, body["expected_role_version"])
             if previous:
                 store.expect(previous, body.get("expected_version"))
             elif body.get("expected_version") is not None:

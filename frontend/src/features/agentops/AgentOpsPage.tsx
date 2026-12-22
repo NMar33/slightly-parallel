@@ -1,3 +1,5 @@
+import { Catalog } from './Catalog'
+import { PillGroup } from '../../components/PillGroup'
 import { useState } from 'react'
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Confirm } from '../../components/Confirm'
@@ -21,14 +23,20 @@ export default function AgentOpsPage() {
   const [teamId, pick] = useState('')
   const codes = projects.data?.projects.map(p => p.code) ?? []
   const project = codes.includes(selected) ? selected : codes[0] ?? ''
-  const { mode, view, error } = useProjectView(project)
+  const [section, navigate] = useState('teams')
+  const { mode, view, error } = useProjectView(project, section === 'settings')
+  const active = mode === true ? section : section === 'settings' ? section : 'teams'
   const [review, setReview] = useState(false)
-  const previews = useQueries({ queries: review ? codes.map(projectQuery) : [] })
+  const cancelReview = () => setReview(false)
+  if (review && mode !== true) cancelReview()
+  const previews = useQueries({ queries: review ? codes.map(code => ({
+    ...projectQuery(code), enabled: mode === true,
+  })) : [] })
   const pending = new Map(previews.flatMap(q => q.data?.pending.map(row => [row.id, row.label] as const) ?? []))
   const change = useMutation({
     mutationFn: (enabled: boolean) => saveSettings({ [MODE]: enabled }),
     onSuccess: async () => {
-      setReview(false)
+      cancelReview()
       await client.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
       await client.invalidateQueries({ queryKey: ['agentops'] })
     },
@@ -40,7 +48,7 @@ export default function AgentOpsPage() {
         <Switch on={mode === true} disabled={mode === undefined || change.isPending}
           label={t('Team mode')} onChange={enabled => enabled ? change.mutate(true) : setReview(true)} />
       }>
-        {mode === true && <select aria-label={t('Project')} className={FIELD} value={project}
+        {(mode === true || active === 'settings') && <select aria-label={t('Project')} className={FIELD} value={project}
           onChange={e => { select(e.target.value); pick('') }}>
           {codes.map(code => <option key={code}>{code}</option>)}
         </select>}
@@ -49,9 +57,9 @@ export default function AgentOpsPage() {
         <strong>{t('Active launches and requests across projects')}</strong>
         {previews.some(q => q.isError) && <p role="alert">{t('Some projects could not be checked.')}</p>}
         <ul>{Array.from(pending, ([id, line]) => <li key={id}>{line}</li>)}</ul>
-        <Confirm text={t('New assignments will stop. Terminals stay open and queues are saved.')}
+        <Confirm cancelLabel={t('Cancel')} text={t('New assignments will stop. Terminals stay open and queues are saved.')}
           action={t('Turn off team mode')} busy={change.isPending || projects.isPending || previews.some(q => q.isLoading)}
-          onYes={() => change.mutate(false)} onNo={() => setReview(false)} />
+          onYes={() => change.mutate(false)} onNo={cancelReview} />
       </>}
       <PageGuide id="agentops" examples={0} guide={{
         intro: [t('Team mode adds a team view to Terminal. Manual groups keep their order.')],
@@ -59,12 +67,22 @@ export default function AgentOpsPage() {
         steps: [t('Choose a project and add a coordinator.'), t('Open the team graph to see who is working and who is waiting.')],
       }} />
       {(change.error || projects.error || error) && <p role="alert">{(change.error ?? projects.error ?? error)?.message}</p>}
-      {view?.enabled && <>
-        {team ? <select className={FIELD} aria-label={t('Team')} value={team.id} onChange={e => pick(e.target.value)}>
-          {view.teams.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select> : <EmptyState title={t('No teams yet')} subtitle={t('Start with an existing agent or create a team.')} />}
-        <TeamActions key={JSON.stringify([project, team?.id])} view={view} team={team} pick={pick} />
-        {team && <TeamGraph team={team} open={showTerminal} />}
+      <PillGroup label="AgentOps" wrap value={active} clearable={false} onChange={navigate}
+        options={mode === true ? [
+          ['teams', t('Teams')], ['roles', t('Roles')], ['types', t('Connection types')],
+          ['models', t('Models and tiers')], ['settings', t('Settings')],
+        ] : [['teams', t('Team mode')], ['settings', t('Settings')]]} />
+      {view && (active === 'settings' || (mode === true && view.enabled)) && <>
+        {(active === 'teams' || (team && ['models', 'types'].includes(active))) && (
+          team ? <select className={FIELD} aria-label={t('Team')} value={team.id} onChange={e => pick(e.target.value)}>
+            {view.teams.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select> : <EmptyState title={t('No teams yet')} subtitle={t('Start with an existing agent or create a team.')} />)}
+        {active !== 'teams'
+          ? <Catalog key={JSON.stringify([project, team?.id, active])} section={active} view={view} team={team} />
+          : <>
+              <TeamActions key={JSON.stringify([project, team?.id])} view={view} team={team} pick={pick} />
+              {team && <TeamGraph key={JSON.stringify([project, team.id])} view={view} team={team} open={showTerminal} />}
+          </>}
       </>}
     </div>
   )

@@ -1,0 +1,170 @@
+"""Keep team transitions separate from sessions, Registry and task cards."""
+from fastapi import HTTPException
+
+from . import access, pool, requests
+from . import contract as c
+
+
+def authorize(store, project, key, action):
+    grant = access.require(store, project, "graph", team_id=key, team_wide=True)
+    team = store.get(c.Team, key)
+    if team.projects != [project]:
+        raise HTTPException(409, "Check all affected projects before changing a shared team")
+    before, after = {"pause": ("active", "paused"), "resume": ("paused", "active"),
+                     "archive": (team.status, "archived")}[action]
+    if before != team.status:
+        raise HTTPException(409, "Invalid team transition")
+    return team, grant, after
+
+
+def actions(store, project, team):
+    options = c.Actions()
+    for action in ("pause", "resume", "archive"):
+        try:
+            authorize(store, project, team.id, action)
+        except HTTPException as exc:
+            options.blocked[action] = requests.action_block(exc.detail)
+        else:
+            options.allowed.append(action)
+    if options.allowed:
+        options.allowed.append("ops_team")
+    else:
+        options.blocked["ops_team"] = options.blocked["archive"]
+    return options
+
+
+def transition(store, data):
+    key, project, action = data["team_id"], data["project"], data["action"]
+    team, grant, after = authorize(store, project, key, action)
+    store.expect(team, data.get("expected_version"))
+    hubs = {h.id for h in store.all(c.Hub) if h.team_id == key}
+    seats = {p.id for p in store.all(c.Participation) if p.hub_id in hubs}
+    jobs = [j for j in store.all(c.Assignment) if j.participation_id in seats
+            and j.status not in ("completed", "cancelled")]
+    pending = [r for r in store.all(c.Request) if r.status in (*requests.OPEN, "escalated")
+               and hubs.intersection((r.from_hub, r.to_hub))]
+    saved = store.edit(team, action, status=after)
+    if action == "archive":
+        disconnect(store, key, hubs, pending)
+        pool.dispatch(store, project)
+    elif action == "resume":
+        pool.dispatch(store, project)
+    return {"team_id": key, "version": saved.version, "status": after,
+            "request_count": len(pending), "issuer": grant.issuer if grant else "operator",
+            "grant_id": grant.id if grant else None,
+            "assignments": [j.id for j in jobs if store.get(c.Work, j.work_id).project == project],
+            "requests": [r.id for r in pending if store.get(c.Work, r.work_id).project == project]}
+
+
+def disconnect(store, key, hubs, pending):
+    for edge in store.all(c.Connection):
+        if edge.enabled and hubs.intersection((edge.from_hub, edge.to_hub)):
+            store.edit(edge, "archive", enabled=False)
+    for sub in store.all(c.Subscription):
+        if sub.enabled and (key in (sub.scope.team_ids or []) or
+                            (sub.recipient.kind == "hub" and sub.recipient.id in hubs)):
+            retained = [t for t in sub.scope.team_ids or [] if t != key]
+            if retained and not (sub.recipient.kind == "hub" and sub.recipient.id in hubs):
+                store.edit(sub, "archive", scope=sub.scope.model_copy(update={"team_ids": retained}))
+            else:
+                store.edit(sub, "archive", enabled=False)
+    for request in pending:
+        pool.close(store, pool.active(store, request), "archive", outcome="archived")
+        store.edit(request, "archive", status="cancelled", reason="Team archived")
+
+
+def notices(store, project):
+    state = store._state
+    for notice, (key, version) in state.seat_notices.items():
+        seat = store.get(c.Participation, key, version)
+        hub = store.get(c.Hub, seat.hub_id)
+        team = store.get(c.Team, hub.team_id)
+        scope = team.projects[0]
+        if project and project != scope or team.status == "archived":
+            continue
+        meta = access.member(store.view_store, seat.agent_id, scope)
+        if not meta or meta["session_ref"] != seat.session_ref:
+            continue
+        if seat.left_at:
+            yield notice, scope, seat.agent_id, f"{hub.id}: participation ended. Stop work at this seat."
+        elif pool.valid(store, scope, store.get(c.Participation, key)):
+            yield notice, scope, seat.agent_id, f"{hub.id}: participation transferred to you. Wait for instructions."
+    for request in store.all(c.Request):
+        if request.status != "cancelled" or request.reason != "Team archived":
+            continue
+        work = store.get(c.Work, request.work_id)
+        if project and work.project != project:
+            continue
+        for address in (request.from_hub, request.to_hub):
+            hub = store.get(c.Hub, address)
+            if store.get(c.Team, hub.team_id).status == "archived":
+                continue
+            key = f"ao:archive:{request.id}:{hub.id}"
+            if key in state.notified:
+                continue
+            recipients = pool.eligible(store, work.project, hub)
+            if recipients:
+                target = min(recipients, key=lambda p: (p.agent_id != request.author, p.id))
+                yield key, work.project, target.agent_id, f"{request.id} cancelled. Team archived."
+    for hub in store.all(c.Hub):
+        if hub.purpose != "coordinate" or not hub.manager_id:
+            continue
+        team = store.get(c.Team, hub.team_id)
+        if team.status == "archived":
+            continue
+        manager = store.get(c.Hub, hub.manager_id)
+        parent = store.get(c.Team, manager.team_id)
+        for scope in team.projects:
+            if project and scope != project or scope not in parent.projects or parent.status == "archived":
+                continue
+            occupied = pool.eligible(store, scope, hub)
+            for seat in store.all(c.Participation):
+                if seat.hub_id != hub.id or seat.left_at:
+                    continue
+                key = f"ao:vacant:{scope}:{seat.id}"
+                count = state.returns.get(key, 0)
+                prefix = key
+                key += f":{count}"
+                if key in state.notified:
+                    if occupied:
+                        yield prefix, scope, None, "coordinator_returned"
+                    continue
+                if occupied:
+                    continue
+                recipients = pool.eligible(store, scope, manager)
+                if recipients:
+                    yield key, scope, recipients[0].agent_id, f"{hub.id}: coordinator unavailable. Choose a replacement."
+
+
+def notify(store, project):
+    from itertools import islice
+
+    for key, scope, target, text in islice(notices(store, project), 100):
+        if target is None:
+            store.add(c.Observation, text, source="timer", at=c.timestamp(), external_id=key, fact=text)
+            continue
+        record(store, scope, target, text, key)
+
+
+def record(store, project, target, text, key):
+    """The message commits first. A lost acknowledgement replays its stable return key."""
+    from .. import msgledger
+
+    root = store.view_store.data_root
+    conflict = None
+    try:
+        message, replay = msgledger.record(root, project=project, from_agent="prog-agentops",
+                                           to_agent=target, text=text, return_key=key)
+    except ValueError as exc:
+        if str(exc) != "return key is already in use":
+            raise
+        conflict = c.ErrorCode.REQUEST_CONFLICT
+    else:
+        if replay and not message.get("project"):
+            conflict = c.ErrorCode.RECONCILIATION_REQUIRED
+        elif replay and message["project"] != project:
+            conflict = c.ErrorCode.REQUEST_CONFLICT
+    # Close this intent even on conflict so another address can still be served.
+    store.add(c.Observation, conflict.value if conflict else "notice recorded", source="timer", at=c.timestamp(),
+              fact="notice_conflict" if conflict else "notice_recorded", notification_key=key)
+    return conflict

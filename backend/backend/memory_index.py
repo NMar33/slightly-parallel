@@ -339,6 +339,17 @@ class MemoryIndex:
             self.refresh()
             return self._access_epoch
 
+    def known_access_epoch(self, *, blocking: bool = True) -> int | None:
+        """Read without refresh. External ledger edits and moved or deleted chats
+        are not seen until refresh unless the writer explicitly bumped the epoch.
+        """
+        if not self._lock.acquire(blocking=blocking):
+            return None
+        try:
+            return self._access_epoch
+        finally:
+            self._lock.release()
+
     def bump_access_epoch(self) -> int:
         with self._lock:
             self._access_epoch += 1
@@ -799,27 +810,27 @@ def _root_key(data_root: str | os.PathLike[str]) -> str:
         return os.fspath(p)
 
 
-def get_memory_index(data_root: str | os.PathLike[str]) -> MemoryIndex:
-    """Return the thread-safe incremental ``MemoryIndex`` for ``data_root`` (refreshed P10-purely)."""
+def access_index(data_root: str | os.PathLike[str]) -> MemoryIndex:
+    """Return the registered index without refreshing it, for access epoch checks only."""
     key = _root_key(data_root)
     with _REGISTRY_LOCK:
         idx = _INDEX_REGISTRY.get(key)
         if idx is None:
             idx = MemoryIndex(Path(data_root))
             _INDEX_REGISTRY[key] = idx
+    return idx
+
+
+def get_memory_index(data_root: str | os.PathLike[str]) -> MemoryIndex:
+    """Return the thread-safe incremental ``MemoryIndex`` for ``data_root`` (refreshed P10-purely)."""
+    idx = access_index(data_root)
     idx.refresh()
     return idx
 
 
 def bump_access_epoch(data_root: str | os.PathLike[str]) -> int:
     """Increment and return ``data_root``'s monotonic ``access_epoch`` (on chatmove, chat deletion, membership edits)."""
-    key = _root_key(data_root)
-    with _REGISTRY_LOCK:
-        idx = _INDEX_REGISTRY.get(key)
-        if idx is None:
-            idx = MemoryIndex(Path(data_root))
-            _INDEX_REGISTRY[key] = idx
-    return idx.bump_access_epoch()
+    return access_index(data_root).bump_access_epoch()
 
 
 def invalidate_chat(data_root: str | os.PathLike[str], project: str = "", agent_id: str = "") -> None:

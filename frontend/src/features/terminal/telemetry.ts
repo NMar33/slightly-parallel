@@ -32,7 +32,7 @@ const IDLE_ROW_MS = 10 * 60_000
 const RING_MAX = 30_000
 const RING_AGE_MS = 10 * 60_000
 const ACTIVE_MS = 1000
-const FINAL_CODES = new Set([1000, 4000, 4400, 4401, 4403, 4409, 4429, 4500])
+const FINAL_CODES = new Set([1000, 4000, 4400, 4401, 4403, 4409, 4410, 4429, 4500])
 
 /** [t ms, kind, sid, a, b] — a time, a kind, a terminal, a number, a number or a short word. */
 export type LogEvent = [number, string, string, number | null, number | string | null]
@@ -216,7 +216,7 @@ export class TermLog {
     ws.addEventListener('close', (ev: CloseEvent) => {
       if (this.mode === 'off') return
       this.event('sock-close', sid, ev.code, null)
-      if (!FINAL_CODES.has(ev.code) && down[sid] == null) down[sid] = now()
+      if ((!FINAL_CODES.has(ev.code) || (ev.code === 4410 && !ws.url.includes('&view_id='))) && down[sid] == null) down[sid] = now()
     })
     ws.addEventListener('open', () => {
       if (this.mode === 'off') return

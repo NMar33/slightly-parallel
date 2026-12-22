@@ -113,23 +113,6 @@ def test_refused_guarded_delivery_restores_draft_and_keeps_copy_until_redraw(tmp
     assert restored == ["send-keys -t %1 C-s"]
 
 
-def test_draft_probe_failure_does_not_interrupt_operator_input(tmp_path, monkeypatch):
-    sid = "t01234567"
-    written = []
-
-    def probe(*_):
-        raise ValueError("composer changed")
-
-    def write(data):
-        written.append(data)
-        return "written"
-
-    monkeypatch.setattr(draftdelivery, "start_input", probe)
-    with termlib.operator_intent(tmp_path, sid):
-        assert termlib.write_operator(tmp_path, sid, write, b"operator input", typed=True) == "written"
-    assert written == [b"operator input"]
-
-
 def test_codex_draft_editor_only_clears_after_exact_export_is_saved(tmp_path):
     folder = tmp_path / "bridge"
     source = tmp_path / "composer"
@@ -1428,7 +1411,7 @@ def test_real_tmux_screen_draft_delivery_and_restore_all_four_tools(tmp_path, mo
     app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
     pane_id, submitted_log, cleanup = _setup_real_tmux_tui(tmp_path, sid=sid, agent=agent, tool=tool)
     try:
-        # Type Cyrillic draft "abвг" outside SP (via tmux directly, NOT via draftdelivery.start_input).
+        # Type Cyrillic draft "abвг" outside SP (via tmux directly).
         draft_text = "abвг"
         assert termlib.tmux(tmp_path, "load-buffer", "-b", "ext", "-", input=draft_text).returncode == 0
         assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "ext", "-t", pane_id).returncode == 0

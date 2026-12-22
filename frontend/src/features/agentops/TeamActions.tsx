@@ -1,9 +1,12 @@
+import { Lifecycle } from './Lifecycle'
 import { useFormValidation } from '../../hooks/useFormValidation'
 import { useState, type FormEvent } from 'react'
 import { Button } from '../../components/primitives/Button'
 import { FIELD } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { useCommand } from './commands'
+import { LaunchForm } from './LaunchForm'
+import { LaunchResults } from './LaunchResults'
 import type { ProjectView, TeamView } from './view'
 
 const actions = {
@@ -20,7 +23,6 @@ export function TeamActions({ view, team, pick }: {
   const command = useCommand(view.project)
   const [action, choose] = useState<Action>()
   const [version, record] = useState<number>()
-  const [addPlace, setAddPlace] = useState(false)
   const permission = (key: Action) => {
     const local = team && key === 'spawn' && view.permission(team.id, key)
     return local && (local.allowed || local.reason) ? local : view.permission('project', key)
@@ -35,26 +37,16 @@ export function TeamActions({ view, team, pick }: {
     if (!action || !available || command.isPending || changed) return
     const fields = new FormData(event.currentTarget)
     const value = (key: string) => String(fields.get(key) ?? '').trim()
-    if (action === 'spawn' && team && !addPlace) {
-      const item = {
-        key: 'new', name: value('name'), role_id: value('role'), hub_id: value('hub'), cli: value('cli'),
-        start: value('start'), mode: 'new', workspace: { type: 'project' },
-      }
-      command.mutate({ op: 'ops_spawn', body: { team_id: team.id, items: [item] } })
-      return
-    }
     const changes: Record<string, string>[] = []
-    if (action === 'add_current' || addPlace) {
-      changes.push({ op: 'hub', key: 'place', name: value('place'), purpose: addPlace ? 'work' : value('purpose') })
-      if (!addPlace) changes.push({ op: 'join', hub_id: 'place', agent_id: value('agent') })
+    if (action === 'add_current') {
+      changes.push({ op: 'hub', key: 'place', name: value('place'), purpose: value('purpose') })
+      changes.push({ op: 'join', hub_id: 'place', agent_id: value('agent') })
     }
     const body = creating ? { name: value('team'), changes } : { team_id: team.id, expected_version: version, changes }
     command.mutate({ op: 'ops_graph', body }, {
       onSuccess: result => {
         if (result.team_id) pick(result.team_id)
-        if (addPlace) record(result.version)
-        else choose(undefined)
-        setAddPlace(false)
+        choose(undefined)
       },
     })
   }
@@ -70,13 +62,16 @@ export function TeamActions({ view, team, pick }: {
               command.reset()
               choose(key)
               record(team?.version)
-              setAddPlace(false)
             }}>{actions[key]}</Button>
             {!access.allowed && <p className="text-12 text-secondary">{access.reason || t('Unavailable')}</p>}
           </div>
         })}
       </div>
-      {available && <form noValidate onChange={validation.clear} key={action} className="flex items-end flex-wrap gap-8" onSubmit={submit}>
+      {team && <Lifecycle view={view} team={team} />}
+      {team && <LaunchResults view={view} team={team} />}
+      {available && action === 'spawn' && team &&
+        <LaunchForm view={view} team={team} close={() => choose(undefined)} />}
+      {available && action !== 'spawn' && <form noValidate onChange={validation.clear} key={action} className="flex items-end flex-wrap gap-8" onSubmit={submit}>
         {creating && <label>{t('Team name')} <input className={FIELD} {...validation.field('team')} required pattern=".*\S.*" /></label>}
         {action === 'add_current' && <>
           <label>{t('Agent')} <select className={FIELD} {...validation.field('agent')} required defaultValue="">
@@ -88,36 +83,16 @@ export function TeamActions({ view, team, pick }: {
             <option value="work">{t('Work')}</option>
           </select></label>
         </>}
-        {(action === 'add_current' || addPlace) &&
+        {(action === 'add_current') &&
           <label>{t('Hub name')} <input className={FIELD} {...validation.field('place')} required pattern=".*\S.*" /></label>}
-        {action === 'spawn' && team && !addPlace && <>
-          <label>{t('Hub')} <select className={FIELD} {...validation.field('hub')} required defaultValue="">
-            <option value="">{t('Choose a hub')}</option>
-            {team.hubs.map(h => <option key={h.id} value={h.id}>{h.name}</option>)}
-          </select></label>
-          <Button disabled={command.isPending} onClick={() => { command.reset(); setAddPlace(true) }}>{t('New hub')}</Button>
-          <label>{t('Name')} <input className={FIELD} {...validation.field('name')} required pattern=".*\S.*" /></label>
-          <label>{t('Role')} <select {...validation.field('role')} className={FIELD} required defaultValue="">
-            <option value="">{t('Select a role')}</option>
-            {view.roles.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
-          </select></label>
-          <label>CLI <input className={FIELD} {...validation.field('cli')} required /></label>
-          <label>{t('Start')} <select {...validation.field('start')} className={FIELD} defaultValue="" required>
-            <option value="">{t('Choose')}</option>
-            <option value="wait">{t('Wait')}</option>
-            <option value="go">{t('Start now')}</option>
-          </select></label>
-          <span>{t('New session in the project directory')}</span>
-        </>}
         {validation.error}
         {changed && <span role="alert">{t('Team changed. Select the action again.')}</span>}
-        <Button type="submit" variant="primary" disabled={changed || command.isPending || !!command.data?.items}>
-          {addPlace ? t('Create hub') : t('Confirm')}
+        <Button type="submit" variant="primary" disabled={changed || command.isPending}>
+          {t('Confirm')}
         </Button>
         <Button disabled={command.isPending} onClick={() => { choose(undefined); command.reset() }}>{t('Close')}</Button>
       </form>}
       {command.refusal && <p role="alert">{command.refusal}</p>}
-      {command.data?.items?.map(item => <p role="status" key={item.name}>{item.name} · {item.stage} {item.reason || item.error || item.failure}</p>)}
     </div>
   )
 }

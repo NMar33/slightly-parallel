@@ -383,7 +383,7 @@ def test_delivery_and_listing_agree_across_transitions_and_initial_send(tmp_path
     msg_row = msgledger.add(root, project="alpha", from_agent="operator", to_agent=agent, text="check delivery")
     phase = {"items": []}
 
-    def fake_listing(data_root):
+    def fake_listing(data_root, **_options):
         items = [dict(x) for x in phase["items"]]
         stall.annotate(data_root, items, {}, {}, NOW + 10)
         return items

@@ -40,6 +40,11 @@ class Fold:
         self.receipts = {}
         self.ids = set()
         self.rows = 0
+        self.seat_notices = {}
+        self.handovers = {}
+        self.notified = set()
+        self.returns = {}
+        self.owners = {}
 
     def apply(self, cells):
         actor, at, operation, request, digest, result, changes, reason = cells
@@ -63,6 +68,25 @@ class Fold:
             self.versions[key] = version
             records[key] = pydantic_core.to_json(record) if pydantic_core else encode(record).encode()
             self.events.append((event_id, key, version, actor, at, why))
+            if kind == "Resource":
+                history = self.owners.setdefault(key, [])
+                owner = record.get("owner")
+                if (history[-1][1] if history else None) != owner:
+                    history.append((at, owner, version))
+            elif kind == "Participation" and why in ("replacement", "replaced"):
+                self.seat_notices[f"ao:seat:{key}:{version}"] = (key, version)
+            elif kind == "Assignment":
+                if why == "handover" and version == 1:
+                    self.handovers["ao:deliver:handover:" + key] = key
+                elif record["status"] != "sent":
+                    self.handovers.pop("ao:deliver:handover:" + key, None)
+            elif kind == "Observation" and record["fact"] in ("notice_recorded", "notice_conflict"):
+                notice = record["notification_key"]
+                if not self.seat_notices.pop(notice, None) and not self.handovers.pop(notice, None):
+                    self.notified.add(notice)
+            elif kind == "Observation" and record["fact"] == "coordinator_returned":
+                prefix = record["external_id"]
+                self.returns[prefix] = self.returns.get(prefix, 0) + 1
         self.rows += 1
 
     def project(self, folder):
