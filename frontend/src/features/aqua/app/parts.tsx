@@ -1,4 +1,5 @@
-import { RestoreActions, restoreCaption } from '../../agentops/RestoreActions'
+import { RestoreActions, restoreCaption, restoreError } from '../../agentops/RestoreActions'
+import { WorkspaceState } from '../../agentops/WorkspaceState'
 import { PingMark, usePingDescription } from './PingMark'
 /**
  * The small parts of SP Aqua's window: the state dot, a workspace swatch,
@@ -391,18 +392,19 @@ export function RestoreCard({ rows, results, progress, failedRequest, running, s
           const waiting = skipped || r.status === 'pending' || r.status === 'waiting'
           const color = waiting ? 'var(--text-tertiary)' : r.ok ? 'var(--status-green)' : 'var(--status-red)'
           return (
-            <li key={r.id} className="flex items-center gap-6 text-11 font-mono min-w-0">
+            <li key={r.id} className="flex flex-wrap items-center gap-6 text-11 font-mono min-w-0">
               <span style={{ color }} aria-label={skipped ? undefined : waiting ? t('waiting') : r.status === 'already_open' ? t('Already open') : r.ok ? t('restored') : t('failed')}>
                 {skipped ? '–' : waiting ? (running ? '…' : '·') : r.ok ? '✓' : '✕'}</span>
               <span className="truncate aq-ink2" title={r.label}>{r.label || r.id}</span>
               {caption && <span className="truncate" title={caption}>{caption}</span>}
+              {onActive && !r.ok && <WorkspaceState check={facts.get(r.id)?.workspace_check} />}
             </li>
           )
         })}
       </ul>
       {pending.map((r) => (
         <span key={r.id} className="text-12" style={{ color: r.status === 'waiting' ? 'var(--text-tertiary)' : 'var(--status-red)' }}>
-          {r.label || r.id}: {r.error || (r.status === 'waiting' ? t('Waiting for input') : t('it did not come back'))}
+          {r.label || r.id}: {restoreError(r.error) || (r.status === 'waiting' ? t('Waiting for input') : t('it did not come back'))}
         </span>
       ))}
       {services?.length ? (

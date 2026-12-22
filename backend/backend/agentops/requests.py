@@ -4,7 +4,7 @@ import re
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
-from . import access, connections, pool
+from . import access, connections, pool, reasons
 from . import contract as c
 from .store import refuse
 
@@ -15,7 +15,7 @@ OPEN = ("queued", "assigned", "handover")
 def revision_error(value):
     if isinstance(value, c.Code):
         if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value.sha):
-            return "Нужен полный SHA коммита, 40 или 64 шестнадцатеричных символа в нижнем регистре"
+            return reasons.text("use_full_lowercase_commit")
         if not value.repository.strip() or value.repository != value.repository.strip():
             return "Identify the repository"
     elif isinstance(value, c.Note):
@@ -234,3 +234,41 @@ def resubmit_action(candidate, key, status):
     block = c.Block(code=c.ErrorCode.REQUEST_CONFLICT,
                     reason="Only the latest review with changes can restart an idle review line")
     return c.Actions(blocked={"resubmit": block})
+
+
+def with_findings(attempts):
+    return {a.request_id for a in attempts if a.status == "closed" and a.outcome == "changes"}
+
+
+def current_reviews(revisions, ordered):
+    """The latest request to each hub about exactly the revision each work has now."""
+    reviews: dict[str, dict[str, c.Request]] = {}
+    for request in ordered:
+        if (revisions.get(request.work_id) and not revision_error(request.revision)
+                and revisions[request.work_id] == request.revision.model_dump(mode="json")):
+            reviews.setdefault(request.work_id, {})[request.to_hub] = request
+    return reviews
+
+
+def checks(required, results, findings):
+    """Each hub's answer, and whether all the required ones passed. None without required hubs."""
+    answers = {key: outcome(results.get(key), findings) for key in required or results}
+    ready = all(key in results and answers[key] == expected(results[key]) for key in required) if required else None
+    return answers, ready
+
+
+def expected(request):
+    value = request.rules.expected_result.strip().casefold()
+    return c.Check.ANSWER if value == c.Check.ANSWER else c.Check.PASS
+
+
+def outcome(request, findings):
+    if request:
+        if request.status == "completed" and request.reason in ("pass", "answer"):
+            return c.Check(request.reason)
+        if ((request.status == "escalated" and request.id in findings) or
+                (request.status == "completed" and request.reason == "changes")):
+            return c.Check.FINDINGS
+        if request.status in ("queued", "assigned", "handover"):
+            return c.Check.PENDING
+    return c.Check.UNKNOWN

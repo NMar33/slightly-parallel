@@ -3,7 +3,7 @@ from datetime import datetime
 
 from fastapi import HTTPException
 
-from . import contract as c
+from . import contract as c, expiry_notice
 from .store import Store
 
 
@@ -39,6 +39,9 @@ def tick(view, now: datetime, *, run_current):
                             count += 1
                             if count == limit:
                                 break
+                    outstanding = bool(count or store._state.reviews or store._state.expiry_notices)
+                if outstanding:
+                    expiry_notice.send(view, now, root)
                 return
             except HTTPException as error:
                 # A command must fit one CSV field. Leave the rest for the next minute.

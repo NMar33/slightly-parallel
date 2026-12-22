@@ -62,7 +62,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Typ
 from . import hookshared, request_profile, ultralog
 from .csvio import read_rows
 from .docs_md import resolve_under
-from .file_safety import FileSafetyError, acquire_flock, atomic_write, edit_json, lock_path, safe_read_json
+from .file_safety import FILE_LOCK_TIMEOUT_S, FileSafetyError, acquire_flock, atomic_write, edit_json, lock_path, safe_read_json
 from . import chatstore, termlog
 
 if TYPE_CHECKING:
@@ -393,6 +393,11 @@ def confirm_folder(value: object) -> ConfirmedFolder:
 
 def confirmed_folder_for(row: dict[str, Any]) -> ConfirmedFolder | None:
     return confirm_folder(row.get("cwd")) if row.get("strict_cwd") else None
+
+
+class CommandMayHaveRun(FileSafetyError):
+    """The registry stayed busy after the terminal's command was sent: the
+    session was ended again, and what the command did was not."""
 
 
 class TmuxError(RuntimeError):
@@ -790,7 +795,12 @@ def _bump_registry_generation() -> int:
         return _REGISTRY_GEN
 
 
-def _edit(data_root: Path, change) -> Any:
+#: Opening and closing wait this long for the registry. The write under its lock
+#: waits for the disk: 18 s on 23 Dec 2026, while three closes gave up after 5.
+OPEN_CLOSE_WAIT_S = 20.0
+
+
+def _edit(data_root: Path, change, *, timeout_s: float = FILE_LOCK_TIMEOUT_S) -> Any:
     folder(data_root)  # a write makes the folder; a read never does
     out: list[Any] = []
 
@@ -800,7 +810,7 @@ def _edit(data_root: Path, change) -> Any:
         out.append(change(sessions))
         return {"sessions": sessions}
 
-    edit_json(registry_path(data_root), apply)
+    edit_json(registry_path(data_root), apply, timeout_s=timeout_s)
     _bump_registry_generation()
     return out[0] if out else None
 
@@ -813,9 +823,10 @@ def _update_row(sessions: list[dict[str, Any]], sid: str, fields: dict[str, Any]
     return None
 
 
-def update(data_root: Path, sid: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+def update(data_root: Path, sid: str, fields: dict[str, Any], *, opening: bool = False) -> dict[str, Any] | None:
     """Change an existing session under the registry lock, or report that it is gone."""
-    return _edit(data_root, lambda sessions: _update_row(sessions, sid, fields))
+    return _edit(data_root, lambda sessions: _update_row(sessions, sid, fields),
+                 timeout_s=OPEN_CLOSE_WAIT_S if opening else FILE_LOCK_TIMEOUT_S)
 
 
 def record_opened(data_root: Path, stamps: dict[str, float]) -> None:
@@ -843,7 +854,7 @@ def put(data_root: Path, row: dict[str, Any]) -> dict[str, Any]:
             return found
         sessions.append(row)
         return row
-    return _edit(data_root, change)
+    return _edit(data_root, change, timeout_s=OPEN_CLOSE_WAIT_S)
 
 
 def forget(data_root: Path, sid: str) -> bool:
@@ -851,7 +862,7 @@ def forget(data_root: Path, sid: str) -> bool:
         n = len(sessions)
         sessions[:] = [r for r in sessions if r.get("id") != sid]
         return len(sessions) < n
-    return bool(_edit(data_root, change))
+    return bool(_edit(data_root, change, timeout_s=OPEN_CLOSE_WAIT_S))
 
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
@@ -924,7 +935,7 @@ def ansi_quote(text: str, *, literal: bool = False) -> str:
     return f"$'{body}'"
 
 
-def launch_in_cwd(command: str, cwd: str, family: str) -> str:
+def launch_in_cwd(command: str, cwd: str, family: str, *, exec_into: bool = False) -> str:
     """Check the confirmed directory inside the shell just before the command."""
     if family == "powershell":
         # Resolve the provider path with the same interpreter that approved it.
@@ -938,7 +949,8 @@ def launch_in_cwd(command: str, cwd: str, family: str) -> str:
         check = f'"%{CONFIRMED_PYTHON_ENV}%" -I -c "{WINDOWS_CWD_CHECK}"'
         return f'pushd "%{CONFIRMED_CWD_ENV}%" && {check} && ({command})'
     where = ansi_quote(cwd, literal=True)
-    return f"builtin cd -- {where} && {_physical_cwd_test(cwd)} && ({command})"
+    run = f"exec {command}" if exec_into else f"({command})"
+    return f"builtin cd -- {where} && {_physical_cwd_test(cwd)} && {run}"
 
 
 def _physical_cwd_test(cwd: str) -> str:
@@ -1040,16 +1052,19 @@ def task_prompt(task: dict[str, Any]) -> str:
 TOOL_EXECUTABLE = {"claude-code": "claude", "codex": "codex", "opencode": "opencode", "antigravity": "agy"}
 
 
-def start_command(tool: str, task: dict[str, Any] | None, family: str | None = None, *, model: str = "") -> str:
+def start_command(tool: str, task: dict[str, Any] | None, family: str | None = None, *,
+                  model: str = "", launch_sid: str = "") -> str:
     """Start a task or capture a new team member before SP addresses a brief."""
     shell = family or command_family()
-    prompt = task_prompt(task) if task is not None else (
-        "Connect to Slightly Parallel. Wait for your assignment in messages {}."
-    )
+    prompt = task_prompt(task) if task is not None else hookshared.spawn_prompt(launch_sid)
     executable = codex_in_terminal() if tool == "codex" else TOOL_EXECUTABLE.get(tool, "claude")
     option = " --model " + quote_for(shell, model) if task is None and model else ""
     flag = {"opencode": "--prompt ", "antigravity": "--prompt-interactive "}.get(tool, "")
     return f"{executable}{option} {flag}{quote_for(shell, prompt)}"
+
+
+def _needs_child_bash(shell: str) -> bool:
+    return not WINDOWS and Path(shell or "bash").name not in ("bash", "zsh")
 
 
 def typed_form(command: str, shell: str, *, guarded: bool = False) -> str:
@@ -1062,11 +1077,9 @@ def typed_form(command: str, shell: str, *, guarded: bool = False) -> str:
 
     On Windows a command was built for the shell it goes into (start_command
     and fork_command quote for PowerShell or cmd there): typed as it is."""
-    if WINDOWS:
+    if not _needs_child_bash(shell):
         return command
     name = Path(shell or "bash").name
-    if name in ("bash", "zsh"):
-        return command
     # A guarded child Bash must inherit the current directory without
     # running startup code before the verifier.
     bash = "env -u BASH_ENV -u ENV bash --norc --noprofile -c" if guarded else "bash -lc"
@@ -1081,10 +1094,14 @@ def typed_form(command: str, shell: str, *, guarded: bool = False) -> str:
 # ---------------------------------------------------------------------------
 
 
-def session_command(command: str, shell: str, confirmed: ConfirmedFolder | None, *, tmux: bool = False) -> str:
+def session_command(command: str, shell: str, confirmed: ConfirmedFolder | None, *, tmux: bool = False,
+                    spawn_cli: bool = False) -> str:
     """Build the shell's launch guard for a confirmed directory, on either backend."""
     if confirmed is not None:
-        command = launch_in_cwd(command, confirmed.path, "bash" if tmux else command_family(shell))
+        # Only Spawn supplies a single generated CLI invocation. Replace the child Bash
+        # from typed_form, never the user's interactive shell or a restore command.
+        child = tmux and spawn_cli and _needs_child_bash(shell)
+        command = launch_in_cwd(command, confirmed.path, "bash" if tmux else command_family(shell), exec_into=child)
     return typed_form(command, shell, guarded=confirmed is not None)
 
 
@@ -1127,7 +1144,7 @@ _CLAUDE_DRAFT_RE = re.compile(r"^\s*❯\s+\S")
 _RULE_LINE_RE = re.compile(r"^\s*─{10,}\s*$")
 _FORM_OPTION_RE = re.compile(r"^\s*(?:[›❯>]\s*)?\d+\.\s")
 _FORM_FOOTER_WORDS = ("press enter", "enter continue", "esc skip", "paste code here", "use arrow")
-_FORM_PRIORITY = {"login": 0, "trust": 1, "update": 2}
+_FORM_PRIORITY = {"login": 0, "trust": 1, "wrapped_trust": 1, "update": 2}
 _STARTUP_FORM_MAX_SPAN = 12
 
 
@@ -1243,6 +1260,13 @@ def _detect_startup_forms(rows: list[str], tool: str) -> list[tuple[str, int, in
                 end = extend_menu_down(max(key_rows), h, allow_blank=False)
                 forms.append(("update", min(key_rows), end, key_rows))
 
+        for h in range(max(0, n - _STARTUP_FORM_MAX_SPAN - 1), n):
+            if low[h].strip() == "hooks need review":
+                from .agentops.codex_forms import hook_review
+
+                if hook_review(rows, h, _STARTUP_FORM_MAX_SPAN, _MENU_OPTION_RE):
+                    forms.append(("wrapped_trust", h, n - 1, (h, n - 1)))
+
     # 2. Trust dialog: non-prompt _RESTORE_INPUT[0][0] match and its surrounding contiguous menu block.
     for i, raw in enumerate(rows):
         if not _is_prompt_line(raw) and _RESTORE_INPUT[0][0].search(raw):
@@ -1253,6 +1277,20 @@ def _detect_startup_forms(rows: list[str], tool: str) -> list[tuple[str, int, in
                 start -= 1
             end = extend_menu_down(i, start, allow_blank=True)
             forms.append(("trust", start, end, (i,)))
+            if tool == "codex" and end == i:
+                from .agentops.codex_forms import trust_menu
+
+                menu = trust_menu(rows, i, _STARTUP_FORM_MAX_SPAN, _FORM_OPTION_RE, _MENU_OPTION_RE,
+                                  _is_form_header)
+                if menu is not None:
+                    forms.append(("wrapped_trust", i + 1, extend_menu_down(menu, i), (i, menu)))
+
+            elif tool == "claude-code":
+                from .agentops.claude_forms import trust_footer
+
+                footer = trust_footer(rows, i, _STARTUP_FORM_MAX_SPAN)
+                if footer is not None:
+                    forms.append(("wrapped_trust", i + 1, footer, (i, footer)))
 
     # 3. Login forms:
     # (a) Codex sign-in: non-prompt «welcome to codex» header + sign-in option on a later row in its block.
@@ -2617,6 +2655,11 @@ def screen_prompt_idle(screen: str, tool: str, row: int, column: int) -> bool | 
 
 
 def startup_question(screen: str, tool: str, row: int, column: int) -> str:
+    kind = _active_startup_form(screen, tool, row, column)
+    return "" if kind == "wrapped_trust" else kind
+
+
+def _active_startup_form(screen: str, tool: str, row: int, column: int) -> str:
     """Which startup form the cursor sits in right now (``login``, ``trust``,
     ``update``), or ``""``. Decides by the active form at the cursor rather
     than any phrase in scrollback history or a fixed check order."""
@@ -2643,7 +2686,8 @@ def startup_question(screen: str, tool: str, row: int, column: int) -> str:
         return ""
     # When two forms' spans touch at the cursor, pick the one whose matched
     # lines sit closest to the cursor, breaking ties by login > trust > update.
-    active.sort(key=lambda f: (min(abs(row - k) for k in f[3]), _FORM_PRIORITY.get(f[0], 9)))
+    active.sort(key=lambda f: (f[0] == "wrapped_trust", min(abs(row - k) for k in f[3]),
+                               _FORM_PRIORITY.get(f[0], 9)))
     return active[0][0]
 
 
@@ -2710,7 +2754,7 @@ def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]
             # read the rest one by one, as a pane that does not answer has no question.
             got = read if read is not None else _read_startup_screens(data_root, [pane[0]]) or {}
             row, column, screen = got.get(pane[0], ("", "", ""))
-            answer = (startup_question(screen, pane[1], int(row), int(column))
+            answer = (_active_startup_form(screen, pane[1], int(row), int(column))
                       if row.isdecimal() and column.isdecimal() else "")
             pane_error = ""
             pane_permission: tuple[str, str] | None = None
@@ -2718,6 +2762,10 @@ def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]
             if pane[1] == "antigravity" and screen:
                 pane_permission = _antigravity_modal(screen)
                 pane_error = "" if pane_permission else _antigravity_error(screen)
+            elif pane[1] == "codex" and row.isdecimal():
+                from .agentops.codex_forms import mcp_permission
+
+                pane_permission = mcp_permission(screen, int(row), lambda line: _text(_cells(line)), _MENU_OPTION_RE)
             if screen and row.isdecimal() and column.isdecimal():
                 pane_prompt_idle = screen_prompt_idle(screen, pane[1], int(row), int(column))
             out[pane[0]] = answer
@@ -2733,6 +2781,11 @@ def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]
                     _PANE_ERRORS.pop(evicted, None)
                     _PANE_PERMISSIONS.pop(evicted, None)
                     _PANE_PROMPT_IDLE.pop(evicted, None)
+    wrapped = [sid for sid, kind in out.items() if kind == "wrapped_trust"]
+    if wrapped:
+        from .agentops.mode import team_enabled
+
+        out.update(dict.fromkeys(wrapped, "trust" if team_enabled(data_root) else ""))
     return out
 
 
@@ -2743,7 +2796,13 @@ def _cached_pane_error(data_root: Path, pane: tuple[str, str, str, float]) -> st
 
 def _cached_pane_permission(data_root: Path, pane: tuple[str, str, str, float]) -> tuple[str, str] | None:
     with _STARTUP_ANSWERS_LOCK:
-        return _PANE_PERMISSIONS.get((data_root, *pane))
+        permission = _PANE_PERMISSIONS.get((data_root, *pane))
+    if permission and pane[1] == "codex":
+        from .agentops.mode import team_enabled
+
+        if not team_enabled(data_root):
+            return None
+    return permission
 
 
 def _cached_pane_prompt_idle(data_root: Path, pane: tuple[str, str, str, float]) -> bool | None:
@@ -3075,7 +3134,8 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
                  sid: str = "", role: str = "", group: str = "",
                  expected_cwd: str | ConfirmedFolder | None = None,
                  waking: dict[str, Any] | None = None, restore_agent: bool = False,
-                 restore_server: bool = False, agent_folder: ConfirmedFolder | None = None) -> dict[str, Any]:
+                 restore_server: bool = False, agent_folder: ConfirmedFolder | None = None,
+                 opencode_config: str = "") -> dict[str, Any]:
     """A new terminal: its row, and — with tmux — the session, running `command`."""
     wake_command_text = command
     if command == "codex":
@@ -3112,6 +3172,8 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
         "launch": settings.get("terminal.launch", "run"),
         "strict_cwd": confirmed is not None,
     }
+    if agent_folder is not None:
+        row["spawn_workspace"] = True
     if role in ROLES:
         row["role"] = role
     if group:
@@ -3131,7 +3193,7 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
         woken_at = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(stamp)) + f".{int(stamp * 1000) % 1000:03d}"
         opened = update(data_root, sid, {**row, "created": waking.get("created") or row["created"],
                                          "command": waking.get("command") or "", "wake": wake_command_text,
-                                         "typed": False, "woken_at": woken_at})
+                                         "typed": False, "woken_at": woken_at}, opening=True)
         if opened is None:
             raise OSError("the terminal was closed while waking")
         return opened
@@ -3146,8 +3208,8 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
     if previous is None:
         put(data_root, row)
     elif previous_backend != "tmux":
-        update(data_root, sid, {"backend": "tmux"})
-    started = False
+        update(data_root, sid, {"backend": "tmux"}, opening=True)
+    started = command_sent = False
     try:
         shell = os.environ.get("SHELL") or "bash"
         # Give the pane the history limit and scheme in force when it is born.
@@ -3155,8 +3217,10 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
                    "set-option", "-g", "window-style", window_style(settings), ";",
                    "new-session", "-d", "-s", PREFIX + sid, "-x", "200", "-y", "50", "-c", where,
                    "-e", f"SP_TERMINAL={sid}", "-e", "TERM=xterm-256color"]
+        if opencode_config:
+            opening.extend(["-e", f"OPENCODE_CONFIG={opencode_config}"])
         if verified_restore:
-            started = True
+            started = command_sent = True
             verification = _start_restored(data_root, sid, opening, command, agent_id, service=restore_server)
         else:
             tmux_starting(data_root, *opening, shell, "-l")
@@ -3168,8 +3232,12 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
                 from . import drafteditor
 
                 submitted = drafteditor.for_launch(data_root, sid, command)
-            typed = session_command(submitted, shell, confirmed, tmux=True)
-            if not type_into(data_root, row, typed, enter=row["launch"] == "run", operator=False):
+            typed = session_command(submitted, shell, confirmed, tmux=True,
+                                    spawn_cli=agent_folder is not None and waking is None)
+            enter = row["launch"] == "run"
+            # A control character in the text can press Enter by itself.
+            command_sent = enter or not typed.isprintable()
+            if not type_into(data_root, row, typed, enter=enter, operator=False):
                 raise TmuxError("tmux did not accept the startup command")
         # Restore uses the server PID to tell whether the terminal was lost.
         row["server"] = tmux_server_pid(data_root)
@@ -3185,6 +3253,8 @@ def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, projec
                 update(data_root, sid, {"backend": previous_backend})
         except (OSError, ValueError, TmuxError):
             log.exception("could not roll back tmux terminal %s", sid)
+        if command_sent and isinstance(exc, FileSafetyError):
+            raise CommandMayHaveRun(str(exc)) from exc
         raise
 
 
@@ -3571,13 +3641,16 @@ def sleep(data_root: Path, sid: str, wake: str, *, agent_id: str = "") -> dict[s
 
 def wake(data_root: Path, settings: dict[str, Any], sid: str, command: str | None = None, *,
          expected_cwd: str | ConfirmedFolder | None = None, restore_agent: bool = False,
-         restore_agent_id: str = "", restore_server: bool = False) -> dict[str, Any] | None:
+         restore_agent_id: str = "", restore_server: bool = False,
+         agent_folder: ConfirmedFolder | None = None) -> dict[str, Any] | None:
     """The terminal again, under its own id, running `command` (default: what
     sleep() kept). Its label, role, group, agent and task stay."""
     row = get(data_root, sid)
     if row is None:
         return None
-    if expected_cwd is None:
+    if agent_folder is not None:
+        expected_cwd = agent_folder
+    elif expected_cwd is None:
         expected_cwd = confirmed_folder_for(row)
     if restore_server and expected_cwd is None:
         expected_cwd = wake_cwd(row)
@@ -3589,7 +3662,7 @@ def wake(data_root: Path, settings: dict[str, Any], sid: str, command: str | Non
         else:
             if restore_agent or restore_server:
                 raise TmuxError("A session with this id is already running.")
-            return update(data_root, sid, {"asleep": False})
+            return update(data_root, sid, {"asleep": False}, opening=True)
     cmd = str(row.get("wake") or "") if command is None else command
     raw_cwd = row.get("cwd")
     cwd = str(raw_cwd) if raw_cwd and Path(str(raw_cwd)).is_dir() else ""
@@ -3597,7 +3670,8 @@ def wake(data_root: Path, settings: dict[str, Any], sid: str, command: str | Non
                         project=str(row.get("project") or ""), cwd=cwd, command=cmd,
                         label=str(row.get("label") or ""), agent_id=restore_agent_id or str(row.get("agent_id") or ""),
                         task_id=str(row.get("task_id") or ""), sid=sid, expected_cwd=expected_cwd,
-                        waking=row, restore_agent=restore_agent, restore_server=restore_server)
+                        waking=row, restore_agent=restore_agent, restore_server=restore_server,
+                        agent_folder=agent_folder)
 
 
 def running_resume_refs(refs: set[str]) -> set[str]:
@@ -4095,6 +4169,15 @@ def note_agent_tabs(data_root: Path, panes: dict[str, dict[str, Any]], links: di
 AGENT_PROGRAMS = {"claude", "codex", "opencode", "aider", "gemini", "agy"}
 
 
+def live_agent_program(foreground, state, agent, *, cli=None):
+    """A saved chat link alone does not establish that its CLI still runs."""
+    if not agent or state not in ("working", "waiting", "running"):
+        return False
+    name = (foreground or "").split("/")[-1].lstrip("-").lower()
+    expected = TOOL_EXECUTABLE.get(cli) if cli is not None else TOOL_EXECUTABLE.get(hookshared.agent_tool_of(agent), name)
+    return name in AGENT_PROGRAMS and expected == name
+
+
 def state_of(fg: str, activity: float, now: float, link: dict[str, Any] | None, dead: bool) -> str:
     """Summarize an observed foreground program, or report unknown when it cannot be named."""
     if dead:
@@ -4309,9 +4392,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 if dest and dest != sid and dest in live_ids:
                     moved_agent, moved_to = rec["agent_id"], dest
         # The capture link can outlive its CLI in an ordinary shell.
-        name = fg.split("/")[-1].lstrip("-").lower()
-        linked = (bool(current_agent) and st in ("working", "waiting", "running")
-                  and name in AGENT_PROGRAMS and TOOL_EXECUTABLE.get(hookshared.agent_tool_of(current_agent), name) == name)
+        linked = live_agent_program(fg, st, current_agent)
         if linked and team_mode is None and role_of(r) == "shell":
             from .agentops.mode import team_enabled
             team_mode = team_enabled(data_root)

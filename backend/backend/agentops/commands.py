@@ -74,6 +74,18 @@ def check_actor(store, body):
 
 def run(view, actor, operation, body, *, hub=None):
     result = execute(view, actor, operation, body, hub=hub)
+    if operation == "ops_replace" and body.get("preview"):
+        from .registry_transfer import last_seen
+        with Store.open(view.data_root, actor, view) as store:
+            previous = store.get(c.Participation, body["participation_id"])
+            seen = last_seen(store, previous)
+        result.update(replacement.presence(view.data_root, hub, previous, seen))
+        if result.get("workspace"):
+            if result["session_stopped"] or not result["stop_required"]:  # The folder itself goes over. No copy is needed.
+                result["next_step"] = None
+                result.pop("next_step_code", None)
+            from .workspace_recovery import preview as check_workspace
+            result["workspace_check"] = check_workspace(view.data_root, result["workspace"]["id"])
     if operation in ("ops_graph", "ops_work", "ops_request", "ops_result", "ops_team", "ops_replace") and not body.get("preview"):
         from .delivery import flush
         flush(view, body["project"])

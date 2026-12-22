@@ -1838,6 +1838,29 @@ def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK
                 unlock(lock)
 
 
+SPAWN_PROMPT = "Connect to Slightly Parallel. Wait for your assignment in messages {}."
+
+
+def spawn_prompt(sid: str = "") -> str:
+    return SPAWN_PROMPT + (f" Launch {sid}." if sid else "")
+
+
+def spawn_terminal(meta, user_text):
+    """Only the original hook can attest its environment, never a spool reader."""
+    sid = os.environ.get("SP_TERMINAL", "")
+    if (not re.fullmatch(r"t[0-9a-f]{8}", sid) or user_text != spawn_prompt(sid)
+            or meta.get("terminal") != sid or (meta.get("tool") == "codex" and codex_daemon_above())):
+        return ""
+    return sid
+
+
+def bind_spawn(meta, user_text, session_ref, sid):
+    """Called under the capture lock on the first ordinary prompt only."""
+    if (sid and meta.get("terminal") == sid and session_ref and meta.get("session_ref") == session_ref
+            and user_text == spawn_prompt(sid) and "_spawn_origin" not in meta):
+        meta["_spawn_origin"] = [sid, session_ref]
+
+
 #: A chat tells its tab who it is (tk_d7f5c7e3): the prompt hook prints one line
 #: with a one-time mark, the tool draws it on the screen of the tab the chat is
 #: in — whichever process ran the hook — and the server finds it there.

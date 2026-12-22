@@ -9,6 +9,7 @@
  */
 
 import type { TeamFacts } from '../../agentops/view'
+import type { WorkspaceCheck } from '../../agentops/WorkspaceState'
 import { useMemo } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -50,7 +51,7 @@ export function useGroups() {
   })
 }
 
-export interface RestoreRow extends TeamFacts { id: string; label: string; project?: string }
+export interface RestoreRow extends TeamFacts { id: string; label: string; project?: string; workspace_check?: WorkspaceCheck }
 export interface RestoreResult extends TransferNotice {
   id: string; label: string; ok: boolean; status?: 'restored' | 'waiting' | 'failed' | 'already_open' | 'skipped'; error?: string; reason?: 'replaced' | 'not_member' | 'membership_unavailable'
 }

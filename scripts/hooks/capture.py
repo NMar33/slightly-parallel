@@ -811,9 +811,13 @@ escape_content = shared.escape_content
 def _load_settings(data_root: Path) -> dict:
     values = dict(_SETTING_DEFAULTS)
     try:
-        stored = json.loads(
+        document = json.loads(
             (data_root / "settings.json").read_text(encoding="utf-8-sig")
-        ).get("agent", {})
+        )
+        stored = document.get("agent", {})
+        agents = document.get("agents")
+        if isinstance(agents, dict) and agents.get("multi_agent_development") is True:
+            values["team_enabled"] = True
     except (OSError, json.JSONDecodeError, AttributeError):
         return values
     for key, default in _SETTING_DEFAULTS.items():
@@ -1711,7 +1715,8 @@ class TurnCapture:
                                         quiet=bool(payload.get("quiet")),
                                         session_ref=str(payload.get("session_ref") or ""),
                                         started_at=payload.get("started_at") or record.get("at"),
-                                        precomputed=None,
+                                        spawn_sid=payload.get("spawn_sid", ""),
+                                        spawn_ref=payload.get("spawn_ref", ""),
                                         marker_kind=mk,
                                         marker_row=payload.get("marker_row") if isinstance(payload.get("marker_row"), dict) else None,
                                         transformed_text=payload.get("transformed_text"),
@@ -1909,7 +1914,7 @@ class TurnCapture:
                   session_ref: str = "", snapshot_work: bool = True,
                   codex_notify: tuple[str, str, str | None] | None = None,
                   started_at: str | None = None,
-                  transcript_path: str = "", defer_restore: bool = False) -> dict:
+                  transcript_path: str = "", defer_restore: bool = False, spawn_ref: str = "") -> dict:
         """Record the user's message; the answer arrives via complete_turn.
 
         Slow non-meta I/O (git status, scans.csv, standup check, task scans,
@@ -2025,6 +2030,13 @@ class TurnCapture:
                 "where_told_complete_next": snap_copy.get("where_told_complete"),
             }
 
+        spawn_sid = ""
+        if precomputed.get("settings", {}).get("team_enabled") and not quiet and not snap.get("message_count"):
+            try:
+                spawn_sid = shared.spawn_terminal(snap, user_text)
+            except Exception:  # noqa: BLE001 — optional evidence
+                pass
+
         # Phase 2 (short meta.json.lock): preserve active operator turn on pure
         # SP wake, or append chat.md and checkpoint meta.json; spool on timeout
         # or whenever older spooled events are still pending (strict FIFO).
@@ -2047,6 +2059,8 @@ class TurnCapture:
                 "marker_row": marker_row,
                 "transformed_text": transformed_text,
                 **({"origin": origin} if origin else {}),
+                **({"spawn_sid": spawn_sid} if spawn_sid else {}),
+                **({"spawn_ref": spawn_ref} if spawn_sid and spawn_ref else {}),
             })
             est_turn = int(snap.get("message_count") or 0) + 1
             return {
@@ -2109,6 +2123,8 @@ class TurnCapture:
                             codex_notify=codex_notify,
                             started_at=started_at,
                             precomputed=precomputed,
+                            spawn_sid=spawn_sid,
+                            spawn_ref=spawn_ref,
                             opening=opening,
                             marker_kind=marker_kind,
                             marker_row=marker_row,
@@ -2223,6 +2239,8 @@ class TurnCapture:
         codex_notify: tuple[str, str, str | None] | None = None,
         started_at: str | None = None,
         precomputed: dict[str, Any] | None = None,
+        spawn_sid: str = "",
+        spawn_ref: str = "",
         opening: dict | None = None,
         marker_kind: str = "",
         marker_row: dict | None = None,
@@ -2427,6 +2445,11 @@ class TurnCapture:
             meta["pending_codex_pos"] = meta["transcript_pos"]
         meta["pending_user_text"] = text_key
         meta["pending_session_ref"] = session_ref
+        if turn == 1 and not (quiet or helper) and settings.get("team_enabled"):
+            try:
+                shared.bind_spawn(meta, user_text, session_ref or spawn_ref, spawn_sid)
+            except Exception:  # noqa: BLE001 — a missing launch binding must not interrupt capture
+                pass
         meta["pending_started"] = started
         meta.pop("pending_dirty", None)
         if not (quiet or helper) and pre.get("dirty_before") is not None:

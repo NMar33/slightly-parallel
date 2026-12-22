@@ -49,7 +49,7 @@ def confirm(item, settings, shared):
                 raise HTTPException(422, "Choose a linked worktree")
             if item.repository is not None and item.repository != str(folder.repository):
                 raise HTTPException(422, "Worktree repository changed")
-            return item.model_copy(update={"repository": str(folder.repository)})
+            return item.model_copy(update={"repository": str(folder.repository)}), folder.ref
         else:
             with registry_folders.directory(path) as fd:
                 info = os.fstat(fd) if fd is not None else path.lstat()
@@ -61,7 +61,7 @@ def confirm(item, settings, shared):
         raise HTTPException(422, str(exc)) from exc
     except (OSError, ValueError, RuntimeError, gitmirror.MirrorError) as exc:
         raise HTTPException(422, "Directory or repository missing or unsafe") from exc
-    return item
+    return item, None
 
 
 def owner(store, body):
@@ -91,7 +91,7 @@ def run(view, actor, body):
             refuse(c.ErrorCode.OCCUPIED, str(exc), 409)
         shared = registry.shared_directory(store, project) if item.kind != "branch" else None
 
-    item = confirm(item, settings, shared)
+    item, ref = confirm(item, settings, shared)
     with registry_branch.session(view, actor, body, policy=authorize, write=not body.get("preview")) as (current, latest):
         store = preview.Preview(current) if body.get("preview") else current
 
@@ -105,7 +105,7 @@ def run(view, actor, body):
                 registry_branch.reservation(store, Path(item.repository), item.address)
             try:
                 resource = registry.register(store, None, item.kind, item.address, item.repository,
-                                             project=project, creator=actor, owner=responsible, purpose=purpose,
+                                             project=project, creator=actor, owner=responsible, purpose=purpose, ref=ref,
                                              expires_at=body["expires_at"], work_ids=work_ids)
             except workspace.Occupied as exc:
                 refuse(c.ErrorCode.OCCUPIED, str(exc), 409)

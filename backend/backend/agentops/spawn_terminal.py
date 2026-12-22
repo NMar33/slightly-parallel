@@ -7,7 +7,8 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from .. import app_settings, memberships, msgdeliver, msgledger, tablink, termlib
+from .. import app_settings, hookshared, memberships, msgdeliver, msgledger, tablink, termlib
+from . import brief_delivery, reasons, spawn_mcp
 from .contract import Agent
 
 IDENTITY_TIMEOUT_S = 30
@@ -16,6 +17,10 @@ IDENTITY_POLL_S = 0.5
 
 class Unavailable(Exception):
     """The adapter can prove no CLI was started."""
+
+
+class MissingExecutable(Unavailable):
+    """The selected CLI can become available again after an update."""
 
 
 class Unconfirmed(Exception):
@@ -28,29 +33,42 @@ def check_options(model: str, reasoning: str | int | bool) -> None:
 
 
 class Terminal:
-    def __init__(self, view_store, hub):
+    def __init__(self, view_store, hub, api_url=None):
+        self.api_url = api_url
         self.view_store = view_store
         self.root = Path(view_store.data_root)
         self.hub = hub
 
     def check(self, cli: str, model: str, reasoning: str | int | bool) -> None:
-        if cli not in termlib.TOOL_EXECUTABLE or not shutil.which(termlib.TOOL_EXECUTABLE[cli]):
-            raise Unavailable("CLI unavailable")
+        if cli not in termlib.TOOL_EXECUTABLE:
+            raise Unavailable(reasons.text("cli_unavailable"))
         check_options(model, reasoning)
+        if not shutil.which(termlib.TOOL_EXECUTABLE[cli]):
+            raise MissingExecutable(reasons.text("cli_unavailable"))
 
     def open(self, sid: str, project: str, name: str, directory: Path, cli: str, model: str) -> None:
-        self.start(sid, project, name, directory, termlib.start_command(cli, None, model=model))
+        self._start(sid, project, name, directory, termlib.start_command(cli, None, model=model, launch_sid=sid))
 
     def start(self, sid: str, project: str, name: str, directory: Path, command: str) -> None:
+        # Fork runs in the already confirmed folder, without another shell cd.
+        prompt = termlib.quote_for(termlib.command_family(), hookshared.spawn_prompt(sid))
+        self._start(sid, project, name, directory, command + " " + prompt)
+
+    def _start(self, sid, project, name, directory, command):
+        try:
+            command, config = spawn_mcp.command_for(self.root, project, directory, command, self.api_url)
+        except OSError as exc:
+            raise Unavailable(reasons.text("cli_unavailable")) from exc
         try:
             self.hub.open_agent(self.root, self.view_store, sid, project, name,
-                                termlib.confirm_folder(str(directory)), command)
+                                termlib.confirm_folder(str(directory)), command,
+                                **({"opencode_config": config} if config else {}))
         except HTTPException as exc:
             if exc.status_code == 429 and termlib.get(self.root, sid) is None:
                 raise Unavailable("Terminal limit reached") from exc
             raise
 
-    def identify(self, sid: str, project: str, cli: str) -> Agent:
+    def identify(self, sid: str, project: str, cli: str, *, wait: bool = True) -> Agent:
         # Read the hub's settled capture links, never the label or remembered agent.
         until = time.monotonic() + IDENTITY_TIMEOUT_S
         while True:
@@ -66,7 +84,7 @@ class Terminal:
                         and meta.get("terminal") == sid and meta.get("project") == project
                         and meta.get("agent_id") == aid):
                     return Agent(agent_id=aid, session_ref=meta["session_ref"], home=project)
-            if time.monotonic() >= until:
+            if not wait or time.monotonic() >= until:
                 raise Unconfirmed("No confirmed SP identity")
             time.sleep(IDENTITY_POLL_S)
 
@@ -86,5 +104,4 @@ class Terminal:
                             text=text, return_key="ops_spawn:" + item_id)
         msgdeliver.try_delivery(self.root, row["id"])
         current = msgledger.find(self.root, row["id"]) or {}
-        return row["id"], bool(current.get("landed_at") or current.get("read_at")
-                               or current.get("delivered_via") in ("hook", "stop"))
+        return row["id"], brief_delivery.received(current)

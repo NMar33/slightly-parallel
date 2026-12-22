@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .. import chatmarkup_core, chatmemory, chatstore, memberships, memory_lineage, memory_pack_engine, msgledger, termlib
 from .. import hookshared, usagebackfill
-from . import access, contract as c
+from . import access, contract as c, reasons
 from .store import refuse
 from .spawn_terminal import Unavailable
 
@@ -84,7 +84,7 @@ def verify_origin(store, command, aid, meta, fork):
                     view.data_root, project=project, agent_id=key)["state"]
                 if state == "off":
                     if store.actor != "operator":
-                        refuse(c.ErrorCode.FORBIDDEN, "У источника отключена память")
+                        refuse(c.ErrorCode.FORBIDDEN, reasons.text("memory_off_at_source"))
                     off = True
                 elif state != "on":
                     refuse(c.ErrorCode.FORBIDDEN, "Context source unavailable")

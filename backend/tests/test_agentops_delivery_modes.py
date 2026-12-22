@@ -250,3 +250,17 @@ def test_v1_database_and_sqlite_only_backup(tmp_path, monkeypatch):
             assert db.execute("PRAGMA schema_version").fetchone()[0] == version
         ledger.record(root, project="app", from_agent=ATLAS, to_agent=NOVA, text="Vega", delivery="soft")
         assert [m["text"] for m in ledger.claim_for_hook(root, NOVA)] == ["Sol", "Vega"]
+
+
+@pytest.mark.parametrize("delivery", ["soft", "hard"])
+def test_waiting_mode(modes, monkeypatch, delivery):
+    monkeypatch.setenv("SP_NOW", "2030-01-01T01:00:00")
+    modes.grant()
+    message, _ = modes.send(delivery)
+    monkeypatch.setenv("SP_NOW", "2030-01-01T01:10:00")
+    view, = ledger.waiting_messages(modes.root)
+    assert view["id"] == message["id"] and view["delivery"] == delivery
+    assert "text" not in view and "team_id" not in view
+    detail, thread = ledger.thread(modes.root, message["id"])
+    assert detail["delivery"] == delivery and "team_id" not in detail
+    assert thread == [message]

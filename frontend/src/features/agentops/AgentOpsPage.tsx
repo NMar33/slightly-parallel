@@ -1,6 +1,6 @@
 import { Catalog } from './Catalog'
 import { PillGroup } from '../../components/PillGroup'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Confirm } from '../../components/Confirm'
 import { PageHeader } from '../../components/PageHeader'
@@ -13,6 +13,7 @@ import { SETTINGS_QUERY_KEY, saveSettings } from '../../lib/settings'
 import { showTerminal } from '../../lib/terminal'
 import { t } from '../../i18n/scope/aqua'
 import { MODE, projectQuery, useProjectView } from './snapshot'
+import { Search, type Found } from './Search'
 import { TeamGraph } from './TeamGraph'
 import { TeamActions } from './TeamActions'
 
@@ -25,6 +26,7 @@ export default function AgentOpsPage() {
   const project = codes.includes(selected) ? selected : codes[0] ?? ''
   const [section, navigate] = useState('teams')
   const [overview, watch] = useState(false)
+  const [target, aim] = useState<Found>()
   const standalone = section === 'settings' || section === 'registry'
   const { mode, view, error } = useProjectView(project, standalone, overview)
   const active = mode === true || standalone ? section : ''
@@ -44,6 +46,13 @@ export default function AgentOpsPage() {
     },
   })
   const team = view?.teams.find(team => team.id === teamId) ?? view?.teams[0]
+  const shown = team?.id
+  useEffect(() => {
+    if (!target?.hub || shown !== target.team.id) return
+    const card = [...document.querySelectorAll<HTMLElement>('[data-direction]')].find(el => el.dataset.direction === target.hub!.id)
+    card?.focus()
+    card?.scrollIntoView?.({ block: 'center', inline: 'center' })
+  }, [target, shown])
   return (
     <div className="flex flex-col gap-16 p-24">
       <PageHeader variant="tool" title="AgentOps" actions={
@@ -82,6 +91,7 @@ export default function AgentOpsPage() {
         {active !== 'teams'
           ? <Catalog key={JSON.stringify([project, team?.id, active])} section={active} view={view} team={team} />
           : <>
+              <Search key={project} view={view} open={row => { pick(row.team.id); aim(row) }} />
               <TeamActions key={JSON.stringify(['actions', project, team?.id])} view={view} team={team} pick={pick} />
               {team && <TeamGraph key={JSON.stringify(['graph', project, team.id])} view={view} team={team} open={showTerminal} watch={watch} />}
           </>}

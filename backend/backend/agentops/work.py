@@ -23,44 +23,103 @@ def edit(store, data):
         access.require(store, project, "graph", team_id=hub.team_id)
         if not pool.valid(store, project, seat):
             refuse(c.ErrorCode.NO_MEMBERSHIP, "Assignment needs a current participant")
-        work = store.add(c.Work, "work", project=project, goal=data["goal"], task_id=data.get("task_id"),
-                         **revision_fields(store, project, data))
-        start = data.get("start", "wait")
-        if start == "go":
-            require_writer(store, None, seat, project)
-        job = store.add(c.Assignment, "assigned", participation_id=seat.id, work_id=work.id,
-                        start=start, go_at=c.timestamp() if start == "go" else None, status="sent")
+        work = create(store, project, data)
+        job = assign(store, project, seat, work, data.get("start", "wait"), "assigned")
     else:
         job = store.get(c.Assignment, data["assignment"])
-        work = requests.work_in(store, project, job.work_id)
-        seat = store.get(c.Participation, job.participation_id)
-        hub = pool.address(store, project, seat.hub_id, issuing=action in ("go", "accept"))
-        if not pool.valid(store, project, seat):
-            refuse(c.ErrorCode.NO_MEMBERSHIP, "Participation ended")
-        if work.status != "open" or job.status in ("completed", "cancelled"):
-            raise HTTPException(409, "Assignment closed")
-        if action in ("go", "start"):
-            require_writer(store, job, seat, work.project)
-        if action in ("go", "cancel") or (action == "revise" and store.actor != seat.agent_id):
-            access.require(store, project, "graph", team_id=hub.team_id)
-        elif store.actor != seat.agent_id:
-            refuse(c.ErrorCode.FORBIDDEN, "Only the assigned participant can report progress")
+        work = authorize(store, project, job, action)
         if action == "revise":
             store.expect(work, data.get("expected_version"))
             work = store.edit(work, "revised", **revision_fields(store, project, data))
         else:
-            store.expect(job, data.get("expected_version"))
-            if action in ("complete", "cancel") and any(
-                    r.assignment_id == job.id and r.status in requests.OPEN for r in store.all(c.Request)):
-                refuse(c.ErrorCode.REQUEST_CONFLICT, "Withdraw open requests before closing the assignment", 409)
+            # Slightly Parallel marks an assignment delivered while its agent is reading it.
+            store.expect(job, data.get("expected_version"), besides=(c.DELIVERED,))
+            check_state(job, action, awaited(store))
             job = advance(store, project, job, action, data)
-            if job.status in ("completed", "cancelled"):
+            if job.status in c.ENDED:
                 siblings = [j for j in store.all(c.Assignment) if j.work_id == work.id]
-                if all(j.status in ("completed", "cancelled") for j in siblings):
+                if all(j.status in c.ENDED for j in siblings):
                     work = store.edit(work, action, status=job.status)
                 pool.dispatch(store, project)
     return {"work": work.id, "work_version": work.version, "assignment": job.id, "version": job.version,
             "status": job.status, "reason": job.reason}
+
+
+def once(memo, call, *key):
+    """The same answer, a refusal included, for the rest of one snapshot. A command passes no memo."""
+    if memo is None:
+        return call()
+    if key not in memo:
+        try:
+            memo[key] = call(), None
+        except HTTPException as exc:
+            memo[key] = None, exc
+    value, refused = memo[key]
+    if refused:
+        raise refused
+    return value
+
+
+def authorize(store, project, job, action, *, memo=None):
+    """Whether this actor may take the step at all. The command and the shown actions ask the same."""
+    work = requests.work_in(store, project, job.work_id)
+    seat = store.get(c.Participation, job.participation_id)
+    hub = pool.address(store, project, seat.hub_id, issuing=action in ("go", "accept"))
+    if not once(memo, lambda: pool.valid(store, project, seat), "seat", seat.id, project):
+        refuse(c.ErrorCode.NO_MEMBERSHIP, "Participation ended")
+    if work.status != "open" or job.status in c.ENDED:
+        raise HTTPException(409, "Assignment closed")
+    if action in ("go", "start"):
+        once(memo, lambda: require_writer(store, job, seat, work.project), "writer", job.id)
+    if action in ("go", "cancel") or (action == "revise" and store.actor != seat.agent_id):
+        once(memo, lambda: access.require(store, project, "graph", team_id=hub.team_id), "graph", hub.team_id, project)
+    elif store.actor != seat.agent_id:
+        refuse(c.ErrorCode.FORBIDDEN, "Only the assigned participant can report progress")
+    return work
+
+
+def awaited(store):
+    """Assignments an open request still belongs to."""
+    return {r.assignment_id for r in store.all(c.Request) if r.status in requests.OPEN}
+
+
+def check_state(job, action, held):
+    if action == "go" and job.go_at:
+        refuse(c.ErrorCode.REQUEST_CONFLICT, "Already allowed to start", 409)
+    if action in ("complete", "cancel") and job.id in held:
+        refuse(c.ErrorCode.REQUEST_CONFLICT, "Withdraw open requests before closing the assignment", 409)
+
+
+def actions(store, project, job, *, held, memo):
+    """The steps a coordinator takes on an open assignment, and why one is closed to them."""
+    options = c.Actions()
+    for action in ("go", "cancel"):
+        try:
+            authorize(store, project, job, action, memo=memo)
+            check_state(job, action, held)
+        except HTTPException as exc:
+            options.blocked[action] = requests.action_block(exc.detail)
+        else:
+            options.allowed.append(action)
+    try:
+        seat = store.get(c.Participation, job.participation_id)
+        once(memo, lambda: require_writer(store, job, seat, project), "writer", job.id)
+    except HTTPException as exc:
+        options.blocked["start"] = requests.action_block(exc.detail)
+    return options
+
+
+def create(store, project, data):
+    return store.add(c.Work, "work", project=project, goal=data["goal"], task_id=data.get("task_id"),
+                     **revision_fields(store, project, data))
+
+
+def assign(store, project, seat, work, start, reason):
+    """Give work to a participant the caller has checked. A go needs a workspace they may write in."""
+    if start == "go":
+        require_writer(store, None, seat, project)
+    return store.add(c.Assignment, reason, participation_id=seat.id, work_id=work.id, start=start,
+                     go_at=c.timestamp() if start == "go" else None, status="sent")
 
 
 def revision_fields(store, project, data):
@@ -75,7 +134,7 @@ def revision_fields(store, project, data):
 def advance(store, project, job, action, data):
     if action == "go" and not job.go_at:
         return store.edit(job, "go", go_at=c.timestamp())
-    if action == "accept" and job.status in ("sent", "delivered"):
+    if action == "accept" and job.status in c.UNTAKEN:
         return store.edit(job, "accepted", status="accepted", accepted_at=c.timestamp())
     if action == "start" and job.status in ("accepted", "waiting") and job.go_at:
         return store.edit(job, "started", status="started", started_at=c.timestamp(), waiting_for=None, reason=None)
@@ -147,7 +206,7 @@ def notify(store, project):
 def directive(job, kind):
     if kind == "revision":
         return "Revised. Check it before you continue."
-    accept = job.status in ("sent", "delivered")
+    accept = job.status in c.UNTAKEN
     if job.go_at:
         return "Accept, then start now." if accept else "Start now."
     return "Accept first, wait for go."

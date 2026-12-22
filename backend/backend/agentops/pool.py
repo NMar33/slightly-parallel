@@ -15,16 +15,24 @@ def address(store, project, key, *, issuing=True):
     team = store.get(c.Team, hub.team_id)
     if project not in team.projects:
         refuse(c.ErrorCode.FORBIDDEN, "Hub outside project")
-    if team.status == "archived" or (issuing and team.status != "active"):
-        refuse(c.ErrorCode.TEAM_STOPPED, "Team is not issuing work", 409)
+    if reason := access.stopped(team, "issue" if issuing else "edit"):
+        refuse(c.ErrorCode.TEAM_STOPPED, reason, 409)
     return hub
 
 
-def valid(store, project, seat):
-    if seat.left_at:
-        return False
+def held(store, project, seat):
+    """Whether the session that took the seat is still in the project."""
     meta = access.member(store.view_store, seat.agent_id, project)
     return bool(meta and meta["session_ref"] == seat.session_ref)
+
+
+def valid(store, project, seat):
+    return not seat.left_at and held(store, project, seat)
+
+
+def present(store, team, seat):
+    """The first of the team's projects where the seat's session is, or None."""
+    return next((project for project in team.projects if held(store, project, seat)), None)
 
 
 def sender(store, project, work_id, origin, assignment=None):
@@ -60,6 +68,28 @@ def eligible(store, project, hub, agent=None):
                 continue
         seats.append(seat)
     return seats
+
+
+def recipient(store, project, hub, request, *, answer=False):
+    """The participant told about a request at this hub, and whether the work or the request is theirs.
+
+    An answer nobody here asked for goes to the coordinator of the hub rather than to a bystander."""
+    from .replacement import holder
+
+    seats = eligible(store, project, hub)
+    mine = holder(store, request, seats) or next((s for s in seats if s.agent_id == request.author), None)
+    if mine:
+        return mine, True
+    if answer and hub.manager_id:
+        manager = store.get(c.Hub, hub.manager_id)
+        if access.serves(store.get(c.Team, manager.team_id), project):
+            seats = eligible(store, project, manager) or seats
+    return min(seats, key=lambda s: (s.availability != "available", s.id), default=None), False
+
+
+def occupied(store, team, hub, agent=None):
+    """Somebody fit for the hub is in one of the team's projects. Being absent from another is no vacancy."""
+    return any(eligible(store, project, hub, agent) for project in team.projects)
 
 
 def load(store):

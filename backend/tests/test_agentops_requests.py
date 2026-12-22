@@ -433,7 +433,7 @@ def test_revision_entry(world, op, action):  # noqa: F811
     for sha in ("main", "abc1234", "A" * 40, "", "a" * 41, "g" * 64):
         with pytest.raises(HTTPException) as error:
             call(world, op, "invalid", ATLAS, action=action, revision=REV | {"sha": sha})
-        assert error.value.status_code == 422 and "полный SHA" in error.value.detail
+        assert error.value.status_code == 422 and "full lowercase commit SHA" in error.value.detail
 
 
 def test_revision_identifiers():

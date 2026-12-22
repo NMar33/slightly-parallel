@@ -495,7 +495,8 @@ def given_path(raw: Any) -> Path | None:
     return Path(text).expanduser() if text else None
 
 
-def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
+def edit_json(path: PathLike, change: Any, *, default: Any = None,
+              timeout_s: float = FILE_LOCK_TIMEOUT_S) -> Any:
     """Read, change and write one JSON state file under one lock.
 
     Fourteen JSON files at the data root are load-mutate-save cycles inside
@@ -521,7 +522,7 @@ def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
     """
     p = Path(path)
     base = {} if default is None else default
-    with acquire_flock(lock_path(p)):
+    with acquire_flock(lock_path(p), timeout_s=timeout_s):
         try:
             data = safe_read_json(p)
         except FileNotFoundError:

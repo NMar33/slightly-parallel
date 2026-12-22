@@ -1,11 +1,13 @@
-import { label, placeLabel, replacementLabel, Revision, localTime, Stamp } from './Display'
-import type { ReactNode } from 'react'
+import { known, label, placeLabel, replacementLabel, Revision, localTime, Stamp } from './Display'
+import { useState, type ReactNode } from 'react'
 import { t } from '../../i18n/scope/aqua'
 import { Button } from '../../components/primitives/Button'
 import { TH } from '../../components/ui'
 import { waitAge, waitingCount, waitingReason, type WaitingMessage } from '../../lib/waitingMessages'
 import { duration } from '../../utils/format'
 import { STALL_WORD, stallFor, stallLine } from '../terminal/stall'
+import { Jobs } from './Assignments'
+import { MessageAgent } from './MessageAgent'
 import { memberGroups } from './graphData'
 import type { Member, Overview, ProjectView, TeamView, Wait } from './view'
 import type { ReviewRequest } from './graphData'
@@ -23,7 +25,7 @@ export function Queue({ view, hub }: { view: ProjectView; hub: string }) {
   return <details className="text-12 break-words">
     <summary className="cursor-pointer">{t('Queue')} · {open.length}</summary>
     {open.map(r => <p key={r.id}>{r.author === 'operator' ? label('operator') : r.author} · {requestStatus(r)}
-      {r.round && ' · R' + r.round}{r.reason && ' · ' + r.reason}
+      {r.round && ' · R' + r.round}{r.why && ' · ' + r.why}
       {r.attempts.filter(a => a.status !== 'closed').map(a => <span key={a.id}> · {a.executor} · {label(a.status)}</span>)}
       <code className="block text-11 text-tertiary">{r.id}</code>
     </p>)}
@@ -55,7 +57,8 @@ export function routeStatus(requests: ReviewRequest[]) {
     const round = r.round ? 'R' + r.round : ''
     if (r.status === 'queued') return t('In queue')
     if (r.status === 'assigned' && round) return round
-    const status = r.status === 'completed' && r.reason === 'pass' ? 'PASS' : requestStatus(r)
+    // A review that asked for changes is over, but its outcome is the news.
+    const status = (r.status === 'completed' && known(r.reason)) || requestStatus(r)
     return [round, status].filter(Boolean).join(' · ')
   }))].join(', ')
 }
@@ -120,6 +123,15 @@ function Undelivered({ fact }: { fact: NonNullable<Overview['delivery']> }) {
   </More>
 }
 
+/** Reach a participant whatever its work, for one that looks stuck after its start too. */
+function Write({ member }: { member: Member }) {
+  const [open, show] = useState(false)
+  return <>
+    <Button size="sm" onClick={() => show(true)}>{t('Write')}</Button>
+    {open && <MessageAgent to={member} title={t('Write')} close={() => show(false)} />}
+  </>
+}
+
 function TerminalFact({ fact, agent }: { fact: NonNullable<Overview['terminal']>; agent: string }) {
   if (!fact.value) return <>{t('Not checked recently')}</>
   if (fact.value === 'no_known_stall') return <>{t('No known stalls')}</>
@@ -132,7 +144,7 @@ function TerminalFact({ fact, agent }: { fact: NonNullable<Overview['terminal']>
 type Cell = ReactNode[]
 interface Column { title: string; source?: string; wide?: boolean; cells: (seats: Member[]) => Cell; shown?: (m: Member) => unknown }
 
-export function WorkTable({ team, open }: { team: TeamView; open?: (session: string) => void }) {
+export function WorkTable({ team, open, view }: { team: TeamView; open?: (session: string) => void; view?: ProjectView }) {
   const groups = memberGroups(team)
   if (!groups.length) return null
   const members = groups.flat()
@@ -165,13 +177,18 @@ export function WorkTable({ team, open }: { team: TeamView; open?: (session: str
       cells: seats => seats.map(m => m.overview?.head ? <Head facts={m.overview} /> : m.branch) },
     { title: t('Current work'), shown: m => m.work || m.overview?.reviews?.length, cells: seats => seats.flatMap(m => {
       const reviews = m.overview?.reviews
-      return [m.work || (reviews ? null : undefined), ...(reviews?.length ? [<Reviews reviews={reviews} />] : [])]
+      return [view && m.jobs?.length ? <Jobs member={m} team={team} view={view} /> : m.work || (reviews ? null : undefined), ...(reviews?.length ? [<Reviews reviews={reviews} />] : [])]
     }) },
     { title: t('State'), shown: m => m.state, cells: ([m]) => !m!.state ? [] : m!.overview
       ? [label(m!.state.status), <span className="text-secondary"><Stamp at={m!.state.at} ago /> · {sourceLabel(m!.state.source)}</span>]
       : [label(m!.state.status), sourceLabel(m!.state.source), <Stamp at={m!.state.at} />] },
     ...(observed ? [
-      { title: t('Last activity'), cells: seats => seats.map(m => m.overview && <Activity facts={m.overview} />) },
+      { title: t('Last activity'), cells: seats => seats.map(m => m.overview && <>
+        <Activity facts={m.overview} />
+        {/* The server reports silence only past its own threshold. */}
+        {typeof m.overview.quiet_s?.value === 'number' && m.jobs?.some(job => job.untaken) &&
+          <div>{t('The assignment is not accepted. Check access to SP tools.')}</div>}
+      </>) },
       { title: t('Waiting for'), shown: m => m.waits?.length, cells: seats => waits(seats, w => <Target wait={w} />) },
     ] satisfies Column[] : [
       { title: t('Wait reason'), shown: m => m.waits?.some(w => w.reason), cells: seats => waits(seats, w => w.reason) },
@@ -180,7 +197,8 @@ export function WorkTable({ team, open }: { team: TeamView; open?: (session: str
   ]
   // These facts belong to the agent, so its seats share them.
   if (observed) columns.push(
-    { title: t('Messages'), source: 'server', wide: true, cells: ([m]) => [m!.overview?.delivery && <Undelivered fact={m!.overview.delivery} />] },
+    { title: t('Messages'), source: 'server', wide: true, cells: ([m]) => [m!.overview?.delivery && <Undelivered fact={m!.overview.delivery} />,
+      ...(view ? [<Write member={m!} />] : [])] },
     { title: t('Terminal'), source: 'cli', wide: true, cells: ([m]) => [m!.overview?.terminal && <TerminalFact fact={m!.overview.terminal} agent={m!.id} />] })
   const present = columns.filter(c => !c.shown || members.some(c.shown))
   const missing = [...columns.filter(c => !present.includes(c) && !(observed && c.title === t('Waiting for'))).map(c => c.title),

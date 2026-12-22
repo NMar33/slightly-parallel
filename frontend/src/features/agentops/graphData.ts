@@ -1,4 +1,6 @@
-import type { Member, TeamView } from './view'
+import type { Delivery } from '../../lib/messages'
+import { whyText } from './reasons'
+import type { Member, ProjectView, TeamView } from './view'
 
 type Row = Record<string, unknown>
 const text = (v: unknown) => typeof v === 'string' ? v : ''
@@ -25,13 +27,13 @@ export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
   const types = rows('ConnectionType').map(rule)
   const attempts = rows('Attempt')
   const works = rows('Work').map(w => ({
-    id: text(w.id), goal: text(w.goal), revision: w.revision,
+    id: text(w.id), goal: text(w.goal), task: text(w.task_id), revision: w.revision,
     checks: (w.checks ?? {}) as Record<string, string>,
     ready: typeof w.ready === 'boolean' ? w.ready : undefined,
   }))
   const requests = rows('Request').map(r => ({
     id: text(r.id), version: Number(r.version), author: text(r.author), status: text(r.status),
-    from: text(r.from_hub), to: text(r.to_hub), reason: text(r.reason),
+    from: text(r.from_hub), to: text(r.to_hub), reason: text(r.reason), why: whyText(r),
     work: text(r.work_id), assignment: text(r.assignment_id), revision: r.revision,
     connection: text(r.connection_id), round: Number(r.round) || undefined, replacement: text(r.replacement_id),
     rules: r.rules && typeof r.rules === 'object' ? rule(r.rules as Row) : undefined,
@@ -58,11 +60,25 @@ export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
     if (line) line.requests.push(r)
     else connections.push({ id, from: r.from, to: r.to, rules: r.rules, enabled: false, requests: [r] })
   }
-  return { types, connections, assignments, requests, works }
+  const subscriptions = rows('Subscription').filter(s => s.enabled).map(s => ({
+    id: text(s.id), recipient: s.recipient as { kind: string; id: string }, events: (s.events as string[] | undefined) ?? [],
+    delivery: text(s.delivery) as Delivery, teams: ((s.scope as { team_ids?: string[] | null } | undefined)?.team_ids) ?? [],
+  }))
+  return { types, connections, assignments, requests, works, subscriptions }
 }
 
 export type GraphData = ReturnType<typeof graphData>
+export type Subscription = GraphData['subscriptions'][number]
 export type ReviewRequest = GraphData['requests'][number]
+
+/** The name of an agent of this project, or its ID. */
+export const agentName = (view: ProjectView, id: string) => view.agents.find(a => a.id === id)?.name ?? id
+
+export const roleName = (view: ProjectView, id?: unknown) => view.roles.find(r => r.id === id)?.name
+
+/** Hub ID → name. Seen from a team, a hub of another team is named with that team. */
+export const hubNames = (view: ProjectView, team?: TeamView) => new Map(view.teams.flatMap(group => group.hubs.map(h =>
+  [h.id, !team || group.id === team.id ? h.name : group.name + ' · ' + h.name] as const)))
 
 export function memberGroups(team: TeamView) {
   const groups = new Map<string, Member[]>()

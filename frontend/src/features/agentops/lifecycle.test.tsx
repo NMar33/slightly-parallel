@@ -14,7 +14,7 @@ const dialog = () => within(screen.getByRole('dialog'))
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
 const confirm = async (name: string) => fireEvent.click(await dialog().findByRole('button', { name }))
 
-function mount(options: { separate?: boolean; blocked?: boolean; wrong?: boolean; occupied?: boolean; vacant?: boolean } = {}) {
+function mount(options: { separate?: boolean; blocked?: boolean; wrong?: boolean; occupied?: boolean; vacant?: boolean; place?: Values } = {}) {
   const calls: Values[] = []
   const client = new QueryClient()
   const objects = options.vacant ? fixture.objects.filter(o => o !== seat).map(o => o.id === seat.hub_id
@@ -36,7 +36,7 @@ function mount(options: { separate?: boolean; blocked?: boolean; wrong?: boolean
     if (!body.preview) return Response.json({ awaiting_acceptance: !!body.to })
     const common = { preview: true, team_id: team.id, cursor: 12, assignments: [], requests: ['review'] }
     if (body.to) return Response.json({ ...common, to: options.wrong ? 'Sol' : body.to,
-      ended: ['old'], dependent_ids: ['dependent'], stop_required: false, separate_copy: !!options.separate,
+      ended: ['old'], dependent_ids: ['dependent'], stop_required: false, separate_copy: !!options.separate, ...options.place,
       changes: [
         { type: 'Participation', id: seat.id, reason: 'replaced', after: {} },
         { type: 'Participation', id: 'next', reason: 'replacement', after: { agent_id: body.to } },
@@ -69,6 +69,34 @@ function selectReplacement() {
   fireEvent.change(dialog().getByLabelText('Current seat'), { target: { value: seat.id } })
   fireEvent.change(dialog().getByLabelText('New participant'), { target: { value: nova.agent_id } })
 }
+
+const running = { session_stopped: false, stop_reason: 'x', stop_reason_code: 'previous_agent_still_running' }
+it.each([
+  ['still writes in the workspace that changes hands', { stop_required: true, ...running }, false],
+  ['runs, but hands nothing over', { stop_required: false, ...running }, true],
+  ['has stopped', { stop_required: true, session_stopped: true }, true],
+  ['cannot be checked, which is for the server to judge', { stop_required: true, session_stopped: null, stop_reason: 'x', stop_reason_code: 'stop_unconfirmed' }, true],
+])('closes the replacement only for an agent that %s', async (_, place, open) => {
+  mount({ place })
+  selectReplacement()
+  click('Preview')
+  await dialog().findByText(/^Previous session stopped/)
+  expect(!!dialog().queryByRole('button', { name: 'Replace participant' })).toBe(open)
+  expect(!!dialog().queryByText(/turn off workspace transfer, then review again/)).toBe(!open)
+  if (place.session_stopped === false) expect(dialog().getByText(/program is still running/)).toBeVisible()
+  expect(!!dialog().queryByText(/put the agent to sleep/)).toBe(place.session_stopped === null)
+  if (place.session_stopped) expect(dialog().queryByText(/Writer must stop/)).toBeNull()
+})
+
+it('names the state of the workspace that changes hands', async () => {
+  mount({ place: { workspace: { id: 'place', owned: [], shared: [] },
+    workspace_check: { state: 'changed', directory: 'app/one/Vega', ref: 'refs/heads/Vega', reason_code: 'saved_workspace_changed' } } })
+  selectReplacement()
+  click('Preview')
+  expect(await dialog().findByText('Workspace directory, repository or branch changed')).toBeVisible()
+  expect(dialog().getByText('app/one/Vega · refs/heads/Vega')).toBeVisible()
+  expect(dialog().getByText('Unsaved changes: unknown')).toBeVisible()
+})
 
 it('keeps the seat, workspace version and explicit grant on promotion', async () => {
   const { calls } = mount()

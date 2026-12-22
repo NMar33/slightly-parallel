@@ -18,6 +18,7 @@ class Plan(NamedTuple):
     scan: bool = False
     deadline: datetime | None = None
     notices: bool = False
+    reviews: bool = False
 
     def due(self, now):
         return self.deadline is not None and self.deadline <= now
@@ -44,9 +45,12 @@ def _plan(ledger, now):
             deadline = now
         rows = latest.get("ProjectSettings", {})
         # A crash after append can leave a valid but stale disabled projection.
-        scan = any(ProjectSettings.model_validate_json(row).scan_active for row in rows.values())
+        configs = [ProjectSettings.model_validate_json(row) for row in rows.values()]
+        scan = any(cfg.scan_active for cfg in configs)
+        enabled = {cfg.project for cfg in configs if cfg.registry}
+        reviews = bool(state.expiry_notices) or any(project in enabled for _, _, project in state.reviews.values())
         if scan or (before is not None and before == ledger.mark):
-            return Plan(scan, deadline, notices)
+            return Plan(scan, deadline, notices, reviews)
         if not rows and not (path.parent / PROJECTIONS["ProjectSettings"]).exists():
             return Plan(False, deadline, notices)
     try:
@@ -54,10 +58,10 @@ def _plan(ledger, now):
         # A valid projection may also lag a disable. The journal wins both ways.
         for row in records:
             ProjectSettings.model_validate(row)
-        return Plan(scan, deadline, notices)
+        return Plan(scan, deadline, notices, reviews)
     except (OSError, TypeError, KeyError, IndexError, ValueError):
         log.warning("Registry settings unavailable, checking the command journal")
-        return Plan(True, deadline, notices)
+        return Plan(True, deadline, notices, reviews)
 
 
 class Schedule:
@@ -72,7 +76,7 @@ class Schedule:
         ledger = journal(root / "agentops" / "commands.csv")
         key = (epoch, ledger, ledger.mark)
         now = clocktime.now()
-        if key == self.key and not (self.plan.scan or self.plan.notices or self.plan.due(now)):
+        if key == self.key and not (self.plan.scan or self.plan.notices or self.plan.reviews or self.plan.due(now)):
             return
         guard = partial(state.run_background_write, expected_root=root, expected_epoch=epoch, blocking=False)
 
@@ -87,7 +91,7 @@ class Schedule:
             except file_safety.FileSafetyError:
                 log.debug("Registry journal busy, retrying next minute")
                 return
-            if self.plan.due(now):
+            if self.plan.reviews or self.plan.due(now):
                 self.key = None
                 try:
                     registry_expiry.tick(view, now, run_current=guard)

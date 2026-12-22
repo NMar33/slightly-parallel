@@ -409,6 +409,7 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     if agent_id and _hard_target.get() == agent_id:
         # Ignore only a stale capture flag. Require a readable idle screen on
         # every probe and never close an outstanding turn based on its age.
+        # Without a pending turn, the check for a missed Stop below has nothing to close.
         idle_only = True
         meta = {**meta, "pending_turn": None}
     if terminal_sid and tool != "codex":

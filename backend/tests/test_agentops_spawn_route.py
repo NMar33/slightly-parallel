@@ -4,7 +4,9 @@ import json
 import pytest
 
 from backend import agent_roles, app_settings, mcp, termlib
-from backend.agentops import spawn
+from backend.agentops import commands, spawn
+from backend.agentops import contract as c
+from backend.agentops.store import Store
 from tests.test_agentops_commands import post, page  # noqa: F401
 from tests.test_agentops_org import ATLAS, world  # noqa: F401
 from tests.test_agentops_spawn import CLI, VEGA
@@ -38,6 +40,8 @@ def test_launch_from_team(page, world, monkeypatch, via_mcp, given, shown):  # n
     team = graph.json()
     item = {"key": "v", "name": "Vega", "hub_id": team["ids"]["work"], "role_id": "worker",
             "mode": "new", "cli": "codex", "start": "wait", "workspace": {"type": "project"}}
+    if not via_mcp:
+        item.update(goal="Sirius", start="go")
     args = {"team_id": team["team_id"], "items": [item]}
     translator = mcp.Translator(_Api(page), cwd=str(root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
@@ -64,7 +68,18 @@ def test_launch_from_team(page, world, monkeypatch, via_mcp, given, shown):  # n
     page.app.state.store.rebuild()  # this page runs without the file watcher
     assert next(a for a in page.get("/api/snapshot").json()["agents"] if a["agent_id"] == VEGA)["agent_name"] == shown
     assert len(adapter.opened) == len(adapter.briefs) == 1
-    assert "Wait" in adapter.briefs[0]
+    assert ("Wait" if via_mcp else "Accept, then start now") in adapter.briefs[0]
+    if not via_mcp:
+        # What the brief says works: the newcomer accepts and starts without another go.
+        with Store.open(root, "operator", world) as store:
+            job, = store.all(c.Assignment)
+            assert not store._state.work_notices  # the brief was the message
+        for version, action in enumerate(("accept", "start"), 1):
+            commands.run(world, VEGA, "ops_work", {
+                "project": "app", "request_id": action, "session_id": "session-Vega", "action": action,
+                "assignment": job.id, "expected_version": version + (job.version - 1)})
+        with Store.open(root, "operator", world) as store:
+            assert store.get(c.Assignment, job.id).status == "started"
     assert agent_roles.current_role(root, VEGA, "app", "session-Vega")["role"] == "worker"
     app_settings.save(root, {agent_roles.SETTING: False})
     with pytest.raises(mcp.ApiError):

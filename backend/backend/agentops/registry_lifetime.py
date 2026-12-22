@@ -1,7 +1,7 @@
 """Change responsibility or expiry without touching the physical resource."""
 from fastapi import HTTPException
 
-from . import access, contract as c
+from . import access, contract as c, reasons
 from .graph import name
 from .registry_environment import end_use
 from .store import refuse
@@ -11,7 +11,7 @@ def available(store, item):
     from .registry_transfer import uncertain
 
     if item.status not in c.LIVE_STATUSES or store.needs_reconciliation(item):
-        uncertain("Check resource before editing")
+        uncertain(reasons.text("check_resource_before_editing"))
 
 
 def authorize(store, item, action, version):
@@ -25,10 +25,10 @@ def authorize(store, item, action, version):
 
 
 def needs_stop(store, place, *, writer=True):
-    from .registry_transfer import latest
+    from .registry_transfer import OPERATOR_INPUT, latest
 
     return writer and any(seat.workspace_id == place.id and not seat.left_at
-                          and latest(store, seat) == "operator_input" for seat in store.all(c.Participation))
+                          and latest(store, seat) == OPERATOR_INPUT for seat in store.all(c.Participation))
 
 
 def movable(store, item, places):

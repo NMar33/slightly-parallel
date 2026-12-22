@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { ApiError, newRequestId, postJson } from '../../lib/getJson'
+import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
 
 type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace' | 'ops_resource'
 
@@ -9,7 +10,7 @@ export interface Edit {
   body: Record<string, unknown>
 }
 
-export interface LaunchItem {
+export interface LaunchItem extends Reasoned {
   id?: string
   key: string
   version?: number
@@ -24,12 +25,17 @@ export interface LaunchItem {
   error?: string
   failure?: string
   reconciliation?: string
+  reconciliation_code?: string
   delivery_status?: string
   delivery_error?: string
+  /** Of a launch the server found unsettled, while its terminal can be opened. */
+  session_id?: string | null
   assignment_id?: string
   /** Whether the new chat got the source's memory. Absent until the server tried. */
   inherit?: 'inherited' | 'empty' | 'denied' | 'unknown' | null
   assignment?: string
+  /** Its assignment is not accepted yet. */
+  untaken?: boolean
   /** Of a ready workspace, when the server names them. */
   owner_id?: string | null
   remaining_users?: number
@@ -42,6 +48,7 @@ export interface Result {
   cursor?: number
   awaiting_acceptance?: boolean
   next_step?: string
+  next_step_code?: string
   effective?: Record<string, unknown>
   sources?: Record<string, unknown>
   grant_id?: string
@@ -70,12 +77,11 @@ export function useCommand(project: string) {
     command.reset()
   }
   const error = command.error
-  const detail = error instanceof ApiError
-    ? (error.body as { detail?: { reason?: unknown; next_step?: unknown } } | null)?.detail
-    : undefined
-  const refusal = typeof detail?.reason === 'string'
-    ? [detail.reason, detail.next_step].filter(value => typeof value === 'string' && value).join(' · ')
-    : error?.message
+  const body = error instanceof ApiError
+    ? error.body as Reasoned & Advised & { detail?: { reason?: unknown; next_step?: unknown } } | null : null
+  const { reason, next_step: next } = body?.detail ?? {}
+  const refusal = error && [reasonText({ ...body, reason: typeof reason === 'string' ? reason : error.message }),
+    nextStep({ ...body, next_step: next })].filter(Boolean).join(' · ')
   return { ...command, reset, refusal }
 }
 

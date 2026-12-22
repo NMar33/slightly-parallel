@@ -134,7 +134,7 @@ def test_agent_scope(setup, monkeypatch, mode, case):  # noqa: F811
     with Store.open(e.root, "operator", write=True) as store:
         team = e.body["team_id"]
         store.add(c.Grant, "grant", issuer="operator", agent_id=ATLAS, session_ref="session-Atlas",
-                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], team_ids=[team]))
+                  actions=["spawn", "connect", "graph"], scope=c.Scope(projects=["app"], team_ids=[team]))
         if case in ("other_team", "subordinate", "other_project"):
             hub = e.spec["hub_id"]
             if case == "other_team":
@@ -148,7 +148,7 @@ def test_agent_scope(setup, monkeypatch, mode, case):  # noqa: F811
     else:
         failed = spawn.run(e.view, ATLAS, e.body, hub=None)["items"][0]
         assert failed["error"] == preview["error"] == "forbidden"
-        assert failed["reason"] == ("У источника отключена память" if case == "off" else "Context source unavailable")
+        assert failed["reason"] == ("Memory is off at the source" if case == "off" else "Context source unavailable")
         assert not e.records(c.Workspace) and not e.cli.opened
 
 
@@ -197,14 +197,14 @@ def test_native_parent(setup, monkeypatch, case):  # noqa: F811
         project="app", tool="claude-code"))
     with Store.open(e.root, "operator", write=True) as store:
         store.add(c.Grant, "grant", issuer="operator", agent_id=ATLAS, session_ref="session-Atlas",
-                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"]))
+                  actions=["spawn", "connect", "graph"], scope=c.Scope(projects=["app"]))
         store.add(c.Participation, "join", hub_id=e.spec["hub_id"], agent_id=nova,
                   session_ref="session-Nova", joined_at=c.timestamp())
     preview = spawn.run(view, ATLAS, e.body | {"preview": True}, hub=None)["items"][0]
     if case == "ok":
         assert not preview.get("error"), preview
     elif case == "off":
-        assert preview["reason"] == "У источника отключена память"
+        assert preview["reason"] == "Memory is off at the source"
     else:
         assert preview["error"]
 

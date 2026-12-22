@@ -1,10 +1,13 @@
 import { label, PermissionNames, placeLabel, replacementLabel, Stamp } from './Display'
+import { Assignments } from './Assignments'
 import { Availability } from './Availability'
 import { Observations } from './Observations'
 import { Queue, WorkTable } from './Activity'
+import { Subscriptions } from './Subscriptions'
 import { useEffect, useState } from 'react'
 import { PillGroup } from '../../components/PillGroup'
 import { GraphEditor, type Selection } from './GraphEditor'
+import { MemberResources, OtherResources } from './Resources'
 import { Routes } from './Routes'
 import { Button } from '../../components/primitives/Button'
 import { Card } from '../../components/primitives/Card'
@@ -49,12 +52,15 @@ interface Controls {
   open: Open
   edit?: (selection: Selection) => void
   permissions?: ProjectView
+  resources?: ProjectView
   activity?: ProjectView
+  /** Given on the layers that show what participants work on. */
+  work?: ProjectView
 }
 
-function Direction({ hub, team, open, edit, permissions, activity }: Controls) {
+function Direction({ hub, team, open, edit, permissions, resources, activity, work }: Controls) {
   return (
-    <Card data-direction={hub.id} className="mx-8 w-[224px] flex flex-col gap-8" padding="sm">
+    <Card data-direction={hub.id} tabIndex={-1} className="mx-8 w-[224px] flex flex-col gap-8 focus:outline-none focus:border-brand" padding="sm">
       {hub.members.length === 1 && hub.members[0].name === hub.name && hub.members[0].terminal
         ? <Button variant="link" size="bare" className="self-start font-semibold" onClick={() => open(hub.members[0].terminal!)}>{hub.name}</Button>
         : <strong className="text-13 break-words">{hub.name}</strong>}
@@ -69,6 +75,8 @@ function Direction({ hub, team, open, edit, permissions, activity }: Controls) {
       {activity && <Queue view={activity} hub={hub.id} />}
       {hub.members.map(member => <div key={member.id}>
         <AgentCard named={hub.members.length === 1 && member.name === hub.name} member={member} open={open} />
+        {resources && <MemberResources member={member} view={resources} />}
+        {work && <Assignments member={member} team={team} view={work} />}
         {activity && <Availability member={member} team={team} view={activity} />}
         {permissions?.agents.find(a => a.id === member.id)?.grants.map(grant =>
           <div key={grant.id} className="text-12 break-words mt-4">
@@ -106,7 +114,7 @@ export function TeamGraph({ team, open, view, watch }: {
   const [selection, edit] = useState<Selection>()
   const access = view.permission(team.id, 'ops_graph')
   const canOpen = access.allowed || view.permission(team.id, 'ops_request').allowed
-  const controls = { team, open, activity: layer === 'activity' ? view : undefined, edit: canOpen ? edit : undefined, permissions: layer === 'access' ? view : undefined }
+  const controls = { team, open, work: layer === 'access' || layer === 'resources' ? undefined : view, resources: layer === 'resources' ? view : undefined, activity: layer === 'activity' ? view : undefined, edit: canOpen ? edit : undefined, permissions: layer === 'access' ? view : undefined }
   const ids = new Set(team.hubs.map(h => h.id))
   const children = new Map<string, HubView[]>()
   for (const h of team.hubs) {
@@ -147,11 +155,12 @@ export function TeamGraph({ team, open, view, watch }: {
   return (
     <section aria-label={team.name} className="h-full overflow-auto bg-base text-primary p-16">
       <h2 className="text-16">{team.name}</h2>
+      {team.projects.length > 1 && <p className="text-12 text-secondary">{t('Projects')} · {team.projects.join(', ')}</p>}
       <div className="flex items-center flex-wrap gap-12 my-12">
         <PillGroup label={t('View')} clearable={false} value={layout} onChange={setLayout}
           options={[[ 'graph', t('Graph') ], [ 'list', t('List') ]]} />
         <PillGroup label={t('Layer')} clearable={false} value={layer} onChange={setLayer}
-          options={[[ 'structure', t('Structure') ], [ 'activity', t('Activity') ], [ 'access', t('Permissions') ]]} />
+          options={[[ 'structure', t('Structure') ], [ 'activity', t('Activity') ], [ 'access', t('Permissions') ], [ 'resources', t('Resources') ]]} />
         {canOpen ? <Button onClick={() => edit({})}>{access.allowed ? t('Edit graph') : t('Request now')}</Button> : access.reason}
       </div>
       {selection && <GraphEditor initial={selection} team={team} view={view} close={() => edit(undefined)} />}
@@ -163,7 +172,9 @@ export function TeamGraph({ team, open, view, watch }: {
           </li>)}</ul>
         : <EmptyState title={t('Empty team')} subtitle={t('No agents assigned yet.')} />}
       <Routes graph={!!controls.activity && layout === 'graph'} activity={!!controls.activity} view={view} team={team} edit={canOpen ? edit : undefined} />
-      {controls.activity && <WorkTable team={team} open={open} />}
+      {layer === 'structure' && <Subscriptions view={view} team={team} />}
+      {controls.resources && <OtherResources team={team} view={view} />}
+      {controls.activity && <WorkTable team={team} open={open} view={view} />}
     </section>
   )
 }

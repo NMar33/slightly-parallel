@@ -201,3 +201,27 @@ def test_transfer_after_operator_input_requires_confirmation(setup):  # noqa: F8
             spawn.registry.edit(store, dict(action="transfer", project="app", resource_id=resource.id,
                                              expected_version=resource.version, to=item["agent_id"]))
         assert error.value.detail["code"] == "reconciliation_required"
+
+
+def test_existing_head_is_not_creation_base(setup):  # noqa: F811
+    from backend.agentops import registry_read, workspace_recovery
+    from backend.agentops.workspace import git
+
+    e = setup
+    repo, tree = e.trees / "Sol", e.trees / "Nova"
+    repo.mkdir()
+    git(repo, "init", "-b", "Sol")
+    git(repo, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid",
+        "commit", "--allow-empty", "-m", "Atlas")
+    git(repo, "worktree", "add", "-b", "Vega", str(tree))
+    e.spec["workspace"] = dict(type="existing", root=str(e.trees), path="Nova", access="writer", purpose="Sol")
+    assert e.run()["stage"] == "ready"
+    objects = []
+    with spawn.Store.open(e.root, "operator", e.view) as store:
+        registry_read.project_records(store, "app", objects, {})
+    saved, = [row for row in objects if row.get("kind") == "worktree"]
+    assert saved["ref"] == "refs/heads/Vega" and saved["base_sha"] is None
+    place, = e.records(c.Workspace)
+    assert next(row for row in objects if row["id"] == place.id)["base_sha"] is None
+    assert place.base_sha == git(repo, "rev-parse", "HEAD")
+    assert workspace_recovery.preview(e.root, place.id)["last_sha"] is None

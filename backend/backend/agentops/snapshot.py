@@ -3,7 +3,7 @@ from typing import get_args
 
 from fastapi import HTTPException
 
-from . import access, mode, observations
+from . import access, mode, observations, pool, reasons
 from .. import agent_roles, memberships, termlib
 from . import session_facts
 from . import roles
@@ -33,7 +33,7 @@ def project_agents(view, project):
 def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
          terminal_hub=None, finish_terminal_id=None, overview: bool = False) -> c.Snapshot:
     from .commands import review_records
-    from . import lifecycle, replacement, registry_read
+    from . import lifecycle, replacement, registry_read, spawn_reconcile
 
     root = view.data_root
     links = None
@@ -75,10 +75,12 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
                 seats.append(p)
             else:
                 hub = hubs[p.hub_id]
-                vacant.setdefault(hub.id, []).append({"id": p.id, "version": p.version})
                 next_step = None
-                if hub.purpose == "coordinate" and teams[hub.team_id].status != "archived":
-                    next_step = f"Choose a replacement for {p.id} at version {p.version}"
+                elsewhere = pool.occupied(store, teams[hub.team_id], hub, p.agent_id)
+                if not elsewhere:
+                    vacant.setdefault(hub.id, []).append({"id": p.id, "version": p.version})
+                if not elsewhere and hub.purpose == "coordinate" and teams[hub.team_id].status != "archived":
+                    next_step = reasons.text("choose_replacement", participation=p.id, version=p.version)
                 actions[p.hub_id].blocked["open_terminal"] = c.Block(
                     code=c.ErrorCode.NO_MEMBERSHIP, reason="Session unavailable in this project", next_step=next_step)
         allowed = ["ops_config", "catalog", "preview_access", "create_team", "add_current"]
@@ -86,24 +88,24 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         coordinated = {hubs[p.hub_id].team_id for p in seats
                        if hubs[p.hub_id].purpose == "coordinate" and not hubs[p.hub_id].manager_id
                        and not access.stopped(teams[hubs[p.hub_id].team_id], "spawn")}
-        missing = c.Block(code=c.ErrorCode.FORBIDDEN, reason="Нужен ответственный координатор",
-                          next_step="Добавьте текущего агента или назначьте координатора")
+        missing = c.Block(code=c.ErrorCode.FORBIDDEN, reason=reasons.text("assign_responsible_coordinator"),
+                          next_step=reasons.text("add_current_agent"))
         for team in teams:
             options = lifecycle.actions(store, project, teams[team])
             if teams[team].status != "archived":
                 options.allowed.append("ops_graph")
             if any(h.team_id == team and "replace" in actions[h.id].allowed for h in hubs.values()):
                 options.allowed.append("replace")
-            if teams[team].status == "active":
-                options.allowed.extend(["ops_work", "ops_request"])
-            if reason := access.stopped(teams[team], "spawn"):
-                options.blocked["spawn"] = c.Block(
-                    code=c.ErrorCode.TEAM_STOPPED, reason=reason,
-                    next_step="Resume the team first" if teams[team].status == "paused" else None)
-            elif team in coordinated:
-                options.allowed.extend(["spawn", "preview_spawn"])
+            if reason := access.stopped(teams[team], "issue"):
+                stopped = c.Block(code=c.ErrorCode.TEAM_STOPPED, reason=reason,
+                                  next_step=reasons.text("resume_team_first") if teams[team].status == "paused" else None)
+                options.blocked.update(dict.fromkeys(("ops_work", "ops_request", "spawn"), stopped))
             else:
-                options.blocked["spawn"] = missing
+                options.allowed.extend(["ops_work", "ops_request"])
+                if team in coordinated:
+                    options.allowed.extend(["spawn", "preview_spawn"])
+                else:
+                    options.blocked["spawn"] = missing
             actions[team] = options
         if coordinated:
             allowed.append("spawn")
@@ -121,7 +123,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         items = [r for r in store.all(c.Item) if r.launch_id in launches and r.hub_id in hubs
                  and (not r.agent_id or (r.agent_id in agents and r.session_ref == agents[r.agent_id].session_ref))]
         items = [item.model_copy(update={"retry": False, "error": c.ErrorCode.RECONCILIATION_REQUIRED,
-                                         "reconciliation": "Требуется сверка"})
+                                         "reconciliation": reasons.text("reconciliation_needed")})
                  if store.needs_reconciliation(item) else item for item in items]
         for item in items:
             if item.stage == "failed" or item.reconciliation:
@@ -153,6 +155,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
                 obj["vacant_seats"] = vacant[obj["id"]]
         cursor = store.cursor
         facts = Overview(store, project, seats, hubs) if overview else None
+    spawn_reconcile.terminals(root, terminal_hub, project, items, objects, actions)
     if facts:
         facts.complete(view, objects)
     sessions = []
@@ -175,7 +178,13 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
 
 
 def wire(record) -> c.Fields:
-    return {"type": type(record).__name__, **c.public(record)}
+    untaken = {"untaken": record.status in c.UNTAKEN} if isinstance(record, c.Assignment) else {}
+    return {"type": type(record).__name__, **c.public(record), **saved_reason(record), **untaken}
+
+
+def saved_reason(record):
+    found = reasons.of(record.reason) if isinstance(record, (c.Item, c.Request, c.Assignment)) else {}
+    return found | reasons.named("reconciliation", record.reconciliation) if isinstance(record, c.Item) else found
 
 
 
@@ -219,20 +228,31 @@ def operator_objects(store, records):
     return result
 
 def summarize(store, objects, actions):
-    from . import pool, requests
+    from . import requests
 
-    from .work import require_writer
+    from . import work
 
+    held, memo = work.awaited(store), {}
     for row in objects:
-        if row["type"] != "Assignment" or row["status"] in ("completed", "cancelled"):
+        if row["type"] != "Assignment" or row["status"] in c.ENDED:
             continue
         job = store.get(c.Assignment, row["id"])
-        seat = store.get(c.Participation, job.participation_id)
-        try:
-            require_writer(store, job, seat, store.get(c.Work, job.work_id).project)
-        except HTTPException as exc:
-            block = requests.action_block(exc.detail)
-            actions[job.id] = c.Actions(blocked={"go": block, "start": block})
+        options = work.actions(store, store.get(c.Work, job.work_id).project, job, held=held, memo=memo)
+        if store.actor != "operator":
+            # A participant without the right does not need to read about it on every assignment.
+            options = c.Actions(allowed=options.allowed, blocked={
+                k: v for k, v in options.blocked.items() if v.code != c.ErrorCode.FORBIDDEN})
+        if options.allowed or options.blocked:
+            actions[job.id] = options
+
+    for row in objects:
+        if row["type"] != "Request" or row["status"] != "queued":
+            continue
+        # The pause itself is the reason, whatever kept the request waiting before it.
+        teams = (store.get(c.Team, store.get(c.Hub, row[key]).team_id) for key in ("from_hub", "to_hub"))
+        if reason := next(filter(None, (access.stopped(team, "issue") for team in teams)), None):
+            row.pop("reason_args", None)
+            row.update(reason=reason, **reasons.of(reason))
 
     ordered = pool.in_order(store)
     annotate(objects, pool.load(store), ordered, store.all(c.Attempt), actions)
@@ -249,12 +269,8 @@ def annotate(objects, busy, ordered, attempts, actions):
 
     candidates = requests.next_rounds(ordered)
     works = {row["id"]: row for row in objects if row["type"] == "Work"}
-    findings = {a.request_id for a in attempts if a.status == "closed" and a.outcome == "changes"}
-    reviews = {}
-    for request in ordered:
-        work = works.get(request.work_id)
-        if work and not requests.revision_error(request.revision) and work["revision"] == request.revision.model_dump(mode="json"):
-            reviews.setdefault(request.work_id, {})[request.to_hub] = request
+    findings = requests.with_findings(attempts)
+    reviews = requests.current_reviews({key: row["revision"] for key, row in works.items()}, ordered)
     for row in objects:
         if row["type"] == "Request":
             candidate = candidates.get((row["work_id"], row["to_hub"]))
@@ -263,44 +279,28 @@ def annotate(objects, busy, ordered, attempts, actions):
         if row["type"] == "Participation":
             row["busy"] = busy[row["agent_id"]]
         if row["type"] == "Work":
-            results = reviews.get(row["id"], {})
-            required = row["required_hubs"]
-            checks = {key: outcome(results.get(key), findings) for key in required or results}
-            row["checks"] = checks
-            if required:
-                row["ready"] = all(key in results and checks[key] == expected(results[key]) for key in required)
+            row["checks"], ready = requests.checks(row["required_hubs"], reviews.get(row["id"], {}), findings)
+            if ready is not None:
+                row["ready"] = ready
     return objects
-
-
-def expected(request):
-    value = request.rules.expected_result.strip().casefold()
-    return c.Check.ANSWER if value == c.Check.ANSWER else c.Check.PASS
-
-
-def outcome(request, findings):
-    if request:
-        if request.status == "completed" and request.reason in ("pass", "answer"):
-            return c.Check(request.reason)
-        if ((request.status == "escalated" and request.id in findings) or
-                (request.status == "completed" and request.reason == "changes")):
-            return c.Check.FINDINGS
-        if request.status in ("queued", "assigned", "handover"):
-            return c.Check.PENDING
-    return c.Check.UNKNOWN
 
 
 def retry_actions(store, item):
     from pydantic import ValidationError
-    from . import requests, spawn
+    from . import requests, spawn, spawn_reconcile
 
+    action = "reconcile" if spawn_reconcile.candidate(item) else "retry"
+    blocked = {}
+    if action == "reconcile":
+        blocked["retry"] = c.Block(code=c.ErrorCode.RECONCILIATION_REQUIRED,
+                                   reason="Check the existing terminal before retrying")
     try:
         spawn.retry_owner(store, item)
     except HTTPException as exc:
-        return c.Actions(blocked={"retry": requests.action_block(exc.detail)})
+        blocked[action] = requests.action_block(exc.detail)
     except ValidationError:
-        return c.Actions(blocked={"retry": c.Block(code=c.ErrorCode.REQUEST_CONFLICT,
-                                                   reason="Invalid saved launch parameters")})
-    return c.Actions(allowed=["retry"])
+        blocked[action] = c.Block(code=c.ErrorCode.REQUEST_CONFLICT, reason="Invalid saved launch parameters")
+    return c.Actions(allowed=[] if action in blocked else [action], blocked=blocked)
 
 
 

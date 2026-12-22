@@ -132,8 +132,9 @@ def preview(store, runner):
         return {"error": detail["code"], "reason": detail["reason"]}
 
 
-def prepare(runner):
-    with runner.transaction() as store:
+def prepare(runner, *, resuming=None):
+    from contextlib import nullcontext
+    with nullcontext(resuming) if resuming is not None else runner.transaction() as store:
         cfg, folder, kind, resource = select(store, runner, runner.directory)
         runner.policy_version = cfg.version
         runner.verify_access(store)
@@ -151,11 +152,14 @@ def prepare(runner):
                 launch = store.get(c.Launch, item.launch_id)
                 resource = registry.register(store, None, kind, str(folder.path), project=launch.project,
                                              repository=git_info(folder)[0], owner=launch.initiator,
+                                             ref=folder.ref if kind == "worktree" else None,
                                              creator=launch.initiator, purpose=runner.spec.workspace.purpose,
                                              work_ids=[runner.spec.work] if runner.spec.work else [])
             place = store.add(c.Workspace, "existing", project=resource.project, workspace_type="existing",
                               directory=str(folder.path), shared=[resource.id], repository=git_info(folder)[0],
                               ref=folder.ref, base_sha=folder.sha)
+        if resuming is not None:
+            return place
         runner.identity = list(folder.identity)
         runner.item = store.edit(item, "preparing", stage="preparing", reason=None, workspace_id=place.id,
                                  parameters=runner.parameters())

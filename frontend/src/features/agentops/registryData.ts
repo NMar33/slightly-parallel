@@ -11,7 +11,8 @@ export type Scan = {
 } | null
 
 /** Statuses of a resource that is still in use, as the server counts them. */
-export const LIVE_STATUSES = ['active', 'review'] as const
+const LIVE_STATUSES: readonly string[] = ['active', 'review']
+export const isLive = (resource: Resource) => LIVE_STATUSES.includes(resource.status)
 
 export interface Resource {
   id: string
@@ -19,6 +20,9 @@ export interface Resource {
   kind: 'branch' | 'worktree' | 'directory' | 'environment'
   address: string
   repository?: string | null
+  /** Of a worktree. A null base is unknown to the server. */
+  ref?: string | null
+  base_sha?: string | null
   purpose: string | null
   creator: string | null
   owner: string | null
@@ -59,3 +63,10 @@ export function registryData(rows: ReturnType<typeof rowsByType>, project: strin
 }
 
 export type RegistryData = ReturnType<typeof registryData>
+
+/** The resources in use that an agent answers for, and those they only use. */
+export function heldBy(data: RegistryData | undefined, agent: string) {
+  const live = data?.resources.filter(isLive) ?? []
+  const uses = new Set(data?.uses.filter(use => use.agent_id === agent).map(use => use.resource_id))
+  return { owned: live.filter(r => r.owner === agent), used: live.filter(r => r.owner !== agent && uses.has(r.id)) }
+}

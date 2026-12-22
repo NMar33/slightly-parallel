@@ -1717,7 +1717,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_refusal(request: Request, exc: StarletteHTTPException) -> Response:
-        if request.url.path.startswith("/api/agentops/") and isinstance(exc.detail, dict):
+        if request.url.path.startswith("/api/agentops/") and isinstance(exc.detail, (dict, str)):
             from .routers.agentops import refusal
             if (response := refusal(exc.status_code, exc.detail)) is not None:
                 return response

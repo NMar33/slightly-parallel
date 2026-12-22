@@ -138,7 +138,8 @@
       "shared": [],
       "repository": null,
       "ref": null,
-      "base_sha": null
+      "base_sha": null,
+      "temporary": false
     },
     {
       "type": "Launch",
@@ -202,6 +203,7 @@
       "type": "Resource",
       "id": "aors_0000000d",
       "version": 2,
+      "ref": null,
       "project": "app",
       "repository": null,
       "kind": "branch",
@@ -220,6 +222,7 @@
       "type": "Resource",
       "id": "aors_00000010",
       "version": 2,
+      "ref": null,
       "project": "app",
       "repository": null,
       "kind": "worktree",
@@ -249,7 +252,8 @@
       "shared": [],
       "repository": "app",
       "ref": "refs/heads/Vega",
-      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "temporary": false
     },
     {
       "type": "Participation",
@@ -305,7 +309,8 @@
       "started_at": "2030-01-01T00:00:00Z",
       "waiting_for": null,
       "reason": null,
-      "result": null
+      "result": null,
+      "untaken": false
     },
     {
       "type": "Hub",
@@ -359,6 +364,7 @@
       "type": "Resource",
       "id": "aors_0000001a",
       "version": 2,
+      "ref": null,
       "project": "app",
       "repository": null,
       "kind": "branch",
@@ -377,6 +383,7 @@
       "type": "Resource",
       "id": "aors_0000001d",
       "version": 2,
+      "ref": null,
       "project": "app",
       "repository": null,
       "kind": "worktree",
@@ -406,7 +413,8 @@
       "shared": [],
       "repository": "app",
       "ref": "refs/heads/Nova",
-      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "temporary": false
     },
     {
       "type": "Participation",
@@ -465,7 +473,8 @@
         "id": "aoh_00000002"
       },
       "reason": "wait for go",
-      "result": null
+      "result": null,
+      "untaken": false
     },
     {
       "type": "Hub",
@@ -518,6 +527,7 @@
       "type": "Resource",
       "id": "aors_00000027",
       "version": 1,
+      "ref": null,
       "project": "app",
       "repository": null,
       "kind": "branch",
@@ -632,7 +642,11 @@
         "open_terminal": {
           "code": "occupied",
           "reason": "Path occupied",
-          "next_step": "Choose another path"
+          "next_step": "Choose another path",
+          "reason_code": null,
+          "reason_args": {},
+          "next_step_code": null,
+          "next_step_args": {}
         }
       }
     }

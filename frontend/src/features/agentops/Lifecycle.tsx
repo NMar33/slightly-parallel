@@ -5,11 +5,14 @@ import { Switch } from '../../components/Switch'
 import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { ApiError } from '../../lib/getJson'
-import { GrantActions, GrantInfo } from './Access'
+import { GrantActions, GrantInfo, grantScope } from './Access'
 import { useReview } from './commands'
-import { AgentOptions, label, PermissionNames, placeLabel } from './Display'
+import { AgentOptions, label, PermissionNames, placeLabel, withId } from './Display'
 import { Affected, ReviewModal } from './GraphReview'
+import { roleName } from './graphData'
 import { impact, permission, targets, type Target, type Transition } from './lifecyclePreview'
+import { nextStep, reasonText } from './reasons'
+import { WorkspaceState } from './WorkspaceState'
 import type { ProjectView, TeamView } from './view'
 
 const titles = { pause: t('Pause team'), resume: t('Resume team'), archive: t('Archive team'), replace: t('Replace participant') }
@@ -54,7 +57,7 @@ function Change({ view, team, action, close }: Context & { action: Action; close
   const seats = targets(team)
   const target = seats.find(s => s.seat.id === seat)
   const agent = view.agents.find(a => a.id === to)
-  const currentRole = agent?.roleName || view.roles.find(r => r.id === agent?.role)?.name || agent?.role
+  const currentRole = agent?.roleName || roleName(view, agent?.role) || agent?.role
   const access = permission(view, team, action, target)
   const transferBlock = target && view.permission(target.seat.id, 'transfer').reason
   const transfer = requested && !transferBlock
@@ -67,7 +70,9 @@ function Change({ view, team, action, close }: Context & { action: Action; close
       edit?.body.workspace_version !== target?.seat.workspaceVersion || edit?.body.transfer !== transfer ||
       (role && edit?.body.role_version !== agent?.roleVersion)))))
   const incompatible = shown?.separate_copy && transfer
-  const blocked = !access.allowed || !valid || changed || incompatible
+  // Without a workspace to hand over, a replacement does not wait for the previous agent. An unknown state is left to the server.
+  const writing = replacing && !!shown?.stop_required && shown.session_stopped === false
+  const blocked = !access.allowed || !valid || changed || incompatible || writing
   const committed = save.data
   const workName = (id: string) => {
     const work = shown?.changes?.find(row => row.type === 'Assignment' && row.id === id)?.after.work_id
@@ -86,7 +91,7 @@ function Change({ view, team, action, close }: Context & { action: Action; close
       participation_id: target.seat.id, expected_version: target.seat.version, to, transfer,
       workspace_version: target.seat.workspaceVersion, brief: brief.trim() || undefined,
       role_id: role || undefined, role_version: role ? agent.roleVersion : undefined,
-      grant: actions.length ? { actions, scope: { projects: [view.project], team_ids: [team.id] } } : undefined,
+      grant: actions.length ? { actions, scope: grantScope(view, team.id) } : undefined,
     } })
   }
   const heading = <h2>{title} · {team.name} · {view.project}</h2>
@@ -99,7 +104,7 @@ function Change({ view, team, action, close }: Context & { action: Action; close
   const confirmation = committed ? <div role="status">
     {t('Saved')} · {team.name}
     {committed.awaiting_acceptance && <p>{t('Handover awaiting acceptance')}</p>}
-    {committed.next_step && <p>{committed.next_step}</p>}
+    {committed.next_step && <p>{nextStep(committed)}</p>}
   </div> : <>
     {warning}
     {preview.isPending && <p role="status">{t('Checking changes')}</p>}
@@ -108,8 +113,8 @@ function Change({ view, team, action, close }: Context & { action: Action; close
     {preview.isSuccess && !shown && <p role="alert">{t('No changes to confirm')}</p>}
     {shown && <>
       {replacing && target && agent && <>
-        <strong>{seatName(target)} → {agent.name} · {agent.id}</strong>
-        <p>{t('Role')} · {view.roles.find(r => r.id === role)?.name ?? currentRole ?? t('No role assigned')}</p>
+        <strong>{seatName(target)} → {withId(agent)}</strong>
+        <p>{t('Role')} · {roleName(view, role) ?? currentRole ?? t('No role assigned')}</p>
         {!!agent.grants.length && <details>
           <summary>{t('Existing grants may have expired or apply to another team.')}</summary>
           {agent.grants.map(g => <div className="flex flex-col gap-4 break-words" key={g.id}><GrantInfo grant={g} /></div>)}
@@ -122,12 +127,14 @@ function Change({ view, team, action, close }: Context & { action: Action; close
           <p>{t('Writer')} · {shown.workspace.writer || '—'}</p>
           <p>{t('Owned resources')} · {shown.workspace.owned.join(', ') || '—'}</p>
           <p>{t('Shared resources')} · {shown.workspace.shared.join(', ') || '—'}</p>
+          <WorkspaceState check={shown.workspace_check} leaving />
         </> : <p>{t('No workspace transfer')}</p>}
         <p>{t('Previous session stopped')} · {shown.session_stopped == null ? t('Unknown')
-          : shown.session_stopped ? t('Yes') : t('No')}</p>
-        {shown.stop_required && <p role="alert">{t('Writer must stop before transfer')}</p>}
-        {shown.resource_notice && <p>{shown.resource_notice}</p>}
-        {shown.next_step && <p>{shown.next_step}</p>}
+          : shown.session_stopped ? t('Yes') : t('No')}{shown.stop_reason && ' · ' + reasonText({ reason: shown.stop_reason, reason_code: shown.stop_reason_code })}</p>
+        {shown.stop_required && !shown.session_stopped && <p role="alert">{t('Writer must stop before transfer')}{writing && ' · ' + t('Stop the agent or turn off workspace transfer, then review again.')}</p>}
+        {shown.stop_required && shown.session_stopped == null && <p>{t('If you closed the terminal, open the chat again and put the agent to sleep.')}</p>}
+        {shown.resource_notice && <p>{reasonText({ reason: shown.resource_notice, reason_code: shown.resource_notice_code })}</p>}
+        {shown.next_step && <p>{nextStep(shown)}</p>}
         {incompatible && <p role="alert">{t('Turn off workspace transfer and review again.')}</p>}
       </>}
       <p>{t('Open assignments')} · {shown.assignments.map(workName).join(', ') || '—'}</p>

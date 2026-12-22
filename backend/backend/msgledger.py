@@ -258,6 +258,10 @@ def _delivery_mode(row):
         return "normal", ""
 
 
+def _public_with_delivery(raw):
+    return {**_public_message(raw), "delivery": _delivery_mode(raw)[0]}
+
+
 def _eligible(root, row, kind="wake"):
     delivery, team_id = _delivery_mode(row)
     if delivery != "normal" and kind not in ("hook", "inbox"):
@@ -314,12 +318,12 @@ def _no_stage(name):
 stage = _no_stage
 
 
-def _rows(data_root, where, args=(), *, archive_first=False):
+def _rows(data_root, where, args=(), *, archive_first=False, project_row=_public_message):
     if not ledger_path(data_root).exists():
         return []
     with messagedb.connection(data_root) as db:
         order = "archived DESC, rowid" if archive_first else "rowid"
-        return [_public_message(row) for row in db.execute(f"SELECT * FROM messages WHERE {where} ORDER BY {order}", args)]
+        return [project_row(row) for row in db.execute(f"SELECT * FROM messages WHERE {where} ORDER BY {order}", args)]
 
 
 def read_rows(data_root):
@@ -349,7 +353,7 @@ def listing(data_root, wanted, limit):
 
 
 def thread(data_root, message_id):
-    row = find(data_root, message_id)
+    row = _find(data_root, "id", message_id, project_row=_public_with_delivery)
     if row is None:
         return None, []
     pair = row["from_agent"], row["to_agent"]
@@ -442,14 +446,14 @@ def find_many(data_root: Any, msg_ids: Any) -> dict[str, dict[str, str]]:
     return out
 
 
-def _find(root, column, value, guard=None):
+def _find(root, column, value, guard=None, *, project_row=_public_message):
     if not ledger_path(root).exists():
         return None
     with messagedb.connection(root) as db:
         row = db.execute(f"SELECT * FROM messages WHERE {column}=?", (value,)).fetchone()
         if guard and row:
             guard.bind(row)
-        return _public_message(row) if row else None
+        return project_row(row) if row else None
 
 
 def new_id(taken: set[str], *, prefix: str = "msg_") -> str:
@@ -1399,10 +1403,13 @@ def undelivered(data_root: Any, agents: Any = None, *, at: float | None = None,
         args = tuple(sorted(agents))
         where += f" AND to_agent IN ({','.join('?' * len(args))})"
     found = []
-    for row in _rows(data_root, f"rowid IN (SELECT rowid FROM messages WHERE {where})", args):
+
+    query = f"rowid IN (SELECT rowid FROM messages WHERE {where})"
+    for row in _rows(data_root, query, args, project_row=_public_with_delivery):
         if row["wait_reason"] == _CANCELLED:
             continue
         view = _wait_view(row, now)
+        view["delivery"] = row.pop("delivery")
         if overdue_s is None or view["reason"] in _HELD or _overdue(row, moment - overdue_s):
             found.append((row, view))
     return found

@@ -12,6 +12,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from contextlib import contextmanager
+from functools import partial
 
 # Before anything imports the backend: a test run never reads or writes the
 # operator's data. Importing backend.server (or any create_app() a test makes
@@ -127,7 +128,22 @@ KNOWN_UNDER_CLOCK: dict[str, tuple[str, set[str]]] = {
 }
 
 
+#: pytest keeps the running test's name in an environment variable. Windows holds 32767 characters there,
+#: and a longer name hung a whole part of the suite with no output.
+LONGEST_TEST_NAME = 1000
+
+
+def refuse_long_names(items) -> None:
+    """A case with such a name fails under a cut one, so the report says which it is on every system."""
+    for number, item in enumerate(items):
+        size = len(item.nodeid)
+        if size > LONGEST_TEST_NAME:
+            item.name, item._nodeid = (f"{long[:120]}...{number}" for long in (item.name, item.nodeid))
+            item.runtest = partial(pytest.fail, f"This test's name has {size} characters. Give its cases short ids.", pytrace=False)
+
+
 def pytest_collection_modifyitems(config, items) -> None:
+    refuse_long_names(items)
     moment = os.environ.get("SP_TEST_CLOCK", "").strip()
     card, names = KNOWN_UNDER_CLOCK.get(moment, ("", set()))
     for item in items:

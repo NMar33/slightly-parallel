@@ -59,6 +59,7 @@ from .. import (
 )
 from ..config import Settings
 from ..db import ViewStore
+from ..file_safety import FileSafetyError
 from ..agentops.freeze import replacing
 from ..agentops import mode as agentops_mode, restore_active
 from ..agentops.wake_warning import warn_transfers
@@ -694,6 +695,11 @@ def _register_terminal_sessions(router: APIRouter, hub: TerminalHub) -> None:
                       expected=expected)
         except termlib.TmuxError as exc:
             raise _tmux_503(exc, "the terminal was not closed.") from None
+        except FileSafetyError:
+            # What ran in it may have ended already; closing again takes it off the list.
+            raise HTTPException(
+                status_code=503, detail="The disk is busy: the terminal was not closed. Close it again in a moment.",
+            ) from None
         return {"closed": sid}
 
 
@@ -799,7 +805,7 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
         items = [{**r, "wake": termlib.wake_command(r, "" if termlib.role_of(r) == "server" else _resume_of(store, r))}
                  for r in hub.lost(root, refs)]
         if private:
-            restore_active.annotate(store, items, refs)
+            restore_active.annotate(store, items, refs, places=True)
         return {"needed": len(items), "sessions": items, "progress": progress}
 
     def _restore_one(root: Path, cfg: dict[str, Any], store: ViewStore, refs: dict[str, str],
@@ -1073,6 +1079,10 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         except _TooMany as exc:
             await websocket.close(code=4429, reason=str(exc) or "too many terminals")
             return
+        except FileSafetyError as exc:
+            log.warning("terminal %s was not attached: %s", session_id, exc)
+            await websocket.close(code=4500, reason="the disk is busy: open this terminal again in a moment")
+            return
         except Exception as exc:  # noqa: BLE001 — Windows: no shell, no pseudo console
             failed = str(exc) or type(exc).__name__
             log.warning("terminal %s did not open: %s", session_id, failed)
@@ -1238,7 +1248,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                         # Off the event loop: ending a shell's tree takes a while on Windows.
                         try:
                             await run_in_threadpool(hub.close, root, session_id, session)
-                        except termlib.TmuxError as exc:
+                        except (termlib.TmuxError, FileSafetyError) as exc:
                             log.warning("terminal %s did not close: %s", session_id, exc)
                         break
         except WebSocketDisconnect:

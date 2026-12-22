@@ -4,7 +4,7 @@ import logging
 from fastapi import HTTPException
 
 from .. import termlib
-from . import access, mode
+from . import access, mode, workspace_recovery
 from .store import Store
 
 
@@ -30,7 +30,7 @@ def facts(store, row, refs, project=None, index=None):
     return access.membership_facts(store, agent, session, project, index=index).model_dump(mode="json")
 
 
-def annotate(view, items, refs=None, *, project=None):
+def annotate(view, items, refs=None, *, project=None, places=False):
     if not items or not mode.team_enabled(view.data_root):
         return
     try:
@@ -39,10 +39,13 @@ def annotate(view, items, refs=None, *, project=None):
                 refs = session_refs(view)
             index = access.seat_index(store)
             memberships = [facts(store, row, refs, project, index) for row in items]
+            bindings = [workspace_recovery.managed(store, row) for row in items] if places else []
     except (HTTPException, OSError, ValueError):
         # The operator can still use the original unfiltered recovery path.
         logging.getLogger("sp.terminal").warning("Could not check team membership for terminal recovery")
         return
+    if places:
+        workspace_recovery.annotate(view.data_root, items, bindings)
     for row, membership in zip(items, memberships):
         row.update(membership)
 

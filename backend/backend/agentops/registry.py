@@ -10,6 +10,21 @@ from .store import Store
 from .workspace import InvalidWorkspace, Occupied
 
 
+def approved_repository(project, settings, selected):
+    from fastapi import HTTPException
+
+    from . import registry_facts
+    from .store import refuse
+
+    if selected is None or not selected.is_absolute() or ".." in selected.parts:
+        raise HTTPException(422, "Choose a repository")
+    if selected != project:
+        roots = set(map(Path, settings.create_roots)) if settings else set()
+        if not registry_facts.inside(selected, roots) or any(p.lower() == ".git" for p in selected.parts):
+            refuse(c.ErrorCode.FORBIDDEN, "Repository outside project roots")
+    return selected
+
+
 def settings(store: Store, project: str) -> c.ProjectSettings | None:
     matches = [s for s in store.all(c.ProjectSettings) if s.project == project]
     return matches[0] if len(matches) == 1 else None
@@ -50,8 +65,10 @@ def register(store: Store, item: c.Item | None, kind: str, address: str,
     if item is not None:
         launch = store.get(c.Launch, item.launch_id)
         work = item.parameters.get("work")
+        place = item.parameters.get("workspace")
         fields = dict(project=launch.project, owner=item.coordinator_id, creator=launch.initiator,
-                      purpose=item.name, work_ids=[work] if work else [])
+                      purpose=item.name, work_ids=[work] if work else [],
+                      expires_at=place.get("expires_at") if isinstance(place, dict) else None)
     return store.add(c.Resource, "created", kind=kind, address=address, created_at=c.timestamp(),
                      status="active", repository=repository, **fields)
 
@@ -69,13 +86,24 @@ def handover(store: Store, item: c.Item, agent: c.Agent, place: c.Workspace) -> 
         store.add(c.Use, "ready", resource_id=key, agent_id=agent.agent_id, workspace_id=place.id)
 
 
+def worktree_facts(resource: c.Resource, places):
+    """Only the original owning workspace knows the base used at creation."""
+    owner = next((p for p in places if resource.id in p.owned and p.project == resource.project), None)
+    if owner:
+        return {"ref": owner.ref, "base_sha": owner.base_sha}
+    return {"ref": resource.ref, "base_sha": None}
+
+
 def require_owned(store, key, owner):
     from .store import refuse
 
     record = store.get(c.Resource, key)
     initial = 2 if record.kind == "worktree" else 1
-    moves = sum(e.object_id == key and e.reason == "retry owner" for e in store.events())
-    if record.status != "active" or record.owner != owner or record.version != initial + moves:
+    # A deadline can pass during checkout or while a failed launch awaits retry.
+    reasons = [e.reason for e in store.events() if e.object_id == key]
+    review = record.status == "review" and record.expires_at is not None and reasons.count("expired") == 1
+    expected = initial + reasons.count("retry owner") + int(review)
+    if (record.status != "active" and not review) or record.owner != owner or record.version != expected:
         refuse(c.ErrorCode.VERSION_CONFLICT, "Resource changed", 409)
 
 

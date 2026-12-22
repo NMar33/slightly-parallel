@@ -38,6 +38,61 @@ const labels = new Map([
   ['inherit_empty', t('Nothing to pass on')],
   ['inherit_denied', t('Memory not passed on')],
   ['inherit_unknown', t('Memory transfer unconfirmed')],
+  ['go', t('Start now')],
+  ['wait', t('Wait')],
+  ['go_at', t('Start allowed')],
+  ['add_project', t('Add to project')],
+  ['remove_project', t('Remove from project')],
+  ['change_created', tc('change', 'created')],
+  ['change_updated', tc('change', 'updated')],
+  ['change_joined', tc('change', 'participant added')],
+  ['change_renamed', tc('change', 'renamed')],
+  ['change_manager', tc('change', 'manager changed')],
+  ['change_connected', tc('change', 'connected')],
+  ['change_disconnected', tc('change', 'disconnected')],
+  ['change_configured', tc('change', 'configured')],
+  ['change_rules', tc('change', 'rules changed')],
+  ['change_inbound', tc('change', 'one-time requests changed')],
+  ['change_granted', tc('change', 'permissions granted')],
+  ['change_revoked', tc('change', 'permissions revoked')],
+  ['change_role_assigned', tc('change', 'role assigned')],
+  ['change_role_changed', tc('change', 'role changed')],
+  ['change_catalog', tc('change', 'catalog changed')],
+  ['change_assigned', tc('change', 'assigned')],
+  ['change_replaced', tc('change', 'replaced')],
+  ['change_replacement', tc('change', 'new participant')],
+  ['change_workspace', tc('change', 'workspace handed over')],
+  ['change_availability', tc('change', 'availability changed')],
+  ['change_handover', tc('change', 'handed over')],
+  ['change_transferred', tc('change', 'transferred')],
+  ['change_queued', tc('change', 'queued')],
+  ['change_go', tc('change', 'start allowed')],
+  ['change_cancelled', tc('change', 'cancelled')],
+  ['change_withdrawn', tc('change', 'withdrawn')],
+  ['change_decision', tc('change', 'decision recorded')],
+  ['change_result', tc('change', 'result recorded')],
+  ['change_participation ended', tc('change', 'participation ended')],
+  ['change_subscribed', tc('change', 'subscribed')],
+  ['change_unsubscribed', tc('change', 'unsubscribed')],
+  ['kind_Subscription', t('Subscription')],
+  ['event_completed', t('Review completed')],
+  ['event_checks_passed', t('All required checks passed')],
+  ['event_escalated', t('Coordinator decision required')],
+  ['kind_Team', t('Team')],
+  ['kind_Hub', t('Hub')],
+  ['kind_Participation', t('Participant')],
+  ['kind_Connection', t('Route')],
+  ['kind_ConnectionType', t('Connection type')],
+  ['kind_Assignment', t('Assignment')],
+  ['kind_Request', t('Request')],
+  ['kind_Attempt', t('Attempt')],
+  ['kind_Work', t('Work')],
+  ['kind_Grant', t('Permissions')],
+  ['kind_Role', t('Role')],
+  ['kind_AgentRole', t('Role')],
+  ['kind_ProjectSettings', t('Project settings')],
+  ['launch_retry', t('Retry')],
+  ['launch_reconcile', t('Check launch')],
   ['availability_on', t('Accept requests')],
   ['availability_off', t('Stop accepting')],
   ['assigned', tc('ops', 'assigned')],
@@ -111,7 +166,7 @@ const labels = new Map([
   ['manage', t('Manage agents')],
   ['create_resource', t('Create resources')],
   ['connect', t('Connect participants')],
-  ['transfer', t('Transfer responsibility')],
+  ['transfer', tc('permission', 'Transfer responsibility')],
   ['catalog', t('Edit the shared catalog')],
   ['delegate', t('Delegate permissions')],
   ['redelegate', t('Delegate received permissions')],
@@ -123,8 +178,14 @@ const labels = new Map([
   ['pass', 'PASS'],
 ])
 
+/** The name of a code, if it has one. For what may also be free text. */
+export const known = (code?: string) => code ? labels.get(code) : undefined
+
+/** What a subscription reports. */
+export const eventLabel = (event: string) => known('event_' + event) ?? event
+
 export function label(code?: string) {
-  return code ? labels.get(code) ?? t('Unknown') + ' · ' + code : t('Unknown')
+  return known(code) ?? (code ? t('Unknown') + ' · ' + code : t('Unknown'))
 }
 
 export function replacementLabel(fact: TeamFacts['replacement']) {
@@ -146,9 +207,12 @@ export function Stamp({ at, ago }: { at: string; ago?: boolean }) {
   return <time dateTime={at} title={ago ? localTime(at) : at}>{ago ? relativeTime(new Date(at)) : localTime(at)}</time>
 }
 
+/** A name with the ID that tells namesakes apart. A chat nobody named has only the ID, said once. */
+export const withId = ({ id, name }: Pick<Option, 'id' | 'name'>) => !name || name === id ? id : name + ' · ' + id
+
 /** Agents to pick from in a select, told apart by ID when names repeat. */
 export function AgentOptions({ agents }: { agents: Option[] }) {
-  return <>{agents.map(a => <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}</>
+  return <>{agents.map(a => <option key={a.id} value={a.id}>{withId(a)}</option>)}</>
 }
 
 export function PermissionNames({ actions }: { actions: string[] }) {
@@ -162,11 +226,11 @@ export function Details({ value, children }: { value: unknown; children: ReactNo
   </details>
 }
 
-export function Revision({ value }: { value: unknown }) {
+export function Revision({ value, title = t('Revision') }: { value: unknown; title?: string }) {
   const r = value as Values | undefined
   const text = typeof r?.sha === 'string' ? r.sha.slice(0, 7) : r?.note_id
     ? String(r.note_id) + ' · ' + t('Version') + ' ' + r.version : String(r?.result_id ?? t('Unknown'))
-  return <Details value={value}>{t('Revision')} {text}</Details>
+  return <Details value={value}>{title} {text}</Details>
 }
 
 export function placeLabel(kind: unknown, count?: number) {
@@ -177,5 +241,5 @@ export function placeLabel(kind: unknown, count?: number) {
 export function Place({ value }: { value: unknown }) {
   const p = value as Values | undefined
   const kind = placeLabel(p?.type)
-  return <Details value={value}>{[kind && t('After launch: {place}', { place: kind }), p?.resource_id, p?.root, p?.path, p?.branch, p?.base, p?.access && label(String(p.access))].filter(Boolean).join(' · ') || '—'}</Details>
+  return <Details value={value}>{[kind && t('After launch: {place}', { place: kind }), p?.resource_id, p?.repository, p?.root, p?.path, p?.branch, p?.base, p?.access && label(String(p.access))].filter(Boolean).join(' · ') || '—'}</Details>
 }

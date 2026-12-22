@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 
+import type { WorkspaceCheck } from '../features/agentops/WorkspaceState'
 import { AGENT_TOOLS, type AgentTerminalKind } from '../utils/agentLabel'
 import { ApiError } from './getJson'
 
@@ -25,6 +26,7 @@ export interface TerminalLimitSession {
   recent_output: boolean
   activity: number
   memory_bytes: number | null
+  workspace_check?: WorkspaceCheck
 }
 
 export interface TerminalMemory {

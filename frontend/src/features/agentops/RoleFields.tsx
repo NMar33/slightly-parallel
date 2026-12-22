@@ -5,18 +5,31 @@ import { t } from '../../i18n/scope/aqua'
 import { cliOptions, FreeChoice } from './ModelFields'
 import type { AgentOption, Values } from './view'
 
-const labels: Record<string, string> = {
-  purpose: t('Purpose'), duties: t('Instructions'), boundaries: t('Boundaries'), contacts: t('Contacts'),
+export const ROLE_LABELS: Record<string, string> = {
+  purpose: t('Purpose'), duties: t('Instructions'), added_duties: t('Personal instructions'), boundaries: t('Boundaries'), contacts: t('Contacts'),
   cli: 'CLI', model: t('Model'), tier: t('Tier'), reasoning: t('Reasoning'), engine: t('Engine'),
   actions: t('Suggested permissions'), count: t('Internal reviewers'), enabled: t('Internal review'), start: t('Start instruction'),
+}
+
+/** A role field by name. Only some templates carry an origin, so the form does not offer it by itself. */
+export const roleLabel = (key: string) => ROLE_LABELS[key] ?? (key === 'origin' ? t('Origin') : key)
+
+/** Instructions as they are typed, one to a line. */
+export const linesOf = (text: string) => text.split('\n').map(line => line.trim()).filter(Boolean)
+
+/** A value of a role in words: a list without brackets, a switch as On or Off. */
+export function plain(value: unknown): string {
+  if (Array.isArray(value)) return value.map(plain).join(', ') || '—'
+  if (typeof value === 'boolean') return value ? t('On') : t('Off')
+  return value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '—')
 }
 
 export function RoleFields({ template, values, change, agent, tiers }: {
   template: Values; values: Values; change: (next: Values) => void; agent?: AgentOption; tiers: string[]
 }) {
-  const keys = [...new Set([...Object.keys(labels), ...Object.keys(template), ...Object.keys(agent?.effective ?? {}), ...Object.keys(values)])]
+  const keys = [...new Set([...Object.keys(ROLE_LABELS), ...Object.keys(template), ...Object.keys(agent?.effective ?? {}), ...Object.keys(values)])]
   function field(key: string) {
-    const label = labels[key] ?? key
+    const label = roleLabel(key)
     const current = agent?.effective[key]
     const value = Object.hasOwn(values, key) ? values[key] ?? template[key] : agent ? current : template[key]
     const set = (next: unknown) => change({ ...values, [key]: next })
@@ -31,13 +44,13 @@ export function RoleFields({ template, values, change, agent, tiers }: {
       </label>
       if (['cli', 'model', 'tier'].includes(key)) return <FreeChoice label={label}
         options={key === 'cli' ? cliOptions : key === 'tier' ? tiers : undefined} value={text} change={next => set(next || null)} />
-      if (Array.isArray(value) || ['actions', 'duties', 'boundaries'].includes(key)) {
-        const lines = key === 'duties' || key === 'boundaries'
+      if (Array.isArray(value) || ['actions', 'duties', 'added_duties', 'boundaries'].includes(key)) {
+        const lines = key !== 'actions'
         const contents = Array.isArray(value) ? value.join(lines ? '\n' : ', ') : text
         return <label className={FIELD_LABEL}>{label}
           <textarea className={FIELD} defaultValue={contents} key={values[key] === null ? 'reset:' + contents : 'draft'}
             onChange={e => {
-              const parts = e.target.value.split(lines ? '\n' : ',').map(s => s.trim()).filter(Boolean)
+              const parts = lines ? linesOf(e.target.value) : e.target.value.split(',').map(s => s.trim()).filter(Boolean)
               set(parts.length ? parts : null)
             }} />
         </label>
@@ -50,7 +63,7 @@ export function RoleFields({ template, values, change, agent, tiers }: {
     return <div className="flex flex-col gap-4" key={key}>
       {input()}
       {agent && <div className="flex items-center flex-wrap gap-4 text-12 text-secondary">
-        {!!agent.sources[key] && <span>{agent.sources[key] === 'agent' ? t('Individual') : t('Template')} · {JSON.stringify(current)}</span>}
+        {!!agent.sources[key] && <span>{agent.sources[key] === 'agent' ? t('Individual') : t('Template')} · {plain(current)}</span>}
         {(Object.hasOwn(values, key) || agent.sources[key] === 'agent') &&
           <Button size="sm" disabled={values[key] === null} onClick={() => set(null)}>{t('Restore default')}</Button>}
       </div>}

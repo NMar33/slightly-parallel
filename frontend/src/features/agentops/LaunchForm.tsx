@@ -2,35 +2,59 @@ import { Place } from './Display'
 import { useRef, useState } from 'react'
 import { Confirm } from '../../components/Confirm'
 import { Button } from '../../components/primitives/Button'
-import { FIELD, FIELD_LABEL } from '../../components/ui'
+import { Switch } from '../../components/Switch'
+import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { useFormValidation } from '../../hooks/useFormValidation'
-import { t } from '../../i18n/scope/aqua'
+import { t, tc } from '../../i18n/scope/aqua'
+import { GrantActions, GrantDuration, grantScope, grantSeconds } from './Access'
 import { useReview } from './commands'
+import { expiresAt } from './Expiry'
 import { GraphEditor } from './GraphEditor'
 import { ReviewModal } from './GraphReview'
 import { ContextFields, creationBlock, LaunchFields, registered, workspace, type Options } from './LaunchFields'
-import { ItemResult, LaunchContext, WorkspaceUsers } from './LaunchResults'
+import { ItemResult, LaunchTerms, WorkspaceUsers } from './LaunchResults'
 import { validChoice } from './ModelFields'
+import { linesOf } from './RoleFields'
 import type { ProjectView, TeamView } from './view'
 
 interface Draft extends Options {
   key: string
   name: string
   work?: string
+  goal?: string
+  /** One to a line. They follow the role's own instructions. */
+  instructions?: string
+  rights?: Rights
+}
+
+/** Permissions for the new participant, in this team of this project only. */
+interface Rights { actions: string[]; hours?: string }
+
+/** A workspace as the server takes it. */
+function sent(place?: Options['workspace']) {
+  if (!place) return
+  const { lifetime, ...fields } = place
+  return lifetime === undefined ? fields
+    : { ...fields, temporary: !!lifetime, expires_at: lifetime && expiresAt(lifetime) }
 }
 
 function packet(view: ProjectView, team: TeamView, defaults: Options, drafts: Draft[]) {
   const { model, ...fields } = defaults
+  function grant({ actions, hours }: Rights) {
+    return { actions, scope: grantScope(view, team.id), duration_seconds: grantSeconds(hours) }
+  }
   function place(row: Draft) {
     const chosen = row.workspace && workspace(row.workspace, defaults.workspace)
     const resource = chosen?.resource_id && registered(view).find(r => r.id === chosen.resource_id)
-    return resource ? { ...chosen, resource_version: resource.version } : chosen
+    return resource ? { ...chosen, resource_version: resource.version } : sent(chosen)
   }
   return {
     team_id: team.id,
-    defaults: { ...fields, ...model, mode: 'new' },
-    items: drafts.map(({ model, ...row }) => ({
+    defaults: { ...fields, ...model, mode: 'new', workspace: sent(fields.workspace) },
+    items: drafts.map(({ model, goal, instructions, rights, ...row }) => ({
       ...row, name: row.name.trim(), mode: row.mode ?? 'new', ...(row.mode !== 'fork' && model),
+      ...(goal?.trim() && { goal: goal.trim() }), ...(rights && { grants: [grant(rights)] }),
+      ...(instructions?.trim() && { overrides: { added_duties: linesOf(instructions) } }),
       workspace: place({ model, ...row }),
     })),
   }
@@ -53,7 +77,7 @@ export function LaunchForm({ view, team, close }: {
   const versions = JSON.stringify([team.version, view.settings.version,
     drafts.map(d => view.roles.find(r => r.id === (d.role_id || defaults.role_id))?.version)])
   const stale = checked !== versions
-  const valid = !changed && (withPreview || drafts.length === 1) && validChoice(defaults.model) && drafts.every(d => (d.mode === 'fork' || validChoice(d.model)) &&
+  const valid = !changed && (withPreview || drafts.length === 1) && validChoice(defaults.model) && drafts.every(d => (!d.rights || d.rights.actions.length > 0) && (d.mode === 'fork' || validChoice(d.model)) &&
     !creationBlock(workspace(d.workspace, defaults.workspace), view.settings))
   const result = preview.data?.preview === true ? preview.data.items : undefined
   const matching = result && result.length === drafts.length &&
@@ -68,15 +92,15 @@ export function LaunchForm({ view, team, close }: {
   const confirmed = save.data?.items?.map(item =>
     team.launches.flatMap(l => l.items).find(row => row.id === item.id && Number(row.version) >= Number(item.version)) ?? item)
   const confirmation = confirmed ? <div role="status">
-    {confirmed.map(item => <div key={item.key}><ItemResult item={item} /><LaunchContext view={view} item={item} /><WorkspaceUsers view={view} item={item} /></div>)}
+    {confirmed.map(item => <div key={item.key}><ItemResult item={item} /><LaunchTerms view={view} item={item} /><WorkspaceUsers view={view} item={item} /></div>)}
   </div> : <>
     {preview.isPending && <p role="status">{t('Checking changes')}</p>}
     {preview.refusal && <p role="alert">{preview.refusal}</p>}
     {preview.isSuccess && !matching && <p role="alert">{t('Launch settings could not be verified. Preview again.')}</p>}
     {matching && result.map(item => <div key={item.key}>
       <ItemResult item={item} />
-      <LaunchContext view={view} item={item} />
-      <p>{t('Start')} · {item.parameters.start === 'go' ? t('Start now') : t('Wait')}</p>
+      <LaunchTerms view={view} item={item} />
+      <p>{tc('ops', 'Start')} · {item.parameters.start === 'go' ? t('Start now') : t('Wait')}</p>
       <Place value={item.parameters.workspace} />
       <WorkspaceUsers view={view} item={item} />
     </div>)}
@@ -103,8 +127,8 @@ export function LaunchForm({ view, team, close }: {
         const missing = drafts.find(d => !d.start && !defaults.start)
         if (missing) {
           const group = event.currentTarget.querySelector(`[data-launch="${missing.key}"]`)
-          validation.reject(event.currentTarget, missing.key + '-start', [missing.name.trim(), t('Start'), t('Fill in this field.')].join(' · '))
-          group?.querySelector<HTMLButtonElement>(`[role="radiogroup"][aria-label="${t('Start')}"] [role="radio"]`)?.focus()
+          validation.reject(event.currentTarget, missing.key + '-start', [missing.name.trim(), tc('ops', 'Start'), t('Fill in this field.')].join(' · '))
+          group?.querySelector<HTMLButtonElement>(`[role="radiogroup"][aria-label="${tc('ops', 'Start')}"] [role="radio"]`)?.focus()
           return
         }
         const body = packet(view, team, defaults, drafts)
@@ -114,7 +138,7 @@ export function LaunchForm({ view, team, close }: {
         } else {
           const item = body.items[0]
           save.mutate({ op: 'ops_spawn', body: { team_id: team.id, items: [
-            { ...item, workspace: item.workspace ?? defaults.workspace },
+            { ...item, workspace: item.workspace ?? body.defaults.workspace },
           ] } })
         }
       }}>
@@ -137,7 +161,7 @@ export function LaunchForm({ view, team, close }: {
               <label className={FIELD_LABEL}>{t('Name')} <input className={FIELD} required maxLength={80} pattern=".*\S.*"
                 {...validation.field(draft.key)} value={draft.name} onChange={e => update({ name: e.target.value })} /></label>
               {view.graph.works.length > 0 && <label className={FIELD_LABEL}>{t('Work')}
-                <select className={FIELD} value={draft.work ?? ''} onChange={e => update({ work: e.target.value || undefined })}>
+                <select className={FIELD} value={draft.work ?? ''} disabled={!!draft.goal?.trim()} onChange={e => update({ work: e.target.value || undefined })}>
                   <option value="">—</option>
                   {view.graph.works.map(w => <option key={w.id} value={w.id}>{w.goal} · {w.id}</option>)}
                 </select>
@@ -145,6 +169,19 @@ export function LaunchForm({ view, team, close }: {
             </div>
             <ContextFields view={view} value={draft} change={update} />
             <LaunchFields view={view} team={team} value={draft} change={update} defaults={defaults} />
+            <label className={FIELD_LABEL}>{t('First assignment')}
+              <textarea className={FIELD} rows={2} value={draft.goal ?? ''} disabled={!!draft.work} onChange={e => update({ goal: e.target.value })} /></label>
+            <label className={FIELD_LABEL}>{t('Personal instructions')}
+              <textarea className={FIELD} rows={2} value={draft.instructions ?? ''} onChange={e => update({ instructions: e.target.value })} /></label>
+            <p className="text-12 text-secondary">{t('They are added to the instructions of the role.')}</p>
+            <Switch label={t('Permissions for the new participant')} on={!!draft.rights}
+              onChange={on => update({ rights: on ? { actions: [] } : undefined })} />
+            {draft.rights && <>
+              <GrantActions actions={draft.rights.actions} allowAnswers={false} setActions={actions => update({ rights: { ...draft.rights, actions } })} />
+              {!draft.rights.actions.length && <p>{t('Choose at least one permission.')}</p>}
+              <div className={FIELD_GRID}><GrantDuration hours={draft.rights.hours} field={validation.field(draft.key + '-hours')}
+                change={hours => update({ rights: { ...draft.rights!, hours } })} /></div>
+            </>}
             {shared && <Button className="self-start" onClick={() =>
               setDrafts(all => all.filter(row => row.key !== draft.key))}>{t('Remove')}</Button>}
           </fieldset>

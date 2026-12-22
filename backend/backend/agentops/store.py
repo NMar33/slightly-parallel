@@ -4,6 +4,7 @@ import csv
 from datetime import datetime
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from typing import NoReturn, TypeVar
@@ -15,6 +16,7 @@ from . import contract as c
 from .journal import BadCommand, Fold, encode, journal
 from .runtime import runtime, uncertainty
 
+log = logging.getLogger("sp.agentops")
 R = TypeVar("R", bound=c.Record)
 
 
@@ -99,7 +101,8 @@ class Store:
                 if interrupted:
                     refuse(c.ErrorCode.RECONCILIATION_REQUIRED,
                            "Operator input during replacement. Confirm the writer stop again.", 409)
-        except (sqlite3.Error, csvio.DamagedFile, OSError):
+        except (sqlite3.Error, csvio.DamagedFile, OSError) as exc:
+            log.warning("AgentOps storage unavailable: %s: %s", type(exc).__name__, exc)
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "AgentOps storage unavailable", 503)
 
     @classmethod
@@ -311,11 +314,14 @@ class Store:
         data = record.model_dump() | changes | {"id": record.id, "version": record.version + 1}
         return self._write(type(record).model_validate(data), transition)
 
-    def expect(self, record: c.Record, expected):
+    def expect(self, record: c.Record, expected, *, besides=()):
+        """The caller saw this version. ``besides`` names changes that alter nothing they decided on."""
         if type(expected) is int and record.version == expected:
             return
         since = expected if type(expected) is int and 0 < expected < record.version else 0
         reasons = [r for _, key, v, _, _, r in self._state.events if key == record.id and v > since]
+        if since and reasons and set(reasons) <= set(besides):
+            return
         refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh before editing", 409,
                version=record.version, changed=reasons)
 

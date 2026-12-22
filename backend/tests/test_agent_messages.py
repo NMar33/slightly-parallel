@@ -131,7 +131,7 @@ def test_draft_wait_is_visible_immediately_but_the_hook_threshold_still_applies(
     assert result["total"] == 1
     assert result["messages"] == [{
         "id": message_id, "from_agent": COORD, "to_agent": WORKER,
-        "sent_at": sent.json()["message"]["sent_at"], "reason": "draft", "age_seconds": 0,
+        "sent_at": sent.json()["message"]["sent_at"], "reason": "draft", "age_seconds": 0, "delivery": "normal",
     }]
     monkeypatch.setenv("SP_NOW", "2026-11-28T10:02:00")
     [still_waiting] = client.get("/api/messages/waiting").json()["messages"]
@@ -168,8 +168,12 @@ def test_an_expired_draft_wait_points_to_the_recipient_inbox(root, monkeypatch):
     monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:01")
     assert not msgledger.waiting(root)
     [overdue] = msgledger.waiting_messages(root)
-    assert overdue["reason"] == "inbox"
-    assert msgledger.claim_wait_notices(root, COORD) == [overdue]
+    notice = {
+        "id": row["id"], "from_agent": COORD, "to_agent": WORKER,
+        "sent_at": row["sent_at"], "reason": "inbox",
+    }
+    assert overdue == {**notice, "delivery": "normal"}
+    assert msgledger.claim_wait_notices(root, COORD) == [notice]
 
 
 @pytest.mark.parametrize(("agent", "why", "code"), [

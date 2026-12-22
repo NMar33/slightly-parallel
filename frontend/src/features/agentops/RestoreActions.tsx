@@ -1,6 +1,6 @@
 import { t } from '../../i18n/scope/aqua'
 import type { RestoreResult, RestoreRow } from '../aqua/app/api'
-import { label, replacementLabel } from './Display'
+import { known, label, replacementLabel } from './Display'
 
 function skipReason(reason?: RestoreResult['reason']) {
   if (reason === 'replaced') return label('participant_replaced')
@@ -16,6 +16,9 @@ export function restoreCaption(row: RestoreRow | undefined, result: RestoreResul
   const reason = result.reason === 'replaced' && mark ? mark : skipReason(result.reason)
   return t('skipped: {reason}', { reason })
 }
+
+/** A refused workspace comes as a code, any other failure in words. */
+export const restoreError = (error?: string) => known(error) ?? error
 
 export function RestoreActions({ rows, running, onRun, onActive }: {
   rows: RestoreRow[]; running: boolean; onRun: () => void; onActive: () => void

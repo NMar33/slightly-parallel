@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.routers import setup
+from backend import setup_commands
 from tests.conftest import need
 
 POSIX = os.name != "nt"
@@ -60,7 +60,7 @@ def test_the_hook_line_records_a_prompt_in_the_shell_the_tool_uses(tmp_path: Pat
     work = tmp_path / name / "work"
     (data_root / "projects" / "alpha").mkdir(parents=True)
     work.mkdir(parents=True)
-    line = setup._hook_command("alpha", data_root, tool)
+    line = setup_commands.hook_command("alpha", data_root, tool)
     payload = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "shell-one", "cwd": str(work),
                           "prompt": "hello from the shell", "transcript_path": ""})
     for shell, argv in _shells(tool):

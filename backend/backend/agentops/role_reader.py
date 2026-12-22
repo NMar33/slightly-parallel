@@ -24,6 +24,12 @@ def assigned(root, agent_id, session, store=None):
     return None
 
 
+def lines(value):
+    """One instruction or a list of them. Anything else says nothing."""
+    values = (value,) if isinstance(value, str) else value if isinstance(value, (list, tuple)) else ()
+    return tuple(v for v in values if isinstance(v, str))
+
+
 def render(key, fields, overrides, rules):
     combined = {**fields, **overrides}
     result = {"role": key, "rules": rules, "name": fields["name"]}
@@ -31,8 +37,7 @@ def render(key, fields, overrides, rules):
         value = combined.get(field)
         result[field] = value if isinstance(value, str) else ""
     for field in ("duties", "boundaries"):
-        values = combined.get(field, ())
-        if isinstance(values, str):
-            values = (values,)
-        result[field] = tuple(v for v in values if isinstance(v, str)) if isinstance(values, (list, tuple)) else ()
+        result[field] = lines(combined.get(field))
+    # An override replaces the role's field. These come after it, so the role's own instructions stay current.
+    result["duties"] += tuple(v for v in lines(overrides.get("added_duties")) if v.strip())
     return result

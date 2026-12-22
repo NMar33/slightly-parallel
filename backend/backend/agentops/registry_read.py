@@ -73,6 +73,7 @@ def project_records(store, project, objects, actions):
             for key in place.shared:
                 if key in resources and resources[key].address == place.directory:
                     managed[key].append(place)
+    for place in places.values():
         row = existing.get(place.id)
         if not operator and not any(k in resources for k in (*place.owned, *place.shared)):
             continue
@@ -81,6 +82,12 @@ def project_records(store, project, objects, actions):
             objects.append(row)
         elif not operator:
             row.update(wire(place))
+        if place.workspace_type == "existing":
+            for key in place.shared:
+                resource = resources.get(key)
+                if resource and resource.kind == "worktree":
+                    row["base_sha"] = registry.worktree_facts(resource, managed[key])["base_sha"]
+                    break
         row["writer_id"] = visible(place.writer_id)
         row["owned"] = [key for key in place.owned if key in resources]
         row["shared"] = [key for key in place.shared if key in resources]
@@ -101,6 +108,8 @@ def project_records(store, project, objects, actions):
             stoppable.add(use.resource_id)
     for item in resources.values():
         row = wire(item)
+        if item.kind == "worktree":
+            row.update(registry.worktree_facts(item, managed[item.id]))
         row.pop("notification_key", None)
         if item.owner and not visible(item.owner):
             row["purpose"] = None

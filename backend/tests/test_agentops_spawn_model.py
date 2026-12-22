@@ -4,7 +4,7 @@ from fastapi import HTTPException
 
 from backend.agentops import contract as c, spawn
 from backend.agentops.store import Store
-from tests.test_agentops_spawn import ATLAS, setup  # noqa: F401
+from tests.test_agentops_spawn import ATLAS, VEGA, setup  # noqa: F401
 
 
 def configure(e, layer):
@@ -55,7 +55,7 @@ def test_restrict_final_model(setup):  # noqa: F811
     configure(e, "team")
     with Store.open(e.root, "operator", write=True) as store:
         store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
-                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], models=["Astra"]))
+                  actions=["spawn", "connect", "graph"], scope=c.Scope(projects=["app"], models=["Astra"]))
     for preview in (True, False):
         item = spawn.run(e.view, ATLAS, e.body | {"preview": preview}, hub=None)["items"][0]
         assert item["error"] == "forbidden"
@@ -93,7 +93,7 @@ def test_recheck_before_preparing(setup, monkeypatch):  # noqa: F811
 def grant(e):
     with Store.open(e.root, "operator", write=True) as store:
         store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
-                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], models=["Nova"]))
+                  actions=["spawn", "connect", "graph"], scope=c.Scope(projects=["app"], models=["Nova"]))
 
 
 def test_agent_mixed_models(setup):  # noqa: F811
@@ -161,7 +161,7 @@ def test_preview_frees_expired_reservation_only_in_snapshot(setup, monkeypatch):
     e = setup
     with Store.open(e.root, "operator", write=True) as store:
         store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
-                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], limits={"spawn": 1}))
+                  actions=["spawn", "connect", "graph"], scope=c.Scope(projects=["app"], limits={"spawn": 1}))
     with monkeypatch.context() as patch:
         def stop(_):
             raise KeyboardInterrupt()
@@ -186,7 +186,7 @@ def test_unavailable_cli_does_not_take_last_slot(setup, monkeypatch):  # noqa: F
     configure(e, "team")
     with Store.open(e.root, "operator", write=True) as store:
         store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas", agent_id=ATLAS,
-                  actions=["spawn", "connect"], scope=c.Scope(projects=["app"], limits={"spawn": 1}))
+                  actions=["spawn", "connect", "graph"], scope=c.Scope(projects=["app"], limits={"spawn": 1}))
     e.body["items"] = [e.spec | dict(key="s", name="Sirius"), e.spec | dict(cli="claude-code", model="Astra")]
     monkeypatch.setattr(spawn_terminal.shutil, "which", lambda name: None if name == "codex" else name)
     monkeypatch.setattr(e.cli, "check", spawn_terminal.Terminal(e.view, None).check)
@@ -194,3 +194,30 @@ def test_unavailable_cli_does_not_take_last_slot(setup, monkeypatch):  # noqa: F
         bad, good = spawn.run(e.view, ATLAS, e.body | {"preview": preview}, hub=None)["items"]
         assert bad["error"] == "cli_unavailable" and not good.get("error")
     assert good["stage"] == "ready" and len(e.cli.opened) == 1
+
+
+@pytest.mark.parametrize("added", ["Ask Nova", ["Ask Nova", "Tell Sol"]])
+def test_added_duties_reach_the_launched_agent(setup, added):  # noqa: F811
+    """From the preview, through the launch, to what the new agent reads as its role."""
+    from backend.agent_roles import current_role
+
+    e = setup
+    with Store.open(e.root, "operator", write=True) as store:
+        store.edit(store.all(c.Role)[0], "settings", fields={"duties": ["Read"], "model": "Vega"})
+    e.spec["overrides"] = {"added_duties": added, "model": "Atlas"}
+    preview = e.run(preview=True)
+    ready = e.run()
+    assert preview["parameters"] == ready["parameters"] and ready["stage"] == "ready"
+    assert ready["parameters"]["model"] == "Atlas"
+    role = current_role(e.root, VEGA, "app", "session-Vega")
+    assert role["duties"] == ("Read", *([added] if isinstance(added, str) else added))
+
+
+@pytest.mark.parametrize("overrides", [{"added_duties": 3}, {"added_duties": ["Ask", 3]}, {"added_duties": None},
+                                       {"duties": ["Replace"]}, {"added_duties": "Ask", "purpose": "Sol"}])
+def test_other_personal_values_are_refused_as_before(setup, overrides):  # noqa: F811
+    e = setup
+    e.spec["overrides"] = overrides
+    with pytest.raises(HTTPException) as refused:
+        e.run(preview=True)
+    assert refused.value.status_code == 422 and not e.cli.opened

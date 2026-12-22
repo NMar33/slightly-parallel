@@ -20,6 +20,7 @@ from fastapi import HTTPException, Response, WebSocket
 from fastapi.responses import JSONResponse
 
 from . import app_settings, hookshared, tablink, terminal_diagnostics, terminal_limit, termlib
+from .file_safety import FileSafetyError
 from .answers import not_found
 from .db import ViewStore
 from .tasklib import task_doc
@@ -123,6 +124,14 @@ def _running_resume_pane(root: Path, agent: str) -> tuple[str, str] | None:
             if row is not None and termlib.role_of(row) != "server":
                 return sid, fields[1]
     return None
+
+
+def _disk_busy(exc: FileSafetyError) -> HTTPException:
+    if isinstance(exc, termlib.CommandMayHaveRun):
+        return HTTPException(status_code=503, detail=(
+            "The disk is busy: the terminal did not stay open, but its command may have run. "
+            "Check what it did before you open the terminal again."))
+    return HTTPException(status_code=503, detail="The disk is busy: the terminal did not open. Open it again in a moment.")
 
 
 class TerminalHub:
@@ -234,8 +243,14 @@ class TerminalHub:
                     raise HTTPException(status_code=409, detail="The terminal changed before it could close.")
                 if row["state"] == "ended" and row.get("backend") == "tmux" and not termlib.tmux_ended(root, sid):
                     raise HTTPException(status_code=409, detail="Could not confirm the tmux terminal ended.")
+            from .agentops.mode import team_enabled
+            closing = termlib.get(root, sid) if team_enabled(root) else None
+            session = self.plain_session(sid) if closing else None
             termlib.close(root, sid)
             self.drop(sid)
+            if closing:
+                from .agentops.spawn_reconcile import closed
+                closed(self, root, sid, closing, session)
 
     def close_all(self) -> None:
         with self.lock:
@@ -480,6 +495,8 @@ class TerminalHub:
                 "foreground_known": row["state"] != "unknown" and bool(row.get("program")),
                 "running": row["state"] in ("working", "waiting", "running"),
             })
+        from .agentops.workspace_recovery import closing
+        closing(root, live, candidates)
         return sorted(candidates, key=lambda row: (
             row["last_activity"] is None, row["last_activity"] or 0, row["created"], row["id"],
         ))
@@ -493,7 +510,7 @@ class TerminalHub:
         })
 
     def hold_plain(self, root: Path, row: dict[str, Any], cols: int = 100, rows: int = 30,
-                    *, limit: int | None = None) -> tuple[PtySession, bool]:
+                    *, limit: int | None = None, opencode_config: str = "") -> tuple[PtySession, bool]:
         """The pty of a plain terminal: the one the server holds, else a new
         shell (True). The caller holds the terminal's lifecycle lock.
         Reserve a slot before starting the shell outside the state lock.
@@ -512,6 +529,8 @@ class TerminalHub:
         session = None
         try:
             env = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "SP_TERMINAL": sid}
+            if opencode_config:
+                env["OPENCODE_CONFIG"] = opencode_config
             confirmed = termlib.confirmed_folder_for(row)
             cwd = confirmed.path if confirmed is not None else str(row.get("cwd") or root)
             shell, launch_env = termlib.plain_shell_launch(confirmed)
@@ -532,10 +551,7 @@ class TerminalHub:
                 if started_pid:
                     with self.lock:
                         self._plain_roots[sid] = root
-                    termlib.update(root, sid, {
-                        "shell_pid": started_pid,
-                        "shell_pid_started": hookshared.process_started(started_pid) or 0.0,
-                    })
+                    self._note_shell(root, sid, session)
                 return session, True
             raise _NoScreen("ended")
         except BaseException:
@@ -547,13 +563,31 @@ class TerminalHub:
                 session.close()
             raise
 
-    def _plain_command(self, root: Path, row: dict[str, Any]) -> str:
+    @staticmethod
+    def _shell_of(session: PtySession) -> dict[str, Any]:
+        """Which process holds a plain tab: AgentOps proves a live agent by the
+        pair. Empty when the start cannot be read, so that a known one stays."""
+        pid = int(getattr(session, "pid", 0) or 0)
+        started = hookshared.process_started(pid) if pid else None
+        return {"shell_pid": pid, "shell_pid_started": started} if started else {}
+
+    def _note_shell(self, root: Path, sid: str, session: PtySession) -> None:
+        # The row and its shell are both there: a note that could not be
+        # written is no reason to take them away. The next view writes it.
+        shell = self._shell_of(session)
+        try:
+            if shell:
+                termlib.update(root, sid, shell)
+        except FileSafetyError as exc:
+            log.warning("terminal %s: its shell's pid was not recorded: %s", sid, exc)
+
+    def _plain_command(self, root: Path, row: dict[str, Any], session: PtySession) -> str:
         pending = _pending(row)
         if row.get("typed") or not pending:
             return ""
         # Claim the pending command while the row and its PTY still belong
         # together. A late socket must not write a row after Close removed it.
-        changed = termlib.update(root, row["id"], {"typed": True})
+        changed = termlib.update(root, row["id"], {"typed": True, **self._shell_of(session)}, opening=True)
         return pending if changed is not None else ""
 
     def note_opened(self, root: Path, sid: str) -> None:
@@ -608,7 +642,9 @@ class TerminalHub:
             if row.get("backend") != "tmux":
                 self.reap_dead(sid)
                 session, fresh = self.hold_plain(root, row, cols, rows)
-                pending = self._plain_command(root, row)
+                pending = self._plain_command(root, row, session)
+                if not fresh and not pending and any(row.get(k) != v for k, v in self._shell_of(session).items()):
+                    self._note_shell(root, sid, session)
                 # Count this attachment for Close as soon as it has claimed
                 # the PTY. Subscribe to output only after taking the replay.
                 with self.lock:
@@ -666,7 +702,7 @@ class TerminalHub:
                 self.clients.pop(key, None)
             session.close()
 
-    def start_plain(self, root: Path, sid: str, limit: int) -> None:
+    def start_plain(self, root: Path, sid: str, limit: int, *, opencode_config: str = "") -> None:
         """From a route's worker thread: the shell of a plain terminal just
         opened or woken, running now. A new terminal whose shell does not
         start is taken away again; either way the caller gets a 500 with why."""
@@ -674,7 +710,8 @@ class TerminalHub:
         if row is None or row.get("asleep") or row.get("backend") == "tmux":
             return
         try:
-            session, _ = self.hold_plain(root, row, limit=limit)
+            options: dict[str, Any] = {"opencode_config": opencode_config} if opencode_config else {}
+            session, _ = self.hold_plain(root, row, limit=limit, **options)
         except _TooMany:
             if not row.get("woken_at"):
                 termlib.close(root, sid)
@@ -688,7 +725,12 @@ class TerminalHub:
             if not row.get("woken_at"):
                 termlib.close(root, sid)
             raise HTTPException(status_code=500, detail=f"the shell did not start: {str(exc) or type(exc).__name__}"[:300])
-        pending = self._plain_command(root, row)
+        try:
+            pending = self._plain_command(root, row, session)
+        except FileSafetyError as exc:
+            # Unclaimed, the command stays with the row: the first view of the tab runs it.
+            log.warning("terminal %s: its command waits for the first view: %s", sid, exc)
+            pending = ""
         anyio_from_thread.run_sync(lambda: self._run_plain(
             session, pending, enter=row.get("launch") == "run"))
 
@@ -708,15 +750,17 @@ class TerminalHub:
         return self._open(root, body, store, kind, agent_id)
 
     def open_agent(self, root: Path, store: ViewStore, sid: str, project: str, label: str,
-                   folder: termlib.ConfirmedFolder, command: str) -> None:
+                   folder: termlib.ConfirmedFolder, command: str, *, opencode_config: str = "") -> None:
         """Internal New launch with a reserved ID and a server-confirmed directory."""
         body = dict(project=project, label=label, cwd=folder.path, command=command, role="chat")
-        result = self._open(root, body, store, "shell", "", reserved_sid=sid, confirmed=folder)
+        result = self._open(root, body, store, "shell", "", reserved_sid=sid, confirmed=folder,
+                            opencode_config=opencode_config)
         if isinstance(result, Response):
             raise HTTPException(status_code=429, detail="Terminal limit reached")
 
     def _open(self, root: Path, body: dict, store: ViewStore, kind: str, agent_id: str, *,
-              reserved_sid: str = "", confirmed: termlib.ConfirmedFolder | None = None) -> dict[str, Any] | Response:
+              reserved_sid: str = "", confirmed: termlib.ConfirmedFolder | None = None,
+              opencode_config: str = "") -> dict[str, Any] | Response:
         cfg = _cfg(root)
         project = str(body.get("project") or "")
         cwd = str(body.get("cwd") or "")
@@ -796,17 +840,20 @@ class TerminalHub:
                     "agent_kind": terminal_limit.kind_of({"agent_id": agent_id, "command": command}),
                 })
             try:
+                launch_options: dict[str, Any] = {"opencode_config": opencode_config} if opencode_config else {}
                 group = _group_or_422(root, body.get("group"), project)
                 try:
                     row = termlib.open_session(root, cfg, kind=kind, project=project, cwd=cwd, command=command,
                                                label=label, agent_id=agent_id, task_id=task_id, sid=sid,
                                                role=str(body.get("role") or ""), group=group, expected_cwd=expected_cwd,
-                                               agent_folder=confirmed)
+                                               agent_folder=confirmed, **launch_options)
                 except (termlib.CwdChangedError, termlib.CwdControlError) as exc:
                     raise _folder_error(exc) from None
+                except FileSafetyError as exc:
+                    raise _disk_busy(exc) from None
                 except Exception as exc:  # noqa: BLE001 — tmux failing is the operator's to see
                     raise HTTPException(status_code=500, detail=f"the terminal could not open: {exc}")
-                self.start_plain(root, sid, limit)
+                self.start_plain(root, sid, limit, **launch_options)
                 if kind == "resume" and agent_id.startswith("codex-") and row.get("backend") == "tmux":
                     with self.lock:
                         self._starting_tmux_codex.setdefault(root, {})[sid] = (
@@ -847,15 +894,19 @@ class TerminalHub:
             if (row.get("agent_id") != agent_id or row.get("project") != project
                     or row.get("state") not in ("ended", "asleep")):
                 return False
-            if row.get("backend") == "tmux":
-                # tmux_ended alone also accepts a missing socket.
-                server = row.get("server")
-                return bool(server and termlib.tmux_ended(root, sid) and termlib.tmux_server_pid(root) == server)
-            if row.get("backend") == "plain" and session is not None and not session.alive():
-                current = self.plain_session(sid)
-                return current is None or current is session
+            return self.exit_confirmed(root, sid, row, session)
         except (HTTPException, OSError, RuntimeError, ValueError):
             return False
+
+    def exit_confirmed(self, root: Path, sid: str, row: dict[str, Any], session: PtySession | None) -> bool:
+        """Check process evidence after the caller verifies the session and state."""
+        if row.get("backend") == "tmux":
+            # tmux_ended alone also accepts a missing socket.
+            server = row.get("server")
+            return bool(server and termlib.tmux_ended(root, sid) and termlib.tmux_server_pid(root) == server)
+        if row.get("backend") == "plain" and session is not None and not session.alive():
+            current = self.plain_session(sid)
+            return current is None or current is session
         return False
 
     def sleep(self, root: Path, sid: str, store: ViewStore) -> dict[str, Any]:
@@ -937,7 +988,12 @@ class TerminalHub:
                 if row["state"] != "shell":
                     raise HTTPException(status_code=409, detail="Could not verify a shell in this live tab.")
                 status, reason = termlib.resume_in_window(root, row, cmd, agent["tool"], aid)
-                termlib.put(root, {"id": sid, "agent_id": aid})
+                try:
+                    termlib.put(root, {"id": sid, "agent_id": aid})
+                except FileSafetyError:
+                    raise HTTPException(status_code=503, detail=(
+                        "The agent was started in this tab, but the disk is busy and the tab did not record it. "
+                        "Look at the tab before you resume this agent again.")) from None
             else:
                 if not termlib.tmux_ended(root, sid):
                     raise HTTPException(status_code=409, detail="Could not verify a shell in this live tab.")
@@ -962,11 +1018,16 @@ class TerminalHub:
                 from .agentops.restore_active import skipped
                 if skip := skipped(store, current, refs):
                     return skip
+            from .agentops.workspace_recovery import check_restore
+            folder = check_restore(store, current, refs) if agent_id else None
+            if isinstance(folder, dict):
+                return folder
             role = termlib.role_of(current)
             service = role == "server"
             chat = not service and (bool(agent_id) or role == "chat")
             try:
-                return self._wake_locked(root, cfg, store, current, restore_agent=chat, restore_server=service)
+                return self._wake_locked(root, cfg, store, current, restore_agent=chat, restore_server=service,
+                                         agent_folder=folder)
             except HTTPException as exc:
                 if exc.status_code >= 500:
                     try:
@@ -978,6 +1039,7 @@ class TerminalHub:
     def _wake_locked(self, root: Path, cfg: dict[str, Any], store: ViewStore, row: dict[str, Any], *,
                      shell: bool = False, expected_cwd: termlib.ConfirmedFolder | None = None,
                      restore_agent: bool = False, restore_server: bool = False,
+                     agent_folder: termlib.ConfirmedFolder | None = None,
                      resume: str | None = None) -> dict[str, Any]:
         sid = row["id"]
         limit = cfg[app_settings.TERMINAL_SESSION_LIMIT]
@@ -997,10 +1059,12 @@ class TerminalHub:
                 woken = termlib.wake(
                     root, cfg, sid, cmd, expected_cwd=expected_cwd, restore_agent=restore_agent,
                     restore_agent_id=str(row.get("agent_id") or "") if restore_agent else "",
-                    restore_server=restore_server,
+                    restore_server=restore_server, **({"agent_folder": agent_folder} if agent_folder else {}),
                 )
             except (termlib.CwdChangedError, termlib.CwdControlError) as exc:
                 raise _folder_error(exc) from None
+            except FileSafetyError as exc:
+                raise _disk_busy(exc) from None
             except Exception as exc:  # noqa: BLE001 — tmux failing is the operator's to see
                 raise HTTPException(status_code=500, detail=f"the terminal could not open: {exc}")
             self.start_plain(root, sid, limit)
@@ -1013,7 +1077,10 @@ class TerminalHub:
                 # The listing can lose a pane on a failed read or misidentify
                 # its foreground. Only a confirmed exit overrides verification.
                 if termlib.tmux_ended(root, sid):
-                    termlib.update(root, sid, {"server": row.get("server") or ""})
+                    try:
+                        termlib.update(root, sid, {"server": row.get("server") or ""})
+                    except FileSafetyError as exc:
+                        log.warning("terminal %s: its tmux server was not recorded: %s", sid, exc)
                     subject = "server command" if restore_server else "agent"
                     raise HTTPException(status_code=503, detail=f"The {subject} stopped before restore completed.")
                 opened["state"] = "unknown"

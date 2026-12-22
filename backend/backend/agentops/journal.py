@@ -46,6 +46,17 @@ def work_notice(return_key):
     return (kind, rest.partition(":")[0]) if kind in NOTICES else None
 
 
+EXPIRY_PREFIX = REQUEST_PREFIX + "expiry:"
+
+
+def expiry_notice(key):
+    """The durable group is also the return key of its one Soft message."""
+    if key and key.startswith(EXPIRY_PREFIX):
+        project, owner, target, reason, revisions = json.loads(key[len(EXPIRY_PREFIX):])
+        return project, owner, target, reason, revisions
+    return None
+
+
 class Fold:
     def __init__(self):
         self.latest = {}
@@ -56,8 +67,11 @@ class Fold:
         self.ids = set()
         self.rows = 0
         self.scan_notices = {}
+        self.reviews = {}
+        self.expiry_notices = {}
         self.seat_notices = {}
         self.work_notices = {}
+        self.pending_briefs = {}
         self.work_jobs = {}
         self.notified = set()
         self.returns = {}
@@ -75,6 +89,7 @@ class Fold:
                 raise ValueError("Duplicate command")
             self.receipts[key] = digest, result
         successors = {}
+        briefs = {}
         for event_id, kind, record, why in decode(changes):
             key, version = record["id"], record["version"]
             records = self.latest.setdefault(kind, {})
@@ -90,11 +105,26 @@ class Fold:
             self.events.append((event_id, key, version, actor, at, why))
             self.times.setdefault(key, []).append((at, actor))
             if kind == "Resource":
+                revision = record.get("notification_key")
+                if (record["status"] != "review" or not revision or not record.get("expires_at")
+                        or not record.get("owner") or record["owner"] == "operator"):
+                    self.reviews.pop(key, None)
+                elif key not in self.reviews or self.reviews[key][0] != revision:
+                    self.reviews[key] = (revision, {}, record["project"])
                 history = self.owners.setdefault(key, [])
                 owner = record.get("owner")
                 if (history[-1][1] if history else None) != owner:
                     history.append((at, owner, version))
+            elif kind == "Effect" and record.get("operation") == "brief":
+                if record.get("status") == "done" and record.get("result_id"):
+                    briefs[record["object_id"]] = key
+            elif kind == "Item" and key in self.pending_briefs:
+                briefs.setdefault(key, self.pending_briefs[key][0])
             elif kind == "Participation":
+                if record.get("left_at"):
+                    for item, (_, seat) in list(self.pending_briefs.items()):
+                        if seat == key:
+                            del self.pending_briefs[item]
                 session = record["agent_id"], record.get("session_ref")
                 hub = record["hub_id"]
                 if version == 1 or (why == "workspace" and record.get("workspace_id")):
@@ -112,6 +142,23 @@ class Fold:
             elif kind == "Work" and why == "revised":
                 for job in self.work_jobs.get(key, ()):
                     self.announce(decode(self.latest["Assignment"][job]), why, actor, version)
+            elif kind == "Observation" and record["fact"] == "expiry_due":
+                notice = record["notification_key"]
+                group = expiry_notice(notice)
+                if group:
+                    self.expiry_notices[notice] = group
+                    for revision in group[4]:
+                        entry = self.reviews.get(revision.partition(":")[0])
+                        if entry and entry[0] == revision:
+                            entry[1][group[2]] = notice
+            elif kind == "Observation" and record["fact"] == "expiry_reset":
+                notice = record["notification_key"]
+                group = self.expiry_notices.pop(notice, None)
+                if group:
+                    for revision in group[4]:
+                        entry = self.reviews.get(revision.partition(":")[0])
+                        if entry and entry[1].get(group[2]) == notice:
+                            del entry[1][group[2]]
             elif kind == "Observation" and record.get("scan_notice"):
                 for target in record["scan_notice"]["recipients"]:
                     self.scan_notices[f"ao:scan:{key}:{target}"] = (key, target)
@@ -120,11 +167,22 @@ class Fold:
                 about = work_notice(notice)
                 if about and self.work_notices.get(about[1]) == notice:
                     del self.work_notices[about[1]]
-                elif not self.scan_notices.pop(notice, None) and not self.seat_notices.pop(notice, None):
+                elif (not self.expiry_notices.pop(notice, None) and not self.scan_notices.pop(notice, None)
+                      and not self.seat_notices.pop(notice, None)):
                     self.notified.add(notice)
             elif kind == "Observation" and record["fact"] == "coordinator_returned":
                 prefix = record["external_id"]
                 self.returns[prefix] = self.returns.get(prefix, 0) + 1
+        # Resolve against the entire command, regardless of Item / Effect order.
+        for item, effect in briefs.items():
+            launch = decode(self.latest.get("Item", {}).get(item, b"{}"))
+            seat = launch.get("participation_id")
+            participation = self.latest.get("Participation", {}).get(seat)
+            if (launch.get("stage") == "ready" and launch.get("delivery_status") == "pending"
+                    and not launch.get("reconciliation") and participation and not decode(participation).get("left_at")):
+                self.pending_briefs[item] = (effect, seat)
+            else:
+                self.pending_briefs.pop(item, None)
         self.rows += 1
 
     def announce(self, job, why, actor, revision=None):

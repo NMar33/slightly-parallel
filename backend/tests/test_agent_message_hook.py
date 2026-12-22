@@ -578,16 +578,16 @@ def test_adapter_capture_preserves_an_indented_notice_quote(root, tmp_path, monk
                    "input-messages": [quoted], "last-assistant-message": "Noted."}
         args = [sys.executable, str(_HOOKS / "codex-capture.py"), "--data-root", str(root), json.dumps(payload)]
     else:
-        from backend.routers import setup as setup_router
+        from backend import setup_commands
         from tests.conftest import need
 
         node = shutil.which("node")
         if not node:
             need("node")
         agent = "oc-cafef00d"
-        monkeypatch.setattr(setup_router, "_plugin_python", lambda: [sys.executable])
+        monkeypatch.setattr(setup_commands, "_plugin_python", lambda: [sys.executable])
         plugin = tmp_path / "capture.mjs"
-        plugin.write_text(setup_router._compose_opencode_plugin("alpha", root), encoding="utf-8")
+        plugin.write_text(setup_commands.compose_opencode_plugin("alpha", root), encoding="utf-8")
         # The real plugin invokes the real capture CLI. Stand in for the
         # host's shell template and unused session metadata API.
         harness = r"""

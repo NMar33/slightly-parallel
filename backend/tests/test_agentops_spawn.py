@@ -93,13 +93,41 @@ def worktree(env):
     env.spec.update(start="wait", workspace=dict(type="worktree", branch="feat/vega", path="Vega"))
 
 
+def test_external_brief_names_only_missing_project_rules(setup, monkeypatch):
+    from backend.agentops import spawn_mcp
+
+    e = setup
+    for name in ("CLAUDE.md", "SLIGHTLY-PARALLEL.md", "AGENTS.md"):
+        (e.repo / name).write_text("Sirius", encoding="utf-8")
+    assert not spawn_mcp.contract_hint(e.root, "app", e.repo, "claude-code")
+    (e.trees / "AGENTS.md").write_text("Sol", encoding="utf-8")
+    hint = spawn_mcp.contract_hint(e.root, "app", e.trees, "codex")
+    assert "SLIGHTLY-PARALLEL.md" in hint and "CLAUDE.md" not in hint and "AGENTS.md" not in hint
+    with monkeypatch.context() as denied:
+        kind = type(e.repo)
+        is_file = kind.is_file
+
+        def check(path):
+            if path == e.trees / "SLIGHTLY-PARALLEL.md":
+                raise PermissionError
+            return is_file(path)
+
+        denied.setattr(kind, "is_file", check)
+        assert "CLAUDE.md" in spawn_mcp.contract_hint(e.root, "app", e.trees, "claude-code")
+    e.spec["workspace"] = dict(type="directory", root=str(e.trees), path="Nova")
+    assert e.run()["stage"] == "ready"
+    brief, = e.cli.briefs
+    assert all(name in brief for name in ("CLAUDE.md", "SLIGHTLY-PARALLEL.md", "AGENTS.md"))
+    assert "Sirius" not in brief and not list((e.trees / "Nova").iterdir())
+
+
 def test_project_needs_no_git_and_no_repeated_launch(setup):
     e = setup
     result = e.run()
     assert result["stage"] == "ready" and result["delivery_status"] == "delivered"
     assert e.run() == result and len(e.cli.opened) == 1
     assert e.cli.opened[0][1] == e.repo and not e.records(c.Resource)
-    assert "Start now" in e.cli.briefs[0]
+    assert "Accept, then start now" in e.cli.briefs[0]
     assert e.records(c.Assignment)[0].started_at is None
     e.spec.update(start="wait")
     with pytest.raises(HTTPException) as error:
@@ -121,7 +149,7 @@ def test_failed_cli_then_wait_transfers_once(setup):
     assert result["stage"] == "ready" and e.run(**retry) == result
     assert {r.kind: (r.owner, r.version) for r in e.records(c.Resource)} == {
         "branch": (VEGA, 2), "worktree": (VEGA, 3)}
-    assert "Wait for an explicit go" in e.cli.briefs[0]
+    assert "wait for go" in e.cli.briefs[0]
     assert len(e.cli.opened) == len(e.cli.briefs) == 1
     assert e.records(c.Assignment)[0].status == "delivered"
     assert git(e.trees / "Vega", "symbolic-ref", "HEAD") == "refs/heads/feat/vega"
@@ -130,6 +158,7 @@ def test_failed_cli_then_wait_transfers_once(setup):
 def test_partial_git_does_not_take_racing_path(setup, monkeypatch):
     e = setup
     worktree(e)
+    e.spec["workspace"].update(temporary=True, expires_at="2031-01-01T12:00:00Z")
     create = spawn.Worktree.create_branch
 
     def raced(plan):
@@ -141,6 +170,8 @@ def test_partial_git_does_not_take_racing_path(setup, monkeypatch):
     result = e.run()
     assert result["failed_step"] == "worktree" and result["error"] == "occupied"
     assert [(r.kind, r.owner) for r in e.records(c.Resource)] == [("branch", ATLAS)]
+    assert e.records(c.Resource)[0].expires_at.year == 2031
+    assert e.records(c.Workspace)[0].temporary
     assert (e.trees / "Vega/Nova").read_text() == "Nova"
     assert not e.cli.opened and git(e.repo, "rev-parse", "feat/vega")
     e.spec["workspace"]["path"] = "Astra/Sirius"
@@ -156,6 +187,7 @@ def test_partial_git_does_not_take_racing_path(setup, monkeypatch):
     new = e.run(request_id="L8", retry=result["id"], expected_version=result["version"])
     assert new["stage"] == "ready" and new["id"] == result["id"]
     assert e.cli.opened[0][1] == e.trees / "Sirius"
+    assert all(r.expires_at.year == 2031 for r in e.records(c.Resource) if r.owner == VEGA)
     assert {r.kind: r.owner for r in e.records(c.Resource)} == {
         "branch": VEGA, "worktree": VEGA, "directory": ATLAS}
 
@@ -168,7 +200,7 @@ def test_failed_effect_stays_separate_from_readiness(setup, fail):
     result = e.run()
     assert not e.cli.briefs
     if fail == "check":
-        assert result["error"] == "cli_unavailable" and not e.records(c.Resource)
+        assert result["error"] == "cli_unavailable" and not result["retry"] and not e.records(c.Resource)
         assert not git(e.repo, "branch", "--list", "feat/vega")
     elif fail == "identity":
         assert result["failure"] == "identity_unconfirmed" and result["session_id"]
@@ -252,13 +284,454 @@ def test_unconfirmed_live_session_still_consumes_capacity(setup):
     e = setup
     with Store.open(e.root, "operator", write=True) as store:
         store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas",
-                  agent_id=ATLAS, actions=["spawn", "connect"],
+                  agent_id=ATLAS, actions=["spawn", "connect", "graph"],
                   scope=c.Scope(projects=["app"], limits={"spawn": 1}))
     e.cli.fail = "identity"
     assert spawn.run(e.view, ATLAS, e.body, hub=None)["items"][0]["stage"] == "failed"
     result = spawn.run(e.view, ATLAS, e.body | {"request_id": "L8"}, hub=None)
     assert result["items"][0]["error"] == "forbidden"
     assert len(e.cli.opened) == 1
+
+
+def test_executable_returns_after_update(setup, monkeypatch):
+    from backend.agentops.spawn_terminal import Terminal
+
+    e = setup
+    monkeypatch.setattr(e.cli, "check", Terminal(e.view, None).check)
+    monkeypatch.setenv("PATH", str(e.repo))
+    failed = e.run()
+    assert failed["reason_code"] == "cli_unavailable" and failed["retry"]
+    assert not e.cli.opened and not e.records(c.Workspace)
+
+    def retry(item, key):
+        return e.run(request_id=key, expected_version=item["version"], retry=item["id"])
+
+    missing = retry(failed, "Sol")
+    assert missing["retry"] and not e.cli.opened
+    program = e.repo / ("claude.exe" if os.name == "nt" else "claude")
+    program.write_bytes(b"Vega")
+    program.chmod(0o700)
+    ready = retry(missing, "Nova")
+    assert ready["id"] == failed["id"] and ready["stage"] == "ready"
+    assert retry(missing, "Nova") == ready and len(e.cli.opened) == 1
+
+
+@pytest.mark.parametrize("kind", ["directory", "worktree", "existing"])
+def test_antigravity_requires_project_before_preparation(setup, kind):
+    e = setup
+    place = dict(type=kind, path="Vega", root=str(e.trees))
+    if kind == "existing":
+        place.update(access="reader", purpose="Vega")
+    e.spec.update(cli="antigravity", workspace=place)
+    for row in (e.run(preview=True), e.run()):
+        assert row["error"] == "cli_unavailable" and not row.get("retry")
+        assert row["reason"] == spawn.reasons.text("antigravity_outside_project")
+    assert not e.cli.opened and not e.records(c.Workspace) and not e.records(c.Resource)
+    assert not list(e.trees.iterdir())
+    e.spec.update(workspace={"type": "project"})
+    assert e.run(request_id="L8")["stage"] == "ready"
+
+
+def test_external_opencode_has_its_own_setup(setup, monkeypatch):
+    import json
+
+    from backend.agentops import spawn_mcp
+    from backend import setup_commands as integration
+
+    e = setup
+    url = "http://127.0.0.1:8123"
+    command = termlib.start_command("opencode", None, launch_sid="Vega")
+    monkeypatch.setenv("OPENCODE_CONFIG", "Sirius")
+    e.spec.update(cli="opencode", workspace={"type": "directory", "path": "Vega"})
+    assert e.run(preview=True)["error"] == "cli_unavailable"
+    assert not list(e.trees.iterdir())
+    assert spawn_mcp.command_for(e.root, "app", e.repo, command, url) == (command, "")
+    assert os.environ["OPENCODE_CONFIG"] == "Sirius"
+    monkeypatch.delenv("OPENCODE_CONFIG")
+    data = e.root / "Atlas & Vega's"
+    data.mkdir()
+    result = spawn_mcp.command_for(data, "app", e.trees, command, url)
+    config = data / ".setup" / "agentops-opencode-app.json"
+    plugin = config.with_suffix(".js")
+    assert result == (command, str(config))
+    from unittest.mock import Mock
+
+    from backend.agentops.spawn_terminal import Terminal
+
+    hub = Mock()
+    adapter = Terminal(SimpleNamespace(data_root=data), hub, url)
+    adapter.open("Vega", "app", "Vega", e.trees, "opencode", "")
+    assert hub.open_agent.call_args.kwargs == {"opencode_config": str(config)}
+    assert hub.open_agent.call_args.args[-1] == command
+    assert json.loads(config.read_text(encoding="utf-8")) == {
+        "mcp": {"slightly-parallel": integration.opencode_mcp_entry(integration.mcp_server_entry(url))},
+        "plugin": [plugin.as_uri()],
+    }
+    assert plugin.read_text(encoding="utf-8") == integration.compose_opencode_plugin("app", data)
+    assert "OPENCODE_CONFIG" not in os.environ and not list(e.trees.iterdir())
+    if os.name != "nt":
+        assert all(path.stat().st_mode & 0o777 == 0o600 for path in (plugin, config))
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_opencode_environment_is_per_terminal(setup, monkeypatch, enabled):
+    from unittest.mock import Mock
+
+    from backend.terminal_hub import TerminalHub
+
+    e = setup
+    config = str(e.root / "Atlas & Vega.json") if enabled else ""
+    opening = Mock()
+    monkeypatch.setattr(termlib, "uses_tmux", lambda _: True)
+    monkeypatch.setattr(termlib, "tmux_starting", opening)
+    monkeypatch.setattr(termlib, "tmux_server_pid", lambda _: "1")
+    folder = termlib.confirm_folder(str(e.trees))
+    row = termlib.open_session(e.root, {}, kind="shell", project="app", cwd=folder.path,
+                               expected_cwd=folder, agent_folder=folder, opencode_config=config)
+    argv = opening.call_args.args
+    assert (f"OPENCODE_CONFIG={config}" in argv) == enabled
+    assert "OPENCODE_CONFIG" not in str(row)
+    pty = Mock(return_value=Mock(pid=0))
+    hub = TerminalHub(pty, Mock())
+    hub.hold_plain(e.root, dict(row, backend="plain"), limit=1, opencode_config=config)
+    assert pty.call_args.args[5].get("OPENCODE_CONFIG") == (config or None)
+@pytest.mark.parametrize("confirmation", ["read", "accept", "hook", "stop", "land", "other"])
+def test_delayed_brief_is_confirmed_without_resending(setup, monkeypatch, confirmation):
+    from backend import msgledger
+    from backend.agentops import delivery, work
+    from backend.agentops.spawn_terminal import Terminal
+
+    e = setup
+    monkeypatch.setattr(spawn.roles.msgdeliver, "try_delivery", lambda *_: None)
+    monkeypatch.setattr(e.cli, "brief", Terminal(e.view, None).brief)
+    assert e.run()["delivery_status"] == "pending"
+    delivery.retry(e.view)
+    item, = e.records(c.Item)
+    job, = e.records(c.Assignment)
+    assert item.delivery_status == "pending" and job.status == "sent"
+    from backend.agentops.journal import load
+
+    path = e.root / "agentops" / "commands.csv"
+    with Store.open(e.root, "operator") as store:
+        assert load(path).pending_briefs == store._state.pending_briefs
+        assert item.id in store._state.pending_briefs
+    message, = msgledger.read_rows(e.root)
+    if confirmation == "read":
+        assert msgledger.inbox(e.root, VEGA)["unread"][0]["id"] == message["id"]
+    elif confirmation == "hook":
+        assert msgledger.claim_for_hook(e.root, VEGA)[0]["id"] == message["id"]
+    elif confirmation == "stop":
+        assert msgledger.stop_notice(e.root, VEGA)
+    elif confirmation == "land":
+        assert msgledger.take_marker(e.root, VEGA, msgledger.wake_text(message))
+    elif confirmation == "accept":
+        with Store.open(e.root, VEGA, e.view, write=True) as store:
+            work.advance(store, "app", job, "accept", {})
+    else:
+        row = dict(message, to_agent=ATLAS, read_at=message["sent_at"])
+        monkeypatch.setattr(msgledger, "find_many", lambda *_: {message["id"]: row})
+    with monkeypatch.context() as off:
+        off.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: False})
+        delivery.retry(e.view)
+        assert e.records(c.Item) == [item]
+    delivery.retry(e.view)
+    after, = e.records(c.Item)
+    assignment, = e.records(c.Assignment)
+    if confirmation == "other":
+        assert (item, job) == (after, assignment)
+    else:
+        assert after.delivery_status == "delivered"
+        assert not load(path).pending_briefs
+        assert assignment.status == ("accepted" if confirmation == "accept" else "delivered")
+    delivery.retry(e.view)
+    assert e.records(c.Item) == [after] and e.records(c.Assignment) == [assignment]
+    assert len(msgledger.read_rows(e.root)) == 1
+
+
+def test_brief_index_follows_committed_records():
+    from backend.agentops.journal import Fold, encode
+
+    seat = dict(id="Atlas", version=1, hub_id="Sirius", agent_id=VEGA)
+    item = dict(id="Vega", version=1, stage="ready", delivery_status="pending", participation_id="Atlas")
+    effect = dict(id="Nova", version=1, object_id="Vega", operation="brief", status="done", result_id="Sol")
+
+    def apply(state, *records):
+        changes = [(f"Astra-{state.rows}-{i}", kind, row, "brief") for i, (kind, row) in enumerate(records)]
+        state.apply(("operator", c.timestamp(), "", "", "", "", encode(changes), "brief"))
+
+    for status in ("pending", "delivered"):
+        for reverse in (False, True):
+            state = Fold()
+            records = [("Item", dict(item, delivery_status=status)), ("Effect", effect)]
+            apply(state, ("Participation", seat), *(reversed(records) if reverse else records))
+            assert state.pending_briefs == ({"Vega": ("Nova", "Atlas")} if status == "pending" else {})
+    state = Fold()
+    apply(state, ("Participation", seat), ("Item", item), ("Effect", effect))
+    apply(state, ("Effect", dict(effect, id="Sol", result_id=None)),
+          ("Effect", dict(effect, id="Sirius", operation="session")))
+    assert state.pending_briefs == {"Vega": ("Nova", "Atlas")}
+    apply(state, ("Effect", dict(effect, id="Astra")))
+    assert state.pending_briefs == {"Vega": ("Astra", "Atlas")}
+    apply(state, ("Participation", dict(seat, version=2, left_at=c.timestamp())))
+    assert not state.pending_briefs
+
+
+def test_external_codex_uses_setup_hooks(setup, monkeypatch):
+    import json
+    import tomllib
+
+    from backend import integration_text
+    from backend.agentops import spawn_mcp
+    from backend.setup_commands import hook_command
+
+    e = setup
+    data = e.root / "Atlas & Vega's"
+    data.mkdir()
+    url = "http://127.0.0.1:8123"
+    monkeypatch.setattr(termlib, "command_family", lambda: "bash")
+    monkeypatch.setattr(termlib, "codex_in_terminal", lambda: "codex --no-daemon")
+    flags = spawn_mcp._codex_flags(data, "app", e.trees)
+    expected, _ = integration_text._upsert_hooks(
+        "", hook_command("app", data, tool="codex"), label=".codex/hooks.json",
+        events=integration_text.CODEX_EVENTS, data_root=str(data))
+    assert tomllib.loads("\n".join(flags)) == json.loads(expected)
+    commands = (termlib.start_command("codex", None, launch_sid="Vega"),
+                termlib.fork_command("codex", "Astra", ""))
+    for command in commands:
+        assert spawn_mcp.command_for(data, "app", e.repo, command, url) == (command, "")
+        external, config = spawn_mcp.command_for(data, "app", e.trees, command, url)
+        assert not config and external.count(" -c ") == len(flags)
+        assert external.endswith(command.removeprefix("codex"))
+        assert all(termlib.ansi_quote(flag) in external for flag in flags)
+    assert not list(e.trees.iterdir()) and not list(data.iterdir())
+    tracked = e.trees / ".codex" / "hooks.json"
+    tracked.parent.mkdir()
+    mixed = json.loads(expected)
+    mixed["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "Sol"}]})
+    tracked.write_text(json.dumps(mixed), encoding="utf-8")
+    assert not spawn_mcp._codex_flags(data, "app", e.trees)
+    del mixed["hooks"]["UserPromptSubmit"]
+    tracked.write_text(json.dumps(mixed), encoding="utf-8")
+    extra, = spawn_mcp._codex_flags(data, "app", e.trees)
+    assert extra.startswith("hooks.UserPromptSubmit=") and "Sol" not in extra
+    assert json.loads(tracked.read_text(encoding="utf-8")) == mixed
+    from backend.agentops.spawn_terminal import Terminal
+
+    adapter = Terminal(SimpleNamespace(data_root=data), SimpleNamespace(), url)
+    for local in (expected.replace("--project app", "--project nova"), "{"):
+        tracked.write_text(local, encoding="utf-8")
+        with pytest.raises(Unavailable) as failure:
+            adapter.open("Vega", "app", "Vega", e.trees, "codex", "")
+        assert spawn.reasons.of(str(failure.value)) == {"reason_code": "hooks_conflict", "reason_args": {"cli": "Codex"}}
+        assert tracked.read_text(encoding="utf-8") == local
+    monkeypatch.setattr(termlib, "command_family", lambda: "powershell")
+    arguments = [spawn_mcp._codex_argument(flag) for flag in flags]
+    decoded = "\n".join(arg[1:-1].replace("''", "'") for arg in arguments)
+    assert tomllib.loads(decoded) == json.loads(expected)
+    from backend import setup_commands as integration
+
+    monkeypatch.setattr(integration, "hook_command", lambda *a, **kw: "Vega\x7f")
+    special = spawn_mcp._codex_flags(data, "app", e.repo)
+    assert all(r"\u007f" in flag for flag in special)
+    assert tomllib.loads("\n".join(special))["hooks"]["Stop"][0]["hooks"][0]["command"] == "Vega\x7f"
+
+
+def test_external_claude_inherits_the_registered_worktree_hooks(setup):
+    from backend.agentops import spawn_mcp
+    from backend.integration_text import CLAUDE_EVENTS, _upsert_hooks
+    from backend.setup_commands import hook_command
+
+    e = setup
+    worktree(e)
+    copy = e.trees / "Vega"
+    git(e.repo, "worktree", "add", "-b", "Vega", str(copy))
+    settings = e.repo / ".claude/settings.local.json"
+    settings.parent.mkdir()
+    hooks, _ = _upsert_hooks("", hook_command("app", e.root), events=CLAUDE_EVENTS, data_root=str(e.root))
+    settings.write_text(hooks, encoding="utf-8")
+    command, _ = spawn_mcp.command_for(e.root, "app", copy, "claude", "http://127.0.0.1:8123")
+    assert "--settings" not in command and "--mcp-config" in command
+    assert not (copy / ".claude").exists()
+
+
+def test_external_claude_adds_only_missing_setup_hooks(setup, monkeypatch):
+    import json
+
+    from backend.agentops import spawn_mcp
+    from backend.integration_text import CLAUDE_EVENTS
+
+    e = setup
+    data = e.root / "Vega"
+    data.mkdir()
+    monkeypatch.setattr(termlib, "command_family", lambda: "bash")
+    entry = {"command": "Atlas"}
+
+    def options():
+        return spawn_mcp._claude_options(data, "mcp", e.trees, entry)
+
+    full = options()
+    assert "--settings" in full
+    assert json.loads(spawn_mcp.config_path(data).read_text(encoding="utf-8")) == {"mcpServers": {"slightly-parallel": entry}}
+    original, = (data / ".setup").glob("agentops-claude-settings-*.json")
+    settings = json.loads(original.read_text(encoding="utf-8"))
+    assert set(settings["hooks"]) == set(CLAUDE_EVENTS)
+    local = e.trees / ".claude/settings.local.json"
+    local.parent.mkdir()
+    settings["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "Sirius"}]})
+    local.write_text(json.dumps(settings), encoding="utf-8")
+    assert "--settings" not in options()
+    del settings["hooks"]["UserPromptSubmit"]
+    local.write_text(json.dumps(settings), encoding="utf-8")
+    partial = options()
+    assert "--settings" in partial and partial != full
+    extra, = set(original.parent.glob("agentops-claude-settings-*.json")) - {original}
+    assert set(json.loads(extra.read_text(encoding="utf-8"))["hooks"]) == {"UserPromptSubmit"}
+    assert "Sirius" not in extra.read_text(encoding="utf-8")
+    assert json.loads(local.read_text(encoding="utf-8")) == settings
+    assert options() == partial
+    local.write_text(original.read_text(encoding="utf-8").replace("--project mcp", "--project nova"), encoding="utf-8")
+    with pytest.raises(Unavailable) as failure:
+        options()
+    assert spawn.reasons.of(str(failure.value)) == {"reason_code": "hooks_conflict", "reason_args": {"cli": "Claude Code"}}
+
+
+def test_external_claude_uses_project_setup_without_copying_files(setup, monkeypatch):
+    import json
+
+    from backend.agentops.spawn_terminal import Terminal
+    from backend.setup_commands import mcp_server_entry
+
+    e = setup
+    source = e.repo / "Atlas & Vega's"
+    source.mkdir()
+    monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": source})
+    settings = source / ".mcp.json"
+    url = "http://127.0.0.1:8123"
+    entry = mcp_server_entry(url)
+    settings.write_text(json.dumps({"mcpServers": {"Sirius": entry}}), encoding="utf-8")
+    commands = []
+    data = e.root / "Atlas & Vega's"
+    data.mkdir()
+    adapter = Terminal(SimpleNamespace(data_root=data), SimpleNamespace(open_agent=lambda *args: commands.append(args[-1])), url)
+    adapter.open("Vega", "app", "Vega", source, "claude-code", "")
+    adapter.open("Vega", "app", "Vega", e.trees, "codex", "")
+    assert all("--mcp-config" not in line for line in commands)
+    adapter.open("Vega", "app", "Vega", e.trees, "claude-code", "Sol")
+    fork = termlib.fork_command("claude-code", "Astra", "")
+    adapter.start("Vega", "app", "Vega", e.trees, fork)
+    from backend.agentops.spawn_mcp import config_path
+    config = config_path(data)
+    assert json.loads(config.read_text(encoding="utf-8")) == {"mcpServers": {"slightly-parallel": entry}}
+    suffix = " --mcp-config " + termlib.quote_for(termlib.command_family(), str(config.resolve()))
+    from backend.integration_text import CLAUDE_EVENTS, _upsert_hooks
+    from backend.setup_commands import hook_command
+
+    hooks = config_path(data, f"agentops-claude-settings-app-{'1' * len(CLAUDE_EVENTS)}.json")
+    suffix += " --settings " + termlib.quote_for(termlib.command_family(), str(hooks.resolve()))
+    expected, _ = _upsert_hooks("", hook_command("app", data), events=CLAUDE_EVENTS, data_root=str(data))
+    assert hooks.read_text(encoding="utf-8") == expected
+    assert "--settings" not in commands[0]
+    assert commands[2] == termlib.start_command("claude-code", None, model="Sol", launch_sid="Vega") + suffix
+    assert commands[3].startswith(fork + " ") and commands[3].endswith(suffix)
+    assert not list(e.trees.iterdir())
+    tracked = e.trees / ".mcp.json"
+    tracked.write_bytes(config.read_bytes())
+    adapter.open("Vega", "app", "Vega", e.trees, "claude-code", "")
+    assert commands[-1] == commands[0] + suffix
+    assert tracked.read_bytes() == config.read_bytes()
+    if os.name != "nt":
+        from backend.agentops.spawn_terminal import Unavailable
+
+        other = e.root / "Sol"
+        other.mkdir()
+        (other / ".setup").symlink_to(e.trees, target_is_directory=True)
+        unsafe = Terminal(SimpleNamespace(data_root=other), adapter.hub, url)
+        with pytest.raises(Unavailable):
+            unsafe.open("Vega", "app", "Vega", e.trees, "claude-code", "")
+        assert list(e.trees.iterdir()) == [tracked]
+
+
+@pytest.mark.parametrize(("cursor", "footer"), [(46, ""), (48, " · ^c quit")], ids=["0.167.0", "0.179.0"])
+def test_wrapped_codex_trust(setup, monkeypatch, cursor, footer):
+    from backend.agentops.spawn_terminal import Terminal
+
+    e = setup
+    screen = (
+        "\n  Folder access\n  Atlas\n\n"
+        "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings. "
+        "Folder settings can run code automatically, even without a model request. Continue only if you\n"
+        "  trust these files. Your trust decision will be saved.\n\n"
+        "› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back" + footer
+    )
+    frame = [str(cursor), "1", screen + "\n" * 40]
+    monkeypatch.setattr(termlib, "_read_startup_screens", lambda root, sids: {"Vega": frame})
+
+    def question(activity):
+        return termlib._startup_questions(e.root, [("Vega", "codex", "1", activity)])["Vega"]
+
+    assert question(1) == "trust"
+    hub = SimpleNamespace(listed=lambda *a, **kw: {"startup_question": question(1)})
+    monkeypatch.setattr(e.cli, "identify", Terminal(e.view, hub).identify)
+    e.spec["cli"] = "codex"
+    result = e.run()
+    assert result["reason_code"] == "open_terminal_answer_cli" and result["session_id"]
+    assert not e.cli.briefs and len(e.cli.opened) == 1
+    with monkeypatch.context() as off:
+        off.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: False})
+        assert not question(1)
+    frame[:] = ["12", "4", screen + "\n\n› Vega"]
+    assert not question(2)
+    frame[:] = ["2", "1", "Trust this folder?\n  Select login method\n› 1. Trust and continue\n  2. Back"]
+    assert question(3) == "login"
+
+
+def test_claude_trust_with_exit_selected(setup, monkeypatch):
+    screen = (
+        " Trust this folder?\n\n /tmp/trees/Astra\n\n Files here can run code without asking. Learn more\n\n"
+        " ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel"
+    )
+    frame = ["6", "1", screen]
+    monkeypatch.setattr(termlib, "_read_startup_screens", lambda *_: {"Vega": frame})
+
+    def question(stamp):
+        return termlib._startup_questions(setup.root, [("Vega", "claude-code", "1", stamp)])["Vega"]
+
+    assert question(1) == "trust"
+    with monkeypatch.context() as off:
+        off.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: False})
+        assert not question(1)
+    frame[:] = ["7", "1", screen.replace("❯ No", "  No").replace("  Yes", "❯ Yes")]
+    assert question(2) == "trust"
+    frame[:] = ["6", "1", screen + "\n❯ Vega"]
+    assert not question(3)
+    frame[2] = screen.replace("❯", " ")
+    assert not question(4)
+
+
+def test_codex_hooks_need_review(setup, monkeypatch):
+    menu = (
+        "Hooks need review\n  1 hook is new or changed.\n"
+        "  Hooks can run outside the sandbox after you trust them.\n\n\n"
+        "› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n"
+        "  enter confirm · esc skip"
+    )
+    frame = ["5", "1", menu]
+    monkeypatch.setattr(termlib, "_read_startup_screens", lambda *_: {"Vega": frame})
+
+    def question(stamp):
+        return termlib._startup_questions(setup.root, [("Vega", "codex", "1", stamp)])["Vega"]
+
+    assert question(1) == "trust"
+    with monkeypatch.context() as off:
+        off.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: False})
+        assert not question(1)
+    frame[2] = menu.replace("1 hook is", "3 hooks are").replace("› 1.", "  1.").replace("  2.", "› 2.")
+    assert question(2) == "trust"
+    frame[2] = menu.replace("trusting (hooks", "trusting\n     (hooks")
+    assert question(3) == "trust"
+    for stamp, screen in enumerate((menu + "\n› Vega", menu.replace("›", " "), menu.replace("Review hooks", "Sol")), 4):
+        frame[2] = screen
+        assert not question(stamp)
 
 
 def test_real_terminal_capacity_refusal_allows_retry(setup, monkeypatch):
@@ -328,6 +801,31 @@ def test_capture_and_brief_with_real_ledger(setup, monkeypatch):
     meta["session_ref"] = "session-Nova"
     with pytest.raises(Unconfirmed):
         terminal.confirm(agent, "Vega")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Unix tmux")
+@pytest.mark.parametrize("shell", ["sh", "fish", "zsh", "bash"])
+def test_spawn_only_replaces_the_child_bash(tmp_path, shell):
+    import base64
+    import shlex
+
+    folder = termlib.confirm_folder(str(tmp_path.resolve()))
+    command = termlib.start_command("claude-code", None, launch_sid="Vega")
+    ordinary = termlib.session_command(command, shell, folder, tmux=True)
+    spawn_line = termlib.session_command(command, shell, folder, tmux=True, spawn_cli=True)
+    if shell in ("bash", "zsh"):
+        assert ordinary == spawn_line and "&& (claude " in spawn_line
+        return
+
+    def inner(line):
+        script = shlex.split(line)[-1]
+        if shell == "fish":
+            return base64.b64decode(script.split("echo ")[1].split()[0]).decode()
+        return script
+
+    assert inner(ordinary).endswith(f"&& ({command})")
+    assert inner(spawn_line).endswith(f"&& exec {command}")
+    assert "builtin pwd -P" in inner(spawn_line)
 
 
 def test_internal_terminal_uses_reserved_id_and_external_worktree_without_goal(setup, monkeypatch):
@@ -484,3 +982,168 @@ def test_task_and_new_commands(monkeypatch, tool, exe, flag):
     assert termlib.start_command(tool, task, "bash") == f"{exe} {flag}{brief}"
     assert termlib.start_command(tool, None, "bash") == f"{exe} {flag}{wait}"
     assert termlib.start_command(tool, None, "bash", model="Vega") == f"{exe} --model {model} {flag}{wait}"
+
+
+def test_a_launch_can_bring_its_first_assignment_and_grants(setup, monkeypatch):
+    e = setup
+    sessions = {ATLAS: "session-Atlas", VEGA: "session-Vega"}
+    monkeypatch.setattr(spawn.access, "member", lambda _, agent, __: {"session_ref": sessions[agent]})
+    wanted = {"actions": ["spawn", "graph"], "duration_seconds": 60, "scope": {"projects": ["app"], "limits": {"spawn": 2}}}
+    e.spec.pop("work")
+    e.spec.update(goal=" Sirius ", grants=[wanted])
+    result = e.run(request_id="full")
+    assert result["stage"] == "ready", (result["failed_step"], result["reason"], result["error"])
+    (job,), (grant,) = e.records(c.Assignment), e.records(c.Grant)
+    work = next(w for w in e.records(c.Work) if w.id == job.work_id)
+    assert work.goal == "Sirius" and "Sirius" in e.cli.briefs[0]
+    # The brief says to start, so the assignment has to allow it.
+    assert job.go_at is not None
+    assert (grant.agent_id, grant.session_ref, grant.issuer) == (VEGA, "session-Vega", "operator")
+    assert grant.actions == ["spawn", "graph"] and grant.expires_at is not None
+    assert e.run(request_id="full") == result and len(e.records(c.Grant)) == 1
+
+
+def test_a_coordinator_gives_a_newcomer_no_more_than_their_own_grant(setup, monkeypatch):
+    e = setup
+    sessions = {ATLAS: "session-Atlas", VEGA: "session-Vega"}
+    monkeypatch.setattr(spawn.access, "member", lambda _, agent, __: {"session_ref": sessions[agent]})
+    with Store.open(e.root, "operator", write=True) as store:
+        own = store.add(c.Grant, "granted", agent_id=ATLAS, session_ref="session-Atlas", issuer="operator",
+                        scope=c.Scope(projects=["app"], limits={"spawn": 5}), delegable=["graph"],
+                        actions=["spawn", "connect", "graph", "delegate"])
+    e.spec.pop("work")
+
+    def launch(key, **grant):
+        e.spec.update(key=key, goal="Sirius", grants=[{"scope": {"projects": ["app"], "limits": {"spawn": 1}}} | grant])
+        try:
+            return spawn.run(e.view, ATLAS, e.body | {"request_id": key}, hub=None)["items"][0]
+        except HTTPException as exc:
+            return {"stage": "refused", "status": exc.status_code}
+
+    for key, grant in (("more", {"actions": ["spawn"], "parent_id": own.id}), ("orphan", {"actions": ["graph"]})):
+        assert launch(key, **grant)["stage"] != "ready"
+        assert not e.cli.opened and len(e.records(c.Grant)) == 1 and len(e.records(c.Work)) == 1
+    result = launch("fits", actions=["graph"], parent_id=own.id)
+    assert result["stage"] == "ready", (result["failed_step"], result["reason"], result["error"])
+    given, = (g for g in e.records(c.Grant) if g.id != own.id)
+    assert (given.agent_id, given.issuer, given.parent_id, given.actions) == (VEGA, ATLAS, own.id, ["graph"])
+
+
+@pytest.mark.parametrize(("change", "stage"), [
+    ({"start": "go"}, "refused"), ({"start": "wait"}, "ready"),
+    ({"start": "wait", "work": None, "goal": "Sirius"}, "refused"),
+])
+def test_only_a_graph_grant_gives_new_work_or_a_go_in_a_launch(setup, monkeypatch, change, stage):
+    e = setup
+    sessions = {ATLAS: "session-Atlas", VEGA: "session-Vega"}
+    monkeypatch.setattr(spawn.access, "member", lambda _, agent, __: {"session_ref": sessions[agent]})
+    with Store.open(e.root, "operator", write=True) as store:
+        store.add(c.Grant, "granted", agent_id=ATLAS, session_ref="session-Atlas", issuer="operator",
+                  scope=c.Scope(projects=["app"], limits={"spawn": 5}), actions=["spawn", "connect"])
+    e.spec.update(change)
+    item = spawn.run(e.view, ATLAS, e.body, hub=None)["items"][0]
+    assert (item["stage"] == "ready") == (stage == "ready") and bool(e.cli.opened) == (stage == "ready")
+    if stage == "refused":
+        assert item["error"] == "forbidden" and not e.records(c.Assignment)
+
+
+def test_a_launch_without_the_new_options_reads_as_before(setup):
+    e = setup
+    e.spec.pop("work")
+    result = e.run()
+    assert result["stage"] == "ready" and not {"goal", "grants"} & result["parameters"].keys()
+    assert len(e.records(c.Work)) == 1 and not e.records(c.Assignment) and not e.records(c.Grant)
+
+
+@pytest.mark.parametrize("change", [
+    {"goal": "Sirius"},  # beside existing work
+    {"grants": [{"actions": ["graph"], "scope": {"projects": ["app"]}, "participation_id": "Sol"}]},
+    {"grants": [{"actions": ["graph"], "scope": {"projects": ["other"]}}]},
+    {"grants": [{"actions": [], "scope": {"projects": ["app"]}}]},
+])
+def test_a_wrong_first_assignment_or_grant_starts_nothing(setup, change):
+    e = setup
+    e.spec.update(change)
+    with pytest.raises(HTTPException) as error:
+        e.run()
+    assert error.value.status_code == 422
+    assert not e.cli.opened and not e.records(c.Item) and not e.records(c.Grant)
+
+
+def test_expiry_during_checkout(setup, monkeypatch):
+    from datetime import datetime, timezone
+    from backend.agentops import registry_expiry
+
+    e = setup
+    worktree(e)
+    e.spec["workspace"].update(temporary=True, expires_at="2031-01-01T12:00:00Z")
+    checkout = spawn.Worktree.create_tree
+
+    def expire(plan, reserved):
+        registry_expiry.tick(e.view, datetime(2031, 1, 2, tzinfo=timezone.utc), run_current=lambda fn: fn(e.root))
+        assert [r.status for r in e.records(c.Resource)] == ["review", "review"]
+        checkout(plan, reserved)
+
+    monkeypatch.setattr(spawn.Worktree, "create_tree", expire)
+    e.cli.fail = "open"
+    failed = e.run()
+    assert failed["retry"] and sorted(r.kind for r in e.records(c.Resource)) == ["branch", "worktree"]
+    e.cli.fail = ""
+    ready = e.run(request_id="Sol", retry=failed["id"], expected_version=failed["version"])
+    assert ready["stage"] == "ready"
+    assert all(r.owner == VEGA and r.expires_at.year == 2031 for r in e.records(c.Resource))
+
+
+def test_codex_tool_permission_is_a_live_question(tmp_path, monkeypatch):
+    import time
+
+    from backend.agentops import mode
+
+    title = 'Allow the slightly-parallel MCP server to run tool "messages"?'
+    menu = (
+        "\n" * 43 + "  Field 1/1\n  " + title + "\n"
+        "  › 1. Allow                   Run the tool and continue\n"
+        "    2. Allow for this session  Run the tool and remember this choice for this session\n"
+        "    3. Always allow            Run the tool and remember this choice for future tool calls\n"
+        "    4. Cancel                  Cancel this tool call\n"
+        "  enter to submit | esc to cancel\n"
+    )
+    pane = dict(fg="codex", pid="1", activity=time.time(), dead=False)
+    session = dict(id="Vega", kind="shell", backend="tmux", role="chat", project="Atlas")
+    frame = ["49", "200", menu]
+    monkeypatch.setattr(termlib, "_registered", lambda *_: ([session], {}, set(), {"Vega": pane}))
+    monkeypatch.setattr(termlib, "agent_links", lambda *a, **kw: {"Vega": {"agent_id": "codex-00000001"}})
+    monkeypatch.setattr(termlib, "_codex_tui_agent", lambda *a, **kw: "")
+    monkeypatch.setattr(termlib, "_read_startup_screens", lambda *a: {"Vega": frame})
+    monkeypatch.setattr(mode, "team_enabled", lambda root: True)
+    row, = termlib.listing(tmp_path)
+    assert row["state"] == "waiting" and row["agent_permission"]["text"] == title
+    assert row["stall"]["code"] == "question" and row["stall"]["question"] == "permission"
+    with monkeypatch.context() as off:
+        off.setattr(mode, "team_enabled", lambda root: False)
+        assert "agent_permission" not in termlib.listing(tmp_path)[0]
+    pane["activity"] += 1
+    narrow = menu.replace('tool "messages"', 'tool\n  "messages"').replace("for future", "for\n  future")
+    frame[:] = ["51", "60", narrow]
+    assert termlib.listing(tmp_path)[0]["agent_permission"]["text"] == title
+    for screen in (menu + "› Nova", menu.replace("›", " "), menu.replace("Field 1/1", "Sol")):
+        pane["activity"] += 1
+        frame[:] = ["50", "5", screen]
+        assert "agent_permission" not in termlib.listing(tmp_path)[0]
+
+
+def test_a_needed_reconciliation_has_one_code_whenever_it_was_saved(setup):  # noqa: F811
+    """A journal keeps the Russian text of earlier versions beside the text written now."""
+    from backend.agentops import reasons, snapshot
+
+    e = setup
+    ready = e.run()
+    with Store.open(e.root, "operator", e.view, write=True) as store:
+        first = store.get(c.Item, ready["id"])
+        store.edit(first, "reconcile", reconciliation="Требуется сверка")
+        second = store.add(c.Item, "reconcile", **first.model_dump(exclude={"id", "version", "reconciliation"}),
+                           reconciliation=reasons.text("reconciliation_needed"))
+    shown = {item.id: snapshot.wire(item) for item in e.records(c.Item)}  # What every page and tool gets of a record.
+    assert {key: shown[key]["reconciliation_code"] for key in (first.id, second.id)} == dict.fromkeys(
+        (first.id, second.id), "reconciliation_needed")
+    assert shown[first.id]["reconciliation"] == "Требуется сверка"

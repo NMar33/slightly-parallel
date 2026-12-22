@@ -5,6 +5,7 @@ import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { ApiError } from '../../lib/getJson'
 import { label, Stamp } from './Display'
+import { ExpiryFields, expiresAt, NO_TERM, validTerm } from './Expiry'
 import { ReviewModal } from './GraphReview'
 import { useReview } from './commands'
 import type { Candidate, Resource } from './registryData'
@@ -39,8 +40,7 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
   const [address, identify] = useState(candidate?.address ?? '')
   const [purpose, explain] = useState('')
   const [work, link] = useState('')
-  const [term, choose] = useState('')
-  const [date, until] = useState('')
+  const [term, choose] = useState(NO_TERM)
   const register = action === 'register'
   const name = title(candidate ? 'register_candidate' : action)
   const release = action === 'release'
@@ -52,7 +52,7 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
   const allowed = !changed && permission.allowed
   const data = view.registry!
   const valid = allowed && (!agent || to || candidate) && (!register || address.trim()) && (!(register || release) || purpose.trim())
-    && (!expiry || (term && (term !== 'date' || Number.isFinite(Date.parse(date)))))
+    && (!expiry || validTerm(term))
   function prepare() {
     if (!valid) return
     const body: Record<string, unknown> = { action }
@@ -61,8 +61,7 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
     if (register) Object.assign(body, candidate ? { kind: candidate.kind, address: candidate.address,
       ...(candidate.repository && { repository: candidate.repository }) } : { kind: 'environment', address: address.trim() }, { purpose: purpose.trim(),
       work_ids: work.split(/[\s,]+/).filter(Boolean) })
-    if (expiry) body.expires_at = term === '∞' ? null : term === 'date' ? new Date(date).toISOString()
-      : new Date(Date.now() + Number(term) * 3600000).toISOString()
+    if (expiry) body.expires_at = expiresAt(term)
     if (usage && place) body.workspace_id = place
     if (release) body.reason = purpose.trim()
     review({ op: 'ops_resource', body })
@@ -83,7 +82,7 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
     {failure && <p role="alert">{failure} {typeof owner === 'string' && who(owner)}</p>}
     {draft && !complete && <p role="alert">{t('Preview incomplete')}</p>}
     {complete && result && <>
-      <p>{result.resource_id} {result.status && label(result.status === 'review' ? 'resource_review' : result.status)}</p>
+      <p>{register && !save.data ? t('The ID appears after saving') : result.resource_id} {result.status && label(result.status === 'review' ? 'resource_review' : result.status)}</p>
       {draft.changes?.length === 0 && <p>{t('Already recorded')}</p>}
       {result.remaining_users != null && <p>{t('Remaining users')} · {result.remaining_users}</p>}
       {release && <p>{result.remaining_users ? t('Only your use ends. The resource stays registered.') : t('No files will be deleted.')}</p>}
@@ -113,13 +112,7 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
       {(register || release) && <label className={`${FIELD_LABEL} col-span-full`}>{release ? t('Reason') : t('Purpose')}
         <textarea className={FIELD} value={purpose} onChange={e => explain(e.target.value)} /></label>}
       {register && <label className={FIELD_LABEL}>{t('Work IDs (optional)')}<input className={FIELD} value={work} onChange={e => link(e.target.value)} /></label>}
-      {expiry && <label className={FIELD_LABEL}>{t('Duration')}<select className={FIELD} value={term} onChange={e => choose(e.target.value)}>
-        <option value="">{t('Choose')}</option>
-        {[1, 2, 3, 4, 5].map(h => <option key={h} value={h}>{t('Hours')} · {h}</option>)}
-        <option value="date">{t('Date and time')}</option><option>∞</option>
-      </select></label>}
-      {expiry && term === 'date' && <label className={FIELD_LABEL}>{t('Date and time')}<input type="datetime-local" className={FIELD}
-        value={date} onChange={e => until(e.target.value)} /></label>}
+      {expiry && <ExpiryFields value={term} change={choose} />}
     </div>
     <Button className="self-start" variant="primary" disabled={!valid} onClick={prepare}>{t('Preview')}</Button>
   </ReviewModal>

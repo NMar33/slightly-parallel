@@ -1,24 +1,38 @@
 import { PillGroup } from '../../components/PillGroup'
+import { Switch } from '../../components/Switch'
 import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
-import { t } from '../../i18n/scope/aqua'
+import { t, tc } from '../../i18n/scope/aqua'
 import { agentToolSlugOf, canFork } from '../../utils/agentLabel'
+import { StartChoice } from './Assignments'
+import { ExpiryFields, NO_TERM, type Term } from './Expiry'
 import { ModelFields } from './ModelFields'
-import { AgentOptions, label as named } from './Display'
-import { LIVE_STATUSES } from './registryData'
+import { AgentOptions, label as named, withId } from './Display'
+import { roleName } from './graphData'
+import { isLive } from './registryData'
 import { WORKSPACE_KINDS, type ModelChoice, type ProjectSettings, type ProjectView, type TeamView, type WorkspaceKind } from './view'
 
 interface Place {
   type: WorkspaceKind; root?: string; base?: string; branch?: string; path?: string
   access?: string; resource_id?: string; purpose?: string
+  /** Of a new worktree. Without it the server takes the project's own; '' waits for a path. */
+  repository?: string
+  /** Of a temporary workspace. null: not temporary, although the launch defaults are. */
+  lifetime?: Term | null
 }
 const kinds: Record<WorkspaceKind, string> = {
   project: t('Project directory'), directory: t('New folder'), worktree: t('New worktree'), existing: t('Ready workspace'),
 }
 const FOLDER = 'folder'
+const OTHER = 'other'
 
 /** Folders the Registry already knows, as its table names them. */
 export function registered(view: ProjectView) {
-  return view.registry?.resources.filter(r => ['directory', 'worktree'].includes(r.kind) && LIVE_STATUSES.some(status => status === r.status)) ?? []
+  return view.registry?.resources.filter(r => ['directory', 'worktree'].includes(r.kind) && isLive(r)) ?? []
+}
+/** Repositories the Registry has already seen, in its records and in its last scan. */
+function knownRepositories({ registry }: ProjectView) {
+  const rows = [...registry?.resources ?? [], ...registry?.workspaces ?? [], ...registry?.scan?.candidates ?? []]
+  return [...new Set(rows.flatMap(row => row.repository || []))].sort()
 }
 /** The launch modes of the server contract. */
 const MODES = ['new', 'fork', 'inherit'] as const
@@ -62,14 +76,16 @@ export function LaunchFields({ view, team, value, change, defaults, shared }: {
   const ready = place?.type === 'existing'
   const roots = [...new Set([...view.settings.create_roots ?? [], ...(ready ? view.settings.scan_roots ?? [] : [])])]
   const known = ready ? registered(view) : []
+  const repositories = place?.type === 'worktree' ? knownRepositories(view) : []
+  const typed = place?.repository !== undefined && !repositories.includes(place.repository)
   const chosen = known.find(r => r.id === place?.resource_id)
   const blocked = !shared && creationBlock(place, view.settings)
   function update(patch: Partial<Place>) {
     if (place) change({ ...value, workspace: { ...value.workspace, type: place.type, ...patch } })
   }
   const options = (items: { id: string; name: string }[]) => items.map(r =>
-    <option key={r.id} value={r.id}>{r.name} · {r.id}</option>)
-  function field(key: 'path' | 'branch' | 'base' | 'purpose', label: string) {
+    <option key={r.id} value={r.id}>{withId(r)}</option>)
+  function field(key: 'path' | 'branch' | 'base' | 'purpose' | 'repository', label: string) {
     return <label className={FIELD_LABEL}>{label}
       <input className={FIELD} value={place?.[key] ?? ''} required={key !== 'base'}
         onChange={e => update({ [key]: e.target.value })} />
@@ -84,16 +100,15 @@ export function LaunchFields({ view, team, value, change, defaults, shared }: {
       </select></label>
       <label className={FIELD_LABEL}>{t('Role')} <select className={FIELD} required={!shared && !defaults?.role_id}
         value={value.role_id ?? ''} onChange={e => change({ ...value, role_id: e.target.value || undefined })}>
-        <option value="">{view.roles.find(r => r.id === defaults?.role_id)?.name ?? t('Select a role')}</option>
+        <option value="">{roleName(view, defaults?.role_id) ?? t('Select a role')}</option>
         {options(view.roles)}
       </select></label>
     </div>
     {value.mode !== 'fork' && <ModelFields value={value.model} change={model => change({ ...value, model })} tiers={Object.keys(view.settings.tiers ?? {})} />}
     <div className="flex items-center gap-16 flex-wrap">
-      <PillGroup label={inheritedStart ? t('Start') + ' · ' + t('Launch defaults') : t('Start')}
+      <StartChoice title={inheritedStart ? tc('ops', 'Start') + ' · ' + t('Launch defaults') : tc('ops', 'Start')}
         value={value.start ?? defaults?.start ?? ''} clearable={!!value.start}
-        onChange={start => change({ ...value, start: start || undefined })}
-        options={[['go', t('Start now')], ['wait', t('Wait')]]} />
+        change={start => change({ ...value, start: start || undefined })} />
       <PillGroup label={t('Workspace')} value={place?.type ?? ''} clearable={!!defaults}
         onChange={type => change({ ...value, workspace: type ? { type: type as WorkspaceKind } : undefined })}
         // The server checks the defaults as a whole launch, so a ready workspace is chosen for each agent.
@@ -130,9 +145,27 @@ export function LaunchFields({ view, team, value, change, defaults, shared }: {
           {roots.map(root => <option key={root}>{root}</option>)}
         </select>
       </label>
-      {place.type === 'worktree' && field('base', t('Base revision'))}
+      {place.type === 'worktree' && <>
+        <label className={FIELD_LABEL}>{t('Repository')}
+          <select className={FIELD} value={typed ? OTHER : place.repository ?? ''} onChange={e =>
+            update({ repository: e.target.value === OTHER ? '' : e.target.value || undefined })}>
+            <option value="">{t('Project repository')}</option>
+            {repositories.map(path => <option key={path}>{path}</option>)}
+            <option value={OTHER}>{t('Another repository')}</option>
+          </select>
+        </label>
+        {typed && field('repository', t('Full path'))}
+        {field('base', t('Base revision'))}
+      </>}
       {!shared && <>{place.type === 'worktree' && field('branch', t('Branch'))}{field('path', t('Relative path'))}{ready && field('purpose', t('Purpose'))}</>}
     </div>}
+    {place && (place.type === 'directory' || place.type === 'worktree') && <>
+      <Switch label={t('Temporary trial')} on={!!place.lifetime} onChange={on => update({ lifetime: on ? NO_TERM : defaults ? null : undefined })} />
+      {place.lifetime && <>
+        <div className={FIELD_GRID}><ExpiryFields value={place.lifetime} change={lifetime => update({ lifetime })} allowForever={false} /></div>
+        <p className="text-12 text-secondary">{t('When the time is up, SP asks to check the workspace. Nothing is deleted from disk.')}</p>
+      </>}
+    </>}
   </>
 }
 

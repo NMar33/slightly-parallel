@@ -5,7 +5,7 @@ import pytest
 from fastapi import HTTPException
 
 from backend import msgledger
-from backend.agentops import delivery, snapshot
+from backend.agentops import commands, delivery, snapshot
 from backend.agentops import contract as c
 from backend.agentops.store import Store
 from tests.test_agentops_commands import page  # noqa: F401
@@ -194,7 +194,7 @@ def test_transfer_right(world):  # noqa: F811
         call(world, "ops_replace", "move", **body)
     assert error.value.status_code == 409 and error.value.detail["separate_copy"]
     saved = call(world, "ops_replace", "move", transfer=False, **body)
-    assert saved["resource_notice"] and not saved["workspace"]
+    assert saved["resource_notice_code"] == "resources_stay_registry_off" and not saved["workspace"]
     with Store.open(world.data_root, ATLAS, world) as store:
         assert store.get(c.Workspace, place.id).writer_id == ATLAS
     with pytest.raises(HTTPException) as error:
@@ -477,7 +477,8 @@ def test_shared_directory(world):  # noqa: F811
         store.edit(store.get(c.Participation, seat), "ready", workspace_id=place.id)
     body = dict(participation_id=seat, expected_version=2, to=NOVA)
     preview = call(world, "ops_replace", "move", preview=True, **body)
-    assert "может продолжать писать" in preview["resource_notice"] and preview["session_stopped"] is None
+    assert preview["resource_notice_code"] == "previous_participant_can_write"
+    assert preview["session_stopped"] is None and preview["stop_reason_code"] == "stop_unconfirmed"
     assert not preview["separate_copy"]
     block = snapshot.read(world, "app").actions[seat].blocked["transfer"]
     with pytest.raises(HTTPException) as exc:
@@ -672,3 +673,88 @@ def test_enabling_the_mode_pauses_saved_teams(page, world):  # noqa: F811
     assert api.post(page, "ops_team", "resume", **body).is_success and team().status == "active"
     call(world, "ops_team", "end", action="archive", team_id=team().id, expected_version=team().version)
     assert switch(False).is_success and switch(True).is_success and team().status == "archived"
+
+
+def test_a_paused_team_keeps_its_structure_editable(world):  # noqa: F811
+    from types import SimpleNamespace
+
+    world.view_mtime = 1
+    world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
+    ids, seat = setup_team(world)
+    job = prepare(world, ids, seat, "Atlas")
+    with Store.open(world.data_root, "operator", world) as store:
+        team, = store.all(c.Team)
+        reviewer = next(p for p in store.all(c.Participation) if p.agent_id == NOVA)
+
+    def edit(key, *changes):
+        with Store.open(world.data_root, "operator", world) as store:
+            version = store.get(c.Team, team.id).version
+        return call(world, "ops_graph", key, team_id=team.id, expected_version=version, changes=list(changes))
+
+    def intake(key, state):
+        with Store.open(world.data_root, "operator", world) as store:
+            version = store.get(c.Participation, reviewer.id).version
+        edit(key, {"op": "availability", "participation_id": reviewer.id, "expected_version": version, "availability": state})
+
+    def queued():
+        row = next(r for r in snapshot.read(world, "app").objects if r["type"] == "Request")
+        return row["status"], row["reason"], row.get("reason_code"), row["version"]
+
+    intake("away", "exhausted")
+    call(world, "ops_request", "review", ATLAS, **job)
+    status, reason, code, version = queued()
+    assert (status, reason, code) == ("queued", "No available participant", "no_available_participant")
+    change(world, "pause")
+    # The pause is the reason now, and saying so rewrites nothing.
+    assert queued() == ("queued", "Team is paused", "team_paused", version)
+    edit("back", {"op": "connect", "from_hub": ids["Sol"], "to_hub": ids["Vega"], "type_id": ids["rule"]})
+    intake("ready", "available")
+    assert queued()[:2] == ("queued", "Team is paused")
+    change(world, "resume")
+    assert queued()[0] == "assigned"
+    change(world, "archive")
+    with pytest.raises(HTTPException):
+        edit("late", {"op": "connect", "from_hub": ids["Sol"], "to_hub": ids["Vega"], "type_id": ids["rule"]})
+
+
+@pytest.mark.parametrize(("case", "known", "code"), [
+    ("live", False, "previous_agent_still_running"), ("live_elsewhere", False, "previous_agent_still_running"),
+    ("ended", True, None), ("shell", None, "stop_unconfirmed"), ("other_session", None, "stop_unconfirmed"),
+    ("no_answer", None, "stop_unconfirmed")])
+def test_the_preview_says_whether_the_previous_agent_still_runs(world, monkeypatch, case, known, code):  # noqa: F811
+    from types import SimpleNamespace
+
+    from backend import tablink, termlib
+    from backend.agentops import replacement
+
+    ids, seat = setup_team(world)
+    prepare(world, ids, seat, "Atlas")
+    with Store.open(world.data_root, "operator", world) as store:
+        session = store.get(c.Participation, seat).session_ref
+    meta = {"agent_id": ATLAS, "session_ref": "earlier" if case == "other_session" else session, "tool": "claude-code",
+            "project": "app", "terminal": "t1"}
+    saved = tablink.chat_meta
+    for reader in (tablink, replacement.msgdeliver):
+        monkeypatch.setattr(reader, "chat_meta", lambda root, agent: meta if agent == ATLAS else saved(root, agent))
+    live = {"live": "t1", "live_elsewhere": "t2", "other_session": "t1"}.get(case)
+    monkeypatch.setattr(termlib, "agent_links", lambda *_, **__: {
+        sid: {"agent_id": ATLAS, "by": "mark"} for sid in ("t1", live or "t1")} | {"t3": {"agent_id": NOVA, "by": "mark"}})
+    rows = [{"id": sid, "agent_id": ATLAS, "state": "working" if sid == live else "ended",
+             "program": "claude" if sid == live else "bash"} for sid in ("t1", "t2")]
+    rows.append({"id": "t3", "agent_id": NOVA, "state": "working", "program": "claude"})
+
+    def listing(_root):
+        if case == "no_answer":
+            raise termlib.TmuxError("no answer")
+        with Store.open(world.data_root, "operator", world, write=True, timeout_s=0):
+            return rows  # The journal is free while terminals are read.
+
+    hub = SimpleNamespace(listing=listing, confirmed_stopped=lambda *_, **__: case == "ended")
+    before = (world.data_root / "agentops" / "commands.csv").read_bytes()
+    body = {"project": "app", "participation_id": seat, "expected_version": 1, "to": NOVA, "transfer": False, "preview": True,
+            "request_id": "look"}
+    shown = commands.run(world, "operator", "ops_replace", body, hub=hub)
+    assert (shown["session_stopped"], shown.get("stop_reason_code")) == (known, code)
+    assert ("stop_reason" in shown) == (known is not True)
+    assert (world.data_root / "agentops" / "commands.csv").read_bytes() == before

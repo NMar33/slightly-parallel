@@ -4,22 +4,26 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from ..actors import is_agent, operator_only
 from ..agentops import commands, snapshot
 from ..db import ViewStore
-from .deps import get_store, known_project
+from .deps import api_url, get_store, known_project
 
 router = APIRouter()
 
 
-def refusal(status: int, data: dict):
+def refusal(status: int, data: dict | str):
     """Preserve the stable AgentOps code and only the public conflict fields."""
     from fastapi.responses import JSONResponse
+    from ..agentops import reasons
     from ..agentops.contract import ErrorCode
-    from ..refusals import Reason
+    from ..refusals import Reason, Refused
 
+    if isinstance(data, str):
+        named = reasons.of(data)
+        return JSONResponse(Refused([Reason(data, status=status)]).body() | named, status_code=status) if named else None
     code, reason = data.get("code"), data.get("reason")
     if code not in {c.value for c in ErrorCode} or not isinstance(reason, str):
         return None
     body = {"code": code, "reason": reason, "detail": reason,
-            "reasons": [Reason(reason, status=status, code=code).wire()]}
+            "reasons": [Reason(reason, status=status, code=code).wire()], **reasons.of(reason)}
     if code == ErrorCode.OCCUPIED and status == 409 and data.get("owner_id") and is_agent(data["owner_id"]):
         body["owner_id"] = data["owner_id"]
     if code == ErrorCode.VERSION_CONFLICT:
@@ -106,4 +110,5 @@ def launch(request: Request, body: dict = Body(...), store: ViewStore = Depends(
     with Store.open(store.data_root, actor, store) as current:
         commands.check_actor(current, body | {"project": project})
     payload = {k: v for k, v in body.items() if k not in ("agent_id", "session_id")}
-    return spawn.run(store, actor, payload | {"project": project}, hub=request.app.state.terminal_hub)
+    return spawn.run(store, actor, payload | {"project": project}, hub=request.app.state.terminal_hub,
+                     api_url=api_url(request))

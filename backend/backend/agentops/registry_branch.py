@@ -12,7 +12,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from .. import clocktime, gitmirror, memberships, termlib
-from . import access, commands, contract as c, preview, registry, registry_facts, registry_folders, registry_refs
+from . import access, commands, contract as c, preview, registry, registry_folders, registry_refs
 from . import workspace
 from .graph import name
 from .store import Store, refuse
@@ -50,13 +50,7 @@ def replay(store, receipt):
 def repository(view, settings, body):
     project = termlib.registered_project_dirs(view.data_root).get(body["project"])
     selected = Path(name(body["repository"])) if "repository" in body else project
-    if selected is None or not selected.is_absolute() or ".." in selected.parts:
-        raise HTTPException(422, "Choose a repository")
-    if selected != project:
-        roots = set(map(Path, settings.create_roots))
-        if not registry_facts.inside(selected, roots) or any(p.lower() == ".git" for p in selected.parts):
-            refuse(c.ErrorCode.FORBIDDEN, "Repository outside project roots")
-    return selected
+    return registry.approved_repository(project, settings, selected)
 
 
 def release_unknown(store, operation):

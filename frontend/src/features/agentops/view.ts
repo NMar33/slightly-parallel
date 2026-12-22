@@ -13,6 +13,18 @@ export interface Seat {
   workspaceVersion?: number
 }
 
+/** One open assignment of a participant. */
+export interface Job {
+  id: string
+  version: number
+  goal: string
+  status: string
+  goAt?: string
+  startedAt?: string
+  /** Told about, or about to be, and not accepted yet. The server decides. */
+  untaken?: boolean
+}
+
 export interface TeamFacts {
   active_member?: boolean
   replacement?: { successor_id: string | null; successor_name?: string | null; at: string } | null
@@ -51,6 +63,7 @@ export interface Member extends TeamFacts {
   workspaceKind?: WorkspaceKind
   branch?: string
   work?: string
+  jobs?: Job[]
   wait?: string
   waits?: Wait[]
   busy?: number
@@ -95,6 +108,7 @@ export interface TeamView {
   defaults: ModelChoice
   version: number
   id: string
+  projects: string[]
   name: string
   hubs: HubView[]
 }

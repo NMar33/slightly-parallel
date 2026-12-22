@@ -27,26 +27,37 @@ def verify(path, reserved):
         raise DirectoryChanged()
 
 
-def prepare(runner, root: Path, place):
-    request = runner.spec.workspace
+def destination(root: Path, request, *, owned=False) -> Path:
     if request.branch or request.base:
         raise workspace.InvalidWorkspace("A directory needs no branch or base")
-    if place and place.owned:
-        path = Path(place.directory)
-        if path != root / request.path:
+    # A retry must verify the existing directory by identity, not reserve it again.
+    if owned:
+        return root / request.path
+    return workspace.destination(root, request.path)
+
+
+def check_free(store, path: Path):
+    registry.check_free(store, "directory", str(path))
+
+
+def prepare(runner, root: Path, place):
+    request = runner.spec.workspace
+    owned = bool(place and place.owned)
+    path = destination(root, request, owned=owned)
+    if place and owned:
+        if path != Path(place.directory):
             raise DirectoryChanged()
         reserved = _current(path)
         if not same_directory(runner.identity, file_number(reserved)):
             raise DirectoryChanged()
         return place, reserved
 
-    path = workspace.destination(root, request.path)
     with runner.transaction() as store:
         runner.verify_access(store)
-        registry.check_free(store, "directory", str(path))
+        check_free(store, path)
         if not place:
             place = store.add(c.Workspace, "planned", project=runner.command.project,
-                              workspace_type=request.type, directory=str(path))
+                              workspace_type=request.type, directory=str(path), temporary=request.temporary)
             runner.item = store.edit(runner.item, "workspace", workspace_id=place.id)
         elif place.directory != str(path):
             place = store.edit(place, "retry path", directory=str(path))

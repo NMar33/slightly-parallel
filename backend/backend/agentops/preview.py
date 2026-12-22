@@ -2,7 +2,7 @@
 from fastapi import HTTPException
 from pydantic import AwareDatetime, TypeAdapter
 
-from . import access, contract as c
+from . import access, contract as c, reasons
 from .store import Store
 from .tools import RESOURCE_FIELDS
 
@@ -31,6 +31,8 @@ CHANGES = {
     "join": {"hub_id", "to", "agent_id", "name"},
     "rename": {"hub_id", "name"},
     "manager": {"hub_id", "manager_id"},
+    "add_project": {"project"},
+    "remove_project": {"project"},
 }
 
 
@@ -48,13 +50,7 @@ def validate(operation, body):
         if action == "register" and "repository" in body and body.get("kind") == "environment":
             raise HTTPException(422, "An environment has no repository")
         if "expires_at" in body:
-            expiry = body["expires_at"]
-            try:
-                if expiry is not None and (not isinstance(expiry, str) or "T" not in expiry):
-                    raise ValueError
-                EXPIRY.validate_python(expiry)
-            except ValueError as exc:
-                raise HTTPException(422, "Choose an expiry with a time zone or null") from exc
+            validate_expiry(body["expires_at"])
     else:
         shape(body, COMMON | FIELDS[operation])
     if type(body.get("preview", False)) is not bool:
@@ -102,6 +98,8 @@ class Preview(Store):
             if rule:
                 objects.append({"type": "ConnectionType", **rule.model_dump(mode="json")})
         for change in changes:
+            if change["type"] in ("Request", "Assignment"):
+                change["after"] = change["after"] | reasons.of(change["after"].get("reason"))
             if change["type"] == "Resource":
                 row = change["after"].copy()
                 for field in ("owner", "creator"):
@@ -120,3 +118,12 @@ class Preview(Store):
                 shown = visible_rule(self, project, c.ConnectionType.model_validate(change["after"]))
                 change["after"] = shown.model_dump(mode="json") if shown else {}
         return {**result, "preview": True, "changes": changes, "objects": objects}
+
+
+def validate_expiry(expiry):
+    try:
+        if expiry is not None and (not isinstance(expiry, str) or "T" not in expiry):
+            raise ValueError
+        EXPIRY.validate_python(expiry)
+    except ValueError as exc:
+        raise HTTPException(422, "Choose an expiry with a time zone or null") from exc

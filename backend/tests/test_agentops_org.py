@@ -271,3 +271,30 @@ def test_chat_roles_are_read_once(world, monkeypatch):
             assert (bound["agent_id"], bound["role_id"]) == (NOVA, role)
     file.write_text("{", encoding="utf-8")
     assert answers() == fresh
+
+
+def test_added_duties_follow_the_role(world):
+    """A personal value replaces the role's field. Added instructions come after it and keep the role current."""
+    from backend.agent_roles import current_role
+
+    app_settings.save(world.data_root, {SETTING: True})
+
+    def duties():
+        return current_role(world.data_root, ATLAS, "app", "Atlas")["duties"]
+
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        role = store.add(c.Role, "role", name="Vega", fields={"duties": ["Read", "Write"], "added_duties": "Sol"})
+        bound = roles.assign(store, ATLAS, "Atlas", role.id, {"added_duties": ["Ask Nova", " ", 7]})
+    assert duties() == ("Read", "Write", "Ask Nova")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        store.edit(store.get(c.Role, role.id), "role", fields={"duties": ["Read twice"]})
+        bound = roles.assign(store, ATLAS, "Atlas", role.id, {"added_duties": "Ask Sol"}, expected_version=bound.version)
+    assert duties() == ("Read twice", "Ask Sol")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        fields, sources = roles.effective(store.get(c.Role, role.id), bound.overrides)
+        assert fields["duties"] == ["Read twice"] and sources["added_duties"] == "agent"
+        bound = roles.assign(store, ATLAS, "Atlas", role.id, {"duties": "Only this"}, expected_version=bound.version)
+    assert duties() == ("Only this", "Ask Sol")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        roles.assign(store, ATLAS, "Atlas", role.id, {"added_duties": None, "duties": None}, expected_version=bound.version)
+    assert duties() == ("Read twice",)

@@ -30,7 +30,7 @@ function mount(allowed = ['ops_graph', 'ops_request'], conflict = false, saving?
       return Response.json({ preview: true, changes: [{ ...row, version: 2, reason: 'Checked on server' }, ...attempts] })
     }
     await saving
-    if (conflict) return Response.json({ code: 'version_conflict', version: 3, changed: ['renamed'], detail: 'Refresh before editing' }, { status: 409 })
+    if (conflict) return Response.json({ code: 'version_conflict', version: 3, changed: ['renamed', 'created Hub aoh_1'], detail: 'Refresh before editing' }, { status: 409 })
     return Response.json({ version: 2 })
   })
   render(<QueryClientProvider client={new QueryClient()}>
@@ -82,7 +82,7 @@ it('shows the server version and changes after a concurrent edit, without resubm
   click('Review changes')
   await screen.findByText(/Checked on server/)
   click('Save changes')
-  expect(await screen.findByRole('alert')).toHaveTextContent('Version 3 · renamed')
+  expect(await screen.findByRole('alert')).toHaveTextContent('Version 3 · renamed · Hub · created · aoh_1')
   expect(calls).toHaveLength(2)
   expect(calls[1]!.body).not.toHaveProperty('preview')
   expect(calls[1]!.body).toMatchObject({ expected_version: team.version, changes: [{ op: 'rename', name: 'Sol', hub_id: atlas!.id }] })

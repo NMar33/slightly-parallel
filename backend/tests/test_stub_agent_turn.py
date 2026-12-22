@@ -44,3 +44,16 @@ def test_opencode_stub_loads_a_skill_once_after_the_mcp_result():
     loaded = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_skill"}]}
     assert choose([*after_write, skill, loaded], offered) is None
     assert choose([*after_write, skill, loaded, prompt], offered)[0] == write
+
+
+def test_a_turn_keeps_its_tool_answers_in_order_in_both_formats():
+    stub = run_path(str(PLAN))
+    prompt = {"role": "user", "content": [{"type": "text", "text": "Go Vega"}]}
+    codex = [{"type": "function_call_output", "output": "one"}, {"type": "function_call_output", "output": [{"text": "two"}]}]
+    claude = [{"role": "user", "content": [{"type": "tool_result", "content": "one"},
+                                           {"type": "tool_result", "content": [{"type": "text", "text": "two"}]}]}]
+    for answers, second in ((codex, "two"), (claude, "text\ntwo")):
+        said, outputs, _ = stub["last_turn"]([{"role": "user", "content": "Go Sol"}, prompt, *answers], lambda text: "Go" in text)
+        assert said.endswith("Go Vega") and outputs == ["one", second]
+    assert stub["last_turn"]([prompt], lambda text: "Stop" in text)[0] == ""
+    assert stub["named"](["shell", None, "mcp__sp__messages"], "messages") == "mcp__sp__messages"

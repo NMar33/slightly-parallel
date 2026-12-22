@@ -9,6 +9,7 @@ from enum import StrEnum
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, PositiveInt, StrictInt, field_validator, model_validator
 
 from .. import app_settings, clocktime, membership_fold, msgledger
+from . import reasons
 
 
 class Check(StrEnum):
@@ -45,7 +46,15 @@ Operation = Literal[
 ]
 Start = Literal["go", "wait"]
 Delivery = Literal["soft", "normal", "hard"]
+# Why an assignment changed when its message arrived. It alters nothing its agent decides on.
+DELIVERED = "delivered"
+# What a subscription can wait for: one request's end, or every required review passing on one revision.
+SubscriptionEvent = Literal["completed", "escalated", "checks_passed"]
+# An assignment its agent has been told about, or will be, and has not accepted.
+UNTAKEN = ("sent", "delivered")
+ENDED = ("completed", "cancelled")  # An assignment nobody works on any more.
 WorkspaceType = Literal["project", "worktree", "directory", "existing"]
+WorkspaceState = Literal["present", "changed", "missing", "unknown"]
 Mode = Literal["new", "fork", "inherit"]
 Action = Literal[
     "graph", "manage", "spawn", "delegate", "redelegate", "catalog",
@@ -388,6 +397,7 @@ class Workspace(Record):
     repository: str | None = None
     ref: str | None = None
     base_sha: str | None = None
+    temporary: bool = False
 
 
 ScanKind = Literal["branch", "worktree", "directory"]
@@ -420,6 +430,7 @@ LIVE_STATUSES = frozenset({"active", "review"})
 
 
 class Resource(Record):
+    ref: str | None = None
     project: str
     repository: str | None = None
     kind: Literal[ScanKind, "environment"]
@@ -511,6 +522,17 @@ class Block(Model):
     code: ErrorCode
     reason: str
     next_step: str | None = None
+    reason_code: str | None = None
+    reason_args: dict[str, str] = {}
+    next_step_code: str | None = None
+    next_step_args: dict[str, str] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def name_reason(cls, data):
+        if not isinstance(data, dict):
+            return data
+        return reasons.of(data.get("reason"), data.get("next_step")) | data
 
 
 class Actions(Model):
@@ -554,7 +576,7 @@ class Snapshot(Model):
     scan: Fields | None = None
 
 
-_PRIVATE = {Observation: {"scan_notice"}, Item: {"parameters": {"directory_identity"}}}
+_PRIVATE = {Observation: {"scan_notice"}, Item: {"parameters": {"directory_identity", "terminal_identity"}}}
 
 
 def public(record: Record) -> Fields:

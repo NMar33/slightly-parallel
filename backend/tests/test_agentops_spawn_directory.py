@@ -9,7 +9,7 @@ from backend.agentops.store import Store
 from tests.test_agentops_commands import page, post  # noqa: F401
 from tests.test_agentops_org import world  # noqa: F401
 from tests.test_codex_identity import _Api
-from tests.test_agentops_spawn import ATLAS, CLI, VEGA, setup  # noqa: F401
+from tests.test_agentops_spawn import ATLAS, CLI, VEGA, link_directory, setup  # noqa: F401
 
 
 def new_folder(env, monkeypatch):
@@ -24,6 +24,46 @@ def new_folder(env, monkeypatch):
 
 def again(env, first):
     return env.run(request_id="Sol", retry=first["id"], expected_version=first["version"])
+
+
+@pytest.mark.parametrize("case", ["outside", "symlink", "occupied", "registered", "branch", "unknown_root", "free"])
+def test_directory_preview_matches_launch(setup, monkeypatch, case):  # noqa: F811
+    e = setup
+    path = new_folder(e, monkeypatch)
+    request = e.spec["workspace"]
+    if case == "outside":
+        request["path"] = "../Nova"
+    elif case == "symlink":
+        link_directory(e.trees / "Astra", e.repo, "symlink")
+        request["path"] = "Astra/Vega"
+    elif case == "occupied":
+        path.mkdir()
+    elif case == "registered":
+        with Store.open(e.root, "operator", write=True) as store:
+            spawn.registry.register(store, None, "directory", str(path), project="app",
+                                    creator="operator", owner="operator", purpose="Astra")
+    elif case == "branch":
+        request["branch"] = "Nova"
+    elif case == "unknown_root":
+        request["root"] = str(e.repo)
+    with Store.open(e.root, "operator") as store:
+        before = store.cursor
+    preview = e.run(preview=True)
+    with Store.open(e.root, "operator") as store:
+        assert store.cursor == before
+    assert not e.cli.opened and path.exists() == (case == "occupied")
+    assert not (e.repo / "Vega").exists() and not (e.trees.parent / "Nova").exists()
+    result = e.run()
+    if case == "free":
+        assert not preview.get("error") and not preview.get("failure")
+        assert result["stage"] == "ready" and path.is_dir()
+    else:
+        if case in ("occupied", "registered"):
+            assert preview["error"] == result["error"] == "occupied"
+        else:
+            assert preview["failure"] == result["failure"] == "invalid_workspace"
+        assert preview["reason"] == result["reason"] and preview["reason_code"] == result["reason_code"]
+        assert not e.cli.opened
 
 
 def test_directory(setup, monkeypatch):  # noqa: F811
@@ -153,7 +193,13 @@ def test_routes(page, world, monkeypatch):  # noqa: F811
 
         first = launch(name)
         assert first["items"][0]["retry"] and (folder / name).is_dir()
-        assert launch(name) == first
+        with Store.open(root, "operator", world, write=True) as store:
+            item = store.get(c.Item, first["items"][0]["id"])
+            item = store.edit(item, "marker", parameters=item.parameters | {"terminal_identity": {"backend": "tmux"}})
+            assert "terminal_identity" not in spawn.Runner.saved_spec(item).model_dump()
+        replay = launch(name)
+        assert replay["items"][0]["version"] == item.version
+        assert replay["items"][0] == first["items"][0] | {"version": item.version}
         launch(name, preview=True)
         conflict = post(page, "ops_spawn", name, **args, defaults={"start": "go"})
         if not via_mcp:
@@ -165,5 +211,39 @@ def test_routes(page, world, monkeypatch):  # noqa: F811
         assert any(r["type"] == "Team" for r in answers[-1]["objects"])
     with Store.open(root, "operator", world) as store:
         assert sum("directory_identity" in r.parameters for r in store.all(c.Item)) == 2
-    for key in ("directory_identity", "scan_notice"):
+    for key in ("directory_identity", "scan_notice", "terminal_identity"):
         assert key not in json.dumps(answers)
+
+
+def test_temporary(setup, monkeypatch):  # noqa: F811
+    from datetime import datetime
+
+    e = setup
+    new_folder(e, monkeypatch)
+    expiry = "2031-01-01T12:00:00+02:00"
+    e.spec["workspace"].update(temporary=True, expires_at=expiry)
+    assert e.run(preview=True)["parameters"]["workspace"]["temporary"]
+    assert not e.records(c.Resource)
+    e.cli.fail = "open"
+    first = e.run()
+    assert e.records(c.Workspace)[0].temporary
+    assert e.records(c.Resource)[0].owner == ATLAS
+    e.cli.fail = ""
+    assert again(e, first)["stage"] == "ready"
+    resource, = e.records(c.Resource)
+    assert resource.owner == VEGA and resource.expires_at == datetime.fromisoformat(expiry)
+
+
+def test_invalid_lifetime(setup, monkeypatch):  # noqa: F811
+    from fastapi import HTTPException
+
+    e = setup
+    path = new_folder(e, monkeypatch)
+    for kind, expiry in (("directory", None), ("worktree", "2031-01-01T12:00:00"),
+                         ("project", "2031-01-01T12:00:00Z"), ("existing", None)):
+        e.spec["workspace"].update(type=kind, temporary=True, expires_at=expiry)
+        for preview in (True, False):
+            with pytest.raises(HTTPException) as error:
+                e.run(preview=preview)
+            assert error.value.status_code == 422 and error.value.detail != "Invalid launch parameters"
+    assert not e.records(c.Item) and not e.cli.opened and not path.exists()

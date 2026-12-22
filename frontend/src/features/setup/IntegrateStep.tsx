@@ -28,6 +28,8 @@ interface IntegrateForm {
   writeHooks: boolean
   writeOpencode: boolean
   writeCodex: boolean
+  /** Goes into Codex's own settings, which every project shares, and only with its hooks. */
+  writeCodexToolApprovals: boolean
   writeAntigravity: boolean
   disableAntigravitySurvey: boolean
   writeCursor: boolean
@@ -46,6 +48,7 @@ const bodyOf = (f: IntegrateForm, dryRun: boolean, writeOpencodeWatch = false) =
   write_opencode_plugin: f.writeOpencode,
   ...(writeOpencodeWatch ? { write_opencode_watch_ignores: true } : {}),
   write_codex_hooks: f.writeCodex,
+  write_codex_tool_approvals: f.writeCodex && f.writeCodexToolApprovals,
   write_antigravity_hooks: f.writeAntigravity,
   disable_antigravity_survey: f.disableAntigravitySurvey,
   write_cursor_hooks: f.writeCursor,
@@ -64,7 +67,7 @@ function useIntegrate() {
   const [form, setForm] = useState<IntegrateForm>({
     code: '', dir: '', notes: '',
     // Every tool ticked: a stray file is cheaper than a lost chat. Unticking is the user's call.
-    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: true, disableAntigravitySurvey: false,
+    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCodexToolApprovals: true, writeCursor: true, writeAntigravity: true, disableAntigravitySurvey: false,
     // Clear by default: the operator's computer, the operator's call.
     autostart: false, shortcut: false,
   })
@@ -247,7 +250,7 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
     const registered = new Set(info.integrations.map((i) => i.project))
     return info.data_projects.filter((d) => !registered.has(d.code))
   }, [info])
-  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCursor, writeAntigravity, disableAntigravitySurvey, autostart, shortcut } = form
+  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCodexToolApprovals, writeCursor, writeAntigravity, disableAntigravitySurvey, autostart, shortcut } = form
 
   return (
     <StepCard
@@ -340,6 +343,22 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
               {t('Codex hooks: record Codex chats')}
               (<code>.codex/hooks.json</code>; {t('Codex must trust the folder')}){' '}
               <AdapterBadge verified={info.adapters.codex_verified} />
+            </>
+          }
+        />
+        <Checkbox
+          checked={writeCodex && writeCodexToolApprovals}
+          disabled={!writeCodex}
+          onChange={set('writeCodexToolApprovals')}
+          label={
+            <>
+              {t('Let Codex use Slightly Parallel tools without asking')} (<code>{info.codex.config}</code>
+              {info.codex.tools_allowed ? ` · ${t('already allowed')}` : ''})
+              <span className="block text-12 text-tertiary">
+                {writeCodex && writeCodexToolApprovals
+                  ? t('Slightly Parallel writes the permission for its own tools into the Codex settings, for every project. Permissions already there do not change. Without it Codex asks about each new tool.')
+                  : t('Codex will ask about each new tool. A permission given earlier is not taken back.')}
+              </span>
             </>
           }
         />

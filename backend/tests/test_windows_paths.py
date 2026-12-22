@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend import setup_commands
 from backend import file_safety
 from backend.routers import setup
 
@@ -111,9 +112,9 @@ def test_all_windows_install_paths_pin_the_safe_conpty_version() -> None:
 
 def test_windows_hook_and_mcp_lines(monkeypatch: pytest.MonkeyPatch) -> None:
     # Not os.name: on Python 3.11 a Path made while os.name says "nt" is a WindowsPath, which POSIX cannot make.
-    monkeypatch.setattr(setup, "_windows", lambda: True)
-    assert setup._venv_python().parts[-2:] == ("Scripts", "python.exe")
-    cmd = setup._hook_command("alpha", Path("/data"))
+    monkeypatch.setattr(setup_commands, "_windows", lambda: True)
+    assert setup_commands._venv_python().parts[-2:] == ("Scripts", "python.exe")
+    cmd = setup_commands.hook_command("alpha", Path("/data"))
     assert not cmd.startswith("python3 ")
     line = setup._codex_notify_line(Path("C:\\Users\\n\\data"))
     # TOML reads the backslashes back as they were written.
@@ -123,5 +124,5 @@ def test_windows_hook_and_mcp_lines(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_linux_and_macos_lines_stay_as_they_were() -> None:
     if os.name == "nt":
         pytest.skip("POSIX lines")
-    assert setup._hook_command("alpha", Path("/data")).startswith('python3 "')
+    assert setup_commands.hook_command("alpha", Path("/data")).startswith('python3 "')
     assert tomllib.loads(setup._codex_notify_line(Path("/d x")))["notify"][0] == "python3"

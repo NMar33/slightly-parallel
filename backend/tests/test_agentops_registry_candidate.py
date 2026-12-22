@@ -97,6 +97,11 @@ def test_git(tmp_path):
         candidate.run(view, "operator", branch | {"request_id": "Sol", "address": "refs/heads/Astra"})
     candidate.run(view, "operator", request(tree, request_id="Sirius", kind="worktree", repository=str(repo)))
     with Store.open(view.data_root, "operator") as store:
+        from backend.agentops import registry_read
+        objects = []
+        registry_read.project_records(store, "Atlas", objects, {})
+        saved, = [row for row in objects if row.get("kind") == "worktree"]
+        assert saved["ref"] == "refs/heads/Sirius" and saved["base_sha"] is None
         assert {(r.kind, r.repository) for r in store.all(c.Resource)} == {
             ("branch", str(repo)), ("worktree", str(repo))}
     assert git(repo, "worktree", "list", "--porcelain") == before

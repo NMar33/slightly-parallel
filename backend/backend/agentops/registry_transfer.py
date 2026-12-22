@@ -3,7 +3,7 @@ from typing import get_args
 
 from fastapi import HTTPException
 
-from .. import tablink
+from .. import hookshared, tablink, termlib
 from . import access, contract as c, mode, registry_environment as environment, registry_lifetime as lifetime
 from .graph import name
 from .store import Store, refuse
@@ -39,14 +39,19 @@ def checked(store, seat, version):
     return place
 
 
-def latest(store, seat):
+OPERATOR_INPUT, WRITER_STOPPED, TERMINAL_CLOSED = "operator_input", "writer_stopped", "terminal_closed"
+
+
+def last_seen(store, seat):
     # Multiple observations can have the same timestamp. Publication order is authoritative.
-    facts = {o.id: o.fact for o in store.all(c.Observation)
-             if o.source == "cli" and o.external_id == seat.id and o.fact in ("operator_input", "writer_stopped")}
-    for event in reversed(store.events()):
-        if event.object_id in facts:
-            return facts[event.object_id]
-    return None
+    facts = {o.id: o for o in store.all(c.Observation) if o.source == "cli" and o.external_id == seat.id
+             and o.fact in (OPERATOR_INPUT, WRITER_STOPPED, TERMINAL_CLOSED)}
+    return next((facts[event.object_id] for event in reversed(store.events()) if event.object_id in facts), None)
+
+
+def latest(store, seat):
+    seen = last_seen(store, seat)
+    return seen and seen.fact
 
 
 def edit(store, data):
@@ -87,35 +92,57 @@ def release_writer(store, data):
     if not place or place.project != data["project"]:
         refuse(c.ErrorCode.FORBIDDEN, "Workspace unavailable")
     place = checked(store, seat, data.get("expected_version"))
-    if not place.writer_id and latest(store, seat) != "operator_input":
+    if not place.writer_id and latest(store, seat) != OPERATOR_INPUT:
         refuse(c.ErrorCode.OCCUPIED, "No active writer", 409)
     if not place.owned and not existing_writer(store, place):
         refuse(c.ErrorCode.OCCUPIED, "No managed copy", 409)
     saved = store.edit(place, "stopped", writer_id=None)
-    store.add(c.Observation, "stopped", source="cli", at=c.timestamp(), external_id=seat.id, fact="writer_stopped")
+    store.add(c.Observation, "stopped", source="cli", at=c.timestamp(), external_id=seat.id, fact=WRITER_STOPPED)
     return {"workspace_id": saved.id, "version": saved.version, "writer_id": None}
 
 
-def stopped(root, hub, seat, place):
+def chat_of(root, seat):
+    """The chat that took this seat, as it is recorded now. None after another session or for a helper."""
     meta = tablink.chat_meta(root, seat.agent_id)
-    if (not hub or not meta or meta.get("agent_id") != seat.agent_id or meta.get("helper")
-            or meta.get("session_ref") != seat.session_ref or meta.get("project") != place.project):
+    if (not meta or meta.get("agent_id") != seat.agent_id or meta.get("helper")
+            or meta.get("session_ref") != seat.session_ref):
+        return None
+    return meta
+
+
+def closed_since(meta, seen):
+    """The chat's terminal was closed with its exit confirmed, and the chat has done nothing after that."""
+    if not seen or seen.fact != TERMINAL_CLOSED:
         return False
+    turns = [at for at in (meta.get("last_active"), meta.get("pending_started")) if at]
+    # A time that cannot be read may be a later turn.
+    return all((moment := hookshared.epoch_of(at)) is not None and moment <= seen.at.timestamp() for at in turns)
+
+
+def stopped(root, hub, seat, project, seen=None):
+    meta = chat_of(root, seat)
+    if not hub or not meta or meta.get("project") != project:
+        return False
+    if termlib.running_resume_refs({seat.session_ref}):  # Continued elsewhere, perhaps before its first prompt.
+        return False
+    if closed_since(meta, seen):
+        return True
     sid = meta.get("terminal")
     return isinstance(sid, str) and hub.confirmed_stopped(
-        root, sid, agent_id=seat.agent_id, project=place.project)
+        root, sid, agent_id=seat.agent_id, project=project)
 
 
 def stop_writer(store: Store, seat: c.Participation, *, expected_version: int, hub) -> c.Workspace:
     place = checked(store, seat, expected_version)
     if not place.owned and not existing_writer(store, place) and not place.writer_id:
         return place
-    fact = latest(store, seat)
-    if fact == "operator_input":
+    seen = last_seen(store, seat)
+    fact = seen and seen.fact
+    if fact == OPERATOR_INPUT:
         uncertain("Confirm writer shutdown after operator input")
-    if not place.writer_id and fact == "writer_stopped":
+    if not place.writer_id and fact == WRITER_STOPPED:
         return place
-    if not stopped(store.view_store.data_root, hub, seat, place):
+    if not stopped(store.view_store.data_root, hub, seat, place.project, seen):
         uncertain("Stop unconfirmed")
     return store.edit(place, "stopped", writer_id=None)
 

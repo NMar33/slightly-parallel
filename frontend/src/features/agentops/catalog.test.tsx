@@ -45,7 +45,8 @@ function mount(after: Values, mode = true, template: Values = role, current: Val
 const click = async (name: string | RegExp, role = 'button') => fireEvent.click(await screen.findByRole(role, { name }))
 async function access() {
   await click('Roles', 'radio')
-  await click(/Atlas · Atlas/)
+  // Nobody named this chat, so its ID stands once.
+  await click('Atlas')
 }
 
 it('opens Registry independently and does not write until confirmation', async () => {
@@ -83,12 +84,12 @@ it('shows sources and resets only the selected field on upgrade', async () => {
   await access()
   await click('Individual values')
   expect(screen.getByText('Individual · 0')).toBeVisible()
-  expect(screen.getByText('Individual · false')).toBeVisible()
+  expect(screen.getByText('Individual · Off')).toBeVisible()
   fireEvent.click(screen.getAllByRole('button', { name: 'Restore default' })[0])
   expect(screen.getByLabelText('Internal reviewers')).toHaveValue(null)
   expect(screen.getByText('Preview shows defaults from the pinned version.')).toBeVisible()
   await click('Use latest version', 'switch')
-  expect(screen.getByText('Keep individual values · enabled')).toBeVisible()
+  expect(screen.getByText('Keep individual values · Internal review')).toBeVisible()
   await click('Save role')
   await waitFor(() => expect(commands[0]).toMatchObject({ role_id: role.id, expected_role_version: 2, expected_version: 5, overrides: { count: null }, preview: true }))
 })

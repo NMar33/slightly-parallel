@@ -354,6 +354,7 @@ def test_pending_returns_survive_a_repeated_public_message_id(client, data_root,
     }
     for message in messages:
         public = client.get(f"/api/messages/{message['id']}").json()["message"]
-        assert set(public) == set(msgledger.COLUMNS)
+        assert set(public) == set(msgledger.COLUMNS) | {"delivery"}
+        assert public["delivery"] == "normal"
         inbox = msgledger.inbox(data_root, message["to_agent"])
         assert all(set(row) == set(msgledger.COLUMNS) for row in inbox["unread"] + inbox["recent"])

@@ -5,8 +5,9 @@ import { TH } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { agentLabel } from '../../utils/agentLabel'
 import { useCommand } from './commands'
-import { label, Stamp } from './Display'
+import { label, Revision, Stamp, withId } from './Display'
 import type { Candidate, RegistryData, Resource } from './registryData'
+import { resourceCells } from './Resources'
 import type { ProjectView } from './view'
 
 function Details({ data, resource, who }: {
@@ -20,6 +21,9 @@ function Details({ data, resource, who }: {
     {resource.purpose && <p>{resource.purpose}</p>}
     <code>{resource.id}</code>
     {resource.repository && <p>{t('Repository')} · {resource.repository}</p>}
+    {resource.ref && <p>{t('Branch')} · {resource.ref}</p>}
+    {resource.base_sha ? <Revision value={{ sha: resource.base_sha }} title={t('Base revision')} />
+      : resource.base_sha === null && resource.kind === 'worktree' && <p>{t('Base unknown')}</p>}
     <p>{t('Created')} · <Stamp at={resource.created_at} /> {resource.creator && who(resource.creator)}</p>
     {!!resource.work_ids?.length && <p>{t('Work')} · {resource.work_ids.join(', ')}</p>}
     {uses.map(use => <p key={use.id}>{t('Used by')} · {who(use.agent_id)} {use.workspace_id}</p>)}
@@ -80,7 +84,7 @@ export function Registry({ view, settings }: { view: ProjectView; settings: () =
   const who = (id: string | null) => {
     if (!id) return t('Unknown')
     const name = agentLabel({ agent_id: id, agent_name: data?.names.get(id) })
-    return name === id ? id : name + ' · ' + id
+    return withId({ id, name })
   }
   return <>
     <div className="flex flex-wrap items-center gap-8">
@@ -102,14 +106,13 @@ export function Registry({ view, settings }: { view: ProjectView; settings: () =
             <th>{t('Type')}</th><th>{t('Resource')}</th><th>{t('Status')}</th>
             <th>{t('Responsible agent')}</th><th>{t('Users')}</th><th>{t('Expires')}</th><th>{t('Actions')}</th>
           </tr></thead>
-          <tbody>{data.resources.map(r => <tr key={r.id} className="border-t border-border-subtle align-top [&_td]:px-10 [&_td]:py-6">
-            <td>{label(r.kind)}</td>
+          <tbody>{data.resources.map(r => [r, resourceCells(r)] as const).map(([r, cells]) => <tr key={r.id} className="border-t border-border-subtle align-top [&_td]:px-10 [&_td]:py-6">
+            <td>{cells.kind}</td>
             <td className="min-w-96 [overflow-wrap:anywhere]"><Details resource={r} data={data} who={who} /></td>
-            <td>{label(r.status === 'review' ? 'resource_review' : r.status)}
-              {r.discrepancy && <p>{r.discrepancy === 'missing' ? label(r.discrepancy) : r.discrepancy}</p>}</td>
+            <td>{cells.status}</td>
             <td>{r.owner ? who(r.owner) : r.status === 'candidate' ? '—' : t('Unknown')}</td>
             <td>{r.remaining_users}</td>
-            <td>{r.expires_at ? <Stamp at={r.expires_at} /> : r.status !== 'candidate' && r.expires_at === null && '∞'}</td>
+            <td>{cells.expiry}</td>
             <td><ResourceActions view={view} resource={r} who={who} /></td>
           </tr>)}</tbody>
         </table>

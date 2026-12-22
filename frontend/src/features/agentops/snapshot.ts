@@ -5,10 +5,11 @@ import { useQuery } from '@tanstack/react-query'
 import { postJson } from '../../lib/getJson'
 import { useSettingsValues } from '../../lib/settings'
 import { helperRecords } from './helperRecords'
-import type { HubView, Member, Overview, TeamFacts, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
+import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
+import type { HubView, Job, Member, Overview, TeamFacts, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
 import { WORKSPACE_KINDS } from './view'
 
-interface Block { reason: string; next_step?: string | null }
+interface Block extends Reasoned, Advised { reason: string }
 interface TerminalSession {
   session_id: string
   agent_id: string | null
@@ -53,7 +54,7 @@ export function projectView(data: Snapshot): ProjectView {
   const byId = new Map(objects.map(row => [row.id, row]))
   function blocked(id: string, action = 'open_terminal') {
     const block = actions[id]?.blocked[action]
-    if (block) return [block.reason, block.next_step].filter(Boolean).join(' · ')
+    if (block) return [reasonText(block), nextStep(block)].filter(Boolean).join(' · ')
   }
 
   const active: AssignmentView[] = []
@@ -70,6 +71,7 @@ export function projectView(data: Snapshot): ProjectView {
       const workspace = place?.type === 'Workspace' && (!place.project || place.project === project) ? place : undefined
       const kind = WORKSPACE_KINDS.find(k => k === workspace?.workspace_type)
       const assignments = rows('Assignment').filter(a => a.participation_id === p.id && a.status !== 'cancelled' && a.status !== 'completed')
+      const jobs: Job[] = []
       const work = assignments.flatMap(a => {
         const job = byId.get(a.work_id)
         if (!job || job.type !== 'Work' || job.project !== project) return []
@@ -77,11 +79,13 @@ export function projectView(data: Snapshot): ProjectView {
           id: String(a.id), from: hub, work: String(job.id), goal: String(job.goal),
           version: Number(job.version), revision: job.revision,
         })
+        jobs.push({ id: String(a.id), version: Number(a.version), goal: String(job.goal), status: String(a.status),
+          goAt: word(a.go_at), startedAt: word(a.started_at), untaken: a.untaken === true })
         return [word(job.goal)]
       }).filter(Boolean).join(' · ')
       const overview = p.overview as Overview | undefined
       const waiting: NonNullable<Overview['waiting']> = overview?.waiting ?? assignments.filter(a => a.status === 'waiting')
-        .map(a => ({ value: a.waiting_for as { kind: string; id: string } | null, reason: word(a.reason), source: 'agent' }))
+        .map(a => ({ value: a.waiting_for as { kind: string; id: string } | null, reason: reasonText(a), source: 'agent' }))
       const waits = waiting.map(({ value: address, reason, at, source }) => {
         const name = address?.kind === 'agent' ? data.agents.find(a => a.agent_id === address.id)?.name
           : address?.id && word(byId.get(address.id)?.name)
@@ -95,7 +99,7 @@ export function projectView(data: Snapshot): ProjectView {
         busy: typeof p.busy === 'number' ? p.busy : undefined, capacity: Number(p.capacity) || undefined, role: word(role?.role_name) ?? word(template?.name), cli: session?.cli, model: session?.model ?? undefined,
         workspaceId: word(workspace?.id),
         workspaceKind: word(workspace?.directory) ? kind : undefined,
-        workspace: word(workspace?.directory) || word(session?.cwd), branch: word(workspace?.ref), work, state: data.states[id],
+        workspace: word(workspace?.directory) || word(session?.cwd), branch: word(workspace?.ref), work, jobs, state: data.states[id],
         terminal: !blocked(id) && actions[id]?.allowed.includes('open_terminal') ? session?.session_id : undefined,
         overview, waits, wait: waits[0]?.reason,
         reason: blocked(id),
@@ -107,7 +111,7 @@ export function projectView(data: Snapshot): ProjectView {
     return rows('Hub').filter(h => h.team_id === team).map(h => {
       const id = String(h.id)
       const failures = rows('Item').filter(i => i.hub_id === id && i.stage === 'failed').map(i => ({
-        id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || word(i.reason) || word(i.error) || word(i.failure) || '—',
+        id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || reasonText(i) || word(i.error) || word(i.failure) || '—',
       }))
       return {
         id, name: String(h.name), purpose: String(h.purpose), manager: word(h.manager_id),
@@ -119,10 +123,10 @@ export function projectView(data: Snapshot): ProjectView {
 
   const launches = (team: unknown) => rows('Launch').filter(l => l.team_id === team && l.project === project)
     .map(l => ({ id: String(l.id), items: rows('Item').filter(i => i.launch_id === l.id).map(i => ({
-      ...i, assignment: word(byId.get(i.assignment_id)?.status),
+      ...i, assignment: word(byId.get(i.assignment_id)?.status), untaken: byId.get(i.assignment_id)?.untaken === true,
     } as unknown as LaunchItem)) })).filter(l => l.items.length)
   const teams = rows('Team').filter(team => Array.isArray(team.projects) && team.projects.includes(project))
-    .map(team => ({ id: String(team.id), version: Number(team.version), status: word(team.status), name: String(team.name), launches: launches(team.id), defaults: (team.model_defaults ?? {}) as ModelChoice, hubs: hubs(String(team.id)) }))
+    .map(team => ({ id: String(team.id), projects: (team.projects as unknown[]).map(String), version: Number(team.version), status: word(team.status), name: String(team.name), launches: launches(team.id), defaults: (team.model_defaults ?? {}) as ModelChoice, hubs: hubs(String(team.id)) }))
   const roles = rows('Role').map(r => ({ id: String(r.id), name: String(r.name),
     builtin: r.builtin === true, fields: (r.fields ?? {}) as Values, version: Number(r.version) }))
   const agents = data.agents.map(a => {

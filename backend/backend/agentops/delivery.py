@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from .. import csvio, file_safety, memberships, tablink
 from ..msgledger import REQUEST_PREFIX as PREFIX
-from .journal import NOTICES, decode, journal, work_notice
+from .journal import NOTICES, decode, expiry_notice, journal, work_notice
 
 
 def allowed(root, return_key, to):
@@ -23,6 +23,9 @@ def _current(root, return_key, to):
     from .mode import team_enabled
 
     try:
+        if group := expiry_notice(return_key):
+            from .expiry_gate import allowed as expiry_allowed
+            return expiry_allowed(root, journal(root / "agentops" / "commands.csv").current(), group, to)
         if not team_enabled(root):
             return False
         rows = journal(root / "agentops" / "commands.csv").current().latest
@@ -91,6 +94,9 @@ def cancelled(root, return_key, to):
     path = root / "agentops" / "commands.csv"
     try:
         with file_safety.acquire_flock(csvio.lock_path(path), mode="r", timeout_s=0):
+            if group := expiry_notice(return_key):
+                from .expiry_gate import current
+                return group[2] == to and not current(journal(path).current(), group)
             if not team_enabled(root):
                 return False
             rows = journal(path).current().latest
@@ -110,7 +116,7 @@ def cancelled(root, return_key, to):
 def retry(view):
     """Use the existing SP message tick after a restart or a change in membership."""
     from . import contract as c
-    from . import lifecycle, work
+    from . import brief_delivery, lifecycle, work
     from .mode import team_enabled
     from .store import Store
 
@@ -118,11 +124,13 @@ def retry(view):
     if not Store.exists(root) or not team_enabled(root):
         return
     with Store.open(root, "operator", view) as store:
-        if (not any(r.status in ("assigned", "queued") for r in store.all(c.Request))
-                and not any(responses(store, None)) and not any(work.pending(store, None))
-                and not any(lifecycle.notices(store, None))):
-            return
-    flush(view, None)
+        due = (any(r.status in ("assigned", "queued") for r in store.all(c.Request))
+               or any(responses(store, None)) or any(work.pending(store, None))
+               or any(lifecycle.notices(store, None)))
+        confirmed = brief_delivery.confirmations(store)
+    brief_delivery.record(view, confirmed)
+    if due:
+        flush(view, None)
 
 
 def flush(view, project):
@@ -176,6 +184,19 @@ def flush(view, project):
             store.edit(attempt, "delivered", status="delivered", message_id=message["id"])
 
 
+def last_checks(store, finished):
+    """For each work whose required reviews all passed, the request that finished last."""
+    from . import contract as c, pool, requests
+
+    works = [w for w in store.all(c.Work) if w.required_hubs and w.revision]
+    if not works:
+        return {}
+    reviews = requests.current_reviews({w.id: w.revision.model_dump(mode="json") for w in works}, pool.in_order(store))
+    findings = requests.with_findings(store.all(c.Attempt))
+    return {w.id: max((r.id for r in reviews[w.id].values() if r.to_hub in w.required_hubs), key=lambda key: finished.get(key, 0))
+            for w in works if requests.checks(w.required_hubs, reviews.get(w.id, {}), findings)[1]}
+
+
 def responses(store, project):
     """Resolve the current origin or escalation hub, never a personal successor."""
     from .. import msgledger
@@ -194,6 +215,7 @@ def responses(store, project):
             created[key] = idx
         if reason == "result":
             finished[key] = idx
+    passed = last_checks(store, finished)
     for request in store.all(c.Request):
         if request.status not in ("completed", "escalated", "cancelled", "replaced"):
             continue
@@ -217,17 +239,22 @@ def responses(store, project):
             prior = msgledger.find_return(root, PREFIX + last.id)
             if (prior and (prior.get("read_at") or prior.get("delivered_at"))
                     and access.member(store.view_store, last.executor, project_id)):
-                recipients.append(("withdrawn", last.executor))
+                recipients.append(("withdrawn", last.executor, "normal"))
         else:
-            recipients.append(("response", c.Address(kind="hub", id=source.id)))
+            recipients.append(("response", c.Address(kind="hub", id=source.id), "normal"))
             if request.status == "escalated" and request.rules.escalation_hub_id:
-                recipients.append(("escalation", c.Address(kind="hub", id=request.rules.escalation_hub_id)))
+                recipients.append(("escalation", c.Address(kind="hub", id=request.rules.escalation_hub_id), "normal"))
             for sub in store.all(c.Subscription):
                 if (sub.enabled and created[sub.id] < finished.get(request.id, 0)
-                        and project_id in sub.scope.projects and team.id in (sub.scope.team_ids or [])
-                        and request.status in sub.events):
-                    recipients.append((sub.id, sub.recipient))
-        for reason, address in recipients:
+                        and project_id in sub.scope.projects and team.id in (sub.scope.team_ids or [])):
+                    # A record made before hard was refused here goes as an ordinary message.
+                    how = "normal" if sub.delivery == "hard" else sub.delivery
+                    if request.status in sub.events:
+                        recipients.append((sub.id, sub.recipient, how))
+                    if "checks_passed" in sub.events and passed.get(work.id) == request.id:
+                        recipients.append((sub.id + ":checks_passed", sub.recipient, how))
+        for reason, address, how in recipients:
+            known = True
             key = f"ao:{reason}:{request.id}"
             if key in done:
                 continue
@@ -237,17 +264,19 @@ def responses(store, project):
                 target = address.id
             else:
                 hub = store.get(c.Hub, address.id)
-                destination = store.get(c.Team, hub.team_id)
-                if project_id not in destination.projects or destination.status == "archived":
+                if not access.serves(store.get(c.Team, hub.team_id), project_id):
                     continue
-                seats = pool.eligible(store, project_id, hub)
-                if not seats:
+                seat, known = pool.recipient(store, project_id, hub, request, answer=reason == "response")
+                if not seat:
                     continue
-                target = min(seats, key=lambda s: (s.agent_id != request.author, s.availability != "available", s.id)).agent_id
+                target = seat.agent_id
             if not access.member(store.view_store, target, project_id):
                 continue
             sender = request.author if last.outcome == "withdrawn" else last.executor
-            yield key, request, project_id, sender, target, text
+            body = f"{work.id}: all required reviews passed.\n{text}" if reason.endswith(":checks_passed") else text
+            if reason == "response" and not known:
+                body = f"{work.id}: nobody in {source.id} holds this assignment now.\n{text}"
+            yield key, request, project_id, sender, target, body, how
 
 
 def reserve_reply(store, key, request):
@@ -280,14 +309,14 @@ def send_replies(store, project, claims):
     from .. import msgledger
 
     root = store.view_store.data_root
-    for key, _, project_id, sender, target, text in responses(store, project):
+    for key, _, project_id, sender, target, text, how in responses(store, project):
         if key not in claims:
             continue
         lease = claims.pop(key)
         message = msgledger.find_return(root, key)
         if not message:
             message, _ = msgledger.record(root, project=project_id, from_agent=sender, to_agent=target,
-                                          text=text, return_key=key)
+                                          text=text, return_key=key, delivery=how)
         store.finish(lease, "done", message["id"])
     for unused in claims.values():
         store.finish(unused, "cancelled", None)

@@ -1,9 +1,11 @@
 """Check current SP identity and the complete grant chain at the point of use."""
 from datetime import timezone
 
+from fastapi import HTTPException
+
 from .. import clocktime, memberships, msgdeliver
 from .mode import flags
-from . import contract as c
+from . import contract as c, reasons
 from .store import Store, refuse
 
 
@@ -28,6 +30,11 @@ def active_seats(store: Store, agent_id: str, session_ref: str, *, index=None) -
             if p.agent_id == agent_id and p.session_ref == session_ref and p.left_at is None]
 
 
+def serves(team, project):
+    """Whether this team works in the project now."""
+    return project in team.projects and team.status != "archived"
+
+
 def active_member(store: Store, agent_id: str, session_ref: str, project: str, *, index=None) -> bool:
     seats = active_seats(store, agent_id, session_ref, index=index)
     if not seats:
@@ -37,7 +44,7 @@ def active_member(store: Store, agent_id: str, session_ref: str, project: str, *
         return False
     for seat in seats:
         team = store.get(c.Team, store.get(c.Hub, seat.hub_id).team_id)
-        if project in team.projects and team.status != "archived":
+        if serves(team, project):
             return True
     return False
 
@@ -152,7 +159,7 @@ def stopped(team: c.Team, action: str) -> str | None:
     """Why a team's own state rules out an action, whoever asks."""
     if team.status == "archived":
         return "Team is archived"
-    return "Team is paused" if team.status == "paused" and action == "spawn" else None
+    return "Team is paused" if team.status == "paused" and action in ("spawn", "issue") else None
 
 
 def require(store: Store, project: str, action: c.Action, *, team_id=None,
@@ -163,7 +170,7 @@ def require(store: Store, project: str, action: c.Action, *, team_id=None,
     enabled = flags(view.data_root, project, store=store)
     registry_action = action == "create_resource" or action == "transfer" and not work_only
     if not (enabled.registry if registry_action else enabled.team):
-        refuse(c.ErrorCode.TEAM_STOPPED, "Registry is off" if registry_action else "Team mode is off", 409)
+        refuse(c.ErrorCode.TEAM_STOPPED, reasons.text("registry_off_in", project=project) if registry_action else "Team mode is off", 409)
     if store.actor != "operator" and not member(view, store.actor, project):
         refuse(c.ErrorCode.NO_MEMBERSHIP, "Project membership required")
     if team_id:
@@ -182,3 +189,20 @@ def require(store: Store, project: str, action: c.Action, *, team_id=None,
             return grant
     refuse(c.ErrorCode.FORBIDDEN, f"An active {action} grant is required")
     return None
+
+
+def require_all(store: Store, project: str, team_id: str, action: c.Action, **scope) -> c.Grant | None:
+    """The right in each project of a shared team. A grant covers one project, so each needs its own.
+
+    The team's structure and state take this check. Work, requests, launches and roles in one project take ``require``."""
+    grant = require(store, project, action, team_id=team_id, **scope)
+    for other in store.get(c.Team, team_id).projects:
+        if other == project:
+            continue
+        try:
+            require(store, other, action, team_id=team_id, **scope)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            refuse(c.ErrorCode.FORBIDDEN, reasons.text("right_in_every_project", project=other))
+    return grant
