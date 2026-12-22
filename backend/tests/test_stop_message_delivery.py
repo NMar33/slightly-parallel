@@ -791,11 +791,10 @@ def test_open_healthy_websocket_keeps_accepted_frames_in_order_during_delivery_c
     entered, finished = threading.Event(), threading.Event()
     original = termlib.write_operator
 
-    def observe(*args, **kwargs):
-        assert kwargs == {"typed": True}
+    def observe(*args):
         entered.set()
         try:
-            return original(*args, **kwargs)
+            return original(*args)
         finally:
             finished.set()
 

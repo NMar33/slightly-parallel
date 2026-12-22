@@ -36,6 +36,8 @@ def test_branches(repo, monkeypatch):
     assert gitwork._fast_head(repo) == OID.decode()
 
 
+# Named, because pytest would make the 4 MB of content a part of the name, and Windows
+# keeps the name of the running test in an environment variable of at most 32767 characters.
 @pytest.mark.parametrize("path,data", [
     ("HEAD", b""),
     ("refs/heads/Vega", OID + b"\n" * gitmirror.MAX_REF_BYTES),
@@ -44,7 +46,7 @@ def test_branches(repo, monkeypatch):
     ("packed-refs", OID + b" refs/heads/../Nova\n"),
     ("packed-refs", b"X" * (scan.PACKED_LIMIT + 1)),
     ("reftable", b""),
-])
+], ids=["empty head", "long ref", "lock file", "bad packed ref", "parent in packed ref", "long packed refs", "reftable"])
 def test_incomplete(repo, path, data):
     (repo / ".git" / path).write_bytes(data)
     with pytest.raises((OSError, ValueError)):

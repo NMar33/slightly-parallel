@@ -1192,7 +1192,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                 writer = websocket.guarded(session.write) if mirror else session.write
                 try:
                     if in_tmux:
-                        write = partial(termlib.write_operator, root, session_id, writer, b, typed=typed)
+                        write = partial(termlib.write_operator, root, session_id, writer, b)
                         outcome = await to_thread.run_sync(write, limiter=write_workers)
                     else:
                         outcome = await to_thread.run_sync(writer, b, limiter=write_workers)

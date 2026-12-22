@@ -225,6 +225,58 @@ def test_thinking_agent_with_busy_indicator_and_no_children_is_not_closed(tmp_pa
     assert meta["pending_turn"] == 1
 
 
+@pytest.mark.parametrize("way", ["delivery", "restored draft"])
+@pytest.mark.parametrize("replaced", [False, True], ids=["alone", "replaced during the search"])
+def test_a_turn_stays_open_when_its_agent_is_replaced_during_the_search(
+        tmp_path: Path, monkeypatch, way: str, replaced: bool) -> None:
+    from contextlib import ExitStack
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from backend import draftdelivery
+    from backend.agentops import freeze
+
+    _reset_caches(monkeypatch)
+    root = tmp_path / "data"
+    agent = "codex-22334477"
+    sid = "t11223313"
+    now = time.time()
+    meta_path = _setup_open_chat(root, project="DEMO", agent=agent, tool="codex", sid=sid, started_epoch=now - 180.0)
+    row, col, screen = _codex_idle_screen()
+    _wire_fake_tmux(
+        monkeypatch, root, sid=sid, agent=agent, fg="codex", pid=os.getpid(),
+        activity=now - 120.0, cursor_row=row, cursor_col=col, screen=screen,
+    )
+    monkeypatch.setattr(stall, "turn_processes", lambda *_a, **_k: {})
+    seen = msgdeliver._pane(root, sid)
+    assert seen is not None
+    pane = {**seen, "clients": ""}
+    monkeypatch.setattr(msgdeliver, "_pane", lambda *_: dict(pane))
+    draft = draftdelivery.Candidate(agent, "codex", draftdelivery.pane_identity(pane), 0, "kept draft", 0)
+    draftdelivery.save(root, sid, draft, pane, method="screen")
+    change = Lock()
+    hub = SimpleNamespace(session_change=lambda _sid: change)
+    find = stall.stuck_turn
+
+    with ExitStack() as replacement:
+        def found(*args):
+            stuck = find(*args)
+            assert stuck is not None
+            if replaced:
+                replacement.enter_context(freeze.freeze(hub, sid, "DEMO", root=root))
+            return stuck
+
+        monkeypatch.setattr(stall, "stuck_turn", found)
+        if way == "delivery":
+            msgdeliver._check(root, agent, idle_only=True, terminal_sid=sid)
+        else:
+            automatic = draftdelivery.AutomaticRestore(0, draftdelivery.pane_identity(pane), 0)
+            msgdeliver.restore_draft(root, sid, automatic=automatic)
+        turn = json.loads(meta_path.read_text(encoding="utf-8")).get("pending_turn")
+        assert turn == (1 if replaced else None)
+    assert not freeze.replacing(root, sid)
+
+
 @pytest.mark.parametrize("listing_took, readable", [(0, True), (5, True), (0, False)],
                          ids=["quick listing", "slow listing", "processes unreadable"])
 def test_a_child_started_after_the_shared_table_keeps_the_turn_open(

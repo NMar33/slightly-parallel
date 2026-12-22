@@ -3383,25 +3383,14 @@ def owns_clients(data_root: Path, sid: str, pids: set[int]) -> bool:
 InputWrite = Literal["written", "failed", "uncertain"]
 
 
-def write_operator(data_root: Path, sid: str, write: Callable[[bytes], InputWrite], data: bytes, *,
-                   typed: bool = False) -> InputWrite:
-    # A received key stays queued until it can reach the PTY. Only the
-    # bounded final tmux submission holds this lock for an automatic notice.
-    from . import draftdelivery
-
+def write_operator(data_root: Path, sid: str, write: Callable[[bytes], InputWrite], data: bytes) -> InputWrite:
+    # A received key stays queued until it can reach the PTY. Under this lock
+    # there is only the write: every later key waits for what is added here.
     outcome: InputWrite = "failed"
     try:
         with acquire_flock(input_lock(data_root, sid), timeout_s=float("inf")):
-            candidate = None
-            if typed:
-                try:
-                    candidate = draftdelivery.start_input(data_root, sid, data)
-                except (OSError, ValueError, TmuxError):
-                    draftdelivery.forget_input(data_root, sid)
             outcome = "uncertain"
             outcome = write(data)
-            if outcome == "written":
-                draftdelivery.wrote_input(data_root, sid, candidate)
     except OSError:
         pass
     return outcome

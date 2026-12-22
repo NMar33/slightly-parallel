@@ -3216,7 +3216,7 @@ def test_terminal_recovery_reads_require_the_operator_cookie(env, path) -> None:
 def test_typed_input_blocks_delivery_while_waiting_for_the_write_worker(tmp_path, monkeypatch):
     from threading import Event
     from anyio import CapacityLimiter
-    from backend import draftdelivery, msgdeliver
+    from backend import msgdeliver
     from backend.routers import terminal
 
     root = tmp_path / "data"
@@ -3234,18 +3234,13 @@ def test_typed_input_blocks_delivery_while_waiting_for_the_write_worker(tmp_path
             held.set()
             assert release.wait(10)
         if data in (b"first", b"terminal reply", b"last"):
-            events.append(("write", data))
+            events.append(data)
         outcome = write(session, data)
         if data == b"last":
             finished.set()
         return outcome
 
-    def record_probe(_root, _sid, data):
-        if data != b"hold worker":
-            events.append(("draft", data))
-
     monkeypatch.setattr(terminal.PtySession, "write", record_write)
-    monkeypatch.setattr(draftdelivery, "start_input", record_probe)
     try:
         with TestClient(create_app(data_root=root, watch=False, run_monitor=False)) as client:
             _on(client)
@@ -3273,8 +3268,7 @@ def test_typed_input_blocks_delivery_while_waiting_for_the_write_worker(tmp_path
                 finally:
                     release.set()
                 assert finished.wait(6)
-                assert events == [("draft", b"first"), ("write", b"first"), ("write", b"terminal reply"),
-                                  ("draft", b"last"), ("write", b"last")]
+                assert events == [b"first", b"terminal reply", b"last"]
                 assert termlib.operator_revision(root, sid) == 2
     finally:
         termlib.tmux(root, "kill-server")

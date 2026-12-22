@@ -378,10 +378,24 @@ WHY_WORKING = "the agent is working or is a helper"
 _PASSING = (WHY_INPUT, WHY_COPY_MODE, WHY_BUSY)
 
 
+def _close_missed_stop(data_root: Path, agent_id: str, meta: dict[str, Any]) -> bool:
+    """Close the chat's open turn when its Stop was missed. Reads every tab and its
+    processes, seconds on a busy server: never under a terminal's input lock,
+    where the operator's next key waits."""
+    if meta.get("pending_turn") is None or meta.get("helper"):
+        return False
+    stuck = stall.stuck_turn(data_root, agent_id)
+    if stuck is None:
+        return False
+    # A replacement may have begun during the search. It and the close exclude each other.
+    with socket_delivery(data_root, str(stuck["sid"])) as available:
+        return available and close_stuck_turn(data_root, stuck)
+
+
 def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
-           columns: int = 0, terminal_sid: str = "", recording: bool = False,
+           columns: int = 0, terminal_sid: str = "",
            draft_text: str | None = None, reject_stash: bool = False,
-           draft_probe: bool = False) -> tuple[str, dict[str, str] | None, str]:
+           draft_probe: bool = False, input_locked: bool = False) -> tuple[str, dict[str, str] | None, str]:
     if termlib.tmux_path() is None:
         return "", None, "no tmux"
     meta = chat_meta(data_root, agent_id)
@@ -390,17 +404,10 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     tool = str(meta.get("tool") or "")
     if terminal_sid and tool != "codex":
         return "", None, WHY_NO_TERMINAL
-    if (
-        not draft_probe
-        and draft_text is None
-        and meta.get("pending_turn") is not None
-        and not meta.get("helper")
-    ):
-        stuck = stall.stuck_turn(data_root, agent_id)
-        if stuck is not None and close_stuck_turn(data_root, stuck):
-            meta = chat_meta(data_root, agent_id)
-            if meta is None:
-                return "", None, "no such chat"
+    if not input_locked and _close_missed_stop(data_root, agent_id, meta):
+        meta = chat_meta(data_root, agent_id)
+        if meta is None:
+            return "", None, "no such chat"
     if idle_only and (meta.get("pending_turn") is not None or meta.get("helper")):
         return "", None, WHY_WORKING
     if idle_only and tool == "codex" and not meta.get("prompt_hook"):
@@ -440,7 +447,7 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         return sid, None, WHY_COPY_MODE
     if pane["in_mode"] != "0":
         return sid, None, WHY_FOREIGN
-    if not recording and termlib.operator_editing(data_root, sid):
+    if termlib.operator_editing(data_root, sid):
         return sid, None, WHY_BUSY
     try:
         return _check_screen(
@@ -722,7 +729,9 @@ def _clear_draft_stuck(root: Path, sid: str) -> None:
 
 
 def _draft_check(root: Path, sid: str, agent: str, **kwargs: Any) -> dict[str, str] | None:
-    current, pane, _ = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "", **kwargs)
+    """The pane for a draft's next step. Its callers hold the input lock."""
+    current, pane, _ = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "",
+                              input_locked=True, **kwargs)
     return pane if current == sid else None
 
 
@@ -1248,6 +1257,11 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
     """Recover into a proved empty editor, leaving the saved copy on any ambiguity."""
     record: dict[str, Any] | None = None
     try:
+        if automatic is not None and replacing(root, sid):
+            return False
+        if waiting := draftdelivery.saved(root, sid):
+            owner = str(waiting.get("agent_id") or "")
+            _close_missed_stop(root, owner, chat_meta(root, owner) or {})
         with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
             if automatic is not None and replacing(root, sid):
                 return False
@@ -1285,7 +1299,8 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
                     if time.monotonic() >= automatic.settle_until:
                         _retire_automatic(root, sid, record)
                     return False
-            current, pane, why = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "")
+            current, pane, why = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "",
+                                        input_locked=True)
             if pane is None or current != sid:
                 if automatic is not None:
                     mapped = _pane(root, sid)

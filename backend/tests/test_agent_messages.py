@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import mcp, msgdeliver, msgledger, termlib
+from backend import draftdelivery, mcp, msgdeliver, msgledger, termlib
 from backend import server as _server
 from backend.server import MCP_NEEDS_AGENT, create_app
 from tests.refusals import changed, snapshot
@@ -953,6 +953,66 @@ def test_not_typed_over_the_operators_half_typed_line(term) -> None:
     assert lines == [msgledger.wake_text(r.json()["message"])]
     assert msgdeliver.retry_waiting(root) == 0
     assert c.get("/api/messages/waiting").json()["total"] == 0
+
+
+@pytest.fixture()
+def held_tab_walk(monkeypatch):
+    """Reading every tab and its processes never ends until ``release``: a busy server."""
+    from threading import Event
+
+    entered, release = Event(), Event()
+    real = termlib.listing
+
+    def listing(*args, **kwargs):
+        entered.set()
+        assert release.wait(30)
+        return real(*args, **kwargs)
+
+    yield lambda: monkeypatch.setattr(termlib, "listing", listing), entered, release
+    release.set()
+
+
+@needs_tmux
+def test_typing_to_a_working_agent_never_waits_for_the_tab_walk(term, held_tab_walk) -> None:
+    """22 Dec: one Latin letter typed while the agent worked looked for a missed
+    Stop in every tab, under the lock the next keys wait for: up to 72 seconds."""
+    hold, _entered, release = held_tab_walk
+    c, root, work = term
+    sid, log = _fake_agent(c, root, work, WORKER)
+    _chat(root, WORKER, terminal=sid, pending_turn=1, pending_started="2026-11-19T10:00:00")
+    token = c.get("/api/terminal/state").json()["token"]
+    with c.websocket_connect(f"/ws/terminal/{sid}?token={token}") as ws:
+        ws.receive_bytes()
+        hold()
+        try:
+            for key in ("a", "б", "1", "в", "\r"):
+                ws.send_json({"type": "input", "data": key, "typed": True})
+            assert _logged(log, 1) == ["aб1в"]
+        finally:
+            release.set()
+
+
+@needs_tmux
+def test_typing_never_waits_while_a_saved_draft_looks_for_a_missed_stop(term, held_tab_walk) -> None:
+    hold, entered, release = held_tab_walk
+    c, root, work = term
+    sid, _log = _fake_agent(c, root, work, WORKER)
+    _chat(root, WORKER, terminal=sid, pending_turn=1, pending_started="2026-11-19T10:00:00")
+    pane = msgdeliver._pane(root, sid)
+    assert pane is not None
+    draft = draftdelivery.Candidate(WORKER, "claude-code", draftdelivery.pane_identity(pane), 0, "kept draft", 0)
+    draftdelivery.save(root, sid, draft, pane, method="screen")
+    hold()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        restoring = pool.submit(msgdeliver.restore_draft, root, sid)
+        try:
+            assert entered.wait(5)
+            typed = pool.submit(termlib.write_operator, root, sid, lambda _data: "written", "б".encode())
+            assert typed.result(timeout=5) == "written"
+        finally:
+            release.set()
+        assert restoring.result(timeout=30) is False
+    assert draftdelivery.saved(root, sid)["text"] == "kept draft"
 
 
 @needs_tmux
