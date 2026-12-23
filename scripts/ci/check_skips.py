@@ -40,6 +40,9 @@ ALLOWED: list[tuple[str, set[str]]] = [
     (r"sp\.sh is the POSIX launcher", {WIN}),
     (r"Windows reads the process table from the kernel", {WIN}),
     (r"POSIX lines|requires POSIX directory descriptors", {WIN}),
+    # The kept listing itself is off on Windows, where a folder's time does not
+    # tell of a replaced file; the rest of test_breadcrumb_cache.py runs there.
+    (r"only POSIX promises a folder's time for a replaced file", {WIN}),
     (r"startup work counts run on Linux Python 3\.12", ALL),
     (r"legacy flock admission order runs on Linux", {MAC, WIN}),  # Linux mixes legacy and hub waiters.
     # test_verify_runner.py covers release after a failed systemd user-scope preflight on Linux.

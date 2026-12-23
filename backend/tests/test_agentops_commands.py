@@ -434,6 +434,7 @@ def test_session_facts(page, world, monkeypatch):  # noqa: F811
     meta = json.loads(path.read_text()) | {"message_count": 2, "last_active": stamp,
                                           "last_answer_at": stamp, "cwd": "ignored"}
     path.write_text(json.dumps(meta))
+    page.app.state.store.rebuild()  # As the server's watcher does: the page shows the chats in memory.
     links = {"Atlas": {"agent_id": ATLAS}, "Nova": {"agent_id": NOVA}}
     monkeypatch.setattr(termlib, "agent_links", lambda *a, **kw: links)
     seen = []

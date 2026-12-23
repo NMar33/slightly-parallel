@@ -1575,6 +1575,11 @@ class ViewStore:
             self._build_done_at = time.monotonic()
             self._build_cv.notify_all()
 
+    @property
+    def published_revision(self) -> int:
+        """Counts the publications: one for every chat write and every rebuild."""
+        return self._published.revision
+
     def chat_entries(self) -> dict[str, list[Any]] | None:
         """Each signed chat file behind the published chat tables — {key:
         [project, agent, file name, path, mtime, size]} — or None when the
@@ -2200,7 +2205,7 @@ class ViewStore:
         says_whose = "agent_id" in obj
         # Normalise + fill defaults so response models never explode.
         obj.setdefault("agent_id", meta_path.parent.name)
-        obj.setdefault("agent_name", obj["agent_id"])
+        obj.setdefault("agent_name", obj["agent_id"])  # So a nameless chat reads as named by its id.
         obj.setdefault("chat_title", "")
         obj.setdefault("tool", "")
         obj.setdefault("session_ref", "")

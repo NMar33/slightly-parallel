@@ -7,7 +7,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,7 +15,7 @@ from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, ParamSpec, TypeVar
 
-from . import logbook, ultralog
+from . import cpuprofile, logbook, ultralog
 
 if TYPE_CHECKING:
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -269,13 +269,18 @@ class RequestProfile:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         detailed = self.owner.state.profile_requests
         archive = ultralog.enabled()
-        if scope["type"] != "http" or not (detailed or archive):
-            await self.app(scope, receive, send)
-            return
+        with cpuprofile.tracked(scope) if archive and scope["type"] != "lifespan" else nullcontext() as opened:
+            if scope["type"] != "http" or not (detailed or archive):
+                await self.app(scope, receive, send)
+            else:
+                await self._profiled(scope, receive, send, detailed, opened)
+
+    async def _profiled(self, scope: Scope, receive: Receive, send: Send, detailed: bool,
+                        opened: cpuprofile.OpenRequest | None) -> None:
         start = time.perf_counter()
         count = Counts(started=start)
         token = counts.set(count)
-        trace = ultralog.trace_id.set(uuid.uuid4().hex) if archive else None
+        trace = ultralog.trace_id.set(uuid.uuid4().hex) if opened is not None else None
         status, size, complete = 500, 0, False
         first = None
         end = None
@@ -287,6 +292,8 @@ class RequestProfile:
             if message["type"] == "http.response.start":
                 status = message["status"]
                 first = time.perf_counter()
+                if opened is not None:
+                    opened.answered = True
             elif message["type"] == "http.response.body":
                 size += len(message.get("body", b""))
                 if not message.get("more_body", False):
@@ -312,7 +319,7 @@ class RequestProfile:
             }
             if detailed:
                 log.info("request profile", extra={"profile": profile})
-            if trace is not None:
+            if trace is not None and opened is not None:
                 try:
                     extra: dict[str, object] = {}
                     if ultralog.enabled() and 1000 * elapsed >= logbook.SLOW_REQUEST_MS:
@@ -329,6 +336,6 @@ class RequestProfile:
                             extra["rebuild_stages"] = [] if timings is None else timings.overlapping(
                                 start, finished, resolution,
                             )
-                    ultralog.emit("request", **profile, **extra)
+                    ultralog.emit("request", endpoint=opened.label, **profile, **extra)
                 finally:
                     ultralog.trace_id.reset(trace)

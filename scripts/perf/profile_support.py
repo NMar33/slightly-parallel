@@ -1,5 +1,7 @@
 """Shared validation and log readers for isolated benchmark fixtures."""
 
+from __future__ import annotations
+
 import gzip
 import hashlib
 import json
@@ -7,10 +9,10 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
-import httpx
-from compare import request
+if TYPE_CHECKING:
+    import httpx
 
 SEGMENT = re.compile(r"segment-\d{8}T\d{6}\.\d{6}Z-\d+-[0-9a-f]{32}\.jsonl(?:\.gz)?")
 REBUILD_TABLES = re.compile(r"\btables=(\d+)\b")
@@ -40,6 +42,8 @@ async def verify_published_inventory(
     after_baseline=False, one_session_per_chat=False,
 ) -> dict[str, str | int]:
     """Read the same project, chat, session, and task projections for both fixtures."""
+    from compare import request  # with the development packages, which a reader of the log has no need of
+
     snapshot_response = await request(api, "/api/snapshot")
     sessions_response = await request(api, "/api/sessions?limit=5000&helpers=true")
     tasks_response = await request(api, "/api/tasks?limit=5000")

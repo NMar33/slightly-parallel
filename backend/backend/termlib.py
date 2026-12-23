@@ -991,18 +991,29 @@ def codex_in_terminal() -> str:
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 
 
+#: How each program is told which conversation to open (resume_command
+#: writes the first way, resumed_sessions reads them all).
+_RESUME_ARGS = {
+    "codex": ("codex", ("resume",)),
+    "claude": ("claude-code", ("-r", "--resume")),
+    "opencode": ("opencode", ("--session", "-s")),
+    "agy": ("antigravity", ("--conversation", "-r", "--resume")),
+}
+
+
+def program_stem(raw: str) -> str:
+    """A program's bare name: "/usr/bin/node" and "-bash" and "codex.cmd" as typed."""
+    base = raw.replace("\\", "/").rsplit("/", 1)[-1].lstrip("-").lower()
+    return re.sub(r"\.(?:c?js|mjs|exe|cmd|bat)$", "", base)
+
+
 def resume_command(tool: str, session_ref: str) -> str:
     # A ref starting with "-" would be read as an option of the tool.
     if not session_ref or not _SAFE_REF.match(session_ref):
         return ""
-    if tool == "claude-code":
-        return f"claude -r {session_ref}"
-    if tool == "codex":
-        return f"{codex_in_terminal()} resume {session_ref}"
-    if tool == "opencode":
-        return f"opencode --session {session_ref}"
-    if tool == "antigravity":
-        return f"agy --conversation {session_ref}"
+    for program, (its_tool, args) in _RESUME_ARGS.items():
+        if its_tool == tool:
+            return f"{codex_in_terminal() if tool == 'codex' else program} {args[0]} {session_ref}"
     return ""
 
 
@@ -3674,39 +3685,39 @@ def wake(data_root: Path, settings: dict[str, Any], sid: str, command: str | Non
                         agent_folder=agent_folder)
 
 
+def resumed_sessions(argv: list[str]) -> list[tuple[str, str]]:
+    """(tool, session) for each conversation this command line names to resume
+    or to fork; none for another program."""
+    if not argv:
+        return []
+    executable = program_stem(argv[0])
+    if executable == "node" and len(argv) > 1:
+        executable = program_stem(argv[1])
+    if executable not in _RESUME_ARGS:
+        return []
+    tool, flags = _RESUME_ARGS[executable]
+    found = []
+    for i, arg in enumerate(argv):
+        if arg in flags and i + 1 < len(argv):
+            found.append((tool, argv[i + 1]))
+        elif "=" in arg:
+            flag, value = arg.split("=", 1)
+            if flag.startswith("-") and flag in flags:
+                found.append((tool, value))
+    return found
+
+
 def running_resume_refs(refs: set[str]) -> set[str]:
     if not refs:
         return set()
     import psutil
 
-    options = {
-        "codex": ("resume",),
-        "claude": ("-r", "--resume"),
-        "opencode": ("--session", "-s"),
-        "agy": ("--conversation", "-r", "--resume"),
-    }
     running = set()
     for process in psutil.process_iter(("cmdline", "status")):
         argv = process.info.get("cmdline") or []
         if not argv or process.info.get("status") == psutil.STATUS_ZOMBIE:
             continue
-        base = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-        executable = re.sub(r"\.(?:exe|cmd|bat)$", "", base)
-        if executable == "node" and len(argv) > 1:
-            script_base = argv[1].replace("\\", "/").rsplit("/", 1)[-1].lower()
-            script = re.sub(r"\.(?:c?js|mjs|exe|cmd|bat)$", "", script_base)
-            if script in options:
-                executable = script
-        flags = options.get(executable)
-        if not flags:
-            continue
-        for i, arg in enumerate(argv):
-            if arg in flags and i + 1 < len(argv) and argv[i + 1] in refs:
-                running.add(argv[i + 1])
-            elif "=" in arg:
-                flag, value = arg.split("=", 1)
-                if flag.startswith("-") and flag in flags and value in refs:
-                    running.add(value)
+        running |= {ref for _tool, ref in resumed_sessions(argv)} & refs
     return running
 
 

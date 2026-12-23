@@ -252,6 +252,7 @@ def run(store: ViewStore, sql: str) -> dict[str, Any]:
         raise QueryError(f"Only reading: this is a {kind} statement, and only SELECT runs here.")
     cur = con.cursor()
     timer = threading.Timer(TIMEOUT_S, cur.interrupt)
+    timer.name = "sp-query-timeout"
     t0 = time.perf_counter()
     timer.start()
     try:

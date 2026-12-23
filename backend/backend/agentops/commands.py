@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from .. import mcp_args, memberships
-from . import access, connections, graph, lifecycle, mode, observations, permissions, preview, replacement, requests, roles, work
+from . import access, connections, graph, lifecycle, mode, naming, observations, permissions, preview, replacement, requests, roles, work
 from . import contract as c
 from .store import Store, refuse
 
@@ -19,8 +19,14 @@ def config(store, body):
         settings = body.get("settings")
         if not isinstance(settings, dict) or set(settings) - {
                 "registry", "create_roots", "scan_roots", "base", "tiers", "model_defaults",
-                "scan_interval_minutes", "escalation_minutes"}:
+                "scan_interval_minutes", "escalation_minutes", *naming.TEMPLATES.values()}:
             raise HTTPException(422, "Invalid Registry settings")
+        for field, key in naming.TEMPLATES.items():
+            if settings.get(key):
+                try:
+                    naming.check(field, settings[key])
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from exc
         if {"tiers", "model_defaults"} & settings.keys() and not mode.team_enabled(store.view_store.data_root):
             refuse(c.ErrorCode.TEAM_STOPPED, "Team mode is off", 409)
         old = next((row for row in store.all(c.ProjectSettings) if row.project == project), None)
@@ -81,9 +87,7 @@ def run(view, actor, operation, body, *, hub=None):
             seen = last_seen(store, previous)
         result.update(replacement.presence(view.data_root, hub, previous, seen))
         if result.get("workspace"):
-            if result["session_stopped"] or not result["stop_required"]:  # The folder itself goes over. No copy is needed.
-                result["next_step"] = None
-                result.pop("next_step_code", None)
+            replacement.drop_copy_advice(result)
             from .workspace_recovery import preview as check_workspace
             result["workspace_check"] = check_workspace(view.data_root, result["workspace"]["id"])
     if operation in ("ops_graph", "ops_work", "ops_request", "ops_result", "ops_team", "ops_replace") and not body.get("preview"):

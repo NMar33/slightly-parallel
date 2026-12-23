@@ -95,7 +95,7 @@ UNREADABLE = (OSError, ValueError, KeyError, TypeError, IndexError)
 
 
 def current_role(root, agent_id: str, project: str, session_ref: str, *, store=None) -> dict:
-    if not mode.team_enabled(root) or not session_ref or not project:
+    if not mode.team_enabled(root, store) or not session_ref or not project:
         return {}
     try:
         pinned = role_reader.assigned(root, agent_id, session_ref, store)

@@ -16,7 +16,6 @@ def team(world):  # noqa: F811
     """Atlas works, Nova reviews, and the coordinator's hub has Atlas's seat for the subscriptions."""
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
-    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
     ids, seat = setup_team(world)
 
     def edit(key, *changes):
