@@ -35,7 +35,7 @@ import duckdb
 from . import request_profile
 from .csvio import csv_escape
 from .file_safety import given_path
-from . import chatstore, membership_fold
+from . import chatstore, membership_fold, memberships
 from .data_root import home_data_root, named_data_root
 from .entities import ENTITIES, LEDGERS, Entity
 from .hookshared import BOARD_LANES_FILE
@@ -2184,8 +2184,7 @@ class ViewStore:
                 obj = self._read_meta(meta_path)
                 if obj is None:
                     continue
-                obj.setdefault("agent_id", meta_path.parent.name)
-                if agent and str(obj["agent_id"] or "") != agent:
+                if agent and str(obj.get("agent_id", meta_path.parent.name) or "") != agent:
                     continue
                 agents.append(self._agent_of(obj, meta_path, pf.code))
         return agents
@@ -2193,6 +2192,7 @@ class ViewStore:
     @staticmethod
     def _agent_of(obj: dict[str, Any], meta_path: Path, code: str) -> dict[str, Any]:
         """A chat's meta.json as an agent row."""
+        says_whose = "agent_id" in obj
         # Normalise + fill defaults so response models never explode.
         obj.setdefault("agent_id", meta_path.parent.name)
         obj.setdefault("agent_name", obj["agent_id"])
@@ -2215,6 +2215,7 @@ class ViewStore:
         obj.setdefault("schema_version", 1)
         obj["_chat_path"] = str(meta_path.parent / "chat.md")
         obj["_folder"] = meta_path.parent.name
+        obj["_says_whose"] = says_whose
         return obj
 
     @staticmethod
@@ -2333,13 +2334,13 @@ class ViewStore:
     def captured_agents(self, agent: str = "") -> list[dict[str, Any]]:
         """Read chat metadata from disk independently of any staged rebuild.
         One agent is read from the folders that carry its id. Every chat is
-        read only when none of them holds it."""
-        if agent and agent not in {".", ".."} and not any(mark in agent for mark in "/\\:"):
-            own = []
-            for code, chat in chatstore.folders_of(self.data_root, agent, has="meta.json"):
-                obj = None if code.startswith(".") else self._read_meta(chat / "meta.json")
-                if obj is not None and str(obj.setdefault("agent_id", chat.name) or "") == agent:
-                    own.append(self._agent_of(obj, chat / "meta.json", code))
+        read when none of them holds it, or when one does not say whose it
+        is: where case does not count, the folder may be another agent's."""
+        if chatstore.names_a_folder(agent):
+            found = ((code, chat / "meta.json") for code, chat in
+                     chatstore.folders_of(self.data_root, agent, has="meta.json") if not code.startswith("."))
+            own = memberships.own_rows(agent, [self._agent_of(obj, path, code) for code, path in found
+                                               if (obj := self._read_meta(path)) is not None])
             if own:
                 return own
         return self._load_agents(self._discover_projects(), agent=agent)

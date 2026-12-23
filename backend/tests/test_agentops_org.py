@@ -26,7 +26,13 @@ def world(tmp_path):
             "agent_id": agent, "project": "app", "session_ref": name, "name": name, "tool": "codex",
         }), encoding="utf-8")
     (tmp_path / "projects/app/goals.csv").write_text("id,goal_text\n", encoding="utf-8")
-    return SimpleNamespace(data_root=tmp_path, captured_agents=lambda agent: [{"project": "app"}])
+
+    def captured(agent=""):
+        """As the real store: one agent's chats, or everybody's."""
+        chats = (tmp_path / "projects" / "app" / "chats").iterdir()
+        return [{"agent_id": key, "project": "app", "_folder": key, "_says_whose": True} for key in ([agent] if agent else sorted(p.name for p in chats))]
+
+    return SimpleNamespace(data_root=tmp_path, captured_agents=captured)
 
 
 def test_snapshot(world):
@@ -260,7 +266,7 @@ def test_chat_roles_are_read_once(world, monkeypatch):
         # The same answers with a separate read for each question, as before.
         shared = agent_roles.assignments
         patch.setattr(agent_roles, "assignments", lambda root, store=None: shared(root))
-        assert answers() == fresh and len(reads) > 2 * len(people)
+        assert answers() == fresh and len(reads) > len(people)
 
     file = root / agent_roles.ASSIGNMENTS
     for role in ("critic", "worker"):

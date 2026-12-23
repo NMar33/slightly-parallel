@@ -19,6 +19,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 from ..file_safety import given_path
 from .. import gitwork, memberships, produced, request_profile, sessions, usagelib
 from ..db import ViewStore
+from ..viewrows import JOINED_IDS, joined_ids
 from .deps import attach_agent, etag_for, get_store, json_response, maybe_304, not_found
 
 router = APIRouter()
@@ -170,11 +171,9 @@ def _sessions_turns(request: Request, ids: str, store: ViewStore) -> Response:
     wanted = [x.strip() for x in ids.split(",") if x.strip()][:500]
     if not wanted:
         return json_response({"turns": {}}, etag_for("sessions-turns:", store))
-    # One parameter carries the ids: an IN list of 500 bound parameters
-    # took ~50 ms to plan, more than the read. The ids hold no comma (split
-    # on it above). Table order, as the IN list gave it.
-    which = "FROM sessions WHERE id IN (SELECT unnest(string_split(?, ','))) ORDER BY rowid"
-    joined = (",".join(wanted),)
+    # Table order, as an IN list gave it.
+    which = f"FROM sessions WHERE id IN ({JOINED_IDS}) ORDER BY rowid"
+    joined = (joined_ids(wanted),)
     # The tag is checked on a light read: what the answer is built from
     # (each session's chat, its times and a digest of its turns' text), not
     # the text itself, nor the catalogue's clock — a write to another chat

@@ -379,13 +379,15 @@ def test_the_server_starts_it_only_in_the_served_app(tmp_path: Path, monkeypatch
     release = threading.Event()
     done = threading.Event()
 
-    def fake(root: Path) -> None:
+    def fake(root: Path, rest=None) -> None:
         called.append(Path(root))
         entered.set()
         release.wait(10)
         done.set()
 
-    monkeypatch.setattr(server, "_backfill_turn_times", lambda root: None)
+    # It waits for the first pages to be answered: here they have been.
+    monkeypatch.setattr(server, "_when_quiet", lambda stop: not stop.is_set())
+    monkeypatch.setattr(server, "_backfill_turn_times", lambda root, rest=None: None)
     monkeypatch.setattr(server, "_backfill_usage", fake)
     from backend import timeauto
     from backend.routers import setup as setup_mod

@@ -198,6 +198,11 @@ def folder_names(path: str) -> list[str]:
     return names
 
 
+def names_a_folder(agent: str) -> bool:
+    """Whether an agent id can be a chat folder's name, and never a path out of the chats."""
+    return bool(agent) and agent not in {".", ".."} and not any(mark in agent for mark in "/\\:")
+
+
 def folders_of(root: str | os.PathLike[str], agent: str, *, has: str | None = None) -> Iterator[tuple[str, Path]]:
     """``(project, folder)`` for every project that has a chat folder named
     ``agent``, by project; with ``has``, only where that entry exists."""

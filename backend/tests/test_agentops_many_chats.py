@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from backend import app_settings
+from backend import app_settings, chatstore
 from backend.agent_roles import SETTING
 from backend.agentops import access, snapshot
 from backend.db import ViewStore
@@ -65,6 +65,21 @@ def test_one_agent_is_read_as_the_full_walk_reads_it(tmp_path):
     for agent in ("ag-00000004", "ag-00000009", "..", "../app", ""):
         assert view.captured_agents(agent) == (everyone if not agent else [])
     assert access.member(view, "ag-00000001", "app")
+
+
+def test_a_folder_found_by_another_case_is_not_taken_for_the_agent(tmp_path, monkeypatch):
+    """macOS and Windows answer «ag-0000000a» with the folder «AG-0000000A»."""
+    root = tmp_path / "data"
+    folder = root / "projects/app/chats/AG-0000000A"
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text("{}", encoding="utf-8")
+    view = ViewStore(root)
+    if not (folder.parent / "ag-0000000a").exists():
+        (folder.parent / "ag-0000000a").symlink_to(folder, target_is_directory=True)
+        real = chatstore._listed
+        monkeypatch.setattr(chatstore, "_listed", lambda *a: [f for f in real(*a) if f.name != "ag-0000000a"])
+    assert view.captured_agents("ag-0000000a") == []
+    assert [a["agent_id"] for a in view.captured_agents("AG-0000000A")] == ["AG-0000000A"]
 
 
 def test_a_chat_in_its_own_folder_hides_a_copy_filed_under_another_name(tmp_path):

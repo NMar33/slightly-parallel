@@ -90,6 +90,10 @@ def assignments(root, store=None):
     return store.chat_roles(read)
 
 
+# A role that cannot be read is no role: the page and the hook go on without it.
+UNREADABLE = (OSError, ValueError, KeyError, TypeError, IndexError)
+
+
 def current_role(root, agent_id: str, project: str, session_ref: str, *, store=None) -> dict:
     if not mode.team_enabled(root) or not session_ref or not project:
         return {}
@@ -101,7 +105,7 @@ def current_role(root, agent_id: str, project: str, session_ref: str, *, store=N
             fields = {**saved["fields"], "name": saved["name"]} if saved else asdict(BUILTINS[key])
             return role_reader.render(key, fields, binding["overrides"], RULES)
         rows = assignments(root, store)
-    except (OSError, ValueError, KeyError, TypeError, IndexError):
+    except UNREADABLE:
         return {}
     assignment = rows.get(agent_id, {}) if isinstance(rows, dict) else {}
     if not isinstance(assignment, dict):
@@ -114,3 +118,13 @@ def current_role(root, agent_id: str, project: str, session_ref: str, *, store=N
     if not isinstance(key, str) or key not in BUILTINS:
         return {}
     return {"role": key, **asdict(BUILTINS[key]), "rules": RULES}
+
+
+def holders(store) -> set[str]:
+    """Whoever ``current_role`` may have a role for: the same two sources, without
+    a read of the settings for each chat."""
+    try:
+        legacy = assignments(store.view_store.data_root, store)
+    except UNREADABLE:
+        legacy = {}
+    return role_reader.holders(store) | set(legacy if isinstance(legacy, dict) else ())

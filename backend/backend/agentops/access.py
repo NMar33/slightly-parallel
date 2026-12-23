@@ -69,14 +69,47 @@ def member(view_store, agent_id, project):
     return binding[0] if binding else None
 
 
+class OneReading:
+    """A view whose chats and membership ledger are read once, for an answer about many agents.
+
+    Asked one by one, each agent costs a search through every chat: with 350 chats
+    a page took minutes. Use it for a single answer, never for a decision that writes."""
+
+    def __init__(self, view):
+        self._view = view
+        self._fold = None
+
+    def __getattr__(self, name):
+        return getattr(self._view, name)
+
+    def projects_of(self, agent_id):
+        """The agent's projects, as ``memberships.agent_view(for_write=True)`` gives them."""
+        if self._fold is None:
+            chats = {}
+            for row in self._view.captured_agents():
+                chats.setdefault(str(row["agent_id"] or ""), []).append(row)
+            self._origins = memberships.origins_of(
+                row for agent, rows in chats.items() for row in memberships.own_rows(agent, rows) or rows)
+            self._fold = memberships.fold_disk(self._view.data_root, self._origins)
+        return self._fold.members(agent_id) if agent_id in self._origins else None
+
+
+def projects_of(view_store, agent_id):
+    known = view_store.projects_of(agent_id) if isinstance(view_store, OneReading) else None
+    if known is None:
+        current = memberships.agent_view(view_store, agent_id, for_write=True)
+        known = current.members if current else ()
+    return known
+
+
 def member_binding(view_store, agent_id, project):
-    current = memberships.agent_view(view_store, agent_id, for_write=True)
-    if not current or project not in current.members:
+    members = projects_of(view_store, agent_id)
+    if project not in members:
         return None
     meta = msgdeliver.chat_meta(view_store.data_root, agent_id)
     if not meta or meta.get("helper") or meta.get("agent_id") != agent_id or not meta.get("session_ref"):
         return None
-    return meta, current.members
+    return meta, members
 
 
 def authentic(store: Store, grant: c.Grant) -> bool:

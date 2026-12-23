@@ -473,3 +473,35 @@ def test_a_change_that_may_concern_the_terminal_is_checked(screen, monkeypatch, 
         changed(e, mirrors.app_settings.SETTINGS_FILENAME)
         with pytest.raises(WebSocketDisconnect):
             view.portal.call(peer.send_bytes, b"Vega")
+
+
+def test_a_row_changed_during_the_check_and_put_back_is_checked_again(screen, monkeypatch):
+    """The check answered for the row in between, not for the one that stands."""
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        service = peer.room.service
+        listed, unrelated, turns = e.hub.listed, service.unrelated, []
+
+        def between(*args, **kwargs):
+            if not turns:
+                turns.append("changed")
+                e.row["project"] = "Nova"
+                changed(e, mirrors.termlib.FOLDER, mirrors.termlib.REGISTRY)
+            return listed(*args, **kwargs)
+
+        def back(*args):
+            if turns == ["changed"]:
+                turns.append("put back")
+                e.row["project"] = "Atlas"
+            return unrelated(*args)
+
+        monkeypatch.setattr(e.hub, "listed", between)
+        monkeypatch.setattr(service, "unrelated", back)
+        e.calls.clear()
+        changed(e, mirrors.app_settings.SETTINGS_FILENAME)
+        view.portal.call(peer.send_bytes, b"Sol")
+        assert view.receive_bytes() == b"Sol"
+        assert turns == ["changed", "put back"] and e.calls == [True, True]

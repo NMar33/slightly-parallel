@@ -35,6 +35,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
     from .commands import review_records
     from . import lifecycle, replacement, registry_read, spawn_reconcile
 
+    view = access.OneReading(view)
     root = view.data_root
     links = None
     affected = None
@@ -113,8 +114,9 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
             blocked["spawn"] = missing
         actions["project"] = c.Actions(allowed=allowed, blocked=blocked)
         records = [*settings, *teams.values(), *hubs.values(), *seats, *roles.catalog(store)]
+        with_role = agent_roles.holders(store)
         for key, agent in agents.items():
-            binding = roles.visible(store, project, key, agent.session_ref)
+            binding = key in with_role and roles.visible(store, project, key, agent.session_ref)
             if binding:
                 records.append(binding)
         records.extend(g for g in store.all(c.Grant) if g.agent_id in agents

@@ -24,6 +24,10 @@ def assigned(root, agent_id, session, store=None):
     return None
 
 
+def holders(store):
+    return {json.loads(raw)["agent_id"] for raw in store._state.latest.get("AgentRole", {}).values()}
+
+
 def lines(value):
     """One instruction or a list of them. Anything else says nothing."""
     values = (value,) if isinstance(value, str) else value if isinstance(value, (list, tuple)) else ()

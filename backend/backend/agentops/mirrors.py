@@ -19,6 +19,7 @@ from .freeze import freeze as freeze, replacing as active_replacement
 MEMBERSHIP_POLL_S = 0.5
 CHANGES_KEPT = 256
 EVERY_VIEW, REGISTRY_ROW = "every view", "registry row"
+UNKNOWN_ROW = object()
 
 
 def member(store, aid, project):
@@ -258,7 +259,9 @@ class Peer:
                     row = registry_row(self.store.data_root, self.view.session_id)
                     if not self.check():
                         return False
-                    self.row = row
+                    # The check may have read a row that is already put back: no
+                    # row is known then, and the next registry write is related.
+                    self.row = row if registry_row(self.store.data_root, self.view.session_id) == row else UNKNOWN_ROW
                 if self.closed or self.room.invalid or self.app.state.store is not self.store:
                     return False
                 now = self.revision()

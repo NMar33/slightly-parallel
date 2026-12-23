@@ -264,3 +264,27 @@ def test_link_validation(client: TestClient) -> None:
     assert post(**{"from": "cc-one", "to": "cc-beta", "kind": "branch"}).status_code == 422
     assert post(**{"from": "cc-one", "to": "cc-two", "kind": "branch", "note": "x" * 501}).status_code == 422
     assert client.get("/api/agents/links?project=alpha").json()["total"] == 0
+
+
+def test_the_roster_binds_as_many_parameters_for_many_agents_as_for_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.db import ViewStore
+    from backend.routers import agents_extra
+
+    names = [f"cc-{n:08x}" for n in range(200)]
+    for name in names:
+        _agent(tmp_path, name, CHAT if name == names[7] else "")
+    store = ViewStore(tmp_path)
+    bound: list[int] = []
+    read = ViewStore._read_rows
+
+    def counted(self: ViewStore, sql: str, params: tuple) -> object:
+        bound.append(len(params))
+        return read(self, sql, params)
+
+    monkeypatch.setattr(ViewStore, "_read_rows", counted)
+    alone = agents_extra.profile_rows(store, [names[7]])
+    for_one, bound[:] = list(bound), []
+    everyone = agents_extra.profile_rows(store, names)
+    assert bound == for_one
+    assert alone["sessions"][names[7]] and {table: rows.get(names[7]) for table, rows in everyone.items()} == {
+        table: rows.get(names[7]) for table, rows in alone.items()}
