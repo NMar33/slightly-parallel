@@ -98,6 +98,9 @@ export interface ProjectSettings {
   scan_interval_minutes?: number
   escalation_minutes?: number
   base?: string | null
+  /** Names the server suggests for a launch. Without one the names are typed. */
+  branch_template?: string | null
+  path_template?: string | null
   tiers?: Record<string, ModelChoice>
   model_defaults?: ModelChoice
 }

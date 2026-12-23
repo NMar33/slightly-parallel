@@ -37,7 +37,7 @@ def plan(repository, root, request, base):
         raise workspace.InvalidWorkspace("Choose a base for the new worktree")
     branch = request.branch
     ref = "refs/heads/" + branch
-    if branch.startswith("refs/heads/") or not gitmirror._is_valid_full_refname(ref.encode()):
+    if not workspace.valid_branch(branch):
         raise workspace.InvalidWorkspace("Choose a short branch name")
     try:
         registry_branch.inspect(repository, branch, ref)
@@ -99,7 +99,9 @@ def preview(runner, settings, snapshot):
     except workspace.InvalidWorkspace as error:
         return {"failure": c.LaunchFailure.INVALID_WORKSPACE, "reason": str(error)}
     except (OSError, ValueError, subprocess.SubprocessError):
-        return {"failure": c.LaunchFailure.INVALID_WORKSPACE, "reason": reasons.text("cannot_verify_repository_base")}
+        reason = (reasons.text("directory_changed_unavailable") if request.type == "directory"
+                  else reasons.text("cannot_verify_repository_base"))
+        return {"failure": c.LaunchFailure.INVALID_WORKSPACE, "reason": reason}
     except HTTPException as error:
         detail: Any = error.detail
         if isinstance(detail, dict):

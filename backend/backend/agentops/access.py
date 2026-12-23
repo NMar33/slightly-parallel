@@ -3,7 +3,7 @@ from datetime import timezone
 
 from fastapi import HTTPException
 
-from .. import clocktime, memberships, msgdeliver, msgledger
+from .. import chatstore, clocktime, memberships, msgdeliver, msgledger
 from .mode import flags
 from . import contract as c, reasons
 from .store import Store, refuse
@@ -96,14 +96,26 @@ class OneReading:
                 named.setdefault(row["_folder"], row)
             self._origins = memberships.origins_of(
                 row for agent, chats in rows.items() for row in memberships.own_rows(agent, chats) or chats)
+            for agent in self.exact:
+                self._look(agent, named)
             self._fold = memberships.fold_disk(self._view.data_root, self._origins)
             self._named = named
         return self._named
 
+    def _look(self, agent, named):
+        """A member's file, read once. A chat whose files do not plainly say whose it is
+        and which project's is left to ``on_disk``, which knows every rule."""
+        chats = memberships.chats_on_disk(self._view.data_root, agent)
+        self._origins.pop(agent, None)
+        if chats and all(meta.get("agent_id") == agent and meta.get("project") == origin
+                         and not chatstore.project_folder_of(folder).startswith(".") for origin, folder, meta in chats):
+            self._origins[agent] = tuple(dict.fromkeys(origin for origin, _, _ in chats))
+            named[agent] = chats[0][2] | {"_says_whose": True}
+
     def found(self, agent_id):
         """The agent's projects and the chat in the folder of its own name, as ``on_disk``."""
         meta = self._read().get(agent_id)
-        if agent_id in self.exact or agent_id not in self._origins:
+        if agent_id not in self._origins:
             if agent_id not in self._from_disk:
                 self._from_disk[agent_id] = on_disk(self._view, agent_id)
             return self._from_disk[agent_id]
