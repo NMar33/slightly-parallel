@@ -2331,7 +2331,17 @@ class ViewStore:
         return self._metadata().errors
 
     def captured_agents(self, agent: str = "") -> list[dict[str, Any]]:
-        """Read chat metadata from disk independently of any staged rebuild."""
+        """Read chat metadata from disk independently of any staged rebuild.
+        One agent is read from the folders that carry its id. Every chat is
+        read only when none of them holds it."""
+        if agent and agent not in {".", ".."} and not any(mark in agent for mark in "/\\:"):
+            own = []
+            for code, chat in chatstore.folders_of(self.data_root, agent, has="meta.json"):
+                obj = None if code.startswith(".") else self._read_meta(chat / "meta.json")
+                if obj is not None and str(obj.setdefault("agent_id", chat.name) or "") == agent:
+                    own.append(self._agent_of(obj, chat / "meta.json", code))
+            if own:
+                return own
         return self._load_agents(self._discover_projects(), agent=agent)
 
     def agent_snapshot(self) -> list[dict[str, Any]]:

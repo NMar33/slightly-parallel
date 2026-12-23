@@ -30,19 +30,28 @@ export default function AgentOpsPage() {
   const standalone = section === 'settings' || section === 'registry'
   const { mode, view, error } = useProjectView(project, standalone, overview)
   const active = mode === true || standalone ? section : ''
-  const [review, setReview] = useState(false)
-  const cancelReview = () => setReview(false)
+  // When the question about turning the mode off was opened, and which project is being checked for it.
+  const [review, setReview] = useState(0)
+  const [turn, take] = useState(0)
+  const cancelReview = () => { setReview(0); take(0) }
   if (review && mode !== true) cancelReview()
-  const previews = useQueries({ queries: review ? codes.map(code => ({
-    ...projectQuery(code), enabled: mode === true,
+  // One project after another and each once: together they would hold the server.
+  const previews = useQueries({ queries: review ? codes.map((code, i) => ({
+    ...projectQuery(code), staleTime: 0, refetchInterval: false as const, enabled: mode === true && i <= turn,
   })) : [] })
+  const unchecked = previews.findIndex(q => Math.max(q.dataUpdatedAt, q.errorUpdatedAt) < review)
+  if (unchecked > turn) take(unchecked)
   const pending = new Map(previews.flatMap(q => q.data?.pending.map(row => [row.id, row.label] as const) ?? []))
   const change = useMutation({
-    mutationFn: (enabled: boolean) => saveSettings({ [MODE]: enabled }),
-    onSuccess: async () => {
+    mutationFn: async (enabled: boolean) => {
+      // Turning off waits for no read, and a slow one must not hold the browser's connections.
+      if (!enabled) await client.cancelQueries({ queryKey: ['agentops'] })
+      return saveSettings({ [MODE]: enabled })
+    },
+    onSuccess: async (_, enabled) => {
       cancelReview()
       await client.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
-      await client.invalidateQueries({ queryKey: ['agentops'] })
+      if (enabled) void client.invalidateQueries({ queryKey: ['agentops'] })
     },
   })
   const team = view?.teams.find(team => team.id === teamId) ?? view?.teams[0]
@@ -57,19 +66,20 @@ export default function AgentOpsPage() {
     <div className="flex flex-col gap-16 p-24">
       <PageHeader variant="tool" title="AgentOps" actions={
         <Switch on={mode === true} disabled={mode === undefined || change.isPending}
-          label={t('Team mode')} onChange={enabled => enabled ? change.mutate(true) : setReview(true)} />
+          label={t('Team mode')} onChange={enabled => enabled ? change.mutate(true) : setReview(Date.now())} />
       }>
         {(mode === true || standalone) && <select aria-label={t('Project')} className={FIELD} value={project}
           onChange={e => { select(e.target.value); pick('') }}>
           {codes.map(code => <option key={code}>{code}</option>)}
         </select>}
       </PageHeader>
-      {review && mode === true && <>
+      {!!review && mode === true && <>
         <strong>{t('Active launches and requests across projects')}</strong>
         {previews.some(q => q.isError) && <p role="alert">{t('Some projects could not be checked.')}</p>}
+        {(projects.isPending || unchecked >= 0) && <p role="status">{t('Loading the state…')}</p>}
         <ul>{Array.from(pending, ([id, line]) => <li key={id}>{line}</li>)}</ul>
         <Confirm cancelLabel={t('Cancel')} text={t('New assignments will stop. Terminals stay open and queues are saved.')}
-          action={t('Turn off team mode')} busy={change.isPending || projects.isPending || previews.some(q => q.isLoading)}
+          action={t('Turn off team mode')} busy={change.isPending}
           onYes={() => change.mutate(false)} onNo={cancelReview} />
       </>}
       <PageGuide id="agentops" examples={0} guide={{
@@ -83,6 +93,7 @@ export default function AgentOpsPage() {
           ['teams', t('Teams')], ['roles', t('Roles')], ['types', t('Connection types')],
           ['models', t('Models and tiers')], ['registry', 'Registry'], ['settings', t('Settings')],
         ] : [['registry', 'Registry'], ['settings', t('Settings')]]} />
+      {active && !view && !error && (projects.isPending || project) && <p role="status" className="m-0 text-13 text-tertiary">{t('Loading the state…')}</p>}
       {view && (standalone || (mode === true && view.enabled)) && <>
         {(active === 'teams' || (team && ['models', 'types'].includes(active))) && (
           team ? <select className={FIELD} aria-label={t('Team')} value={team.id} onChange={e => pick(e.target.value)}>

@@ -108,6 +108,8 @@ describe('useFreshness', () => {
   it('a key this list does not know reloads on every change', () => {
     expect(areasOf(['project', 'slightly-parallel'])).toBeNull()
     expect(areasOf(['lens', 'tasks', {}])).toEqual(['tasks', 'chats'])
+    // It polls for itself, so no change restarts its read.
+    expect(areasOf(['agentops', 'app', 'overview'])).toEqual([])
   })
 })
 

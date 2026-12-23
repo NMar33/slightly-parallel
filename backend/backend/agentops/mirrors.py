@@ -1,9 +1,12 @@
 """One PTY per mirrored terminal. Serialize ownership changes with writes and resizes."""
 import asyncio
 import json
+import threading
+from collections import deque
 from contextlib import suppress
-from itertools import count
 from functools import partial
+from itertools import count
+from pathlib import Path
 
 from fastapi import HTTPException, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
@@ -14,6 +17,8 @@ from . import contract as c, mode
 from .freeze import freeze as freeze, replacing as active_replacement
 
 MEMBERSHIP_POLL_S = 0.5
+CHANGES_KEPT = 256
+EVERY_VIEW, REGISTRY_ROW = "every view", "registry row"
 
 
 def member(store, aid, project):
@@ -32,6 +37,12 @@ def member(store, aid, project):
         return False
 
 
+def registry_row(root, sid):
+    """The terminal's own row. When it was last looked at says nothing about who holds it."""
+    row = termlib.get(root, sid)
+    return row and {key: value for key, value in row.items() if key != "last_opened"}
+
+
 class StaleInput(Exception):
     """Focus changed while a worker was waiting for terminal readiness."""
 
@@ -46,7 +57,9 @@ class Mirrors:
         self.views = set()
         self.generation = count(1)
         self.handlers = []
-        self.change = object()
+        self.change = 0
+        self.changes = deque(maxlen=CHANGES_KEPT)      # what each change was: EVERY_VIEW, REGISTRY_ROW or a meta.json
+        self.changes_lock = threading.Lock()
 
     def subscribe(self, app):
         root = app.state.store.data_root
@@ -73,13 +86,39 @@ class Mirrors:
             parts = handler._inside(path, None)[len(handler._root.parts):]
             if not parts:
                 continue
-            if (parts == (termlib.FOLDER, termlib.REGISTRY)
-                    or parts[-1] in (self.ledger, app_settings.SETTINGS_FILENAME)
-                    or (parts[0] == chatstore.PROJECTS and (
-                        (event.is_directory and event.event_type in ("deleted", "moved") and len(parts) <= 4)
-                        or (len(parts) >= 3 and parts[-3] == chatstore.CHATS and parts[-1] == "meta.json")))):
-                self.change = object()
-                return
+            if parts == (termlib.FOLDER, termlib.REGISTRY):
+                what = REGISTRY_ROW
+            elif parts[-1] in (self.ledger, app_settings.SETTINGS_FILENAME) or (
+                    parts[0] == chatstore.PROJECTS and event.is_directory
+                    and event.event_type in ("deleted", "moved") and len(parts) <= 4):
+                what = EVERY_VIEW
+            elif (parts[0] == chatstore.PROJECTS and len(parts) >= 3
+                    and parts[-3] == chatstore.CHATS and parts[-1] == "meta.json"):
+                what = EVERY_VIEW if event.event_type == "deleted" else str(path)
+            else:
+                continue
+            with self.changes_lock:
+                self.changes.append(what)
+                self.change += 1
+
+    def unrelated(self, since, until, root, sid, agent, row):
+        """Whether no change after ``since`` can alter who holds this terminal:
+        its registry row is the same and no other chat names it."""
+        with self.changes_lock:
+            missed = self.change - since
+            if missed > len(self.changes):
+                return False
+            news = list(self.changes)[len(self.changes) - missed:][:until - since]
+        for what in set(news):
+            if what == EVERY_VIEW or (what == REGISTRY_ROW and registry_row(root, sid) != row):
+                return False
+            if what != REGISTRY_ROW:
+                try:
+                    if Path(what).parent.name == agent or sid in Path(what).read_text(encoding="utf-8"):
+                        return False
+                except (OSError, ValueError):
+                    return False
+        return True
 
     def listed(self, sid, agent):
         room = self.rooms.get(sid)
@@ -189,6 +228,7 @@ class Peer:
         self.redraw = None
         self.agent = None
         self.stamp = None
+        self.row = None
         self.store = self.app.state.store
 
     def revision(self, *, blocking=True):
@@ -202,18 +242,28 @@ class Peer:
     def allowed(self):
         return not self.closed and member(self.app.state.store, self.agent, self.view.project)
 
-    def current(self):
+    def unrelated(self, since, now):
+        """Every change between two revisions was about other terminals."""
+        return (since is not None and self.agent is not None and since[1] == now[1]
+                and self.room.service.unrelated(since[0], now[0], self.store.data_root,
+                                                self.view.session_id, self.agent, self.row))
+
+    def current(self, *, force=False):
         if self.closed or self.room.invalid or self.app.state.store is not self.store:
             return False
         try:
             while True:
                 stamp = self.revision()
-                if not self.check():
-                    return False
+                if force or not self.unrelated(self.stamp, stamp):
+                    row = registry_row(self.store.data_root, self.view.session_id)
+                    if not self.check():
+                        return False
+                    self.row = row
                 if self.closed or self.room.invalid or self.app.state.store is not self.store:
                     return False
-                if stamp == self.revision():
-                    self.stamp = stamp
+                now = self.revision()
+                if stamp == now or self.unrelated(stamp, now):
+                    self.stamp = now
                     return True
         except (HTTPException, OSError, ValueError, RuntimeError):
             return False
@@ -285,7 +335,7 @@ class Peer:
 
     async def require(self, *, force=False):
         while force or not self.valid():
-            if not await run_in_threadpool(self.current):
+            if not await run_in_threadpool(self.current, force=force):
                 await self.close(4403, "membership required")
                 raise WebSocketDisconnect(4403)
             force = False

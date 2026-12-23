@@ -404,3 +404,72 @@ def test_live_shell_role(tmp_path, monkeypatch):
     plain[sid] = dict(fg="codex", activity=1.0)
     links.clear()
     assert listed()["role"] == "shell"
+
+
+def changed(e, *parts, text=None):
+    """A file under the data folder is written, and the watcher reports it."""
+    path = e.root.joinpath(*parts)
+    if text is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    e.handler.on_any_event(watcher.FileModifiedEvent(str(path)))
+
+
+def other_chat(e, text="{}"):
+    changed(e, "projects", "Atlas", "chats", "ag-00000009", "meta.json", text=text)
+
+
+def test_other_terminals_do_not_restart_the_check(screen, monkeypatch):
+    """The page called the connection lost while each write of any chat began the check again."""
+    e = screen
+    listed, writes = e.hub.listed, iter(range(5))
+
+    def busy(*args, **kwargs):
+        if next(writes, None) is not None:
+            other_chat(e)
+            e.row["last_opened"] = len(e.calls)
+            changed(e, mirrors.termlib.FOLDER, mirrors.termlib.REGISTRY)
+        return listed(*args, **kwargs)
+
+    monkeypatch.setattr(e.hub, "listed", busy)
+    with e.connect(e.first) as view:
+        assert receive(view)["type"] == "terminal-ready"
+        receive(view)
+        assert e.calls == [True]
+        peer, = e.session.subscribers
+        for _ in range(3):
+            other_chat(e)
+            view.portal.call(peer.send_bytes, b"Sol")
+            assert view.receive_bytes() == b"Sol"
+        assert e.calls == [True]
+
+
+@pytest.mark.parametrize("change", ["own chat", "names this terminal", "unreadable", "row", "settings", "too many"])
+def test_a_change_that_may_concern_the_terminal_is_checked(screen, monkeypatch, change):
+    e = screen
+    monkeypatch.setattr(mirrors, "MEMBERSHIP_POLL_S", 60)      # the quiet poll would take some of the changes first
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        e.calls.clear()
+        if change == "own chat":
+            changed(e, "projects", "Atlas", "chats", "ag-00000001", "meta.json", text="{}")
+        elif change == "names this terminal":
+            other_chat(e, '{"terminal": "abcd1234"}')
+        elif change == "unreadable":
+            other_chat(e, None)
+        elif change == "row":
+            e.row["state"] = "ended"
+            changed(e, mirrors.termlib.FOLDER, mirrors.termlib.REGISTRY)
+        elif change == "settings":
+            changed(e, mirrors.app_settings.SETTINGS_FILENAME)
+        else:
+            for _ in range(mirrors.CHANGES_KEPT + 1):
+                other_chat(e)
+        view.portal.call(peer.send_bytes, b"Sol")
+        assert view.receive_bytes() == b"Sol" and e.calls == [True]
+        e.access.clear()
+        changed(e, mirrors.app_settings.SETTINGS_FILENAME)
+        with pytest.raises(WebSocketDisconnect):
+            view.portal.call(peer.send_bytes, b"Vega")

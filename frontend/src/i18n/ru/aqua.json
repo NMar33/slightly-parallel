@@ -256,6 +256,7 @@
   "They are added to the instructions of the role.": "Добавятся к инструкциям роли.",
   "Stop the agent or turn off workspace transfer, then review again.": "Остановите агента или выключите передачу места и проверьте снова.",
   "If you closed the terminal, open the chat again and put the agent to sleep.": "Если вы закрыли терминал, откройте чат снова и усыпите его.",
+  "Loading the state…": "Состояние загружается…",
   "Add to project": "Добавить в проект",
   "Remove from project": "Убрать из проекта",
   "The team is already in every project": "Команда уже есть во всех проектах",
