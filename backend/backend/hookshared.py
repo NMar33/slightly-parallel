@@ -2401,11 +2401,6 @@ def session_key(tool: str, session: str) -> str:
     return s.replace("-", "")[-8:] if tool == "codex" else s[:8]
 
 
-def agent_id_of(tool: str, session: str) -> str:
-    """The agent id of ``tool``'s chat with this session id (``ag-1122aabb``)."""
-    return f"{TOOL_TO_PREFIX[tool]}-{session_key(tool, session)}"
-
-
 class AgentToolSpec(NamedTuple):
     prefix: str
     tool: str

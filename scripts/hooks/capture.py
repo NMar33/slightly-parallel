@@ -4267,16 +4267,8 @@ class TurnCapture:
         self, meta: dict, tool: str, session_id: str, cwd: str,
         helper_kind: str, helper_of: str, helper_of_by: str,
         *, prompt_hook: bool, session_start: bool, keep_alive_prompt: str,
-        terminal: str | None, base_head: str,
+        terminal: str, base_head: str,
     ) -> dict:
-        """``terminal``: "" when the chat runs in no tab, None when tmux did
-        not say (_resolve_terminal). Then the tab on record stays, and a chat
-        that has none takes the one its environment names: the server proves
-        the tab by its processes before it types there (msgdeliver)."""
-        unknown = terminal is None
-        terminal = terminal or ""
-        if unknown and not str(meta.get("terminal") or "").strip():
-            terminal = _claimed_terminal(self.data_root)
         updates: dict = {}
         if prompt_hook and not meta.get("prompt_hook"):
             updates["prompt_hook"] = True
@@ -4321,7 +4313,7 @@ class TurnCapture:
             if meta.get("moved_from") or meta.get("moved_at"):
                 updates["moved_from"] = ""
                 updates["moved_at"] = ""
-        elif tool and not unknown and not is_helper and not (tool == "codex" and shared.codex_daemon_above()):
+        elif tool and not is_helper and not (tool == "codex" and shared.codex_daemon_above()):
             env_tid = os.environ.get("SP_TERMINAL", "").strip()
             is_pending_ping = bool(
                 prev_terminal
@@ -5051,17 +5043,14 @@ def _registry_rows(data_root: Path) -> list[dict] | None:
     return [row for row in raw if isinstance(row, dict)]
 
 
-def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
-    """Map live Slightly Parallel terminal pane/shell PIDs to their tab id,
-    and say whether that is all of them: False when a tmux server is there and
-    did not answer (a busy machine), so a tab may be missing from the map.
+def _live_terminal_pids(data_root: Path) -> dict[int, str]:
+    """Map live Slightly Parallel terminal pane/shell PIDs to their tab id.
 
     Checks the data root's existing tmux server (POSIX, never auto-starts tmux)
     and non-asleep plain/ConPTY rows in ``terminal/sessions.json`` (Windows and
     non-tmux POSIX), verifying ``shell_pid_started`` against PID recycling.
     """
     pid_to_sid: dict[int, str] = {}
-    complete = True
     if os.name != "nt":
         try:
             tail = hashlib.sha1(str(Path(data_root).resolve()).encode()).hexdigest()[:8]
@@ -5072,7 +5061,6 @@ def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
                 import shutil
                 import subprocess
 
-                complete = False
                 tmux = shutil.which("tmux") or next(
                     (p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux")
                      if os.path.isfile(p) and os.access(p, os.X_OK)),
@@ -5083,8 +5071,6 @@ def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
                         [tmux, "-L", sock, "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_dead}"],
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1.0, check=False,
                     )
-                    # A socket left by a server that ended: no tab lives there.
-                    complete = got.returncode == 0 or "no server running" in got.stderr or "error connecting" in got.stderr
                     if got.returncode == 0:
                         for line in got.stdout.splitlines():
                             parts = line.split("\t")
@@ -5107,51 +5093,32 @@ def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
                 if actual is None or abs(actual - float(recorded)) > 2.0:
                     continue
             pid_to_sid[spid] = sid
-    return pid_to_sid, complete
+    return pid_to_sid
 
 
-def _tab_row(data_root: Path, tid: str) -> dict | None:
-    """SP's row of this tab: {} when it has none, None when there is no list."""
-    rows = _registry_rows(data_root)
-    return None if rows is None else next((r for r in rows if str(r.get("id") or "").strip() == tid), {})
-
-
-def _awake_tmux(row: dict) -> bool:
-    return row.get("backend") == "tmux" and not row.get("asleep")
-
-
-def _claimed_terminal(data_root: Path) -> str:
-    """The tmux tab this process's environment names, when SP has it awake."""
-    env_tid = os.environ.get("SP_TERMINAL", "").strip()
-    return env_tid if env_tid and _awake_tmux(_tab_row(data_root, env_tid) or {}) else ""
-
-
-def _resolve_terminal(data_root: Path, tool: str, *, helper: bool = False) -> str | None:
-    """Resolve the SP tab holding this hook from the hook's process tree:
-    "" when it runs in none, None when tmux did not answer. The two differ:
-    a chat whose tab was taken for "none" lost it until its next prompt, and
-    the messages of a waiting chat, which has no next prompt, stayed unsent."""
+def _resolve_terminal(data_root: Path, tool: str, *, helper: bool = False) -> str:
+    """Resolve the SP tab holding this hook from the hook's process tree."""
     if helper:
         return ""
     if tool == "codex" and shared.codex_daemon_above():
         return ""
-    live, complete = _live_terminal_pids(data_root)
-    nowhere = "" if complete else None
+    live = _live_terminal_pids(data_root)
     for pid in shared.ancestors():
         if pid in live:
             return live[pid]
     env_tid = os.environ.get("SP_TERMINAL", "").strip()
     if env_tid:
         if env_tid in live.values():
-            return nowhere
-        row = _tab_row(data_root, env_tid)
-        if row is not None:
-            if not row or row.get("asleep") or _awake_tmux(row):
-                return nowhere
+            return ""
+        rows = _registry_rows(data_root)
+        if rows is not None:
+            row = next((r for r in rows if str(r.get("id") or "").strip() == env_tid), None)
+            if row is None or row.get("asleep") or row.get("backend") == "tmux":
+                return ""
             if isinstance(row.get("shell_pid"), int) and row["shell_pid"] > 0:
-                return nowhere
+                return ""
         return env_tid
-    return nowhere
+    return ""
 
 
 def _parse_stamp(raw: str | None) -> tuple[str, datetime | None, float | None]:
