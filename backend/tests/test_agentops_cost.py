@@ -5,14 +5,17 @@ minutes, and terminals lost their connection. Reads are counted, not seconds: a 
 same on every machine."""
 import json
 import sys
+import threading
+import time
 from collections import Counter
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 
-from backend import app_settings, memberships
+from backend import app_settings
 from backend.agent_roles import SETTING
-from backend.agentops import access, contract as c, delivery, mirrors, snapshot
+from backend.agentops import access, commands, contract as c, delivery, mirrors, restore_active, snapshot
 from backend.agentops.store import Store
 from backend.server import create_app
 
@@ -71,12 +74,12 @@ def big(request, tmp_path_factory):
 
 
 @pytest.mark.parametrize("overview", [False, True])
-def test_a_page_reads_each_chat_a_few_times(big, overview):
+def test_a_page_reads_the_files_of_team_members_only(big, overview):
     got = []
+    snapshot.read(big, "app")  # The first look at the terminals reads every chat once for the whole server.
     found = reads(lambda: got.append(snapshot.read(big, "app", overview=overview)))
     assert len(got[0].agents) == CHATS and len(got[0].sessions) == TABS
-    assert found["meta.json"] <= 4 * CHATS, found
-    assert found["agent_memberships.csv"] <= 4 and found["settings.json"] <= 60, found
+    assert found["meta.json"] <= 4 * SEATS and sum(found.values()) <= 30 + 6 * SEATS, found
     assert found["sqlite"] <= 4 and not found["process"], found
 
 
@@ -92,11 +95,11 @@ def test_a_window_asks_only_about_its_own_agent(big):
     assert answers == [True] and found["meta.json"] <= 4, found
 
 
-def test_one_reading_gives_each_agent_the_projects_a_write_would_check(tmp_path):
+def test_the_list_in_memory_binds_each_agent_as_its_files_do(tmp_path):
     def chat(filed, folder, **meta):
         path = tmp_path / "projects" / filed / "chats" / folder
         path.mkdir(parents=True)
-        (path / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        (path / "meta.json").write_text(json.dumps({"session_ref": "Sol", **meta}), encoding="utf-8")
 
     chat("app", "cc-00000001", agent_id="cc-00000001", project="app")
     chat("site", "copy", agent_id="cc-00000001", project="site")          # its own folder wins
@@ -106,16 +109,110 @@ def test_one_reading_gives_each_agent_the_projects_a_write_would_check(tmp_path)
     chat("site", "cc-00000003", agent_id="cc-00000003", project="site")
     chat("app", "cc-00000004")                                            # nothing but the folder's name
     chat("app", "cc-00000005", agent_id="cc-00000005", project="")
-    chat("app", "cc-00000006")                                            # whose, it does not say: every chat is asked
+    chat("app", "cc-00000006")                                            # whose, it does not say
     chat("site", "copy-6", agent_id="cc-00000006", project="site")
+    chat("app", "cc-00000007", agent_id="cc-00000007", project="app", helper=True)
+    chat("app", "cc-00000008", agent_id="cc-00000008", project="app", session_ref="")
+    chat("app", "cc-00000009", agent_id="cc-00000001", project="app")     # the first folder is another's
+    chat("site", "cc-00000009", agent_id="cc-00000009", project="site")
     chat("app", "broken", agent_id=["cc-00000001"], project="app")
+    chat("app", "Vega 1", agent_id="Vega 1", project="app")               # no id of ours
     view = create_app(data_root=tmp_path, watch=False, run_monitor=False).state.store
-    once = access.OneReading(view)
-    got = {}
-    for i in range(1, 8):
+    once, bound = access.OneReading(view), set()
+    assert not access.member(view, "Vega 1", "app") and not access.member(once, "Vega 1", "app")
+    for i in range(1, 10):
         agent = f"cc-{i:08x}"
-        checked = memberships.agent_view(view, agent, for_write=True)
-        got[i] = access.projects_of(once, agent)
-        assert list(got[i]) == list(checked.members if checked else ()), agent
-    assert list(got[1]) == ["app"] and set(got[2]) == set(got[3]) == {"app", "site"} and list(got[4]) == ["app"]
-    assert set(got[6]) == {"app", "site"}
+        for project in ("app", "site"):
+            disk, memory = access.member_binding(view, agent, project), access.member_binding(once, agent, project)
+            assert bool(disk) == bool(memory), (agent, project)
+            if disk and memory:
+                bound.add((i, project))
+                assert list(disk[1]) == list(memory[1]) and disk[0]["session_ref"] == memory[0]["session_ref"]
+    assert bound == {(1, "app"), (3, "app"), (3, "site"), (5, "app")}
+
+
+def test_team_members_are_read_from_their_files(big):
+    """What the page says about them decides what the operator may press."""
+    seen = access.OneReading(big)
+    with Store.open(big.data_root, "operator", big) as store:
+        seats = {p.agent_id for p in store.all(c.Participation)}
+    seen.exact = frozenset(seats)
+    found = reads(lambda: [access.member(seen, f"cc-{i:08x}", "app") for i in range(CHATS)])
+    assert found["meta.json"] == 2 * len(seats)
+
+
+def test_a_stale_list_shows_the_old_chat_and_a_command_reads_the_new_one(tmp_path):
+    path = tmp_path / "projects" / "app" / "chats" / "cc-00000001" / "meta.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"agent_id": "cc-00000001", "project": "app", "session_ref": "Sol"}), encoding="utf-8")
+    app_settings.save(tmp_path, {SETTING: True})
+    view = create_app(data_root=tmp_path, watch=False, run_monitor=False).state.store
+
+    def join(key):
+        return commands.run(view, "operator", "ops_graph", {
+            "project": "app", "request_id": key, "name": "Vega", "changes": [
+                {"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Lead"},
+                {"op": "join", "hub_id": "lead", "to": "cc-00000001"}]})
+
+    path.write_text(json.dumps({"agent_id": "cc-00000001", "project": "app", "session_ref": "Sol", "helper": True}),
+                    encoding="utf-8")
+    assert [a.agent_id for a in snapshot.read(view, "app").agents] == ["cc-00000001"]
+    with pytest.raises(HTTPException) as refused:
+        join("stale")
+    assert refused.value.status_code in (403, 409)
+    path.write_text(json.dumps({"agent_id": "cc-00000001", "project": "app", "session_ref": "Sol"}), encoding="utf-8")
+    assert join("true")["team_id"]
+
+
+def beside_a_busy_thread(*run):
+    """Seconds until all of them end, begun together while another request computes."""
+    stop, took = threading.Event(), []
+
+    def busy():
+        x = 0
+        while not stop.is_set():
+            for i in range(20_000):
+                x += i * i
+
+    def timed(one):
+        began = time.perf_counter()
+        one()
+        took.append(time.perf_counter() - began)
+
+    others = [threading.Thread(target=timed, args=(one,)) for one in run]
+    threading.Thread(target=busy, daemon=True).start()
+    try:
+        for thread in others:
+            thread.start()
+        for thread in others:
+            thread.join(60)
+    finally:
+        stop.set()
+    assert len(took) == len(run)
+    return max(took)
+
+
+def test_two_pages_do_not_wait_for_a_busy_server(big):
+    """Every file call gives the interpreter away and waits for it back. Beside a busy
+    thread the page took 27 s here and 30 s with the operator, and 0.2 s alone."""
+    def page():
+        snapshot.read(big, "app", overview=True)
+
+    page()
+    assert beside_a_busy_thread(page, page) < 4
+
+
+def test_the_mode_leaves_the_processor_to_the_other_requests(big):
+    """An open page asks every five seconds. It took over half of the one core the
+    server has, and the tab list, the messages and the rest slowed with it."""
+    snapshot.read(big, "app")
+    began = time.thread_time()
+    for _ in range(3):
+        snapshot.read(big, "app", overview=True)
+    assert (time.thread_time() - began) / 3 < 0.25
+
+    rows = [{"id": f"t{i:08x}", "agent_id": f"cc-{i:08x}", "project": "app"} for i in range(TABS)]
+    began = time.thread_time()
+    found = reads(lambda: (restore_active.annotate(big, rows), delivery.retry(big)))
+    assert time.thread_time() - began < 0.25
+    assert sum(found.values()) <= 30 + 6 * SEATS, found

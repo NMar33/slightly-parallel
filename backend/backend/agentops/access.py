@@ -3,7 +3,7 @@ from datetime import timezone
 
 from fastapi import HTTPException
 
-from .. import clocktime, memberships, msgdeliver
+from .. import clocktime, memberships, msgdeliver, msgledger
 from .mode import flags
 from . import contract as c, reasons
 from .store import Store, refuse
@@ -70,44 +70,57 @@ def member(view_store, agent_id, project):
 
 
 class OneReading:
-    """A view whose chats and membership ledger are read once, for an answer about many agents.
+    """A view for one answer about many agents: everybody from the store's own list in
+    memory, and only the members of teams (``exact``) from their files.
 
-    Asked one by one, each agent costs a search through every chat: with 350 chats
-    a page took minutes. Use it for a single answer, never for a decision that writes."""
+    Asked one by one, each agent costs file calls. Beside a busy thread each call waits
+    for the interpreter: the page of 432 chats took 27 s and slowed every other request.
+    Use it for a single answer, never for a decision that writes. The list follows the
+    disk by a rebuild: a second as a rule, two minutes when a file event was lost."""
 
     def __init__(self, view):
         self._view = view
-        self._fold = None
+        self._named = None
+        self._from_disk = {}
+        self.exact: frozenset[str] = frozenset()
 
     def __getattr__(self, name):
         return getattr(self._view, name)
 
-    def projects_of(self, agent_id):
-        """The agent's projects, as ``memberships.agent_view(for_write=True)`` gives them."""
-        if self._fold is None:
-            chats = {}
-            for row in self._view.captured_agents():
-                chats.setdefault(str(row["agent_id"] or ""), []).append(row)
+    def _read(self):
+        """The chat in each folder's name, the first by project, as ``msgdeliver.chat_meta`` takes it."""
+        if self._named is None:
+            rows, named = {}, {}
+            for row in self._view.agents():
+                rows.setdefault(str(row["agent_id"] or ""), []).append(row)
+                named.setdefault(row["_folder"], row)
             self._origins = memberships.origins_of(
-                row for agent, rows in chats.items() for row in memberships.own_rows(agent, rows) or rows)
+                row for agent, chats in rows.items() for row in memberships.own_rows(agent, chats) or chats)
             self._fold = memberships.fold_disk(self._view.data_root, self._origins)
-        return self._fold.members(agent_id) if agent_id in self._origins else None
+            self._named = named
+        return self._named
+
+    def found(self, agent_id):
+        """The agent's projects and the chat in the folder of its own name, as ``on_disk``."""
+        meta = self._read().get(agent_id)
+        if agent_id in self.exact or agent_id not in self._origins:
+            if agent_id not in self._from_disk:
+                self._from_disk[agent_id] = on_disk(self._view, agent_id)
+            return self._from_disk[agent_id]
+        known = meta and meta["_says_whose"] and msgledger.AGENT_RE.match(agent_id)
+        return self._fold.members(agent_id), meta if known else None
 
 
-def projects_of(view_store, agent_id):
-    known = view_store.projects_of(agent_id) if isinstance(view_store, OneReading) else None
-    if known is None:
-        current = memberships.agent_view(view_store, agent_id, for_write=True)
-        known = current.members if current else ()
-    return known
+def on_disk(view_store, agent_id):
+    current = memberships.agent_view(view_store, agent_id, for_write=True)
+    return (current.members, msgdeliver.chat_meta(view_store.data_root, agent_id)) if current else ((), None)
 
 
 def member_binding(view_store, agent_id, project):
-    members = projects_of(view_store, agent_id)
-    if project not in members:
-        return None
-    meta = msgdeliver.chat_meta(view_store.data_root, agent_id)
-    if not meta or meta.get("helper") or meta.get("agent_id") != agent_id or not meta.get("session_ref"):
+    members, meta = (view_store.found(agent_id) if isinstance(view_store, OneReading)
+                     else on_disk(view_store, agent_id))
+    if (project not in members or not meta or meta.get("helper") or meta.get("agent_id") != agent_id
+            or not meta.get("session_ref")):
         return None
     return meta, members
 

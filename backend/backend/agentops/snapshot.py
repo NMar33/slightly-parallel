@@ -17,6 +17,12 @@ def with_membership(store, project, agent):
     return agent.model_copy(update=dict(facts))
 
 
+def said_name(meta):
+    """The list in memory gives a nameless chat its id for a name."""
+    name = meta.get("agent_name")
+    return name if name and name != meta["agent_id"] else meta.get("name")
+
+
 def project_agents(view, project):
     current = memberships.current(view)
     agents = {}
@@ -26,7 +32,7 @@ def project_agents(view, project):
         meta = access.member(view, key, project)
         if meta:
             agents[key] = c.Agent(agent_id=key, home=current.home(key),
-                                  name=meta.get("agent_name") or meta.get("name"), session_ref=meta["session_ref"])
+                                  name=said_name(meta), session_ref=meta["session_ref"])
     return agents
 
 
@@ -35,7 +41,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
     from .commands import review_records
     from . import lifecycle, replacement, registry_read, spawn_reconcile
 
-    view = access.OneReading(view)
+    disk, view = view, access.OneReading(view)
     root = view.data_root
     links = None
     affected = None
@@ -43,6 +49,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         links = termlib.agent_links(root, fresh=True)
     config = {"project": c.Actions(allowed=["ops_config"])}
     with Store.open(root, "operator", view) as store:
+        view.exact = frozenset(p.agent_id for p in store.all(c.Participation) if not p.left_at)
         settings = [cfg for cfg in store.all(c.ProjectSettings) if cfg.project == project]
         enabled, registry = mode.flags(root, project, store=store)
         if not enabled:
@@ -162,11 +169,13 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         facts.complete(view, objects)
     sessions = []
     if links is None:
-        links = termlib.agent_links(root) if agents else {}
+        links = termlib.agent_links(root, recent=terminal_id is None) if agents else {}
     for sid, link in links.items():
         key = link["agent_id"]
         if key in agents and not link.get("helper"):
-            session = session_facts.session_for(view, project, agents[key], sid,
+            # The terminal asked about is checked again after the look at it: never from this answer's reading.
+            session = session_facts.session_for(disk if sid in (terminal_id, finish_terminal_id) else view,
+                                                project, agents[key], sid,
                                                 terminal_hub if sid == terminal_id else None,
                                                 affected if sid == finish_terminal_id else None)
             if session:

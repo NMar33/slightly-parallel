@@ -36,6 +36,7 @@ class Store:
         self._receipt = None
         self.input_guard: tuple[str, int, str] | None = None
         self._chat_roles = None
+        self._team_mode = None
 
     @staticmethod
     def exists(root):
@@ -144,6 +145,14 @@ class Store:
         if self._chat_roles is None:
             self._chat_roles = read()
         return self._chat_roles
+
+    def team_mode(self, read):
+        """The mode's setting: once for an answer, again at every step of a command that writes."""
+        if self._db is not None:
+            return read()
+        if self._team_mode is None:
+            self._team_mode = read()
+        return self._team_mode
 
     def transitions(self, key: str) -> list[tuple[str, str]]:
         """Time and actor of each committed version, the first version first."""
