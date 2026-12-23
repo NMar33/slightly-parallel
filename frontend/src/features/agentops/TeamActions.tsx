@@ -2,9 +2,10 @@ import { Lifecycle } from './Lifecycle'
 import { useFormValidation } from '../../hooks/useFormValidation'
 import { useState, type FormEvent } from 'react'
 import { Button } from '../../components/primitives/Button'
-import { FIELD } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { useCommand } from './commands'
+import { AgentOptions } from './Display'
 import { LaunchForm } from './LaunchForm'
 import { LaunchResults } from './LaunchResults'
 import type { ProjectView, TeamView } from './view'
@@ -72,19 +73,19 @@ export function TeamActions({ view, team, pick }: {
       {available && action === 'spawn' && team &&
         <LaunchForm view={view} team={team} close={() => choose(undefined)} />}
       {available && action !== 'spawn' && <form noValidate onChange={validation.clear} key={action} className="flex items-end flex-wrap gap-8" onSubmit={submit}>
-        {creating && <label>{t('Team name')} <input className={FIELD} {...validation.field('team')} required pattern=".*\S.*" /></label>}
+        {creating && <label className={FIELD_LABEL}>{t('Team name')} <input className={FIELD} {...validation.field('team')} required pattern=".*\S.*" /></label>}
         {action === 'add_current' && <>
-          <label>{t('Agent')} <select className={FIELD} {...validation.field('agent')} required defaultValue="">
+          <label className={FIELD_LABEL}>{t('Agent')} <select className={FIELD} {...validation.field('agent')} required defaultValue="">
             <option value="">{t('Select agent')}</option>
-            {view.agents.filter(a => a.terminal).map(a => <option key={a.id} value={a.id}>{a.name} · {a.id}</option>)}
+            <AgentOptions agents={view.agents.filter(a => a.terminal)} />
           </select></label>
-          <label>{t('Direction')} <select className={FIELD} {...validation.field('purpose')}>
+          <label className={FIELD_LABEL}>{t('Direction')} <select className={FIELD} {...validation.field('purpose')}>
             <option value="coordinate">{t('Coordination')}</option>
             <option value="work">{t('Work')}</option>
           </select></label>
         </>}
         {(action === 'add_current') &&
-          <label>{t('Hub name')} <input className={FIELD} {...validation.field('place')} required pattern=".*\S.*" /></label>}
+          <label className={FIELD_LABEL}>{t('Hub name')} <input className={FIELD} {...validation.field('place')} required pattern=".*\S.*" /></label>}
         {validation.error}
         {changed && <span role="alert">{t('Team changed. Select the action again.')}</span>}
         <Button type="submit" variant="primary" disabled={changed || command.isPending}>

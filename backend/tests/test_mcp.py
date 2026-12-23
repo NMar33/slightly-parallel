@@ -361,7 +361,7 @@ def test_the_storage_slots_are_no_way_in(client) -> None:
 def test_the_mcp_server_speaks_utf8_whatever_the_locale(tmp_path: Path) -> None:
     """On Windows a pipe takes the locale's code page (cp1252), where a
     Cyrillic character in an answer ended the server."""
-    from backend.routers.setup import mcp_server_entry
+    from backend.setup_commands import mcp_server_entry
 
     assert mcp_server_entry("http://127.0.0.1:1")["env"]["PYTHONUTF8"] == "1"
     env = {**os.environ, "SP_API": "http://127.0.0.1:1", "PYTHONPATH": str(REPO / "backend"),

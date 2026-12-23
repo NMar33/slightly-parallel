@@ -1,7 +1,7 @@
 """Apply a team edit atomically. Local hub names are scoped to one command."""
 from fastapi import HTTPException
 
-from . import access, connections, pool, roles
+from . import access, connections, lifecycle, pool, roles
 from . import contract as c
 from .store import refuse
 
@@ -17,7 +17,11 @@ def graph(store, body):
     key = body.get("team_id")
     if key is not None:
         name(key)
-    access.require(store, project, "graph", team_id=key)
+    # A shared team has one structure, so any edit touches the work of all its projects.
+    if key is None:
+        access.require(store, project, "graph")
+    else:
+        access.require_all(store, project, key, "graph")
     changes = body.get("changes", [])
     if not isinstance(changes, list) or any(not isinstance(change, dict) for change in changes):
         raise HTTPException(422, "Expected a list of changes")
@@ -51,6 +55,9 @@ def graph(store, body):
                 ids[local] = hub.id
                 if change.get("manager_id"):
                     set_manager(store, hub, change["manager_id"], ids, project)
+                continue
+            if op in ("add_project", "remove_project"):
+                team = lifecycle.change_projects(store, project, team, op, name(change.get("project")))
                 continue
             target = change.get("hub_id")
             if op == "join" and not target:
@@ -89,7 +96,7 @@ def set_manager(store, hub, value, ids, project):
         seen.add(cursor)
         manager = store.get(c.Hub, cursor)
         if manager.team_id != hub.team_id:
-            access.require(store, project, "graph", team_id=manager.team_id)
+            access.require_all(store, project, manager.team_id, "graph")
         cursor = manager.manager_id
     store.edit(hub, "manager", manager_id=parent)
 
@@ -100,7 +107,7 @@ def join(store, hub, project, agent):
         refuse(c.ErrorCode.NO_MEMBERSHIP, "Existing project membership required")
     session = meta["session_ref"]
     role = roles.visible(store, project, agent, session)
-    access.require(store, project, "graph", team_id=hub.team_id, role_id=role.role_id if role else "")
+    access.require_all(store, project, hub.team_id, "graph", role_id=role.role_id if role else "")
     if hub.role_ids and (not role or role.role_id not in hub.role_ids):
         raise HTTPException(409, "Role incompatible with hub")
     for participant in store.all(c.Participation):

@@ -16,7 +16,7 @@ from typing import NamedTuple
 # One rule for "a status line of ours", with statusline.py (hookshared).
 from .hookshared import STATUSLINE_SCRIPT, is_sp_statusline  # noqa: F401 — re-exported
 from .setup_work import (
-    BRIDGE_CREATED_MARK, BRIDGE_LINE as BRIDGE_LINE, EDITED, ELSEWHERE, HOOK_LINE, OTHER, OWN, EditedHook, hook_line_kind,
+    BRIDGE_CREATED_MARK, BRIDGE_FILE as BRIDGE_FILE, BRIDGE_LINE as BRIDGE_LINE, EDITED, ELSEWHERE, HOOK_LINE, OTHER, OWN, EditedHook, hook_line_kind,
 )
 
 # A file of the wrong shape is refused with ValueError and its sentence; the
@@ -462,7 +462,7 @@ _SHARED_BLOCK = re.compile(r"<!-- slightly-parallel: shared instructions block(?
 def shared_instructions(path: Path) -> bool:
     """Whether Claude reads this AGENTS.md through its own filename."""
     try:
-        return path.resolve() == path.with_name("CLAUDE.md").resolve()
+        return path.resolve() == path.with_name(BRIDGE_FILE).resolve()
     except (OSError, RuntimeError):
         return False
 
@@ -1041,7 +1041,29 @@ def _our_codex_mcp_is_setups(text: str) -> bool:
     return isinstance(servers, dict) and _setups_mcp_table(servers.get(MCP_SERVER))
 
 
-def codex_mcp_left_alone(text: str) -> bool:
+def codex_mcp_tools(text: str, block: str) -> dict | None:
+    """Recognize the exact Setup server plus Codex's per-tool settings.
+
+    These settings may be extended, never replaced or removed with the server.
+    The server name alone cannot identify the executable that gets approval.
+    """
+    import tomllib
+
+    try:
+        servers = tomllib.loads(text).get("mcp_servers")
+    except tomllib.TOMLDecodeError:
+        return None
+    server = servers.get(MCP_SERVER) if isinstance(servers, dict) else None
+    if not isinstance(server, dict) or len(_our_codex_mcp_spans(text)[0]) != 1:
+        return None
+    expected = tomllib.loads(block)["mcp_servers"][MCP_SERVER]
+    if {k: v for k, v in server.items() if k != "tools"} != expected:
+        return None
+    tools = server.get("tools", {})
+    return tools if isinstance(tools, dict) else None
+
+
+def codex_mcp_left_alone(text: str, block: str = "") -> bool:
     """Does the config hold our MCP server in a shape Setup leaves as it
     stands (``kept``): with a key Setup does not write, a sub-table, a
     quoted or inline table? Then Setup neither updates nor removes it, and
@@ -1054,6 +1076,8 @@ def codex_mcp_left_alone(text: str) -> bool:
     if not (isinstance(servers, dict) and MCP_SERVER in servers):
         return False
     spans, has_subtable = _our_codex_mcp_spans(text)
+    if block and codex_mcp_tools(text, block) is not None:
+        return False
     return len(spans) != 1 or has_subtable or not _setups_mcp_table(servers[MCP_SERVER])
 
 
@@ -1076,7 +1100,7 @@ def remove_codex_mcp(text: str) -> str:
     return text[:s] + text[e:]
 
 
-def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
+def _upsert_codex_mcp(text: str, block: str, *, approvals: bool = False) -> tuple[str, str]:
     """Our block into Codex's config, in place. A file Codex could not read,
     or one that holds our server in a shape this does not edit (a quoted
     name, a sub-table, an inline table, a key in it that Setup does not write),
@@ -1089,7 +1113,31 @@ def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
         return text, "kept"
     spans, has_subtable = _our_codex_mcp_spans(text)
     ours = isinstance(parsed.get("mcp_servers"), dict) and MCP_SERVER in parsed["mcp_servers"]
+    if approvals and ours:
+        # An existing command under the same name is not consent to replace
+        # another server. Only a changed SP address may need a refresh here.
+        if codex_mcp_tools(text, block) is not None:
+            return text, "unchanged"
+        server = parsed["mcp_servers"][MCP_SERVER]
+        if len(spans) != 1 or not isinstance(server, dict) or not isinstance(server.get("env"), dict):
+            return text, "kept"
+        expected = tomllib.loads(block)["mcp_servers"][MCP_SERVER]
+        base = {k: v for k, v in server.items() if k != "tools"}
+        if base | {"env": server["env"] | {"SP_API": expected["env"]["SP_API"]}} != expected:
+            return text, "kept"
+        # Run the normal edit and its safety checks on the base table alone.
+        # Per-tool tables and all other lines outside that span stay verbatim.
+        start, end = spans[0]
+        updated, action = _upsert_codex_mcp(text[start:end], block)
+        if action != "updated":
+            return text, "kept"
+        candidate = text[:start] + updated + text[end:]
+        if codex_mcp_tools(candidate, block) != server.get("tools", {}):
+            return text, "kept"
+        return candidate, action
     if ours and (len(spans) != 1 or has_subtable or not _setups_mcp_table(parsed["mcp_servers"][MCP_SERVER])):
+        if codex_mcp_tools(text, block) is not None:
+            return text, "unchanged"
         return text, "kept"
     if spans:
         s, e = spans[0]

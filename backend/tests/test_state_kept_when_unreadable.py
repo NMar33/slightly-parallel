@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -74,6 +75,58 @@ def test_a_mode_set_while_modes_json_cannot_be_read_is_refused_and_the_file_kept
         assert ok.status_code == 200
     assert json.loads((root / "timer" / "modes.json").read_text(encoding="utf-8")) == {
         "alpha": "auto", "beta": "auto", "gamma": "manual"}
+
+
+def test_modes_json_unreadable_since_the_start_counts_nothing_by_itself(root, monkeypatch) -> None:
+    """The default mode is auto: a project set to manual must not start
+    counting because its mode cannot be read."""
+    app = _app(root)
+    timer = app.state.timer
+    with _unreadable("modes.json", monkeypatch):
+        timer.beat("gamma")
+        timer.tick()
+        assert timer.mode_of("gamma") == "remind"
+        assert "gamma" not in timer.spans
+    assert (timer.mode_of("gamma"), timer.mode_of("alpha")) == ("manual", "auto")
+
+
+def test_a_mode_just_set_holds_while_modes_json_cannot_be_read(root, monkeypatch) -> None:
+    """The modes were read before the change: the change is remembered too."""
+    timer = _app(root).state.timer
+    assert timer.mode_of("alpha") == "auto"
+    timer.set_mode("alpha", "manual")
+    with _unreadable("modes.json", monkeypatch):
+        timer.beat("alpha", source="terminal")
+        timer.tick()
+        assert timer.mode_of("alpha") == "manual"
+        assert "alpha" not in timer.spans
+    assert timer.mode_of("alpha") == "manual"
+
+
+def test_a_slow_read_does_not_put_back_the_modes_a_write_replaced(root, monkeypatch) -> None:
+    timer = _app(root).state.timer
+    read = timer._read
+    has_read, release = threading.Event(), threading.Event()
+
+    def slow_read(name: str) -> dict:
+        got = read(name)
+        if threading.current_thread() is reader:
+            has_read.set()
+            assert release.wait(10)
+        return got
+
+    monkeypatch.setattr(timer, "_read", slow_read)
+    reader = threading.Thread(target=timer.status)
+    writer = threading.Thread(target=timer.set_mode, args=("alpha", "manual"))
+    reader.start()
+    assert has_read.wait(5)          # holds the modes from before the change
+    writer.start()
+    writer.join(0.5)                 # done already, if nothing holds it back
+    release.set()
+    reader.join(10)
+    writer.join(10)
+    with _unreadable("modes.json", monkeypatch):
+        assert timer.mode_of("alpha") == "manual"
 
 
 def test_state_json_unreadable_at_start_is_not_written_over(root, monkeypatch) -> None:

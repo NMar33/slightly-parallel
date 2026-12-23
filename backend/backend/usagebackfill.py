@@ -358,9 +358,11 @@ def backfill_chat(folder: Path, claude_root: Path, codex_dir: Path, now: float,
 
 
 def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path | None = None,
-             now: float | None = None, *, write_gate: Any = None) -> dict[str, int]:
+             now: float | None = None, *, write_gate: Any = None,
+             rest: Callable[[], None] | None = None) -> dict[str, int]:
     """Backfill every chat of every project in integrations.csv. Answers
-    {result: chats} of this run (``lines``: lines written)."""
+    {result: chats} of this run (``lines``: lines written). ``rest``: called
+    after each chat, for a background run that gives way to requests."""
     data_root = Path(data_root)
     claude_root = claude_root or Path.home() / ".claude" / "projects"
     codex_dir = codex_dir or codex_home()
@@ -406,6 +408,8 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
             continue
         for folder in folders:
             status = _process_chat(code, project_path, folder)
+            if rest is not None:
+                rest()
             if status == "stopped":
                 return counts
             if status == "busy":
@@ -424,10 +428,10 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
     return counts
 
 
-def run_once(data_root: Path, *, write_gate: Any = None) -> None:
+def run_once(data_root: Path, *, write_gate: Any = None, rest: Callable[[], None] | None = None) -> None:
     """The server's start (a daemon thread): never raises."""
     try:
-        got = backfill(Path(data_root), write_gate=write_gate)
+        got = backfill(Path(data_root), write_gate=write_gate, rest=rest)
         if got:
             log.info("usage backfill: %s", ", ".join(f"{k} {v}" for k, v in sorted(got.items())))
     except Exception:  # noqa: BLE001 — usage missing is said on the Usage page

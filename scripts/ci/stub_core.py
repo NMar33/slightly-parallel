@@ -44,9 +44,9 @@ class CoreModel:
             guard.counters = events[-1]["counters"]
             guard.scan_id = events[-1]["scan_id"]
         name, template = policy["calls"][len(events)]
-        method = next((tool for tool in tools if isinstance(tool, str)
-                       and tool.replace("-", "_").startswith(("mcp__slightly_parallel_", "slightly_parallel_"))
-                       and tool.endswith("_" + name)), None)
+        ours = [tool for tool in tools if isinstance(tool, str)
+                and tool.replace("-", "_").startswith(("mcp__slightly_parallel_", "slightly_parallel_"))]
+        method = stub_agent_turn.named(ours, name)
         return (method, guard._arguments(template, policy["rule"])) if method else None
 
     def _shell(self, tools, command):

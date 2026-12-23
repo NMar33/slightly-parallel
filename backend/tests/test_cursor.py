@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import setup_commands
 from backend.integration_text import CURSOR_EVENTS
 from backend.routers import setup as setup_router
 from backend.server import create_app
@@ -339,16 +340,16 @@ def test_setup_info_reports_the_cursor_adapter_like_the_others(env, tmp_path: Pa
     assert client.get("/api/setup/info").json()["integrations"][0]["hooks_missing_script"] == []
     hooks = project_dir / ".cursor" / "hooks.json"
     # Paths as the hook line writes them (forward slashes on Windows).
-    moved = setup_router._arg(tmp_path / "old-place" / "cursor-capture.py")
+    moved = setup_commands._arg(tmp_path / "old-place" / "cursor-capture.py")
     # The file is JSON: the path stands in it escaped.
-    hooks.write_text(hooks.read_text(encoding="utf-8").replace(json.dumps(setup_router._arg(setup_router._CURSOR_SCRIPT))[1:-1], json.dumps(moved)[1:-1]), encoding="utf-8")
+    hooks.write_text(hooks.read_text(encoding="utf-8").replace(json.dumps(setup_commands._arg(setup_router._CURSOR_SCRIPT))[1:-1], json.dumps(moved)[1:-1]), encoding="utf-8")
     assert client.get("/api/setup/info").json()["integrations"][0]["hooks_missing_script"] == [moved]
 
 
 def test_the_written_hook_command_runs_and_answers_even_when_its_script_is_gone(tmp_path: Path) -> None:
     shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command"] if sys.platform == "win32" else ["/bin/sh", "-c"]
     command = setup_router._cursor_hook_command("my-app", tmp_path)
-    gone = command.replace(setup_router._arg(setup_router._CURSOR_SCRIPT), setup_router._arg(tmp_path / "moved" / "cursor-capture.py"))
+    gone = command.replace(setup_commands._arg(setup_router._CURSOR_SCRIPT), setup_commands._arg(tmp_path / "moved" / "cursor-capture.py"))
     proc = subprocess.run([*shell, gone], input="{}", capture_output=True, text=True)
     assert proc.returncode == 0  # never 2: Cursor would block the prompt
     (tmp_path / "data").mkdir()
@@ -377,7 +378,7 @@ def test_a_claude_settings_file_that_is_not_json_is_refused_in_words(env) -> Non
 
 
 def test_windows_cursor_command_uses_powershell(tmp_path, monkeypatch):
-    monkeypatch.setattr(setup_router, "_windows", lambda: True)
+    monkeypatch.setattr(setup_commands, "_windows", lambda: True)
     command = setup_router._cursor_hook_command("alpha", tmp_path / "cost $5")
     assert command.startswith("& ")
     assert command.endswith("; exit 0")

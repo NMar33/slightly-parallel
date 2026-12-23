@@ -2,32 +2,71 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException
-from pydantic import Field, StrictBool, StrictInt
+from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from .. import clocktime, msgledger, termlib
-from . import access, contract as c, mode, registry, roles, spawn_context
-from .preview import Preview
+from .. import chatstore, clocktime, memberships, msgledger, termlib
+from . import access, contract as c, mode, permissions, registry, roles, spawn_context, spawn_directory, spawn_existing
+from . import brief_delivery, spawn_mcp, spawn_reconcile, spawn_repository
+from .preview import Preview, validate_expiry
+from .snapshot import saved_reason
 from .spawn_model import Selection, select
-from .spawn_terminal import Terminal, Unavailable, Unconfirmed, check_options
+from .spawn_terminal import MissingExecutable, Terminal, Unavailable, Unconfirmed, check_options
+from . import reasons, work as assignments
 from .store import Store, refuse
-from .workspace import InvalidWorkspace, Occupied, UncertainWorkspace, Worktree, checked, git
+from .workspace import InvalidWorkspace, Occupied, UncertainWorkspace, Worktree, branch_head, checked, git as git
 
 LEASE = timedelta(minutes=5)
 
 
 class Place(c.Model):
     type: c.WorkspaceType
+    repository: str | None = None
     path: str = ""
     branch: str = ""
     root: str = ""
     base: str = ""
+    access: Literal["reader", "writer"] | None = None
+    resource_id: str = ""
+    resource_version: StrictInt | None = None
+    purpose: str = ""
+    temporary: StrictBool = False
+    expires_at: str | None = None
+
+    @model_validator(mode="after")
+    def selection(self):
+        if "repository" in self.model_fields_set and (self.type != "worktree" or not (self.repository or "").strip()):
+            raise HTTPException(422, "Choose a repository only for a new worktree")
+        if self.type not in ("directory", "worktree") and self.model_fields_set & {"temporary", "expires_at"}:
+            raise HTTPException(422, "Choose a lifetime only for a new directory or worktree")
+        if self.temporary and self.expires_at is None:
+            raise HTTPException(422, "Choose an expiry for a temporary workspace")
+        validate_expiry(self.expires_at)
+        if self.type != "existing":
+            if self.model_fields_set & {"resource_id", "resource_version", "access", "purpose"}:
+                raise ValueError("Only existing folders take a selection")
+            return self
+        if not self.access or self.branch or self.base:
+            raise ValueError("Choose reader or writer without a branch or base")
+        if self.resource_id or self.resource_version is not None:
+            if (not self.resource_id.strip() or not self.resource_version or self.resource_version < 1
+                    or self.path or self.root or self.purpose):
+                raise ValueError("Choose one registered resource and version")
+        elif not self.root or not self.path or not self.purpose.strip():
+            raise ValueError("Choose a root, path and purpose")
+        return self
+
+    @property
+    def creates_resource(self):
+        return self.type in ("directory", "worktree") or (self.type == "existing" and not self.resource_id)
 
 
 class New(c.Model):
@@ -45,6 +84,19 @@ class New(c.Model):
     start: c.Start
     workspace: Place
     work: str | None = None
+    goal: str | None = Field(default=None, min_length=1)
+    grants: list[c.Fields] = []
+
+    @model_validator(mode="after")
+    def one_first_assignment(self):
+        if self.work and self.goal is not None:
+            raise ValueError("Choose existing work or a goal for new work")
+        if self.goal is not None and not self.goal.strip():
+            raise ValueError("Goal required")
+        for grant in self.grants:
+            if grant.keys() - {"duration_seconds", "actions", "delegable", "parent_id", "scope"}:
+                raise ValueError("A launch grant names actions, scope, duration, delegation and its parent")
+        return self
 
 
 class Batch(c.Command):
@@ -74,7 +126,10 @@ class Batch(c.Command):
         if len({spec.key for spec in specs}) != len(specs) or any(not spec.key.strip() for spec in specs):
             raise HTTPException(422, "Expected distinct item keys")
         for spec in specs:
-            c.ModelSettings.choices(spec.overrides)
+            added = spec.overrides.get("added_duties", [])
+            if not all(isinstance(line, str) for line in ([added] if not isinstance(added, list) else added)):
+                raise ValueError("Added duties are text or a list of texts")
+            c.ModelSettings.choices({k: v for k, v in spec.overrides.items() if k != "added_duties"})
         return specs
 
 
@@ -108,7 +163,7 @@ def authorize(store: Store, command: Batch | c.Launch, spec: New, count: int):
     team = store.get(c.Team, command.team_id)
     project = command.project
     access.require(store, project, "connect", team_id=team.id, role_id=spec.role_id, model=spec.model or None)
-    if spec.workspace.type == "worktree":
+    if spec.workspace.creates_resource:
         access.require(store, project, "create_resource", team_id=team.id, role_id=spec.role_id, model=spec.model or None)
     hub = store.get(c.Hub, spec.hub_id)
     if not any(r.id == spec.role_id for r in roles.catalog(store)):
@@ -120,10 +175,15 @@ def authorize(store: Store, command: Batch | c.Launch, spec: New, count: int):
         work = store.get(c.Work, spec.work)
         if work.project != project or work.status != "open":
             refuse(c.ErrorCode.FORBIDDEN, "Work unavailable")
+    if spec.goal or spec.work and spec.start == "go":
+        # The same right as creating an assignment for a participant, or telling them to start.
+        access.require(store, project, "graph", team_id=team.id)
+    for wanted in spec.grants:
+        permissions.propose(store, project, "", "", wanted)
     return grant
 
 
-def occupancy(store):
+def occupancy(store, *, skip=None):
     launches = {launch.id for launch in store.all(c.Launch) if launch.initiator == store.actor}
     retried = {e.object_id: e.actor for e in store.events() if e.reason == "retry"}
     seats = {seat.id for seat in store.all(c.Participation) if not seat.left_at}
@@ -131,21 +191,34 @@ def occupancy(store):
                and (i.stage not in ("failed", "ready") or i.participation_id in seats
                     or i.error == c.ErrorCode.RECONCILIATION_REQUIRED
                     or (i.stage == "failed" and i.session_id is not None))
-               for i in store.all(c.Item))
+               for i in store.all(c.Item) if i.id != skip)
 
 
-def retry_owner(store: Store, item: c.Item) -> str:
+def retry_owner(store: Store, item: c.Item, *, command: Batch | None = None) -> str:
     launch = store.get(c.Launch, item.launch_id)
     owner = packet_owner(store, launch)
     if store.actor not in ("operator", owner):
         refuse(c.ErrorCode.FORBIDDEN, "Only the current coordinator or the operator can retry")
+    if command:
+        if launch.team_id != command.team_id or launch.project != command.project:
+            refuse(c.ErrorCode.FORBIDDEN, "Launch unavailable")
+        store.expect(item, command.expected_version)
     Runner.require_reconciled(store, item)
-    if not item.retry or item.stage != "failed":
+    if not spawn_reconcile.candidate(item) and (not item.retry or item.stage != "failed"):
         refuse(c.ErrorCode.REQUEST_CONFLICT, "Cannot retry this item", 409)
-    authorize(store, launch, Runner.saved_spec(item), occupancy(store) + 1)
+    authorize(store, launch, Runner.saved_spec(item), occupancy(store, skip=item.id) + 1)
     for key in item.resource_ids:
         registry.require_owned(store, key, item.coordinator_id)
     return owner
+
+
+def retryable(step, exc, *, uncertain=False):
+    if isinstance(exc, MissingExecutable) and step == "preflight":
+        return True
+    return ((not uncertain and step in ("preflight", "workspace")
+             and not isinstance(exc, (Unavailable, InvalidWorkspace, HTTPException)))
+            or (isinstance(exc, Unavailable) and step == "session")
+            or (isinstance(exc, Occupied) and step in ("workspace", "worktree", "directory")))
 
 
 def plan(store, runners):
@@ -168,7 +241,10 @@ def plan(store, runners):
                                   "reason": f"preflight: {type(exc).__name__}", "retry": True}
                 continue
         except Unavailable as exc:
-            runner.problem = {"error": c.ErrorCode.CLI_UNAVAILABLE.value, "reason": str(exc)}
+            problem: dict[str, Any] = {"error": c.ErrorCode.CLI_UNAVAILABLE.value, "reason": str(exc)}
+            if retryable("preflight", exc):
+                problem["retry"] = True
+            runner.problem = problem
         except HTTPException as exc:
             detail: Any = exc.detail
             if isinstance(detail, dict) and detail.get("code") == c.ErrorCode.VERSION_CONFLICT:
@@ -190,7 +266,7 @@ def observed(store: Store, item: c.Item, operation: str) -> str:
         return "unconfirmed"
     root = store.view_store.data_root
     try:
-        if operation == "session":
+        if operation.startswith("session"):
             return "terminal registered" if item.session_id and termlib.get(root, item.session_id) else "terminal unknown"
         if operation == "brief":
             return "brief recorded" if msgledger.find_return(root, "ops_spawn:" + item.id) else "brief unknown"
@@ -199,9 +275,10 @@ def observed(store: Store, item: c.Item, operation: str) -> str:
         if item.workspace_id:
             place = store.get(c.Workspace, item.workspace_id)
             repo = termlib.registered_project_dirs(root).get(place.project)
-            if repo and str(repo) == place.repository and place.ref:
+            if place.repository and place.ref:
+                repo = registry.approved_repository(repo, registry.settings(store, place.project), Path(place.repository))
                 if operation == "branch":
-                    sha = git(checked(repo), "rev-parse", "--verify", "--end-of-options", place.ref)
+                    sha = branch_head(repo, place.ref)
                     return "branch at planned SHA" if sha == place.base_sha else "branch changed"
                 checked(Path(place.directory))
                 return "directory present"
@@ -213,7 +290,7 @@ def observed(store: Store, item: c.Item, operation: str) -> str:
 def reconcile_launch(store: Store, item: c.Item, operation: str) -> c.Item:
     reason = f"{operation}: {observed(store, item, operation)}"
     return store.edit(item, "reconcile", error=c.ErrorCode.RECONCILIATION_REQUIRED,
-                      retry=False, reconciliation="Требуется сверка", reason=reason)
+                      retry=False, reconciliation=reasons.text("reconciliation_needed"), reason=reason)
 
 
 def expire_launches(store: Store) -> None:
@@ -268,6 +345,10 @@ class Runner:
         self.view_store = view_store
         self.step = "preflight"
         self.effect: c.Effect | None = None
+        self.reserved = None
+        self.identity = None
+        self.resuming: c.Agent | None = None
+        self.original_place: c.Workspace | None = None
 
     def transaction(self):
         return Store.open(self.root, self.actor, self.view_store, write=True)
@@ -284,6 +365,8 @@ class Runner:
             if "expected" not in self.direct:
                 return
             expected = self.direct["expected"]
+            if self.spec.workspace.type == "worktree":
+                expected = spawn_repository.model_fields(expected)
             known = selection.expected.keys() | {"team_version", "project_version"}
             if expected.keys() - known:
                 raise HTTPException(422, "Unknown preview field")
@@ -321,7 +404,24 @@ class Runner:
     def parameters(self) -> dict[str, Any]:
         assert self.selection is not None
         extra = {"fields": self.fields} if self.fields else {}
-        omit = {"source_agent_id"} if not self.spec.source_agent_id else set()
+        if self.identity is not None:
+            extra["directory_identity"] = self.identity
+        # An option nobody chose stays out, so saved launches read as before.
+        omit: dict[str, Any] = {key: True for key in ("source_agent_id", "goal", "grants")
+                                if not getattr(self.spec, key)}
+        place = self.spec.workspace
+        if place.type != "existing":
+            omit["workspace"] = {"access", "resource_id", "resource_version", "purpose"}
+        elif place.resource_id:
+            omit["workspace"] = {"root", "path", "branch", "base", "purpose"}
+        else:
+            omit["workspace"] = {"resource_id", "resource_version", "branch", "base"}
+        if not place.repository:
+            omit["workspace"].add("repository")
+        if not place.temporary:
+            omit["workspace"].add("temporary")
+        if place.expires_at is None:
+            omit["workspace"].add("expires_at")
         return self.spec.model_dump(mode="json", exclude=omit) | extra | {
             "model_source": self.selection.model_source, "cli_source": self.selection.cli_source}
 
@@ -334,34 +434,47 @@ class Runner:
     def saved_spec(item):
         return New.model_validate({k: v for k, v in item.parameters.items() if k in New.model_fields})
 
-    def retry(self, store, owner, item_id):
-        cmd, spec = self.command, self.spec
-        old = store.get(c.Item, item_id)
-        launch = store.get(c.Launch, old.launch_id)
-        if launch.team_id != cmd.team_id or launch.project != cmd.project:
-            refuse(c.ErrorCode.FORBIDDEN, "Launch unavailable")
-        self.require_reconciled(store, old)
-        store.expect(old, cmd.expected_version)
+    def match(self, old):
+        spec = self.spec
         previous = self.saved_spec(old)
+        self.identity = old.parameters.get("directory_identity")
         if previous.workspace.root and not spec.workspace.root:
             self.spec = spec.model_copy(update={"workspace": spec.workspace.model_copy(
                 update={"root": previous.workspace.root})})
         allowed = previous
-        if old.failed_step in ("workspace", "worktree"):
+        if old.failed_step in ("workspace", "worktree", "directory") and previous.workspace.type != "existing":
             allowed = previous.model_copy(update={"workspace": previous.workspace.model_copy(
                 update={"path": spec.workspace.path})})
-        if not old.retry or old.stage != "failed" or allowed != self.spec:
+        if allowed != self.spec:
             refuse(c.ErrorCode.REQUEST_CONFLICT, "Cannot retry this item", 409)
+
+    def validate_retry(self, store, old):
+        owner = retry_owner(store, old, command=self.command)
+        try:
+            self.check(store, reserve=0 if spawn_reconcile.candidate(old) else 1)
+        except Unavailable as exc:
+            refuse(c.ErrorCode.CLI_UNAVAILABLE, str(exc), 409)
+        self.match(old)
+        return owner
+
+    def retry(self, store, owner, old):
         if owner != old.coordinator_id:
             for key in old.resource_ids:
                 store.edit(store.get(c.Resource, key), "retry owner", owner=owner)
-        item = store.edit(old, "retry", stage="planned", coordinator_id=owner, retry=False, error=None,
-                          failure=None, reason=None, failed_step=None, parameters=self.parameters())
-        return item.id
+        self.item = store.edit(old, "retry", stage="starting" if self.resuming else "planned",
+                              coordinator_id=owner, retry=False, error=None, failure=None, reason=None,
+                              failed_step=None, parameters=old.parameters if self.resuming else self.parameters())
+        if self.resuming:
+            spawn_reconcile.connect(self, store)
+        return self.item.id
 
     def launch(self):
         try:
-            self.execute()
+            if self.resuming:
+                self.step = "identity"
+                self.join(self.resuming, self.original_place, self.item.session_id)
+            else:
+                self.execute()
         except Exception as exc:
             # An adapter failure is local to the item. A process interruption
             # instead leaves committed leases for expire_launches.
@@ -376,7 +489,7 @@ class Runner:
         if termlib.registered_project_dirs(self.root).get(self.command.project) != self.directory:
             raise InvalidWorkspace("Project directory changed")
         checked(self.directory)
-        if self.spec.workspace.type == "worktree":
+        if self.spec.workspace.creates_resource or self.spec.workspace.type == "existing":
             policy = registry.settings(store, self.command.project)
             if (not mode.flags(self.root, self.command.project, store=store).registry
                     or not policy or policy.version != self.policy_version):
@@ -388,8 +501,11 @@ class Runner:
             self.verify_access(store)
             if changes:
                 self.item = store.edit(self.item, operation, **changes)
+            past = sum(e.object_id == self.item.id and e.operation.partition(":")[0] == "session"
+                       and e.status == "done" for e in store.all(c.Effect)) if operation == "session" else 0
             effect = c.Effect(id=c.new_id(c.Effect, set()), object_id=self.item.id,
-                              operation=operation, status="claimed", lease_owner=self.actor,
+                              # A settled terminal stays on record. The next one is a step of its own.
+                              operation=f"session:{past + 1}" if past else operation, status="claimed", lease_owner=self.actor,
                               lease_until=clocktime.now() + LEASE)
             store.claim(effect)
         self.effect = effect
@@ -398,44 +514,46 @@ class Runner:
         if self.effect and not store.finish(self.effect, status, result):
             raise Unconfirmed("Effect requires reconciliation")
 
-    def prepare(self) -> c.Workspace:
+    def prepare(self, *, resuming=None) -> c.Workspace:
         spec, project = self.spec, self.command.project
-        registered = termlib.registered_project_dirs(self.root).get(project)
-        if registered is None or not registered.is_absolute():
-            raise InvalidWorkspace("Project directory unavailable")
-        self.directory = directory = checked(registered)
+        self.directory = directory = spawn_repository.project_folder(self.root, project)
         self.tree = None
-        base = ""
+        base = root = ""
         request = spec.workspace
-        with self.transaction() as store:
-            if request.type == "worktree":
-                cfg = registry.settings(store, project)
-                if not mode.flags(self.root, project, store=store).registry or not cfg or not cfg.create_roots:
-                    raise InvalidWorkspace("Enable Registry and choose a creation root")
+        if request.type == "existing":
+            return spawn_existing.prepare(self, resuming=resuming)
+        with nullcontext(resuming) if resuming is not None else self.transaction() as store:
+            if request.creates_resource:
+                cfg, root = spawn_repository.creation_root(registry.settings(store, project), request)
                 self.policy_version = cfg.version
                 base = request.base or cfg.base or ""
-                root = request.root or cfg.create_roots[0]
-                if root not in cfg.create_roots:
-                    raise InvalidWorkspace("Unknown creation root")
-                self.tree = Worktree(directory, Path(root), request.path, request.branch, "")
+                if request.type == "worktree":
+                    directory = spawn_repository.selected(self, cfg)
+                    self.tree = Worktree(directory, Path(root), request.path, request.branch, "")
             elif any((request.branch, request.path, request.root, request.base)):
                 raise InvalidWorkspace("Project launch cannot create resources")
             self.verify_access(store)
             parameters = self.parameters()
-            if self.tree:
-                parameters["workspace"]["root"] = str(self.tree.root)
-            self.item = store.edit(self.item, "preparing", stage="preparing", reason=None, parameters=parameters)
+            if root:
+                parameters["workspace"]["root"] = str(Path(root))
+            if resuming is None:
+                self.item = store.edit(self.item, "preparing", stage="preparing", reason=None, parameters=parameters)
             place = store.get(c.Workspace, self.item.workspace_id) if self.item.workspace_id else None
             if place:
                 if place.writer_id or place.owned != self.item.resource_ids:
                     raise Occupied("Workspace ownership changed")
                 for key in place.owned:
                     registry.require_owned(store, key, self.item.coordinator_id)
+                    resource = store.get(c.Resource, key)
+                    if resource.kind in ("directory", "worktree"):
+                        spawn_existing.free(store, resource, skip=place.id)
+            if place and request.type != "directory":
                 if not self.tree:
                     if place.directory != str(directory):
                         raise InvalidWorkspace("Project moved")
                     return place
                 self.tree = replace(self.tree, sha=place.base_sha or "")
+                spawn_repository.confirm(self, self.tree)
                 if str(directory) != place.repository or self.tree.ref != place.ref:
                     raise InvalidWorkspace("Repository changed")
                 if len(place.owned) == 2:
@@ -444,16 +562,19 @@ class Runner:
                     return place
                 if len(place.owned) != 1 or store.get(c.Resource, place.owned[0]).kind != "branch":
                     raise InvalidWorkspace("Branch not confirmed")
+        if request.type == "directory":
+            place, self.reserved = spawn_directory.prepare(self, Path(root), place)
+            return place
         if self.tree and not place:
-            self.tree = Worktree.plan(directory, self.tree.root, request.path, request.branch,
-                                      base)
+            self.tree = spawn_repository.plan(directory, self.tree.root, request, base)
+            spawn_repository.confirm(self, self.tree)
         if not place:
             with self.transaction() as store:
                 self.verify_access(store)
                 if self.tree:
-                    registry.check_free(store, "branch", self.tree.ref, str(directory))
-                    registry.check_free(store, "worktree", str(self.tree.path))
+                    spawn_repository.check_free(store, self.tree)
                 place = store.add(c.Workspace, "planned", project=project, workspace_type=request.type,
+                                  temporary=request.temporary,
                                   directory=str(self.tree.path if self.tree else directory),
                                   repository=str(directory) if self.tree else None,
                                   ref=self.tree.ref if self.tree else None, base_sha=self.tree.sha if self.tree else None)
@@ -469,18 +590,19 @@ class Runner:
                     place = store.edit(place, "retry path", directory=str(self.tree.path))
             self.begin("worktree")
             reserved = self.tree.reserve_directory()
-            place = self.created(place, "directory", str(self.tree.path))
+            place = self.created(place, "directory", str(self.tree.path),
+                                 directory_identity=list(spawn_directory.file_number(reserved)))
             self.begin("checkout")
             self.tree.create_tree(reserved)
             with self.transaction() as store:
                 folder = store.get(c.Resource, place.owned[-1])
-                store.expect(folder, 1)
+                registry.require_owned(store, folder.id, self.item.coordinator_id)
                 store.edit(folder, "checkout", kind="worktree", repository=place.repository)
                 self.finish(store, folder.id)
             self.effect = None
         return place
 
-    def created(self, place: c.Workspace, kind: str, address: str) -> c.Workspace:
+    def created(self, place: c.Workspace, kind: str, address: str, *, directory_identity=None) -> c.Workspace:
         with self.transaction() as store:
             try:
                 repository = place.repository if kind == "branch" else None
@@ -488,14 +610,29 @@ class Runner:
             except Occupied as exc:
                 raise UncertainWorkspace(f"Verify created {kind}: {address}") from exc
             self.finish(store, resource.id)
-            self.item = store.edit(self.item, kind, resource_ids=[*self.item.resource_ids, resource.id])
+            params = self.item.parameters
+            if directory_identity is not None:
+                params = params | {"directory_identity": directory_identity}
+            self.item = store.edit(self.item, kind, resource_ids=[*self.item.resource_ids, resource.id], parameters=params)
             place = store.edit(place, kind, owned=self.item.resource_ids)
         self.effect = None
         return place
 
     def preflight(self):
         spec = self.spec
+        if spec.workspace.type != "project" and (problem := spawn_mcp.external_problem(spec.cli)):
+            raise Unavailable(problem)
         self.terminal.check(spec.cli, spec.model, spec.reasoning)
+
+    def verify_directory(self, directory):
+        if self.spec.workspace.type == "existing":
+            return spawn_existing.verify(self)
+        if self.reserved:
+            spawn_directory.verify(directory, self.reserved)
+        else:
+            checked(directory)
+        if self.tree:
+            self.tree.verify()
 
     def execute(self):
         spec, project = self.spec, self.command.project
@@ -503,25 +640,42 @@ class Runner:
             self.preflight()
         self.step = "workspace"
         place = self.prepare()
-        directory = checked(Path(place.directory))
-        if self.tree:
-            self.tree.verify()
+        directory = Path(place.directory)
+        self.verify_directory(directory)
         sid = termlib.new_id()
         self.begin("session", stage="starting", session_id=sid)
+        if spec.workspace.type == "existing":
+            spawn_existing.verify(self)
+        if self.reserved:
+            spawn_directory.verify(directory, self.reserved)
         if self.source and self.source.command:
             self.terminal.start(sid, project, spec.name, directory, self.source.command)
         else:
             self.terminal.open(sid, project, spec.name, directory, spec.cli, spec.model)
+        marker = spawn_reconcile.capture(self.root, sid)
         with self.transaction() as store:
             self.finish(store, sid)
+            if marker:
+                self.item = store.edit(self.item, "terminal marker",
+                                       parameters=self.item.parameters | {"terminal_identity": marker})
         self.effect = None
         self.step = "identity"
         agent = self.terminal.identify(sid, project, spec.cli)
+        with self.transaction() as store:
+            self.connect(store, agent)
+        self.join(agent, place, sid)
+
+    def connect(self, store, agent):
         if self.source and (agent.agent_id == self.source.agent or agent.session_ref == self.source.session):
             raise Unconfirmed("Context source is not a fresh recipient")
-        with self.transaction() as store:
-            self.item = store.edit(self.item, "connected", stage="connected",
-                                   agent_id=agent.agent_id, session_ref=agent.session_ref)
+        self.item = store.edit(self.item, "connected", stage="connected",
+                               agent_id=agent.agent_id, session_ref=agent.session_ref)
+
+    def join(self, agent, place, sid):
+        """Everything after the identity is confirmed. It never opens a terminal."""
+        spec, project = self.spec, self.command.project
+        directory = Path(place.directory)
+        self.name_chat(agent)
         context = ""
         if spec.mode == "inherit":
             self.begin("inherit", inherit="unknown")
@@ -544,9 +698,7 @@ class Runner:
             context = f"Fork · {detail}.\n"
         self.begin("participation")
         self.terminal.confirm(agent, sid)
-        checked(directory)
-        if self.tree:
-            self.tree.verify()
+        self.verify_directory(directory)
         with self.transaction() as store:
             self.verify_access(store)
             store.expect(store.get(c.Workspace, place.id), place.version)
@@ -555,21 +707,32 @@ class Runner:
             seat = store.add(c.Participation, "spawn", hub_id=spec.hub_id, agent_id=agent.agent_id,
                              session_ref=agent.session_ref, joined_at=c.timestamp(), workspace_id=place.id)
             roles.assign(store, agent.agent_id, agent.session_ref, spec.role_id, spec.overrides)
-            registry.handover(store, self.item, agent, place)
-            job = store.add(c.Assignment, "sent", work_id=spec.work, participation_id=seat.id,
-                            start=spec.start, status="sent") if spec.work else None
+            if spec.workspace.type == "existing":
+                spawn_existing.ready(store, self, place, agent)
+            else:
+                registry.handover(store, self.item, agent, place)
+            for wanted in spec.grants:
+                permissions.issue(store, project, agent.agent_id, agent.session_ref, wanted)
+            work = (store.get(c.Work, spec.work) if spec.work else
+                    assignments.create(store, project, {"goal": spec.goal.strip()}) if spec.goal else None)
+            # The brief tells about it, so this assignment owes no notice of its own.
+            job = assignments.assign(store, project, seat, work, spec.start, "sent") if work else None
             self.finish(store, seat.id)
             ready = store.edit(self.item, "ready", stage="ready", last_stage="ready", participation_id=seat.id,
                                    assignment_id=job.id if job else None, delivery_status="pending")
         self.effect = None
         self.item = ready
         self.begin("brief")
-        directive = "Start now." if spec.start == "go" else "Wait for an explicit go before starting."
+        directive = (assignments.directive(job, "assigned") if job else
+                     "Start now." if spec.start == "go" else "Wait for an explicit go before starting.")
+        if spec.workspace.access == "reader":
+            context += "Read-only workspace. Do not change files here.\n"
         goal = ""
         if job:
             with self.transaction() as store:
                 work = store.get(c.Work, job.work_id)
                 goal = f"{work.id} · {work.goal[:2000]}"
+        context += spawn_mcp.contract_hint(self.root, project, directory, spec.cli)
         text = (f"{spec.name} · {project} · role {spec.role_id} · hub {spec.hub_id} · "
                 f"coordinator {self.item.coordinator_id}\nWorkspace {place.id}: {place.directory}\n"
                 f"{context}Read my_role and the project contract.\nAssignment: {job.id if job else 'none'} {goal}\n{directive}")
@@ -584,10 +747,19 @@ class Runner:
         mid, delivered = self.terminal.brief(self.actor, agent, self.item.id, text)
         with self.transaction() as store:
             self.finish(store, mid)
-            if job and delivered and store.get(c.Assignment, job.id).status == "sent":
-                store.edit(job, "delivered", status="delivered")
-            self.item = store.edit(self.item, "brief", delivery_status="delivered" if delivered else "pending")
+            self.item = (brief_delivery.mark(store, self.item) if delivered
+                         else store.edit(self.item, "brief", delivery_status="pending"))
         self.effect = None
+
+    def name_chat(self, agent):
+        """The launch names the chat as Rename does. A launch never fails over its name."""
+        try:
+            # The watcher indexes the file, as it does after every hook. A rebuild here would cost one per launch.
+            for _, folder, meta in memberships.chats_on_disk(self.root, agent.agent_id):
+                if meta.get("session_ref") == agent.session_ref:
+                    chatstore.set_name(folder / "meta.json", chatstore.checked_name(self.spec.name), keep=True)
+        except (OSError, ValueError, HTTPException) as exc:
+            logging.getLogger(__name__).warning("Chat of %s stays unnamed: %s", self.item.id, exc)
 
     def failed(self, exc):
         item = self.item
@@ -610,10 +782,17 @@ class Runner:
         elif isinstance(exc, HTTPException) and isinstance(exc.detail, dict):
             code = exc.detail.get("code")
             reason = exc.detail.get("reason", reason)
-        elif self.step in ("branch", "worktree", "workspace", "checkout"):
+        elif self.step in ("branch", "worktree", "workspace", "checkout", "directory"):
             failure = c.LaunchFailure.WORKSPACE_FAILED
         if isinstance(exc, UncertainWorkspace):
             reason = str(exc)
+        if (self.spec.workspace.type == "existing" and item.session_id and item.stage != "ready"
+                and self.step != "session"):
+            uncertain = True
+        reconciliation = item.reconciliation
+        if isinstance(exc, spawn_directory.DirectoryChanged):
+            uncertain = True
+            reconciliation = reasons.text("reconciliation_needed")
         if uncertain:
             code = c.ErrorCode.RECONCILIATION_REQUIRED
         with self.transaction() as store:
@@ -638,16 +817,14 @@ class Runner:
                 self.item = store.edit(item, "brief failed", delivery_status="failed", delivery_error="delivery_failed",
                                        reason=reason, error=code, parameters=params)
             else:
-                retry = ((not uncertain and self.step in ("preflight", "workspace")
-                          and not isinstance(exc, (Unavailable, InvalidWorkspace, HTTPException)))
-                         or (isinstance(exc, Unavailable) and self.step == "session")
-                         or (isinstance(exc, Occupied) and self.step in ("workspace", "worktree")))
+                retry = retryable(self.step, exc, uncertain=uncertain)
                 self.item = store.edit(item, "failed", stage="failed", last_stage=item.stage, failed_step=self.step,
                                        failure=failure, error=code, reason=reason, retry=retry, parameters=params,
+                                       reconciliation=reconciliation,
                                        session_id=None if retry else item.session_id)
 
 
-def run(view_store, actor, body, *, hub):
+def run(view_store, actor, body, *, hub, api_url: str = ""):
     if not mode.team_enabled(view_store.data_root):
         refuse(c.ErrorCode.TEAM_STOPPED, "Team mode disabled")
     preview = body.get("preview", False)
@@ -661,7 +838,7 @@ def run(view_store, actor, body, *, hub):
         raise HTTPException(422, "Invalid launch parameters") from exc
     if not cmd.request_id.strip():
         raise HTTPException(422, "Missing request_id")
-    terminal = Terminal(view_store, hub)
+    terminal = Terminal(view_store, hub, api_url)
     runners = [Runner(view_store, actor, terminal, cmd, spec, direct)
                for spec, direct in zip(specs, cmd.items, strict=True)]
     if preview:
@@ -674,10 +851,18 @@ def run(view_store, actor, body, *, hub):
                 return snapshot.response(readback(current, json.loads(receipt[1])))
             expire_launches(snapshot)
             plan(snapshot, runners)
-            return Preview(current).response({"items": [
+            settings = registry.settings(current, cmd.project)
+            result = Preview(current).response({"items": [
                 {"parameters": r.parameters(), "key": r.spec.key, "expected": r.selection.expected if r.selection else {},
-                 **r.problem,
+                 **r.problem, **spawn_existing.preview(current, r),
                  **({"fields": r.fields} if r.fields else {})} for r in runners]})
+        for row, runner in zip(result["items"], runners, strict=True):
+            details = spawn_repository.preview(runner, settings, snapshot)
+            row.update(details)
+            if "base_sha" in details:
+                row["expected"].update(details)
+            row.update(reasons.of(row.get("reason")))
+        return result
     # Commit recovery separately so disputed effects remain recorded on conflict.
     with runners[0].transaction() as store:
         _, receipt = store.check_receipt("ops_spawn", body)
@@ -689,19 +874,34 @@ def run(view_store, actor, body, *, hub):
         else:
             packet_owner(store, cmd)
         expire_launches(store)
-    with runners[0].transaction() as store:
+    runner = runners[0]
+    pending = None
+    if cmd.retry and not receipt:
+        with Store.open(runner.root, actor, view_store) as store:
+            old = store.get(c.Item, cmd.retry)
+            if spawn_reconcile.candidate(old):
+                runner.validate_retry(store, old)
+                pending = old
+    with spawn_reconcile.probe(runner, pending) as reason, runner.transaction() as store:
+        if reason and pending:
+            store.expect(store.get(c.Item, pending.id), pending.version)
+            runner.validate_retry(store, pending)
+            return {"launch_id": pending.launch_id, "items": [item_result(pending.model_copy(update={"reason": reason}))]}
         execute = False
 
         def reserve():
             nonlocal execute
             execute = True
             if cmd.retry:
-                owner = retry_owner(store, store.get(c.Item, cmd.retry))
-                try:
-                    runners[0].check(store, reserve=1)
-                except Unavailable as exc:
-                    refuse(c.ErrorCode.CLI_UNAVAILABLE, str(exc), 409)
-                return [runners[0].retry(store, owner, cmd.retry)]
+                old = store.get(c.Item, cmd.retry)
+                owner = runners[0].validate_retry(store, old)
+                if spawn_reconcile.candidate(old):
+                    if pending != old:
+                        refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh before editing", 409)
+                    if not runners[0].resuming:
+                        execute = False
+                        return [spawn_reconcile.ended(store, old).id]
+                return [runners[0].retry(store, owner, old)]
             owner = plan(store, runners)
             launch = store.add(c.Launch, "spawn", request_id=cmd.request_id, project=cmd.project,
                                team_id=cmd.team_id, initiator=actor, defaults=cmd.defaults)
@@ -724,12 +924,16 @@ def run(view_store, actor, body, *, hub):
     for runner in runners:
         if not runner.problem:
             runner.launch()
+    if any(r.spec.workspace.type == "existing" for r in runners):
+        with Store.open(view_store.data_root, actor, view_store, write=False) as current:
+            return {"launch_id": runners[0].item.launch_id,
+                    "items": [item_result(r.item) | spawn_existing.details(current, r.item) for r in runners]}
     return {"launch_id": runners[0].item.launch_id,
             "items": [item_result(runner.item) for runner in runners]}
 
 
 def item_result(item):
-    result = item.model_dump(mode="json")
+    result = c.public(item) | saved_reason(item)
     if item.error == c.ErrorCode.VERSION_CONFLICT and "fields" in item.parameters:
         result["fields"] = item.parameters["fields"]
     return result
@@ -745,5 +949,5 @@ def readback(store, ids):
             if len(ids) == 1:
                 Runner.require_reconciled(store, item)
             item = item.model_copy(update={"retry": False, "error": c.ErrorCode.RECONCILIATION_REQUIRED})
-        items.append(item_result(item))
+        items.append(item_result(item) | spawn_existing.details(store, item))
     return {"launch_id": items[0]["launch_id"], "items": items}

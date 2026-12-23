@@ -103,3 +103,72 @@ def test_startup_work_stays_bounded(tmp_path, monkeypatch):
     assert all(counts[key] <= limit for key, limit in budgets.items()), (dict(counts), budgets)
     # The batch must share attribution reads across all 32 tasks.
     assert warmup["queries"] - cold["queries"] <= 12, (dict(cold), dict(warmup))
+
+
+def test_the_heavy_start_work_waits_for_a_quiet_server_and_runs_one_at_a_time(tmp_path, monkeypatch):
+    from backend import helperbackfill, server
+
+    order: list[str] = []
+    monkeypatch.setattr(helperbackfill, "run_once", lambda *a, **k: order.append("helpers"))
+    monkeypatch.setattr(server, "_when_quiet", lambda stop: order.append("quiet") or not stop.is_set())
+
+    def work(name):
+        def run(root, rest=None):
+            assert server._startup_work.locked() and rest is not None
+            order.append(name)
+        return run
+
+    monkeypatch.setattr(server, "_backfill_turn_times", work("turn times"))
+    monkeypatch.setattr(server, "_backfill_usage", work("usage"))
+    server._backfill_from_logs(tmp_path, stop=Event())
+    assert order == ["helpers", "quiet", "turn times", "usage"]
+    stopped = Event()
+    stopped.set()
+    order.clear()
+    server._backfill_from_logs(tmp_path, stop=stopped)
+    assert order == ["helpers", "quiet"]
+
+
+def test_a_busy_server_is_not_quiet_until_two_calm_samples_or_the_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    from backend import server
+
+    clock = SimpleNamespace(now=0.0, used=0.0)
+    load = iter([1.2, 0.2, 1.0, 0.1, 0.3])
+    samples: list[float] = []
+
+    class Stop:
+        def is_set(self):
+            return False
+
+        def wait(self, seconds):
+            share = next(load, 1.0)
+            samples.append(share)
+            clock.now += seconds
+            clock.used += share * seconds
+            return False
+
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: clock.now, process_time=lambda: clock.used))
+    assert server._when_quiet(Stop()) and samples == [1.2, 0.2, 1.0, 0.1, 0.3]
+    began = clock.now
+    assert server._when_quiet(Stop()) and clock.now - began == server.STARTUP_QUIET_LIMIT_S
+
+
+def test_the_backfill_rests_outside_the_write_gate(tmp_path):
+    from backend import turntimes
+    from tests.conftest import make_chat
+
+    for n in range(3):
+        make_chat(tmp_path, "app", f"cc-{n:08x}", [], session_ref=f"sess-{n}", tool="claude-code")
+        log = tmp_path / "claude" / "p" / f"sess-{n}.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("", encoding="utf-8")
+    steps: list[str] = []
+
+    def gate(write, *, blocking, expected_root):
+        steps.append("gate")
+        return "ran"
+
+    turntimes.backfill(tmp_path, claude_dir=tmp_path / "claude", write_gate=gate, rest=lambda: steps.append("rest"))
+    assert steps == ["gate", "rest"] * 3

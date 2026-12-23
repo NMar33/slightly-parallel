@@ -1,7 +1,7 @@
 """Change responsibility or expiry without touching the physical resource."""
 from fastapi import HTTPException
 
-from . import access, contract as c
+from . import access, contract as c, reasons
 from .graph import name
 from .registry_environment import end_use
 from .store import refuse
@@ -10,8 +10,8 @@ from .store import refuse
 def available(store, item):
     from .registry_transfer import uncertain
 
-    if item.status not in ("active", "review") or store.needs_reconciliation(item):
-        uncertain("Check resource before editing")
+    if item.status not in c.LIVE_STATUSES or store.needs_reconciliation(item):
+        uncertain(reasons.text("check_resource_before_editing"))
 
 
 def authorize(store, item, action, version):
@@ -24,17 +24,28 @@ def authorize(store, item, action, version):
     available(store, item)
 
 
+def needs_stop(store, place, *, writer=True):
+    from .registry_transfer import OPERATOR_INPUT, latest
+
+    return writer and any(seat.workspace_id == place.id and not seat.left_at
+                          and latest(store, seat) == OPERATOR_INPUT for seat in store.all(c.Participation))
+
+
 def movable(store, item, places):
-    from .registry_transfer import latest, uncertain
+    from .registry_transfer import uncertain
 
     for place in places:
-        if item.id not in place.owned:
+        if (place.workspace_type == "existing" and item.id in place.shared
+                and item.kind in ("directory", "worktree") and item.address == place.directory):
+            from .spawn_existing import pending
+            if pending(store, place):
+                refuse(c.ErrorCode.OCCUPIED, "Workspace in use", 409)
+        elif item.id not in place.owned:
             continue
         if place.writer_id or store.needs_reconciliation(place):
             refuse(c.ErrorCode.OCCUPIED, "Hand over the managed workspace first", 409)
-        for seat in store.all(c.Participation):
-            if seat.workspace_id == place.id and not seat.left_at and latest(store, seat) == "operator_input":
-                uncertain("Confirm writer shutdown after operator input")
+        if needs_stop(store, place):
+            uncertain("Confirm writer shutdown after operator input")
 
 
 def releasable(store, project, uses, count):
@@ -77,7 +88,7 @@ def change(store, data):
             participant(store, target, project)
             if item.owner == target:
                 raise HTTPException(422, "Choose another owner")
-            saved = store.edit(item, "transferred", owner=target, notification_key=None)
+            saved = store.edit(item, "transferred", owner=target, status="active", notification_key=None)
         else:
             reason = name(data.get("reason"))
             own = releasable(store, project, uses, count)

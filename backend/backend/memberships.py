@@ -99,7 +99,7 @@ def _read_meta(folder: Path) -> dict[str, Any]:
 def chats_on_disk(root: str | Path, agent: str) -> list[tuple[str, Path, dict[str, Any]]]:
     """``(origin, folder, meta)`` for each chat folder of ``agent``, read
     from the disk (under the lock, not from the store's cache)."""
-    if not agent or agent in {".", ".."} or any(mark in agent for mark in ("/", "\\", ":")):
+    if not chatstore.names_a_folder(agent):
         return []
     out = []
     for _proj, folder in chatstore.folders_of(root, agent, has="meta.json"):
@@ -133,6 +133,29 @@ def origins_of(agents: Iterable[dict[str, Any]]) -> dict[str, tuple[str, ...]]:
         if ag and code and code not in out.setdefault(ag, []):
             out[ag].append(code)
     return {k: tuple(v) for k, v in out.items()}
+
+
+def own_rows(agent: str, rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """An agent's chat rows from the folders that carry its id: a copy filed under
+    another name does not count then. Empty when every chat has to be asked, for no
+    folder carries the id, or one does not say whose it is: where case does not
+    count, that folder may be another agent's."""
+    own = [row for row in rows if row["_folder"] == agent]
+    if not all(row["_says_whose"] for row in own):
+        return []
+    return [row for row in own if str(row["agent_id"] or "") == agent]
+
+
+def fold_disk(root: str | Path, origins: dict[str, tuple[str, ...]], source: Any = None) -> mf.Membership:
+    """The fold of these agents only, from the ledger on disk or a ``source`` already
+    read. With an unreadable ledger each agent has its origin only."""
+    try:
+        rows, cut = (source.rows, source.cut) if source is not None else mf.read(ledger(root))
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("membership ledger unreadable (%s): %s in the origin only", exc,
+                    next(iter(origins)) if len(origins) == 1 else f"{len(origins)} agents")
+        rows, cut = [], 0
+    return mf.fold([r for r in rows if r.get("agent_id") in origins], existing_codes(root), origins, cut)
 
 
 class RequestMembership:
@@ -441,16 +464,7 @@ def agent_view(store: Any, agent: str, *, for_write: bool = False,
                                     if not for_write or str(meta.get("agent_id", agent)) == agent))
     if not origins:
         return unrecorded(agent)
-    try:
-        if request is not None and not for_write:
-            rows, cut = request.source.rows, request.source.cut
-        else:
-            rows, cut = mf.read(ledger(store.data_root))
-    except (OSError, UnicodeDecodeError) as exc:
-        log.warning("membership ledger unreadable (%s): %s writes in its origin only", exc, agent)
-        rows, cut = [], 0
-    one = mf.fold([r for r in rows if r.get("agent_id") == agent], existing_codes(store.data_root),
-                  {agent: origins}, cut)
+    one = fold_disk(store.data_root, {agent: origins}, request.source if request is not None and not for_write else None)
     stay = tuple(o for o in origins if o not in one.left(agent))
     return AgentView(agent, one.members(agent), one.home(agent), one.level(agent), stay)
 

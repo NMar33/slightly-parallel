@@ -1,20 +1,67 @@
 """Check current SP identity and the complete grant chain at the point of use."""
 from datetime import timezone
 
+from fastapi import HTTPException
+
 from .. import clocktime, memberships, msgdeliver
 from .mode import flags
-from . import contract as c
+from . import contract as c, reasons
 from .store import Store, refuse
 
 
 def visible_agent(view, agent_id, project):
-    """Project-scoped identity for Registry conflicts, previews and reads."""
+    """Project-scoped identity for Registry conflicts, previews and reads.
+    The operator is no project member, yet a resource of theirs is not ownerless."""
+    if agent_id == "operator":
+        return agent_id
     return agent_id if agent_id and member(view, agent_id, project) else None
 
 
-def active_seats(store: Store, agent_id: str, session_ref: str) -> list[c.Participation]:
-    return [p for p in store.all(c.Participation)
+def seat_index(store: Store):
+    index = {}
+    for seat in store.all(c.Participation):
+        index.setdefault((seat.agent_id, seat.session_ref), []).append(seat)
+    return index
+
+
+def active_seats(store: Store, agent_id: str, session_ref: str, *, index=None) -> list[c.Participation]:
+    seats = store.all(c.Participation) if index is None else index.get((agent_id, session_ref), ())
+    return [p for p in seats
             if p.agent_id == agent_id and p.session_ref == session_ref and p.left_at is None]
+
+
+def serves(team, project):
+    """Whether this team works in the project now."""
+    return project in team.projects and team.status != "archived"
+
+
+def active_member(store: Store, agent_id: str, session_ref: str, project: str, *, index=None) -> bool:
+    seats = active_seats(store, agent_id, session_ref, index=index)
+    if not seats:
+        return False
+    binding = member_binding(store.view_store, agent_id, project)
+    if not binding or binding[0]["session_ref"] != session_ref:
+        return False
+    for seat in seats:
+        team = store.get(c.Team, store.get(c.Hub, seat.hub_id).team_id)
+        if serves(team, project):
+            return True
+    return False
+
+
+class MembershipFacts(c.Model):
+    active_member: bool = False
+    replacement: c.Replacement | None = None
+
+
+def membership_facts(store: Store, agent: str, session: str, project: str, *, index=None) -> MembershipFacts:
+    active = active_member(store, agent, session, project, index=index)
+    replacement = store.replacement(agent, session, project)
+    if replacement:
+        binding = member_binding(store.view_store, agent, project)
+        if not binding or binding[0]["session_ref"] != session:
+            replacement = None
+    return MembershipFacts(active_member=active, replacement=replacement)
 
 
 def member(view_store, agent_id, project):
@@ -22,14 +69,47 @@ def member(view_store, agent_id, project):
     return binding[0] if binding else None
 
 
+class OneReading:
+    """A view whose chats and membership ledger are read once, for an answer about many agents.
+
+    Asked one by one, each agent costs a search through every chat: with 350 chats
+    a page took minutes. Use it for a single answer, never for a decision that writes."""
+
+    def __init__(self, view):
+        self._view = view
+        self._fold = None
+
+    def __getattr__(self, name):
+        return getattr(self._view, name)
+
+    def projects_of(self, agent_id):
+        """The agent's projects, as ``memberships.agent_view(for_write=True)`` gives them."""
+        if self._fold is None:
+            chats = {}
+            for row in self._view.captured_agents():
+                chats.setdefault(str(row["agent_id"] or ""), []).append(row)
+            self._origins = memberships.origins_of(
+                row for agent, rows in chats.items() for row in memberships.own_rows(agent, rows) or rows)
+            self._fold = memberships.fold_disk(self._view.data_root, self._origins)
+        return self._fold.members(agent_id) if agent_id in self._origins else None
+
+
+def projects_of(view_store, agent_id):
+    known = view_store.projects_of(agent_id) if isinstance(view_store, OneReading) else None
+    if known is None:
+        current = memberships.agent_view(view_store, agent_id, for_write=True)
+        known = current.members if current else ()
+    return known
+
+
 def member_binding(view_store, agent_id, project):
-    current = memberships.agent_view(view_store, agent_id, for_write=True)
-    if not current or project not in current.members:
+    members = projects_of(view_store, agent_id)
+    if project not in members:
         return None
     meta = msgdeliver.chat_meta(view_store.data_root, agent_id)
     if not meta or meta.get("helper") or meta.get("agent_id") != agent_id or not meta.get("session_ref"):
         return None
-    return meta, current.members
+    return meta, members
 
 
 def authentic(store: Store, grant: c.Grant) -> bool:
@@ -108,6 +188,13 @@ def covers(grant, action, team_id, role_id, model, count):
     return True
 
 
+def stopped(team: c.Team, action: str) -> str | None:
+    """Why a team's own state rules out an action, whoever asks."""
+    if team.status == "archived":
+        return "Team is archived"
+    return "Team is paused" if team.status == "paused" and action in ("spawn", "issue") else None
+
+
 def require(store: Store, project: str, action: c.Action, *, team_id=None,
             role_id=None, model=None, count=1, work_only=False, team_wide=False, replacing=None) -> c.Grant | None:
     view = store.view_store
@@ -116,15 +203,15 @@ def require(store: Store, project: str, action: c.Action, *, team_id=None,
     enabled = flags(view.data_root, project, store=store)
     registry_action = action == "create_resource" or action == "transfer" and not work_only
     if not (enabled.registry if registry_action else enabled.team):
-        refuse(c.ErrorCode.TEAM_STOPPED, "Registry is off" if registry_action else "Team mode is off", 409)
+        refuse(c.ErrorCode.TEAM_STOPPED, reasons.text("registry_off_in", project=project) if registry_action else "Team mode is off", 409)
     if store.actor != "operator" and not member(view, store.actor, project):
         refuse(c.ErrorCode.NO_MEMBERSHIP, "Project membership required")
     if team_id:
         team = store.find(c.Team, team_id)
         if not team or project not in team.projects:
             refuse(c.ErrorCode.FORBIDDEN, "Team unavailable")
-        if team.status == "archived" or team.status == "paused" and action == "spawn":
-            refuse(c.ErrorCode.TEAM_STOPPED, "Team is not active", 409)
+        if reason := stopped(team, action):
+            refuse(c.ErrorCode.TEAM_STOPPED, reason, 409)
     if store.actor == "operator":
         return None
     now = clocktime.now().astimezone(timezone.utc)
@@ -135,3 +222,20 @@ def require(store: Store, project: str, action: c.Action, *, team_id=None,
             return grant
     refuse(c.ErrorCode.FORBIDDEN, f"An active {action} grant is required")
     return None
+
+
+def require_all(store: Store, project: str, team_id: str, action: c.Action, **scope) -> c.Grant | None:
+    """The right in each project of a shared team. A grant covers one project, so each needs its own.
+
+    The team's structure and state take this check. Work, requests, launches and roles in one project take ``require``."""
+    grant = require(store, project, action, team_id=team_id, **scope)
+    for other in store.get(c.Team, team_id).projects:
+        if other == project:
+            continue
+        try:
+            require(store, other, action, team_id=team_id, **scope)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            refuse(c.ErrorCode.FORBIDDEN, reasons.text("right_in_every_project", project=other))
+    return grant

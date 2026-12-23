@@ -26,7 +26,13 @@ def world(tmp_path):
             "agent_id": agent, "project": "app", "session_ref": name, "name": name, "tool": "codex",
         }), encoding="utf-8")
     (tmp_path / "projects/app/goals.csv").write_text("id,goal_text\n", encoding="utf-8")
-    return SimpleNamespace(data_root=tmp_path, captured_agents=lambda agent: [{"project": "app"}])
+
+    def captured(agent=""):
+        """As the real store: one agent's chats, or everybody's."""
+        chats = (tmp_path / "projects" / "app" / "chats").iterdir()
+        return [{"agent_id": key, "project": "app", "_folder": key, "_says_whose": True} for key in ([agent] if agent else sorted(p.name for p in chats))]
+
+    return SimpleNamespace(data_root=tmp_path, captured_agents=captured)
 
 
 def test_snapshot(world):
@@ -210,3 +216,91 @@ def test_server_recovers_working_state(world):
         assert "Sol" in (folder / "roles.json").read_text()
         with Store.open(root, "operator") as store:
             assert store.get(c.Team, team.id) == team
+
+
+def test_chat_roles_are_read_once(world, monkeypatch):
+    """The cost of the shared role file must not grow with the team."""
+    from backend import agent_roles
+    from backend.agentops import commands, snapshot
+    from tests.conftest import make_chat
+
+    root = world.data_root
+    people = [ATLAS, NOVA, *(f"ag-000001{n:02d}" for n in range(10))]
+    sessions = {ATLAS: "Atlas", NOVA: "Nova"}
+    for agent in people[2:]:
+        make_chat(root, "app", agent, [], session_ref=agent)
+    world.view_mtime, world.projects = 1, [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in people]
+    app_settings.save(root, {SETTING: True})
+
+    def edit(key, changes, **team):
+        return commands.run(world, "operator", "ops_graph", {
+            "project": "app", "request_id": key, "changes": changes, **team})
+
+    def answers():
+        result = [snapshot.read(world, "app").model_dump(mode="json")]
+        for agent in (ATLAS, NOVA):
+            result.append(commands.read_own(world, agent, {"project": "app", "session_id": sessions[agent]}))
+        return result
+
+    reads = []
+    original = agent_roles.safe_read_json
+    monkeypatch.setattr(agent_roles, "safe_read_json", lambda path: reads.append(path.name) or original(path))
+    made = edit("team", [{"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Lead"},
+                         {"op": "join", "hub_id": "lead", "to": ATLAS},
+                         {"op": "hub", "key": "work", "purpose": "work", "name": "Work", "manager_id": "lead"},
+                         {"op": "join", "hub_id": "work", "to": NOVA}], name="Atlas")
+
+    def counted():
+        reads.clear()
+        got = answers()
+        return got, len(reads)
+
+    _, few = counted()
+    edit("grow", [{"op": "join", "hub_id": made["ids"]["work"], "to": agent} for agent in people[2:]],
+         team_id=made["team_id"], expected_version=1)
+    fresh, many = counted()
+    assert few == many == 3  # one for each of the three answers
+
+    with monkeypatch.context() as patch:
+        # The same answers with a separate read for each question, as before.
+        shared = agent_roles.assignments
+        patch.setattr(agent_roles, "assignments", lambda root, store=None: shared(root))
+        assert answers() == fresh and len(reads) > len(people)
+
+    file = root / agent_roles.ASSIGNMENTS
+    for role in ("critic", "worker"):
+        file.write_text(json.dumps({NOVA: {"role": role, "project": "app", "session_ref": "Nova"}}), encoding="utf-8")
+        operator, _, own = answers()
+        for answer in (operator, own):
+            bound, = (r for r in answer["objects"] if r["type"] == "AgentRole")
+            assert (bound["agent_id"], bound["role_id"]) == (NOVA, role)
+    file.write_text("{", encoding="utf-8")
+    assert answers() == fresh
+
+
+def test_added_duties_follow_the_role(world):
+    """A personal value replaces the role's field. Added instructions come after it and keep the role current."""
+    from backend.agent_roles import current_role
+
+    app_settings.save(world.data_root, {SETTING: True})
+
+    def duties():
+        return current_role(world.data_root, ATLAS, "app", "Atlas")["duties"]
+
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        role = store.add(c.Role, "role", name="Vega", fields={"duties": ["Read", "Write"], "added_duties": "Sol"})
+        bound = roles.assign(store, ATLAS, "Atlas", role.id, {"added_duties": ["Ask Nova", " ", 7]})
+    assert duties() == ("Read", "Write", "Ask Nova")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        store.edit(store.get(c.Role, role.id), "role", fields={"duties": ["Read twice"]})
+        bound = roles.assign(store, ATLAS, "Atlas", role.id, {"added_duties": "Ask Sol"}, expected_version=bound.version)
+    assert duties() == ("Read twice", "Ask Sol")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        fields, sources = roles.effective(store.get(c.Role, role.id), bound.overrides)
+        assert fields["duties"] == ["Read twice"] and sources["added_duties"] == "agent"
+        bound = roles.assign(store, ATLAS, "Atlas", role.id, {"duties": "Only this"}, expected_version=bound.version)
+    assert duties() == ("Only this", "Ask Sol")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        roles.assign(store, ATLAS, "Atlas", role.id, {"added_duties": None, "duties": None}, expected_version=bound.version)
+    assert duties() == ("Read twice",)

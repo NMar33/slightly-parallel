@@ -401,6 +401,8 @@ def test_fast_head_shares_strict_git_entry_parser_with_gitmirror(tmp_path: Path,
     assert gitwork._fast_head(wt) == wt_sha
     assert gitwork._fast_head(sub) == sub_sha
     assert gitwork._fast_head(sep_work) == sep_sha
+    assert gitwork.head_commit(repo) == ("refs/heads/feature/@/fix", repo_sha)
+    assert gitwork.head_commit(wt) == ("refs/heads/wt/@/side", wt_sha)
 
     # Tab after "ref:" uses the same shared HEAD parser as gitmirror._require_valid_gitdir.
     (repo / ".git" / "HEAD").write_bytes(b"ref:\trefs/heads/feature/@/fix\n")

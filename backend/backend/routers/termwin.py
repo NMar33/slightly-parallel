@@ -262,7 +262,10 @@ def terminal_project_agents(request: Request, response: Response, project: str =
     «Agents» page — name, tool, resumable, last activity, the operator's
     turn times of the last two weeks (agentlist.project_agents)."""
     _private_read(request, response, "the project's chats")
-    return {"agents": agentlist.project_agents(store, project), "days": agentlist.TIMES_DAYS}
+    from ..agentops import restore_active
+    agents = agentlist.project_agents(store, project)
+    restore_active.annotate(store, agents, project=project)
+    return {"agents": agents, "days": agentlist.TIMES_DAYS}
 
 
 @router.get("/api/terminal/project-agents/{agent_id}/preview")

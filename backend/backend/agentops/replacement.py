@@ -3,8 +3,8 @@ from contextlib import contextmanager, nullcontext
 
 from fastapi import HTTPException
 
-from .. import msgdeliver
-from . import access, mode, permissions, pool, requests, roles
+from .. import msgdeliver, termlib
+from . import access, mode, permissions, pool, reasons, requests, roles
 from . import contract as c
 from .store import refuse
 
@@ -14,6 +14,25 @@ def terminal_id(store, seat):
     if (meta and meta.get("agent_id") == seat.agent_id and meta.get("session_ref") == seat.session_ref):
         return meta.get("terminal")
     return None
+
+
+def presence(root, hub, seat, seen=None):
+    """What is known of the previous session. Reads every terminal: never under the journal's lock."""
+    from .registry_transfer import stopped
+    from .spawn_reconcile import live_agent
+
+    meta = msgdeliver.chat_meta(root, seat.agent_id) or {}
+    ended, why = None, reasons.text("stop_unconfirmed")
+    if hub and meta.get("session_ref") == seat.session_ref:
+        try:
+            if (live_agent(root, hub, seat.agent_id, meta.get("tool"))
+                    or termlib.running_resume_refs({seat.session_ref})):
+                ended, why = False, reasons.text("previous_agent_still_running")
+            elif stopped(root, hub, seat, meta.get("project"), seen):
+                return {"session_stopped": True}
+        except (HTTPException, OSError, RuntimeError, ValueError):
+            pass
+    return {"session_stopped": ended, "stop_reason": why, **reasons.named("stop_reason", why)}
 
 
 def barrier(view, actor, data, hub):
@@ -61,17 +80,15 @@ def registry_api():
 
 def authorize(store, project, old, target=None):
     hub = pool.address(store, project, old.hub_id, issuing=False)
-    access.require(store, project, "graph", replacing=old, team_id=hub.team_id)
+    team = store.get(c.Team, hub.team_id)
+    access.require_all(store, project, team.id, "graph", replacing=old)
     if hub.purpose == "coordinate" and store.actor != "operator":
         manager = pool.address(store, project, hub.manager_id) if hub.manager_id else None
         if (not manager or store.actor in (old.agent_id, target)
                 or not pool.eligible(store, project, manager, store.actor)):
             refuse(c.ErrorCode.FORBIDDEN, "Only the managing hub or operator may replace a coordinator")
     old_role = roles.visible(store, project, old.agent_id, old.session_ref) if old.session_ref else None
-    access.require(store, project, "graph", replacing=old, team_id=hub.team_id, role_id=old_role.role_id if old_role else "")
-    team = store.get(c.Team, hub.team_id)
-    if team.projects != [project]:
-        refuse(c.ErrorCode.FORBIDDEN, "Check every project before replacing a shared seat")
+    access.require_all(store, project, team.id, "graph", replacing=old, role_id=old_role.role_id if old_role else "")
     if old.left_at:
         raise HTTPException(409, "Participation ended")
     return hub, team, old_role
@@ -83,6 +100,8 @@ def project_place(store, old, project):
     place = store.get(c.Workspace, old.workspace_id)
     if place.project != project:
         refuse(c.ErrorCode.FORBIDDEN, "Workspace outside project")
+    if place.workspace_type == "existing":
+        return None
     if not place.owned and not place.writer_id and not place.repository and not place.ref and not any(
             store.get(c.Workspace, place.id, version).writer_id for version in range(1, place.version)):
         return place
@@ -91,7 +110,7 @@ def project_place(store, old, project):
 
 def transferable(shared):
     if shared:
-        refuse(c.ErrorCode.FORBIDDEN, "Общий каталог проекта, не передаётся", 409)
+        refuse(c.ErrorCode.FORBIDDEN, reasons.text("shared_project_directory"), 409)
 
 
 def add_actions(store, project, old, actions):
@@ -133,8 +152,8 @@ def replace(store, data, terminal, frozen_sid=None):
     session = meta["session_ref"]
     role = roles.visible(store, project, target, session)
     if data.get("role_id"):
-        role = promote(store, data, hub, role, session, old)
-    access.require(store, project, "graph", replacing=old, team_id=hub.team_id, role_id=role.role_id if role else "")
+        role = promote(store, data, team, role, session, old)
+    access.require_all(store, project, team.id, "graph", replacing=old, role_id=role.role_id if role else "")
     if hub.role_ids and (not role or role.role_id not in hub.role_ids):
         raise HTTPException(409, "Role incompatible with hub")
     shared = project_place(store, old, project)
@@ -143,7 +162,7 @@ def replace(store, data, terminal, frozen_sid=None):
     new = store.add(c.Participation, "replacement", agent_id=target, session_ref=session,
                     hub_id=hub.id, joined_at=c.timestamp(), availability="available", capacity=old.capacity,
                     workspace_id=shared.id if shared else None)
-    unfinished = any(j.participation_id == old.id and j.status not in ("completed", "cancelled")
+    unfinished = any(j.participation_id == old.id and j.status not in c.ENDED
                      for j in store.all(c.Assignment))
     reviews = {r.id for r in store.all(c.Request) if r.to_hub == old.hub_id}
     reviewing = any(a.executor == old.agent_id and a.status != "closed" and a.request_id in reviews
@@ -151,11 +170,13 @@ def replace(store, data, terminal, frozen_sid=None):
     place = None
     registry = mode.flags(store.view_store.data_root, project, store=store).registry
     moving = bool(not shared and old.workspace_id and registry and data.get("transfer", True))
-    if unfinished or reviewing or moving:
-        for binding in (old_role, role):
-            access.require(store, project, "transfer", replacing=old, team_id=team.id,
-                           role_id=binding.role_id if binding else "", work_only=not moving)
-    separate = "Use a separate copy. Unsaved changes may remain with the previous writer."
+    for binding in (old_role, role):
+        role_id = binding.role_id if binding else ""
+        if unfinished or reviewing:  # The work may lie in any project of the team, the workspace only in this one.
+            access.require_all(store, project, team.id, "transfer", replacing=old, role_id=role_id, work_only=True)
+        if moving:
+            access.require(store, project, "transfer", team_id=team.id, replacing=old, role_id=role_id)
+    separate = reasons.text("use_separate_copy")
     if unfinished and not shared and not moving and not data.get("preview") and data.get("transfer", True):
         refuse(c.ErrorCode.RECONCILIATION_REQUIRED, separate, 409, separate_copy=True)
     if moving:
@@ -172,35 +193,35 @@ def replace(store, data, terminal, frozen_sid=None):
         store.edit(grant, "participation ended", revoked_at=c.timestamp())
     issued = None
     if "grant" in data:
-        proposal = permissions.issue(store, project, target, session, data["grant"] | {"participation_id": new.id})
-        issued = store.add(c.Grant, "granted", **proposal.model_dump(exclude={"id", "version"})).id
+        issued = permissions.issue(store, project, target, session, data["grant"] | {"participation_id": new.id}).id
     jobs, returned = obligations(store, old, new, data)
     saved = store.edit(team, "replaced")
     pool.dispatch(store, project)
-    notice = None if registry else "Ресурсы не передаются, Registry выключен"
+    notice = None if registry else reasons.text("resources_stay_registry_off")
     if shared:
-        notice = "Общий каталог: прежний участник технически может продолжать писать, SP это не останавливает"
-    previous = old.agent_id if pool.valid(store, project, old) else None
+        notice = reasons.text("previous_participant_can_write")
+    next_step = separate if unfinished and not shared and (not moving or data.get("preview")) else None
+    previous = old.agent_id if pool.present(store, team, old) else None
     return {"participation_id": new.id, "previous": previous, "to": target, "team_id": team.id,
             "version": saved.version, "projects": team.projects, "assignments": jobs, "requests": returned,
             "separate_copy": bool(unfinished and not shared and not moving),
             "stop_required": bool(moving and place and place["writer"] and data.get("preview")),
-            "next_step": separate if unfinished and not shared and (not moving or data.get("preview")) else None,
-            "resource_notice": notice, "session_stopped": None,
+            "next_step": next_step, **reasons.named("next_step", next_step),
+            "resource_notice": notice, **reasons.named("resource_notice", notice), "session_stopped": None,
             "workspace": place, "grant_id": issued, "ended": [g.id for g in ended],
             "dependent_ids": sorted(dependent), "awaiting_acceptance": bool(jobs)}
 
 
-def promote(store, data, hub, previous, session, old):
+def promote(store, data, team, previous, session, old):
     project, target = data["project"], data["to"]
     key = data["role_id"]
-    access.require(store, project, "graph", replacing=old, team_id=hub.team_id, role_id=key)
+    access.require_all(store, project, team.id, "graph", replacing=old, role_id=key)
     if previous:
-        access.require(store, project, "graph", replacing=old, team_id=hub.team_id, role_id=previous.role_id)
+        access.require_all(store, project, team.id, "graph", replacing=old, role_id=previous.role_id)
         store.expect(previous, data.get("role_version"))
     if not previous or previous.role_id != key:
         seats = {s.id for s in store.all(c.Participation) if s.agent_id == target and not s.left_at}
-        if (any(j.participation_id in seats and j.status not in ("completed", "cancelled")
+        if (any(j.participation_id in seats and j.status not in c.ENDED
                 for j in store.all(c.Assignment))
                 or any(a.executor == target and a.status != "closed" for a in store.all(c.Attempt))):
             raise HTTPException(409, "Resolve existing assignments before promotion")
@@ -211,6 +232,8 @@ def promote(store, data, hub, previous, session, old):
 
 
 def move_workspace(store, old, new, terminal, data):
+    from .registry_transfer import existing_writer
+
     api = registry_api()
     place = api.workspace(store, old)
     if not place or place.project != data["project"] or any(
@@ -218,12 +241,14 @@ def move_workspace(store, old, new, terminal, data):
             for p in store.all(c.Participation)):
         refuse(c.ErrorCode.OCCUPIED, "Separate shared workspace before transfer", 409)
     store.expect(place, data.get("workspace_version"))
+    # A reader hands over its use of an existing folder. It never had the right to write.
+    reader = place.workspace_type == "existing" and not existing_writer(store, place)
     if not data.get("preview"):
         stopped = api.stop_writer(store, old, expected_version=place.version, hub=terminal)
         if stopped.id != place.id or stopped.writer_id is not None:
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Stop unconfirmed", 409)
         place = api.transfer(store, old, new, expected_version=stopped.version)
-        if place.id != old.workspace_id or place.writer_id != new.agent_id:
+        if place.id != old.workspace_id or place.writer_id != (None if reader else new.agent_id):
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Transfer unconfirmed", 409)
     store.edit(new, "workspace", workspace_id=place.id)
     return {"id": place.id, "writer": place.writer_id, "owned": place.owned, "shared": place.shared}
@@ -232,13 +257,14 @@ def move_workspace(store, old, new, terminal, data):
 def obligations(store, old, new, data):
     jobs, returned = [], []
     for job in store.all(c.Assignment):
-        if job.participation_id != old.id or job.status in ("completed", "cancelled"):
+        if job.participation_id != old.id or job.status in c.ENDED:
             continue
-        if store.get(c.Work, job.work_id).project != data["project"]:
-            refuse(c.ErrorCode.FORBIDDEN, "Assignment outside project")
-        store.edit(job, "handover", status="cancelled", reason="Replaced")
+        scope = store.get(c.Work, job.work_id).project
+        if not pool.valid(store, scope, new):
+            refuse(c.ErrorCode.NO_MEMBERSHIP, reasons.text("successor_outside_project", project=scope))
+        store.edit(job, "handover", status="cancelled", reason=reasons.text("replaced"))
         successor = store.add(c.Assignment, "handover", participation_id=new.id, work_id=job.work_id,
-                              status="sent", start="wait", reason=data.get("brief") or "Handover")
+                              status="sent", start="wait", reason=data.get("brief") or reasons.text("handover"))
         jobs.append(successor.id)
         for request in store.all(c.Request):
             if request.assignment_id == job.id and request.status in ("queued", "assigned", "handover", "escalated"):
@@ -252,41 +278,24 @@ def obligations(store, old, new, data):
     return jobs, returned
 
 
-def pending(store, project):
-    """A sent assignment survives a failure between the handover and delivery."""
-    for key, job_id in store._state.handovers.items():
-        job = store.get(c.Assignment, job_id)
-        if job.status != "sent":
-            continue
-        seat = store.get(c.Participation, job.participation_id)
-        work = store.get(c.Work, job.work_id)
-        if project is not None and work.project != project:
-            continue
-        hub = store.get(c.Hub, seat.hub_id)
-        team = store.get(c.Team, hub.team_id)
-        if team.status != "active" or not pool.valid(store, work.project, seat):
-            continue
-        yield key, job, work, seat
+def holder(store, request, seats):
+    """Who of these holds the work a review was asked for: its assignment, or after a handover the one that took it on."""
+    here = {seat.id: seat for seat in seats}
+    later = [job for job in store.all(c.Assignment) if job.work_id == request.work_id and job.status not in c.ENDED]
+    jobs = [store.get(c.Assignment, request.assignment_id), *reversed(later)]
+    return next((here[job.participation_id] for job in jobs
+                 if job.status != "cancelled" and job.participation_id in here), None)
 
 
-def notify(store, project):
-    from itertools import islice
-    from . import lifecycle
-
-    for key, job, work, seat in islice(pending(store, project), 100):
-        lines = [work.goal, job.reason or "", f"Assignment {job.id}, hub {seat.hub_id}. Accept first, wait for go."]
-        if seat.workspace_id:
-            lines.append(store.get(c.Workspace, seat.workspace_id).directory)
-        if work.revision:
-            lines.append(work.revision.model_dump_json())
-        for old in store.all(c.Assignment):
-            if old.work_id == work.id and old.reason == "Replaced" and old.waiting_for:
-                lines.append(old.waiting_for.model_dump_json())
-        for request in store.all(c.Request):
-            if request.work_id != work.id or request.from_hub != seat.hub_id:
-                continue
-            lines.append(f"{request.to_hub} {request.id} R{request.round} {request.status}")
-            for attempt in store.all(c.Attempt):
-                if attempt.request_id == request.id and attempt.outcome == "changes":
-                    lines.extend(attempt.findings)
-        lifecycle.record(store, work.project, seat.agent_id, "\n".join(lines), key)
+def handed_over(store, work, seat):
+    """What a successor needs beside the assignment itself."""
+    lines = [old.waiting_for.model_dump_json() for old in store.all(c.Assignment)
+             if old.work_id == work.id and reasons.find(old.reason).get("reason_code") == "replaced" and old.waiting_for]
+    for request in store.all(c.Request):
+        if request.work_id != work.id or request.from_hub != seat.hub_id:
+            continue
+        lines.append(f"{request.to_hub} {request.id} R{request.round} {request.status}")
+        for attempt in store.all(c.Attempt):
+            if attempt.request_id == request.id and attempt.outcome == "changes":
+                lines.extend(attempt.findings)
+    return lines

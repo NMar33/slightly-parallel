@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import setup_commands
 from backend import config, gitwork, termlib
 from backend.routers import setup as setup_router
 from backend.server import create_app
@@ -215,7 +216,7 @@ def _strings(value):
 
 def test_the_opencode_plugin_holds_a_path_with_a_quote_as_text(tmp_path: Path) -> None:
     odd = tmp_path / "it's'; process.exit(1); '"
-    text = setup_router._compose_opencode_plugin("alpha", odd)
+    text = setup_commands.compose_opencode_plugin("alpha", odd)
     block = text[text.index("const SP = {"):]
     block = block[: block.index("}") + 1]
     assert f"dataRoot: {__import__('json').dumps(str(odd))}," in block

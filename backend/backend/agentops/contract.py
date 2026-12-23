@@ -6,9 +6,10 @@ Use model_dump(mode="json") for snapshots and model_validate for reads.
 from typing import Literal
 from enum import StrEnum
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, PositiveInt, StrictInt, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, PositiveInt, StrictInt, field_validator, model_validator
 
 from .. import app_settings, clocktime, membership_fold, msgledger
+from . import reasons
 
 
 class Check(StrEnum):
@@ -45,7 +46,15 @@ Operation = Literal[
 ]
 Start = Literal["go", "wait"]
 Delivery = Literal["soft", "normal", "hard"]
-WorkspaceType = Literal["project", "worktree"]
+# Why an assignment changed when its message arrived. It alters nothing its agent decides on.
+DELIVERED = "delivered"
+# What a subscription can wait for: one request's end, or every required review passing on one revision.
+SubscriptionEvent = Literal["completed", "escalated", "checks_passed"]
+# An assignment its agent has been told about, or will be, and has not accepted.
+UNTAKEN = ("sent", "delivered")
+ENDED = ("completed", "cancelled")  # An assignment nobody works on any more.
+WorkspaceType = Literal["project", "worktree", "directory", "existing"]
+WorkspaceState = Literal["present", "changed", "missing", "unknown"]
 Mode = Literal["new", "fork", "inherit"]
 Action = Literal[
     "graph", "manage", "spawn", "delegate", "redelegate", "catalog",
@@ -68,7 +77,15 @@ class Command(Model):
     expected_version: PositiveInt | None = None
 
 
+class Replacement(Model):
+    successor_name: str | None = None
+    successor_id: str | None
+    at: AwareDatetime
+
+
 class Agent(Model):
+    active_member: bool = False
+    replacement: Replacement | None = None
     agent_id: str
     session_ref: str
     home: str
@@ -380,18 +397,50 @@ class Workspace(Record):
     repository: str | None = None
     ref: str | None = None
     base_sha: str | None = None
+    temporary: bool = False
+
+
+ScanKind = Literal["branch", "worktree", "directory"]
+SCAN_STATUSES = ("ok", "partial", "error", "not_run")
+MISSING = "missing"
+
+
+class ScanCandidate(Model):
+    kind: ScanKind
+    address: str
+    repository: str | None = None
+    released_at: AwareDatetime | None = None
+
+
+class ScanNotice(Model):
+    recipients: list[str] = Field(min_length=1)
+    missing: StrictInt = Field(ge=0)
+    found: StrictInt = Field(ge=0)
+    unregistered: StrictInt = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_notice(self):
+        if (not all(key.strip() for key in self.recipients) or len(set(self.recipients)) != len(self.recipients)
+                or not (self.missing or self.found or self.unregistered)):
+            raise ValueError("A scan notice requires distinct recipients and new discrepancies")
+        return self
+
+
+LIVE_STATUSES = frozenset({"active", "review"})
 
 
 class Resource(Record):
+    ref: str | None = None
     project: str
     repository: str | None = None
-    kind: Literal["branch", "worktree", "directory", "environment"]
+    kind: Literal[ScanKind, "environment"]
     address: str
     purpose: str
     creator: str | None
     owner: str | None
     created_at: AwareDatetime
     expires_at: AwareDatetime | None = None
+    # Reserved for legacy records. New scan candidates live on Observation.candidates.
     status: Literal["candidate", "active", "review", "released"]
     work_ids: list[str] = []
     discrepancy: str | None = None
@@ -422,6 +471,18 @@ class Observation(Record):
     intent_id: str | None = None
     external_id: str | None = None
     notification_key: str | None = None
+    candidates: list[ScanCandidate] | None = None
+    scan_notice: ScanNotice | None = None
+
+    @model_validator(mode="after")
+    def check_scan(self):
+        if self.candidates is not None or self.scan_notice is not None:
+            prefix, _, rest = self.fact.partition(":")
+            status, _, count = rest.partition(":")
+            if (self.source != "timer" or not self.external_id or self.intent_id is not None
+                    or prefix != "scan" or status not in SCAN_STATUSES or not count.isdecimal()):
+                raise ValueError("Scan data requires a project scan observation")
+        return self
 
 
 class Event(Model):
@@ -461,6 +522,17 @@ class Block(Model):
     code: ErrorCode
     reason: str
     next_step: str | None = None
+    reason_code: str | None = None
+    reason_args: dict[str, str] = {}
+    next_step_code: str | None = None
+    next_step_args: dict[str, str] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def name_reason(cls, data):
+        if not isinstance(data, dict):
+            return data
+        return reasons.of(data.get("reason"), data.get("next_step")) | data
 
 
 class Actions(Model):
@@ -502,3 +574,11 @@ class Snapshot(Model):
     actions: dict[str, Actions] = {}
     states: dict[str, State] = {}
     scan: Fields | None = None
+
+
+_PRIVATE = {Observation: {"scan_notice"}, Item: {"parameters": {"directory_identity", "terminal_identity"}}}
+
+
+def public(record: Record) -> Fields:
+    """Keep internal delivery and directory checks out of API records."""
+    return record.model_dump(mode="json", exclude=_PRIVATE.get(type(record)))

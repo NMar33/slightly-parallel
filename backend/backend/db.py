@@ -35,7 +35,7 @@ import duckdb
 from . import request_profile
 from .csvio import csv_escape
 from .file_safety import given_path
-from . import chatstore, membership_fold
+from . import chatstore, membership_fold, memberships
 from .data_root import home_data_root, named_data_root
 from .entities import ENTITIES, LEDGERS, Entity
 from .hookshared import BOARD_LANES_FILE
@@ -552,6 +552,9 @@ class ViewStore:
         self._chats_sig: tuple | None = None
         # chat path → (its stat and settings, its sessions); see _derive.
         self._chat_cache: dict[str, tuple[tuple, list]] = {}
+        # chat path → its sessions with what each was made from; a chat that
+        # gains a turn makes only its last one again (sessions.group_sessions).
+        self._built_chats: dict[str, dict[str, tuple[bytes, Any]]] = {}
         # The published per-chat tables as blocks, one per chat in the order
         # _derive reads them: (chat, its parse from _chat_cache, the turn its
         # commands act from, rows per table). A build replaces only the blocks
@@ -1572,6 +1575,11 @@ class ViewStore:
             self._build_done_at = time.monotonic()
             self._build_cv.notify_all()
 
+    @property
+    def published_revision(self) -> int:
+        """Counts the publications: one for every chat write and every rebuild."""
+        return self._published.revision
+
     def chat_entries(self) -> dict[str, list[Any]] | None:
         """Each signed chat file behind the published chat tables — {key:
         [project, agent, file name, path, mtime, size]} — or None when the
@@ -1737,7 +1745,8 @@ class ViewStore:
             hit = self._chat_cache.get(key)
             if hit is None or hit[0] != sig:
                 parsed_at = time.perf_counter()
-                hit = (sig, derive_sessions([(project, agent_id, chat_path)], gap_minutes=gap))
+                hit = (sig, derive_sessions([(project, agent_id, chat_path)], gap_minutes=gap,
+                                            built=self._built_chats.setdefault(key, {})))
                 if self._gentle and self._requested == self._building_for:
                     # The warm build gives the interpreter back to the
                     # requests after each chat — only while no build waits
@@ -1747,6 +1756,7 @@ class ViewStore:
             blocks.append((key, hit, muted.get(agent_id, 0)))
             rows.extend(hit[1])
         self._chat_cache = kept
+        self._built_chats = {key: built for key, built in self._built_chats.items() if key in kept}
 
         # Near-duplicate clustering, once, across every project's log. A
         # prompt is re-sent with a line changed far more often than byte
@@ -2184,8 +2194,7 @@ class ViewStore:
                 obj = self._read_meta(meta_path)
                 if obj is None:
                     continue
-                obj.setdefault("agent_id", meta_path.parent.name)
-                if agent and str(obj["agent_id"] or "") != agent:
+                if agent and str(obj.get("agent_id", meta_path.parent.name) or "") != agent:
                     continue
                 agents.append(self._agent_of(obj, meta_path, pf.code))
         return agents
@@ -2193,6 +2202,7 @@ class ViewStore:
     @staticmethod
     def _agent_of(obj: dict[str, Any], meta_path: Path, code: str) -> dict[str, Any]:
         """A chat's meta.json as an agent row."""
+        says_whose = "agent_id" in obj
         # Normalise + fill defaults so response models never explode.
         obj.setdefault("agent_id", meta_path.parent.name)
         obj.setdefault("agent_name", obj["agent_id"])
@@ -2215,6 +2225,7 @@ class ViewStore:
         obj.setdefault("schema_version", 1)
         obj["_chat_path"] = str(meta_path.parent / "chat.md")
         obj["_folder"] = meta_path.parent.name
+        obj["_says_whose"] = says_whose
         return obj
 
     @staticmethod
@@ -2331,7 +2342,17 @@ class ViewStore:
         return self._metadata().errors
 
     def captured_agents(self, agent: str = "") -> list[dict[str, Any]]:
-        """Read chat metadata from disk independently of any staged rebuild."""
+        """Read chat metadata from disk independently of any staged rebuild.
+        One agent is read from the folders that carry its id. Every chat is
+        read when none of them holds it, or when one does not say whose it
+        is: where case does not count, the folder may be another agent's."""
+        if chatstore.names_a_folder(agent):
+            found = ((code, chat / "meta.json") for code, chat in
+                     chatstore.folders_of(self.data_root, agent, has="meta.json") if not code.startswith("."))
+            own = memberships.own_rows(agent, [self._agent_of(obj, path, code) for code, path in found
+                                               if (obj := self._read_meta(path)) is not None])
+            if own:
+                return own
         return self._load_agents(self._discover_projects(), agent=agent)
 
     def agent_snapshot(self) -> list[dict[str, Any]]:

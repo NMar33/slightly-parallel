@@ -107,4 +107,4 @@ export function useTimeAuto() {
 }
 
 export const modeOf = (st: TimeAuto | undefined, project: string): TimeMode =>
-  st?.modes[project] ?? st?.default_mode ?? 'remind'
+  st?.modes[project] ?? st?.default_mode ?? 'auto'

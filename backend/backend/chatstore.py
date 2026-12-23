@@ -198,6 +198,11 @@ def folder_names(path: str) -> list[str]:
     return names
 
 
+def names_a_folder(agent: str) -> bool:
+    """Whether an agent id can be a chat folder's name, and never a path out of the chats."""
+    return bool(agent) and agent not in {".", ".."} and not any(mark in agent for mark in "/\\:")
+
+
 def folders_of(root: str | os.PathLike[str], agent: str, *, has: str | None = None) -> Iterator[tuple[str, Path]]:
     """``(project, folder)`` for every project that has a chat folder named
     ``agent``, by project; with ``has``, only where that entry exists."""
@@ -220,3 +225,28 @@ def project_of(folder: str | os.PathLike[str], meta: dict[str, Any] | None = Non
         meta = got if isinstance(got, dict) else {}
     named = meta.get("project")
     return named.strip() if isinstance(named, str) and named.strip() else folder.parent.parent.name
+
+
+def checked_name(value: Any) -> str:
+    name = str(value or "").strip()
+    if not name or len(name) > 80:
+        raise ValueError("name must be 1-80 characters")
+    return name
+
+
+def set_name(meta_path: Path, name: str, *, keep: bool = False) -> bool:
+    """Write a chat's display name. ``keep`` leaves a name that somebody already gave."""
+    from .file_safety import acquire_flock, atomic_write_json
+    from .hookshared import agent_name, lock_path
+
+    # The capture hook takes this lock for its own writes, so a rename landing
+    # mid-turn cannot revert pending_turn and drop a reply.
+    with acquire_flock(lock_path(meta_path)):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise ValueError(str(exc)) from exc
+        if keep and agent_name(meta, use_title=False):
+            return False
+        atomic_write_json(meta_path, meta | {"agent_name": name})
+    return True

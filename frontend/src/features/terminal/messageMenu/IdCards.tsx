@@ -15,6 +15,7 @@ import { isAgentId, toolLabelOf } from '../../../utils/agentLabel'
 import { writeClipboard } from '../../../lib/useCopy'
 import { getJson, postJson } from '../../../lib/getJson'
 import { entryText } from '../../../lib/entryText'
+import { deliveryLabel } from '../../../lib/messages'
 import { terminalStateWord } from '../../../lib/terminal'
 import { isProgram } from '../../../lib/programs'
 import { todayYYMMDD } from '../../../utils/dateUtils'
@@ -152,7 +153,7 @@ export function MessageCard(p: CardProps) {
   const status = m?.read_at ? t('Read') : m?.delivered_via ? t('Delivered') : t('Queued')
   return (
     <RecordCard label={t('Agent message')} id={p.id} style={placeCard(p.x, p.y, 420, p.w, p.h)} close={p.close}
-      chips={m && <Chip>{status}</Chip>}
+      chips={m && <><Chip>{status}</Chip>{m.delivery && m.delivery !== 'normal' && <Chip>{deliveryLabel(m.delivery)}</Chip>}</>}
       actions={<>
         <Action icon={<CornerDownRight size={15} />} label={thread ? t('Hide thread') : t('Open thread')}
           disabled={!m} onClick={() => setThread(!thread)} />

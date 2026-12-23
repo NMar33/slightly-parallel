@@ -1,13 +1,13 @@
-import { useState } from 'react'
+import { useRef, useState, type InputHTMLAttributes } from 'react'
 import type { ProjectView, AgentOption, Values } from './view'
 import { useReview } from './commands'
-import { RoleFields } from './RoleFields'
+import { RoleFields, roleLabel } from './RoleFields'
 import { validChoice } from './ModelFields'
-import { label, PermissionNames } from './Display'
+import { label, PermissionNames, Stamp } from './Display'
 import { ReviewModal } from './GraphReview'
 import { t } from '../../i18n/scope/aqua'
 import { useFormValidation } from '../../hooks/useFormValidation'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { Button } from '../../components/primitives/Button'
 import { Switch } from '../../components/Switch'
 import { PillGroup } from '../../components/PillGroup'
@@ -30,8 +30,7 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
   const [limit, cap] = useState('')
   const [roleScope, restrictRole] = useState('')
   const [scope, setScope] = useState('')
-  const [limited, setLimited] = useState(false)
-  const [hours, setHours] = useState('1')
+  const [hours, setHours] = useState<string>()
   const [version] = useState(agent.roleVersion)
   const [overrides, change] = useState<Values>({})
   const [individual, expand] = useState(false)
@@ -60,11 +59,11 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
         expected_role_version: advanced && assign ? template?.version : undefined,
         expected_version: patch ? version : undefined, overrides: advanced && patch ? overrides : undefined,
         grant: grant ? { actions, delegable: delegable.length ? delegable : undefined,
-          scope: { projects: [view.project], team_ids: scope ? [scope] : undefined,
+          scope: { ...grantScope(view, scope),
             role_ids: roleScope ? [roleScope] : undefined,
             models: models.trim() ? tokens(models) : undefined, answer_classes: answers,
             limits: limit ? { spawn: Number(limit) } : undefined },
-          duration_seconds: limited ? Number(hours) * 3600 : undefined } : undefined,
+          duration_seconds: grantSeconds(hours) } : undefined,
       }
       if (advanced) review({ op: 'ops_access', body })
       else save.mutate({ op: 'ops_access', body }, { onSuccess: close })
@@ -85,7 +84,7 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
           change={change} tiers={Object.keys(view.settings.tiers ?? {})} />}
         {newer && !upgrade && Object.values(overrides).includes(null) &&
           <p>{t('Preview shows defaults from the pinned version.')}</p>}
-        {!!remaining.length && <p>{t('Keep individual values')} · {remaining.join(', ')}</p>}
+        {!!remaining.length && <p>{t('Keep individual values')} · {remaining.map(roleLabel).join(', ')}</p>}
       </>}
       <label><input type="checkbox" checked={grant} onChange={e => setGrant(e.target.checked)} /> {t('Assemble a team')} · {view.project}</label>
       {grant && <>
@@ -93,16 +92,16 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
         {advanced && <>
           <GrantActions actions={actions} setActions={setActions}
             removed={action => delegate(old => old.filter(k => k !== action))} />
-          {answers && <label className={LABEL}>{t('CLI answer classes')}
+          {answers && <label className={FIELD_LABEL}>{t('CLI answer classes')}
             <input className={FIELD} required value={classes} onChange={e => setClasses(e.target.value)} />
           </label>}
           <PillGroup label={t('Scope')} value={scope} onChange={setScope} clearable={false} wrap
             options={[[ '', view.project ], ...view.teams.map(team => [team.id, team.name] as const)]} />
           <PillGroup label={t('Role')} value={roleScope} onChange={restrictRole} clearable={false} wrap
             options={[['', t('All')], ...view.roles.map(r => [r.id, r.name] as const)]} />
-          <div className="flex flex-wrap gap-8">
-            <label className={LABEL}>{t('Models')} <input className={FIELD} value={models} onChange={e => restrict(e.target.value)} /></label>
-            <label className={LABEL}>{t('Launch limit')} <input type="number" min="0" className={FIELD}
+          <div className={FIELD_GRID}>
+            <label className={FIELD_LABEL}>{t('Models')} <input className={FIELD} value={models} onChange={e => restrict(e.target.value)} /></label>
+            <label className={FIELD_LABEL}>{t('Launch limit')} <input type="number" min="0" className={FIELD}
               {...validation.field('limit')} value={limit} onChange={e => cap(e.target.value)} /></label>
           </div>
           <p>{t('Delegable actions')}</p>
@@ -110,23 +109,41 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
             label={t('Delegable actions') + ' · ' + label(action)} title={action} text={label(action)} on={delegable.includes(action)}
             onChange={on => delegate(old => on ? [...old, action] : old.filter(k => k !== action))} />)}</div>
         </>}
-        <label className={LABEL}>{t('Duration')}
-          <select className={FIELD} value={limited ? 'limited' : ''} onChange={e => setLimited(!!e.target.value)}>
-            <option value="">{t('Until revoked')}</option>
-            <option value="limited">{t('For a limited time')}</option>
-          </select>
-        </label>
-        {limited && <label>{t('Hours')} <input className={FIELD} {...validation.field('hours')} type="number" min="1" required value={hours} onChange={e => setHours(e.target.value)} /></label>}
+        <div className={FIELD_GRID}>
+          <GrantDuration hours={hours} field={validation.field('hours')} change={setHours} />
+        </div>
       </>}
       {changed && <p role="alert">{t('The role changed. Reopen to review the latest version.')}</p>}
       {permission.reason && <p>{permission.reason}</p>}
       {validation.error}
       {save.refusal && <p role="alert">{save.refusal}</p>}
-      <Button type="submit" variant="primary" disabled={!valid || preview.isPending || save.isPending}>
+      <Button className="self-start" type="submit" variant="primary" disabled={!valid || preview.isPending || save.isPending}>
         {grant ? t('Confirm role and permissions') : t('Save role')}
       </Button>
     </form>
   </ReviewModal>
+}
+
+/** What a grant covers: this project, and one of its teams when it is named. */
+export const grantScope = (view: ProjectView, team?: string) =>
+  ({ projects: [view.project], team_ids: team ? [team] : undefined })
+
+export const grantSeconds = (hours?: string) => hours === undefined ? undefined : Number(hours) * 3600
+
+/** Until revoked, or for a number of hours counted from the moment it is given. */
+export function GrantDuration({ hours, change, field }: {
+  hours?: string; change: (hours?: string) => void; field?: InputHTMLAttributes<HTMLInputElement>
+}) {
+  const last = useRef('1')
+  return <>
+    <label className={FIELD_LABEL}>{t('Duration')}
+      <select className={FIELD} value={hours === undefined ? '' : 'limited'} onChange={e => change(e.target.value ? last.current : undefined)}>
+        <option value="">{t('Until revoked')}</option>
+        <option value="limited">{t('For a limited time')}</option>
+      </select>
+    </label>
+    {hours !== undefined && <label className={FIELD_LABEL}>{t('Hours')} <input className={FIELD} {...field} type="number" min="1" required value={hours} onChange={e => { last.current = e.target.value; change(e.target.value) }} /></label>}
+  </>
 }
 
 export function GrantActions({ actions, setActions, removed, allowAnswers = true }: {
@@ -146,7 +163,7 @@ export function GrantActions({ actions, setActions, removed, allowAnswers = true
 export function GrantInfo({ grant: g }: { grant: AgentOption['grants'][number] }) {
   return <>
     <span><PermissionNames actions={g.actions} /> · {g.expires
-      ? <time dateTime={g.expires}>{new Date(g.expires).toLocaleString()}</time>
+      ? <Stamp at={g.expires} />
       : t('Until revoked')}</span>
     <span>{t('Granted by')} · {g.issuer} {g.parent && ' · ' + g.parent}</span>
     <code>{g.scope}</code>

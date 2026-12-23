@@ -108,11 +108,14 @@ def _at(clock: Clock, sec: float, timer, idle: float | None = 0.0, asleep: float
     timer.tick()
 
 
-def test_a_project_is_reminded_by_default_and_takes_the_mode_it_is_given(env) -> None:
-    c, _, _ = env
-    assert c.get("/api/time/auto").json()["default_mode"] == "remind"
-    assert c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "auto"}).json()["mode"] == "auto"
-    assert c.get("/api/time/auto").json()["modes"] == {"alpha": "auto"}
+def test_a_project_counts_by_itself_by_default_and_takes_the_mode_it_is_given(env) -> None:
+    c, timer, clock = env
+    assert c.get("/api/time/auto").json()["default_mode"] == "auto"
+    c.post("/api/time/auto/beat", json={"project": "alpha", "source": "window"})
+    _at(clock, 0, timer)
+    assert [e["source"] for e in _entries(c)] == ["auto"]
+    assert c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "manual"}).json()["mode"] == "manual"
+    assert c.get("/api/time/auto").json()["modes"] == {"alpha": "manual"}
     assert c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "sometimes"}).status_code == 422
 
 
@@ -165,8 +168,10 @@ def test_a_glance_is_not_work(env) -> None:
     assert _entries(c) == []
 
 
-def test_a_remind_project_counts_nothing_by_itself(env) -> None:
+@pytest.mark.parametrize("mode", ["remind", "manual"])
+def test_a_remind_or_manual_project_counts_nothing_by_itself(env, mode: str) -> None:
     c, timer, clock = env
+    c.post("/api/time/auto/mode", json={"project": "alpha", "mode": mode})
     timer.beat("alpha", "tk_one", "page")
     _at(clock, 0, timer)
     _at(clock, 30, timer)

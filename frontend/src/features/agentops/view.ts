@@ -1,5 +1,11 @@
+import type { RegistryData } from './registryData'
 import type { LaunchItem } from './commands'
 import type { GraphData } from './graphData'
+import type { TermStall } from '../../lib/terminal'
+
+/** The workspace types of the server contract, in the order of the launch form. */
+export const WORKSPACE_KINDS = ['project', 'directory', 'worktree', 'existing'] as const
+export type WorkspaceKind = typeof WORKSPACE_KINDS[number]
 
 export interface Seat {
   id: string
@@ -7,7 +13,45 @@ export interface Seat {
   workspaceVersion?: number
 }
 
-export interface Member {
+/** One open assignment of a participant. */
+export interface Job {
+  id: string
+  version: number
+  goal: string
+  status: string
+  goAt?: string
+  startedAt?: string
+  /** Told about, or about to be, and not accepted yet. The server decides. */
+  untaken?: boolean
+}
+
+export interface TeamFacts {
+  active_member?: boolean
+  replacement?: { successor_id: string | null; successor_name?: string | null; at: string } | null
+}
+
+/** One observed fact. A null value is unknown: it must never read as good news. */
+export interface Fact<T> { value: T | null; source: string; at?: string | null }
+
+/** Participation.overview of the server. Free texts can be withheld, so each is optional. */
+export interface Overview {
+  last_event?: Fact<string>
+  /** Present only past the server's own threshold. */
+  quiet_s?: Fact<number>
+  waiting?: (Fact<{ kind: string; id: string | null }> & { reason?: string | null })[]
+  reviews?: (Fact<string> & { request_id: string; round: number; revision: unknown })[]
+  place?: Fact<string> & { directory?: string }
+  head?: Fact<string> & { ref?: string | null }
+  delivery?: Fact<number> & { oldest_at?: string | null; reason?: string }
+  terminal?: Fact<TermStall['code'] | 'no_known_stall'> & { since?: string | null; question?: string | null; text?: string | null }
+  error?: Fact<string>
+}
+
+export interface Wait { reason?: string; target?: string; hidden?: boolean; since?: string; source?: string }
+
+export interface Member extends TeamFacts {
+  overview?: Overview
+  helpers?: import('./helperRecords').HelperRecords
   seat?: Seat
   id: string
   name: string
@@ -16,11 +60,12 @@ export interface Member {
   model?: string
   workspace?: string
   workspaceId?: string
-  workspaceKind?: 'project' | 'worktree'
+  workspaceKind?: WorkspaceKind
   branch?: string
   work?: string
+  jobs?: Job[]
   wait?: string
-  waits?: { reason?: string; target?: string }[]
+  waits?: Wait[]
   busy?: number
   capacity?: number
   availability?: string
@@ -49,6 +94,9 @@ export interface ProjectSettings {
   registry?: boolean
   create_roots?: string[]
   scan_roots?: string[]
+  scan_active?: boolean
+  scan_interval_minutes?: number
+  escalation_minutes?: number
   base?: string | null
   tiers?: Record<string, ModelChoice>
   model_defaults?: ModelChoice
@@ -60,6 +108,7 @@ export interface TeamView {
   defaults: ModelChoice
   version: number
   id: string
+  projects: string[]
   name: string
   hubs: HubView[]
 }
@@ -72,6 +121,7 @@ export interface ProjectView {
   pending: { id: string; label: string }[]
   teams: TeamView[]
   settings: ProjectSettings
+  registry?: RegistryData
   roles: RoleOption[]
   agents: AgentOption[]
   permission: (id: string, action: string) => Permission

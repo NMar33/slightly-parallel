@@ -25,6 +25,7 @@ def place(world):  # noqa: F811
                                address=kind, purpose="Sol", owner=ATLAS, created_at=c.timestamp(), status="active")
                      for kind in ("branch", "worktree", "environment")]
         work = store.add(c.Workspace, "ready", project="app", directory="Vega", writer_id=ATLAS,
+                         ref="refs/heads/Vega", base_sha="a" * 40,
                          owned=[r.id for r in resources[:2]], shared=[resources[-1].id])
         for resource in resources:
             store.add(c.Use, "using", workspace_id=work.id, resource_id=resource.id, agent_id=ATLAS)
@@ -51,6 +52,11 @@ def test_release_then_transfer(place):
         assert result.writer_id == NOVA and result.version == 3
     with e.opening() as store:
         assert store.get(c.Resource, e.shared.id) == e.shared
+        from backend.agentops import registry_read
+        objects = []
+        registry_read.project_records(store, "app", objects, {})
+        tree, = [row for row in objects if row.get("kind") == "worktree"]
+        assert tree["ref"] == "refs/heads/Vega" and tree["base_sha"] == "a" * 40
         for key in e.place.owned:
             assert store.get(c.Resource, key).owner == NOVA
             assert [u.agent_id for u in store.all(c.Use) if u.resource_id == key and not u.ended_at] == [NOVA]

@@ -410,9 +410,23 @@ def dir_repository(path: Path | None) -> tuple[Path | None, bool]:
     return result
 
 
-# work.jsonl path → (its time and size, its stamps); see read_stamps.
 _WorkLog = tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]
-_stamps_cache: dict[str, tuple[tuple[int, int], _WorkLog]] = {}
+
+
+class _ReadLog(NamedTuple):
+    """One read of a work.jsonl, and where the next one may go on from."""
+    version: tuple[int, int]        # its time and size
+    log: _WorkLog
+    edited_turns: frozenset[int]
+    length: int                     # bytes read; 0 when the last line had no end yet
+    digest: bytes                   # of those bytes
+
+
+# work.jsonl path → its last read; see read_stamps.
+_stamps_cache: dict[str, _ReadLog] = {}
+# One reader at a time per work.jsonl and per project's owners: at a start
+# several answers want the same cold log. The owners' lock is taken first.
+_read_locks: dict[str, threading.Lock] = {}
 
 
 def repo_for_chat(chat_path: Path) -> Path | None:
@@ -979,36 +993,78 @@ def read_stamps(chat_path: Path) -> dict[int, dict[str, Any]]:
 def _read_work_log(chat_path: Path) -> _WorkLog:
     """Keep latest stamps for commit readers and each edit-backed snapshot."""
     path = chat_path.parent / "work.jsonl"
+    key = str(path)
+    try:
+        if (hit := _same_version(key, path)) is not None:
+            return hit.log
+        with _read_locks.setdefault(key, threading.Lock()):
+            if (hit := _same_version(key, path)) is not None:
+                return hit.log          # read while this one waited
+            st = path.stat()
+            read = _parse_work_log(path, (st.st_mtime_ns, st.st_size), _stamps_cache.get(key))
+            _stamps_cache[key] = read
+            return read.log
+    except OSError:
+        return {}, []
+
+
+def _same_version(key: str, path: Path) -> _ReadLog | None:
+    st = path.stat()
+    hit = _stamps_cache.get(key)
+    return hit if hit is not None and hit.version == (st.st_mtime_ns, st.st_size) else None
+
+
+def _parse_work_log(path: Path, version: tuple[int, int], last: _ReadLog | None) -> _ReadLog:
+    """Read the log, only its new lines when all before them is unchanged."""
     latest: dict[int, dict[str, Any]] = {}
     edits: list[dict[str, Any]] = []
     edited_turns: set[int] = set()
-    try:
-        st = path.stat()
-        version = (st.st_mtime_ns, st.st_size)
-        hit = _stamps_cache.get(str(path))
-        if hit is not None and hit[0] == version:
-            return hit[1]
+    seen = hashlib.blake2b()
+    length, line, paths = 0, b"\n", None
+    with open(path, "rb") as fh:
+        if last is not None and last.length:
+            while length < last.length and (block := fh.read(min(1 << 20, last.length - length))):
+                seen.update(block)
+                length += len(block)
+            if length == last.length and seen.digest() == last.digest:
+                # Copies: a reader may still hold the last read's.
+                latest, edits, edited_turns = dict(last.log[0]), list(last.log[1]), set(last.edited_turns)
+                paths = _dirty_paths(next(reversed(latest.values()), None))
+            else:
+                fh.seek(0)
+                seen, length = hashlib.blake2b(), 0
         # On "\n" only, since a subject may contain U+2028.
-        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
-            for line in fh:
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and isinstance(obj.get("turn"), int):
-                    turn = obj["turn"]
-                    latest[turn] = obj
-                    if isinstance(obj.get("dirty"), dict):
-                        if obj.get("touched") or obj.get("dirty_changed"):
-                            edited_turns.add(turn)
-                        if turn in edited_turns:
-                            # A later clean snapshot closes earlier edit evidence.
-                            edits.append(obj)
-    except OSError:
-        return {}, []
-    out = (latest, edits)
-    _stamps_cache[str(path)] = (version, out)
-    return out
+        for line in fh:
+            seen.update(line)
+            length += len(line)
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("turn"), int):
+                turn = obj["turn"]
+                # The same uncommitted files, answer after answer, are kept once.
+                now = _dirty_paths(obj)
+                if now and now == paths:
+                    obj["dirty"]["paths"] = paths
+                elif now:
+                    paths = now
+                latest[turn] = obj
+                if isinstance(obj.get("dirty"), dict):
+                    if obj.get("touched") or obj.get("dirty_changed"):
+                        edited_turns.add(turn)
+                    if turn in edited_turns:
+                        # A later clean snapshot closes earlier edit evidence.
+                        edits.append(obj)
+    whole = line.endswith(b"\n")
+    return _ReadLog(version, (latest, edits), frozenset(edited_turns), length if whole else 0, seen.digest())
+
+
+def _dirty_paths(stamp: dict[str, Any] | None) -> list[Any] | None:
+    """The stamp's uncommitted files. Stamps next to each other share one list: never change it in place."""
+    dirty = stamp.get("dirty") if stamp else None
+    paths = dirty.get("paths") if isinstance(dirty, dict) else None
+    return paths if isinstance(paths, list) else None
 
 
 class DirtyClaim(NamedTuple):
@@ -1185,11 +1241,24 @@ def _stamped_by(chat_path: Path) -> dict[str, list[Claim]]:
     # One pass over a task's sessions asks for every commit: the folder is
     # listed again only after OWNERS_RECHECK_S, not once per commit (a
     # thousand listings of a hundred chats made the cores' timeline slow).
-    hit = _owners_cache.get(str(chats))
-    now = time.monotonic()
-    if hit is not None and now - _owners_checked.get(str(chats), 0.0) < OWNERS_RECHECK_S:
+    if (owners := _owners_now(str(chats))) is not None:
+        return owners
+    with _read_locks.setdefault(str(chats), threading.Lock()):
+        if (owners := _owners_now(str(chats))) is not None:
+            return owners               # read while this one waited
+        return _read_owners(chats)
+
+
+def _owners_now(chats: str) -> dict[str, list[Claim]] | None:
+    hit = _owners_cache.get(chats)
+    if hit is not None and time.monotonic() - _owners_checked.get(chats, 0.0) < OWNERS_RECHECK_S:
         return hit[1]
-    _owners_checked[str(chats)] = now
+    return None
+
+
+def _read_owners(chats: Path) -> dict[str, list[Claim]]:
+    hit = _owners_cache.get(str(chats))
+    _owners_checked[str(chats)] = time.monotonic()
     files, key = _stamp_files(chats)
     if hit is not None and hit[0] == key:
         return hit[1]
@@ -1573,27 +1642,43 @@ def find_git_root_fast(path: Path) -> Path | None:
 _MAX_SYMREF_DEPTH = 4
 
 
-def _fast_head(repo: Path) -> str:
-    """Resolve HEAD to a commit SHA purely from .git files (including worktrees and packed-refs)."""
+def packed_refs(lines, *, strict: bool = False):
+    """Yield names and normalized OIDs. HEAD lookup tolerates unrelated malformed lines."""
+    for line in lines:
+        if not line or line[0] in ("#", "^"):
+            continue
+        parts = (line if strict else line.strip()).split(" ", 1)
+        if len(parts) == 2 and _FULL_SHA_RE.fullmatch(parts[0].lower()):
+            yield parts[1], parts[0].lower()
+        elif strict:
+            raise ValueError("Invalid packed ref")
+
+
+def head_commit(repo: Path) -> tuple[str, str]:
+    """The full name of the branch HEAD points at and its commit SHA, purely from
+    .git files (including worktrees and packed-refs). A detached HEAD has no
+    branch, an unborn branch has no commit, and an unreadable HEAD has neither."""
+    branch = ""
     try:
         found = resolve_git_entry(repo)
         if found is None:
-            return ""
+            return branch, ""
         git_dir, common_dir = found
         head_raw = read_ref_bytes(git_dir / "HEAD")
         if head_raw is None:
-            return ""
+            return branch, ""
         parsed = parse_head_bytes(head_raw)
         if parsed is None:
-            return ""
+            return branch, ""
         kind, cur_ref = parsed
         if kind == "oid":
-            return cur_ref
+            return "", cur_ref
+        branch = cur_ref
         bases = (git_dir,) if git_dir == common_dir else (git_dir, common_dir)
         seen: set[str] = set()
         for _ in range(_MAX_SYMREF_DEPTH):
             if cur_ref in seen:
-                return ""
+                return branch, ""
             seen.add(cur_ref)
             loose_found = False
             for base in bases:
@@ -1602,34 +1687,35 @@ def _fast_head(repo: Path) -> str:
                     # An existing loose ref shadows packed-refs for the same name: never fall back to packed-refs.
                     loose_found = True
                     if not target.is_file():
-                        return ""
+                        return branch, ""
                     ref_raw = read_ref_bytes(target)
                     if ref_raw is None:
-                        return ""
+                        return branch, ""
                     step = parse_head_bytes(ref_raw)
                     if step is None:
-                        return ""
+                        return branch, ""
                     step_kind, step_val = step
                     if step_kind == "oid":
-                        return step_val
+                        return branch, step_val
                     cur_ref = step_val
                     break
             if loose_found:
                 continue
             packed = common_dir / "packed-refs"
             if packed.is_file():
-                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if not line or line[0] in ("#", "^"):
-                        continue
-                    parts = line.strip().split(" ", 1)
-                    if len(parts) == 2 and parts[1] == cur_ref:
-                        oid = parts[0].lower()
-                        if _FULL_SHA_RE.fullmatch(oid):
-                            return oid
-            return ""
+                lines = packed.read_text(encoding="utf-8", errors="replace").splitlines()
+                for name, oid in packed_refs(lines):
+                    if name == cur_ref:
+                        return branch, oid
+            return branch, ""
     except (MirrorError, OSError, UnicodeDecodeError, ValueError):
-        return ""
-    return ""
+        return branch, ""
+    return branch, ""
+
+
+def _fast_head(repo: Path) -> str:
+    """The commit SHA of HEAD, or ""."""
+    return head_commit(repo)[1]
 
 
 def _background_warm_repo(repo: Path, stop: threading.Event) -> None:

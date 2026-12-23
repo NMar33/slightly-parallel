@@ -3,8 +3,8 @@
 import gzip
 import hashlib
 import json
-import math
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import BinaryIO
@@ -121,7 +121,7 @@ def response_body(response: httpx.Response) -> dict:
 
 
 def is_finite_number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    return type(value) in (int, float) and abs(value) <= sys.float_info.max
 
 
 def segment_paths(directory):

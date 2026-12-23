@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -81,9 +82,21 @@ def elapsed(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 3)
 
 
+def function_name(fn: Any) -> str:
+    """``module:qualname`` of the function itself, under any decorators."""
+    while (inner := getattr(fn, "func", None)) is not None and not hasattr(fn, "__qualname__"):
+        fn = inner      # functools.partial
+    fn = inspect.unwrap(fn)
+    if not hasattr(fn, "__qualname__"):
+        fn = type(fn)
+    return f"{fn.__module__}:{fn.__qualname__}"
+
+
 def measured(kind: str, operation: str):
     """Instrument one stable operation name with no command payload or arguments."""
     def decorator(fn):
+        endpoint = function_name(fn)
+
         @wraps(fn)
         def run(*args, **kwargs):
             recorder = _recorder
@@ -96,7 +109,7 @@ def measured(kind: str, operation: str):
                 failed = False
                 return result
             finally:
-                recorder.emit(kind, operation=operation, ms=elapsed(start), failed=failed)
+                recorder.emit(kind, operation=operation, endpoint=endpoint, ms=elapsed(start), failed=failed)
         return run
     return decorator
 
@@ -746,6 +759,9 @@ class _MeasuredProcess(_popen):
 
 def _attach(recorder: Recorder | None) -> None:
     global _recorder, _handler, _original_level
+    from . import cpuprofile        # the layer above: it imports this module
+
+    cpuprofile.stop()       # its last records still go to the recorder in force
     if _handler is not None:
         _logger.removeHandler(_handler)
         _handler = None
@@ -759,6 +775,7 @@ def _attach(recorder: Recorder | None) -> None:
         _logger.addHandler(_handler)
         _logger.setLevel(logging.DEBUG)
         subprocess.Popen = _MeasuredProcess
+        cpuprofile.start(recorder.emit)
 
 
 @contextmanager

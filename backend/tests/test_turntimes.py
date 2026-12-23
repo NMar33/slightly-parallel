@@ -387,3 +387,107 @@ def test_backfill_checkpoint_rejects_future_timestamp_and_incomplete_shape(tmp_p
     output.unlink()
     assert turntimes.backfill(root, claude_dir=claude) == 2
     assert output.read_bytes() == original
+
+
+def _long_chat(tmp_path: Path, n: int) -> tuple[Path, Path, Path]:
+    """A chat of ``n`` turns ten minutes apart that no hook timed, and its transcript."""
+    root, claude = tmp_path / "data", tmp_path / "claude"
+    folder = root / "projects" / "app" / "chats" / "cc-long"
+    folder.mkdir(parents=True)
+    (folder / "meta.json").write_text(json.dumps({"tool": "claude-code", "session_ref": "sess-l"}), encoding="utf-8")
+    log = claude / "p" / "sess-l.jsonl"
+    log.parent.mkdir(parents=True)
+    for i in range(1, n + 1):
+        _more(folder, log, i)
+    return root, claude, log
+
+
+def _more(folder: Path, log: Path, i: int, *, hook: bool = False, answered: bool = True) -> None:
+    from datetime import datetime, timedelta
+
+    at = datetime(2026, 9, 1, 9) + timedelta(minutes=10 * i)
+    end = at + timedelta(minutes=3)
+    with open(folder / "chat.md", "a", encoding="utf-8") as f:
+        f.write(f"\n## Turn {i} \u00b7 {at.isoformat()}\n**User**: ask {i}\n**Agent**: said {i}\n")
+    utc = lambda d: d.astimezone().isoformat()  # noqa: E731
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(_rec("user", utc(at), f"ask {i}")) + "\n")
+        if answered:
+            f.write(json.dumps(_rec("assistant", utc(at + timedelta(minutes=1)), "working")) + "\n")
+            f.write(json.dumps(_rec("assistant", utc(end), f"said {i}")) + "\n")
+    if hook:
+        with open(folder / "turns.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"turn": i, "start": at.isoformat(), "end": end.isoformat(), "active_sec": 180,
+                                "helper_sec": 0, "busy": [[at.isoformat(), end.isoformat()]], "source": "hook"}) + "\n")
+
+
+@pytest.fixture
+def transcript_reads(monkeypatch):
+    reads: list[Path] = []
+    lines = turntimes._lines
+
+    def counted(path, **kwargs):
+        if "claude" in Path(path).parts:
+            reads.append(Path(path))
+        return lines(path, **kwargs)
+
+    monkeypatch.setattr(turntimes, "_lines", counted)
+    monkeypatch.setattr(turntimes, "_points_cache", {})
+    monkeypatch.setattr(turntimes, "POINTS_KEPT", 4)      # a transcript too large to be kept, as the long chats' are
+    return reads
+
+
+def test_a_start_reads_a_transcript_once_and_not_at_all_when_its_turns_are_settled(tmp_path, transcript_reads):
+    root, claude, log = _long_chat(tmp_path, 20)
+    folder = root / "projects" / "app" / "chats" / "cc-long"
+    assert turntimes.backfill(root, claude_dir=claude) == 20
+    assert transcript_reads == [log]
+    _more(folder, log, 21, hook=True)
+    turntimes.backfill(root, claude_dir=claude)      # the twentieth turn has a next one now
+    before = (folder / "turns.jsonl").read_bytes()
+    transcript_reads.clear()
+    for i in (22, 23):
+        _more(folder, log, i, hook=True)
+        before += (folder / "turns.jsonl").read_bytes()[len(before):]
+        assert turntimes.backfill(root, claude_dir=claude) == 0
+    assert transcript_reads == [] and (folder / "turns.jsonl").read_bytes() == before
+
+
+@pytest.mark.parametrize("change", ["missed by the hook", "chat rewritten", "times damaged", "transcript replaced",
+                                    "transcript cut", "helper", "old checkpoint"])
+def test_settled_turns_are_timed_again_when_anything_they_came_from_changed(tmp_path, transcript_reads, change):
+    root, claude, log = _long_chat(tmp_path, 4)
+    folder = root / "projects" / "app" / "chats" / "cc-long"
+    turntimes.backfill(root, claude_dir=claude)
+    _more(folder, log, 5, hook=True)
+    turntimes.backfill(root, claude_dir=claude)
+    checkpoint = folder / turntimes.BACKFILL_CHECKPOINT
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    _more(folder, log, 6, hook=change != "missed by the hook")
+    chat, times = folder / "chat.md", folder / "turns.jsonl"
+    if change == "chat rewritten":
+        chat.write_text(chat.read_text(encoding="utf-8").replace("T09:20:00", "T09:21:00"), encoding="utf-8")
+    elif change == "times damaged":
+        times.write_text(times.read_text(encoding="utf-8").replace('"active_sec": 180', '"active_sec": 7', 1), encoding="utf-8")
+    elif change == "transcript replaced":
+        other = log.with_suffix(".new")
+        other.write_bytes(log.read_bytes())
+        other.replace(log)
+    elif change == "transcript cut":
+        saved["settled"]["logs"][str(log)][2] += 10_000
+        checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    elif change == "helper":
+        helper = log.with_suffix("") / "subagents" / "agent-1.jsonl"
+        helper.parent.mkdir(parents=True)
+        helper.write_text(json.dumps(_rec("assistant", json.loads(log.read_text(encoding="utf-8").splitlines()[1])["timestamp"], "x")) + "\n",
+                          encoding="utf-8")
+    elif change == "old checkpoint":
+        del saved["settled"]
+        checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    transcript_reads.clear()
+    turntimes.backfill(root, claude_dir=claude)
+    assert transcript_reads.count(log) == 1
+    got = times.read_bytes()
+    checkpoint.unlink()
+    turntimes.backfill(root, claude_dir=claude)
+    assert times.read_bytes() == got

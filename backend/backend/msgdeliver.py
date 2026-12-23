@@ -378,6 +378,10 @@ WHY_WORKING = "the agent is working or is a helper"
 _PASSING = (WHY_INPUT, WHY_COPY_MODE, WHY_BUSY)
 
 
+# All synchronous draft probes must share the exact same safety policy.
+_hard_target = ContextVar("hard_target", default="")
+
+
 def _close_missed_stop(data_root: Path, agent_id: str, meta: dict[str, Any]) -> bool:
     """Close the chat's open turn when its Stop was missed. Reads every tab and its
     processes, seconds on a busy server: never under a terminal's input lock,
@@ -402,6 +406,12 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     if meta is None:
         return "", None, "no such chat"
     tool = str(meta.get("tool") or "")
+    if agent_id and _hard_target.get() == agent_id:
+        # Ignore only a stale capture flag. Require a readable idle screen on
+        # every probe and never close an outstanding turn based on its age.
+        # Without a pending turn, the check for a missed Stop below has nothing to close.
+        idle_only = True
+        meta = {**meta, "pending_turn": None}
     if terminal_sid and tool != "codex":
         return "", None, WHY_NO_TERMINAL
     if not input_locked and _close_missed_stop(data_root, agent_id, meta):
@@ -547,6 +557,8 @@ def _check_screen(
             state = None
     if state is None:
         return sid, None, WHY_UNREADABLE_INPUT
+    if state and _hard_target.get():
+        pane = {**pane, "checked_screen": str(hash(display))}
     return (sid, pane, "") if state else (sid, None, WHY_INPUT)
 
 
@@ -624,12 +636,14 @@ def _submit_checked(data_root: Path, sid: str, pinned: dict[str, str], agent: st
                               terminal_sid=sid if codex_fallback else "")
     if current != sid or pane is None or any(pane[k] != pinned[k] for k in ("id", "session", "pid")):
         return False, why if current == sid else ""
+    if guard and guard.delivery == "hard" and ("checked_screen" not in pane or pane != pinned):
+        return False, "the pane or its input changed before submission"
     try:
         with acquire_flock(termlib.input_lock(data_root, sid), timeout_s=0):
             if replacing(data_root, sid) or termlib.operator_editing(data_root, sid):
                 return False, WHY_BUSY
             if guard and not guard.allowed(data_root):
-                return False, "request no longer available"
+                return False, "hard delivery unavailable" if guard.delivery == "hard" else "request no longer available"
             result = _submit(data_root, sid, pane, buf) if submit is None else submit(pane)
             return result, ""
     except FileSafetyError:
@@ -985,7 +999,7 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                 stuck_cause = "transfer_failed"
 
             # Lossless move was impossible: check hard delivery threshold (same observe_editor clock).
-            force_on = bool(cfg.get("agent.draft_force_delivery", True))
+            force_on = _hard_target.get() != agent and bool(cfg.get("agent.draft_force_delivery", True))
             force_minutes = int(cfg.get("agent.draft_force_minutes", app_settings.DRAFT_FORCE_DEFAULT_MINUTES))
             force_wait = max(idle_wait, force_minutes * _SECONDS_PER_MINUTE)
             if not force_on or not draftdelivery.observe_editor(root, sid, revision, pane, force_wait):
@@ -1061,6 +1075,8 @@ def _move_claude_native_stash(
             if still is not None and still.get("draft_row") == pane["draft_row"] and _claude_stash_present(root, still) is False:
                 draftdelivery.discard_saved(root, sid)
             return None
+    if _hard_target.get() == agent:
+        return None  # Hard requires a recoverable backup even if the CLI exits.
     # Native C-s stashes and restores losslessly inside Claude Code, but without an exact
     # editor export the fallback disk copy comes only from the screen (unproved end-of-line),
     # so mark it lossy=True in case the native stash is ever lost on restart.
@@ -1480,6 +1496,20 @@ def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
             return False, "the earlier terminal send may have landed; the inbox or next prompt takes it"
     if row["terminal_state"]:
         return False, "this message already has a terminal send"
+    if guard.delivery == "soft":
+        return False, "waiting for the next prompt or inbox read"
+    if guard.delivery != "hard":
+        return _send_in_pane(data_root, sid, row, guard)
+    if not guard.allowed(data_root):
+        return False, "hard delivery unavailable"
+    token = _hard_target.set(row["to_agent"])
+    try:
+        return _send_in_pane(data_root, sid, row, guard)
+    finally:
+        _hard_target.reset(token)
+
+
+def _send_in_pane(data_root, sid, row, guard):
     agent = row["to_agent"]
     codex = agent.startswith("codex-")
     current, pane, why = _check(data_root, agent, idle_only=codex, terminal_sid=sid if codex else "")
@@ -1597,13 +1627,16 @@ def _attempt(data_root: Path, msg_id: str, ok: bool, reason: str) -> int:
 
 
 def _try_delivery(data_root: Path, msg_id: str, seen: dict[str, str] | None = None) -> tuple[bool, str]:
-    row = _in_stage("ledger", msgledger.find)(data_root, msg_id)
+    guard = msgledger.WakeGuard()
+    row = _in_stage("ledger", msgledger.find)(data_root, msg_id, guard)
+    if guard.delivery == "soft":
+        return False, "waiting for the next prompt or inbox read"
     if row is not None and seen is not None:
         seen["agent"] = row["to_agent"]
     if row and not any(row[key] for key in ("delivered_via", "terminal_state", "codex_thread", "strayed")):
         if _in_stage("startup", termlib.startup_for_agent)(data_root, row["to_agent"]):
             return False, WHY_STARTUP
-    if not row or not row["to_agent"].startswith("codex-") or row["terminal_state"]:
+    if not row or guard.delivery == "hard" or not row["to_agent"].startswith("codex-") or row["terminal_state"]:
         return try_terminal(data_root, msg_id)
     if row["delivered_via"]:
         return False, "already delivered"
@@ -1627,6 +1660,8 @@ def waiting_reason(agent: str, why: str) -> str:
             return "codex_thread"
         if why == codexdelivery.SOCKET_UNAVAILABLE:
             return "codex_offline"
+    if why == "hard delivery unavailable":
+        return "hard_unavailable"
     if why == WHY_INPUT:
         return "draft"
     if why == WHY_STARTUP:

@@ -913,6 +913,12 @@ The server stores messages in `<data root>/sp.sqlite`. Each message has `id` (`m
 `landed_at` and `landed_turn` (the prompt the marker came in as),
 `read_at`. Each message is taken once, by the first way that reaches it.
 
+The first startup after upgrading needs write access to sp.sqlite. It adds
+`delivery` and `team_id` to messages and keeps schema version 1. After a
+downgrade, the older server delivers pending Soft and Hard messages as
+normal messages. If the original row has been removed but its request key
+remains in retired_requests, retrying with that key can return a conflict.
+
 On first startup the server imports the old ledger and its monthly archives,
 checks the row counts, and renames the source files to `*.csv.imported`.
 Capture hooks leave delivery receipts beside their chat for the server to
@@ -958,7 +964,7 @@ To export the current ledger, run `python3 sp.py export messages > export.csv`.
   (one chat's sent and received, one project's, or all). No write.
 - `GET /api/messages/waiting` — `{total, messages}`: waiting messages with a
   draft hold or older than `agent.message_wait_minutes`. Each entry has its ID, sender, recipient,
-  send time and reason code. Draft holds also include `age_seconds`. The
+  send time, reason code and `delivery` (`soft`, `normal` or `hard`). Draft holds also include `age_seconds`. The
   message body stays in the ordinary ledger.
   The operator sees the warning on Messages and on each rendered recipient
   tab, including sleeping or ended tabs. The sender receives the warning in
@@ -966,6 +972,7 @@ To export the current ledger, run `python3 sp.py export messages > export.csv`.
   turn. A Stop continuation that cannot block leaves it for the next prompt.
 - `GET /api/messages/{message_id}` — `{message, thread}`. The thread is the
   connected replies between the same two participants, in ledger order.
+  Only `message` includes `delivery`. Older messages default to `normal`.
   Returns 404 for an unknown message. Does not mark messages read.
 - `GET /api/messages/terminal?agent_id=&terminal=` — `{types}`: whether
   this server types the calling chat's waiting messages into that terminal.
@@ -1643,7 +1650,7 @@ not apply here because agents never call these.
 - `POST /api/setup/integrate` — write or refresh the integration block in a
   target project. Body: `project_code`, `project_dir`, `notes`, `dry_run`,
   `write_agents`, `write_claude_bridge`, `write_claude_hooks`,
-  `write_codex_hooks`, `write_mcp`, `write_opencode_plugin`,
+  `write_codex_hooks`, `write_codex_tool_approvals`, `write_mcp`, `write_opencode_plugin`,
   `write_opencode_watch_ignores` (strict JSON boolean, default false; requires
   `write_opencode_plugin: true`; writes OpenCode `watcher.ignore` exclusions
   only on explicit `true`, returning 422 before any writes on a non-boolean,
@@ -1654,6 +1661,15 @@ not apply here because agents never call these.
   when `write_opencode_plugin` is true, `write_opencode_watch_ignores` is false,
   the project has nested working folders under `.worktrees/`, and default
   exclusions are missing from `opencode.json`.
+  The Setup page selects `write_codex_tool_approvals` by default. The API
+  requires an explicit boolean `true` together with `write_codex_hooks: true`
+  to add approvals. Omitting the field or sending `false` preserves existing
+  permissions. Codex uses its global configuration across projects. Setup
+  adds `approval_mode = "approve"` for each missing SP tool, including team
+  tools, and keeps existing tool settings. A later integration can add new
+  tools. The config result includes a notice if Setup cannot safely add
+  approvals. `GET /api/setup/info` reports `codex.tools_allowed` as true
+  when every SP tool has approval, false otherwise, or null for an unreadable file.
   In the hooks files of Claude Code, Codex, Cursor and Antigravity, Setup
   replaces only a line it wrote itself. It knows its own by the whole
   line: the interpreter, the capture script in a checkout's
@@ -1954,7 +1970,8 @@ Every backup endpoint requires the operator’s authenticated page.
   `agent_work=true` adds `today_agent_min`.
 - `GET /api/time/auto` — the smart timer: idle seconds and where they are read
   from (`idle_source`), the away settings, each project's mode
-  (`remind`/`auto`/`manual`), the auto spans counting now, the away notices,
+  (`remind`/`auto`/`manual`), `default_mode` for a project without one (`auto`
+  unless changed in Settings), the auto spans counting now, the away notices,
   and `signals`: the last beat per project (`source`, `task_id`, `sec_ago`).
 - `POST /api/time/auto/beat` — `{project, task_id?, source?}`: a page says
   someone is working on this project now (sent every 20 s while there is
@@ -2547,6 +2564,8 @@ Every route refuses a foreign `Origin` or a cross-site request.
   `command` (shell), `agent` (resume: its chat's resume command, reused
   when already open), `task_id` (start: the agent of setting
   `terminal.agent` with the task as its first message). The operator's.
+  503 when the disk stayed busy for 20 seconds. `detail` says whether to send it
+  again, or that the command may have run: then check what it did first.
   At `terminal.max_sessions` (default 32, range 1–256, 0 for unlimited), returns 429 with
   `detail`, `count`, `limit`, `maximum`, `requested` (label, project and
   kind), and `sessions` in activity order.
@@ -2634,7 +2653,9 @@ Every route refuses a foreign `Origin` or a cross-site request.
 - `POST /api/terminal/sessions/{sid}/rename` — `{label}`.
 - `POST /api/terminal/sessions/{sid}/close` — end it (tmux too).
   When supplied, `expected` contains `{state, program, agent_id, idle_shell}` from a fresh
-  read. A mismatch returns 409 and leaves the terminal open.
+  read. A mismatch returns 409 and leaves the terminal open. 503 when the disk
+  stayed busy for 20 seconds: send the close again. If that answers 409, read the
+  terminal's state anew and close with it.
   Closing an ended tmux tab this way requires evidence that its panes ended or its session is gone.
   When `from_limit: true`, an active terminal or one whose state could
   not be checked requires `confirmed: true`. Without confirmation the
@@ -2931,6 +2952,13 @@ The tool list reflects the setting when the MCP session opens. Each call checks 
 
 ### AgentOps team snapshot
 
+When team mode is on, ops_read includes active_member and replacement for each
+visible agent session. A paused team still counts. Replacement records the
+successor_id, optional successor_name and time (at) of a committed transfer.
+MCP returns only the caller and masks successors outside the project.
+A new participation or workspace assignment clears the previous replacement.
+
+
 The operator page calls `POST /api/agentops/ops_read` with `project` and optional
 `team_id`. It returns the project, `team_mode`, `registry`, version, event cursor,
 objects, agents, sessions and available or blocked actions. When team mode is
@@ -2942,6 +2970,32 @@ terminal's absolute `cwd`. The longest matching registered directory gives
 The agent's `home` is independent. On a session, `last_write_source` of `capture`
 identifies `last_write_project` and `last_write_at` as the last recorded chat
 turn. This timestamp says nothing about task updates. Unknown facts are null.
+
+With `overview` true, each visible Participation also has `overview`. Without
+it the answer is unchanged. The operator sees every seat. An agent sees its own
+seats, and every seat of an active or paused team where it holds a coordinating
+seat, with that team's assignments, work, declared revisions and checks.
+Each fact has `value`, `source` (agent, cli, timer or server) and `at`.
+A null value means the fact is unknown, not that all is well.
+
+- `last_event`: the latest command on this seat's work, or a recorded chat turn.
+- `quiet_s`: seconds since that event, present from 30 minutes. It does not say
+  that the agent is stuck.
+- `waiting` and `reviews`: whom the seat waits for, since when and why, and its
+  open review attempts. The reason is null for a waiting review.
+- `place`: the workspace directory and repository, with the branch recorded when
+  it was created. Without `directory` no place is known.
+- `head`: the commit on disk now, and `ref`, its branch, or null when detached.
+  The commit is not compared with the declared revision.
+- `delivery`: how many messages are undelivered, with `oldest_at` and the
+  `reason` code of the oldest. A coordinator counts only messages from its own
+  team (`scope` team). Message texts are never included.
+- `terminal`: why the CLI stands still, or `no_known_stall`. It repeats the
+  latest inspection from the last two minutes and never starts one. For a
+  prompt, `text` holds up to 1000 characters as shown on the screen, or null
+  when the server cannot read them. `decides` says that only the operator can
+  answer it in the terminal.
+- `error`: the last launch or brief delivery error, when there is one.
 
 For a termination confirmation, the operator can send `finish_terminal_id`
 instead of `terminal_id`. The linked session returns `affected_teams` with
@@ -2956,8 +3010,17 @@ A retry uses the same body. A changed body needs a new request_id.
 - `POST /api/agentops/ops_graph` creates a named team or changes a team by
   team_id and expected_version. The ordered changes array accepts hub, join,
   rename and manager operations. A join refers to an existing chat by to.
+  add_project and remove_project change the projects a team works in. Any
+  change to a shared team, its pause, archive and a replacement need the
+  graph grant in each of those projects. Adding a project gives nobody membership or grants in it.
+  A project with open assignments or requests cannot be removed.
+  A subscribe change names its events: completed, escalated or checks_passed,
+  when every required review passed on one revision. Its delivery is soft
+  unless normal is named. An unknown event or hard delivery is refused.
+  Another review of the same revision that passes sends checks_passed again.
 - `POST /api/agentops/ops_access` assigns a role to a chat by to and role_id,
-  previews or issues an explicit grant, or revokes by revoke_id. Changes
+  previews or issues an explicit grant, or revokes by revoke_id. An override
+  replaces the role's field; added_duties is appended to its duties. Changes
   to existing assignments and grants require expected_version.
 - `POST /api/agentops/ops_config` changes the project's Registry settings.
   Only the operator can change settings. Registry can work independently.
@@ -2973,6 +3036,11 @@ under after. Submit the original body without preview to commit. The
 server rechecks permissions and versions. A version conflict includes
 version and changed, an ordered list of change reasons.
 
+Beside each English reason, a refusal, a blocked action, a saved reason, a
+launch preview and a workspace check may carry reason_code and reason_args, the values put into its text. A
+blocked action may also carry next_step_code and next_step_args. The codes are listed in
+backend/backend/agentops/reasons.py. code keeps its general meaning.
+
 Team mode adds three project commands to HTTP and MCP. Send a request_id
 for each command. Use preview to check changes without reserving a place.
 
@@ -2980,6 +3048,10 @@ for each command. Use preview to check changes without reserving a place.
   goal. The assigned agent can accept, start, wait or complete it using
   assignment and expected_version. A waiting start needs go. Revise the
   work with its own version. A coordinator can decide an escalated request.
+  The participant gets one ordinary message when someone else creates the
+  job, allows it to start, revises the work or cancels the job. Messages
+  wait while team mode is off or the team is paused. A cancel is sent even
+  while the team is paused.
 - `POST /api/agentops/ops_request` submits a work revision from one hub
   to another with a connection_id or an approved one-time type_id. The
   expected_version is the work version on submission and the request
@@ -2987,9 +3059,18 @@ for each command. Use preview to check changes without reserving a place.
 - `POST /api/agentops/ops_result` identifies the exact request, attempt,
   round and revision. The executor can accept, start, wait or record an
   outcome with evidence. A late result stays in the attempt history.
+  The answer goes to the participant who holds the assignment the review was
+  asked for, whoever sent the request. After a replacement it goes to the
+  successor. If nobody in the sending hub holds it, the managing hub is told,
+  or a participant of the sending hub when there is none, and the message says so.
 - `POST /api/agentops/ops_team` uses team_id, expected_version and action
   (pause, resume or archive). A graph grant must cover the whole team.
+  A paused team issues no work, but its hubs, connections, subscriptions
+  and request intake can be changed. Its queued requests say Team is paused.
   Preview includes the issuer, grant ID, pending requests and assignments.
+  A resume also lists under missing the participants without a live session.
+  Turning team mode on through POST /api/settings pauses every active team.
+  Resume each team to let it issue work again.
 - `POST /api/agentops/ops_intent` takes work, purpose, role, round and
   optional model and count. Link a known launch by work, intent_id and
   external_id. A declaration alone does not confirm a launch.
@@ -2998,27 +3079,57 @@ for each command. Use preview to check changes without reserving a place.
 project, team_id, request_id and items. Each item has a distinct key.
 Use defaults for shared values. Each item can override name, role_id,
 hub_id, cli, mode, start and workspace. Read the outcome of each item.
+Two options are off unless you set them. goal creates the first work and
+its assignment together with the place; use work for existing work, never
+both. grants lists permissions for the new participant in the shape of
+ops_access grant, without participation_id, under the same rules. They
+are checked before anything starts and given together with the place.
 To retry one eligible failure, send its ID in retry, expected_version,
-one matching item and a fresh request_id. After a workspace or worktree
-failure you can change workspace.path. Keep every other parameter
-unchanged. Replaying an existing
-request_id returns the same launch.
+one matching item and a fresh request_id. If failed_step is workspace,
+worktree or directory, you can change workspace.path for a new folder or worktree. Keep every other
+parameter unchanged. Replaying an existing request_id returns the same launch.
+
+Outside the project folder, Spawn passes only the Slightly Parallel server to Claude Code. Other servers in the project's MCP file stay in the project.
+
+For OpenCode outside the project, Spawn sets `OPENCODE_CONFIG` in the new terminal to load the Slightly Parallel server and capture plugin. If the server already has this variable set, Spawn refuses the external launch.
+A shell profile can override this value before OpenCode starts.
+The shell keeps the value after OpenCode exits, so a manual restart in the same terminal uses the same configuration.
+
+With Registry enabled, set workspace.type to existing and access to reader
+or writer. Supply resource_id and resource_version for a registered folder,
+or root, relative path and purpose to select a folder under a creation or
+scan root. Use "." for the root itself. Select the project directory through
+type project. Omit branch and base. Keep the selection unchanged on retry.
+A new registration belongs to the initiator. Reuse preserves the owner.
+Preview and launch show owner_id when visible and remaining_users for
+other users. One writer may work alongside readers. A second writer gets
+occupied. Reader access is a work instruction. SP does not restrict shell writes.
 
 When actions for the team include preview_spawn, set preview to true
 for a new batch to check permissions and see each item's parameters,
 model_source and preflight errors. This does not reserve or start a chat.
 Preview is unavailable on retry.
 SP guards against parent directory renames and substitution before and
-during git worktree add, but a process running as the same user that
-deliberately changes a directory in place is outside this protection.
+during git worktree add. For both worktrees and new directories, protection
+during creation and launch excludes deliberate directory substitution
+by another process running as the same user.
 
 `POST /api/agentops/ops_replace` takes participation_id, expected_version
 and to. Use preview before transferring. A workspace transfers by default
 and needs workspace_version, transfer authority and a verified writer stop.
+Registry and the transfer grant are required in the workspace's own project,
+also when the team works in several.
 If the stop cannot be verified, keep the current assignment or explicitly
 set transfer to false and prepare a separate copy. Unsaved changes may
 remain in the old copy. The successor needs a workspace before go.
 Replacement notifies both participants without stopping their sessions.
+A preview's session_stopped is true when Slightly Parallel confirmed that the
+previous session ended, false when its program runs in one of the terminals,
+and null when neither is known. Closing its terminal in Slightly Parallel
+counts as the end when the exit was confirmed, until the chat takes another
+turn or is continued in any terminal. false and null come with stop_reason and
+stop_reason_code. next_step comes with next_step_code. The answer changes no rule of the transfer. resource_notice
+comes with resource_notice_code.
 Only the operator or a member of the managing hub with independent graph
 authority can replace a coordinator. For ops_team and ops_replace,
 send the preview cursor as expected_cursor to reject intervening edits.
@@ -3040,6 +3151,27 @@ With Registry enabled, ops_read includes project resources, active uses and
 workspaces, even when team mode is off. Each resource includes owner history
 and remaining_users. The count includes people hidden from this reader.
 The scan field reports the latest published check. Reading never starts one.
+With configured scan roots, the operator or a current project coordinator
+can send ops_resource with action scan and a request_id, even at interval
+zero. Preview does not inspect files. A successful check returns observation_id.
+Only these readers see scan.candidates, limited to continuously approved roots.
+A candidate does not assign ownership or register a resource.
+
+Action create_branch makes a local branch and registers it without checking it
+out or changing any working copy. Send branch (a short name), purpose and
+expires_at (a timestamp with offset, or null for permanent). repository is an
+absolute path and defaults to the project's own repository. Another repository
+must be inside create_roots. base defaults to the project's base. The caller
+needs create_resource and becomes the owner. A branch made by the operator has
+the owner operator. An existing branch is refused as occupied and is never
+taken over. Repeating the request_id returns the recorded outcome and does not
+run Git again: resource_id, or status pending while Git is running. After an
+unclear outcome, such as a server stop, that request_id keeps answering
+reconciliation_required and registers nothing. Send the command again with a
+new request_id: it cancels the unclear attempt, then creates the branch, or
+answers occupied when the name exists on disk. Such a branch stays unregistered.
+Choose another name, or delete the branch in Git to free this one.
+Preview changes nothing on disk and cancels nothing.
 
 The same route accepts register with kind environment, address, purpose,
 expires_at (timestamp with offset or null for permanent) and optional work_ids.
@@ -3047,6 +3179,19 @@ It records the existing environment and the owner's use. A member can register
 for themselves. Acting for another owner requires create_resource or operator
 access. A 409 occupied response can include owner_id for a currently visible
 owner. Stored launch items omit this ID because access can change.
+
+register also accepts an existing branch, directory or worktree, without
+launching an agent. Give the address as a scan reports it: a full ref with its
+repository for a branch, an absolute path for the others. repository is
+optional for a worktree. The path must be inside create_roots or scan_roots.
+The project's own folder is refused and never listed as a candidate: it belongs
+to nobody. Branches in its repository are fine.
+SP reads the disk again before it saves and changes nothing there. The operator
+and current project coordinators can do this, and so can a member with
+create_resource who knows the exact address. An address already in use answers
+occupied. A registered address leaves scan.candidates at once. Registering a
+released resource again makes a new one and keeps the old history.
+
 Use actions use and stop_use with resource_id, expected_version and optional
 workspace_id to change your own use. The operator identifies the member with
 to on each of these environment actions. Each command requires request_id.
@@ -3066,7 +3211,7 @@ selection. The server stores these preferences separately from grants.
 
 For ops_access with an explicit role_id, send expected_role_version
 to check the template as well as expected_version for the binding.
-Operator ops_read marks each Workspace with workspace_type (project or worktree).
+Operator ops_read marks each Workspace with workspace_type (project, worktree, directory or existing).
 Older records use matching visible launch parameters or null when uncertain.
 
 The operator's ops_read returns the pinned role_name, effective fields

@@ -58,6 +58,8 @@ const READ = { ...MSG, id: 'msg_aaaa1111', text: 'A message the agent has read',
   landed_at: '2026-11-18T10:01:00', landed_turn: '4', read_at: '2026-11-18T10:05:00' }
 const READ_REPLY = { ...MSG, id: 'msg_aaaa2222', from_agent: 'codex-9f3e21b0', to_agent: 'cc-e0001005', text: 'Its reply', reply_to: 'msg_aaaa1111' }
 const QUEUED = { ...MSG, id: 'msg_bbbb1111', text: 'A message still waiting for its turn', wait_reason: 'busy', wait_reported_at: '2026-11-18T10:02:00' }
+const URGENT = { ...QUEUED, id: 'msg_eeee1111', delivery: 'hard' }
+const ORDINARY = { ...QUEUED, id: 'msg_ffff1111', delivery: 'normal' }
 const LONE = { ...MSG, id: 'msg_cccc1111', text: 'A message nobody answered', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal' }
 /* A program's answer (backend/programs.py): its sender is labelled as a program. */
 const FROM_PROGRAM = { ...MSG, id: 'msg_dddd1111', from_agent: 'prog-test-hub', to_agent: 'cc-e0001005', text: 'Suite queued as job 4',
@@ -65,6 +67,8 @@ const FROM_PROGRAM = { ...MSG, id: 'msg_dddd1111', from_agent: 'prog-test-hub', 
 const MESSAGES: Record<string, { message: typeof MSG & { id: string }; thread: Array<typeof MSG & { id: string }> }> = {
   '/api/messages/msg_aaaa1111': { message: READ, thread: [READ, READ_REPLY] },
   '/api/messages/msg_bbbb1111': { message: QUEUED, thread: [QUEUED] },
+  '/api/messages/msg_eeee1111': { message: URGENT, thread: [URGENT] },
+  '/api/messages/msg_ffff1111': { message: ORDINARY, thread: [ORDINARY] },
   '/api/messages/msg_cccc1111': { message: LONE, thread: [LONE] },
   '/api/messages/msg_dddd1111': { message: FROM_PROGRAM, thread: [FROM_PROGRAM] },
 }
@@ -413,6 +417,12 @@ describe('a message card, by its state', () => {
     expect(within(card).getByText('prog-test-hub · program')).toBeTruthy()
     expect(within(card).getByText('cc-e0001005')).toBeTruthy()
     await quiet('the card was only read')
+  })
+
+  it.each([['msg_eeee1111', ['Queued', 'Urgent (Hard)']], ['msg_ffff1111', ['Queued']]])('names a delivery mode only when it is not the ordinary one: %s', async (id, shown) => {
+    const card = await open(rig(), `[SP · from cc-e0001005 · ${id}] Read messages`, id)
+    await within(card).findByText('A message still waiting for its turn')
+    expect(chips(card)).toEqual(shown)
   })
 
   it('queued: not delivered yet, «Queued»; the same two actions', async () => {

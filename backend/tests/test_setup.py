@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import setup_commands
 from backend.csvio import read_rows
 from backend.hookshared import statusline_key, statusline_then_path
 from backend.routers.setup import BEGIN_MARK, BRIDGE_LINE, END_MARK
@@ -1178,11 +1179,10 @@ def test_hook_command_never_exits_2_when_its_script_is_gone(env, tmp_path: Path)
     exit 0 instead."""
     import subprocess
 
-    from backend.routers import setup
 
-    command = setup._hook_command("my-app", tmp_path)
+    command = setup_commands.hook_command("my-app", tmp_path)
     assert command.endswith(" || exit 0")
-    gone = command.replace(setup._arg(setup._CAPTURE_SCRIPT), setup._arg(tmp_path / "moved" / "claude-code-capture.py"))
+    gone = command.replace(setup_commands._arg(setup_commands._CAPTURE_SCRIPT), setup_commands._arg(tmp_path / "moved" / "claude-code-capture.py"))
     bare = gone[: -len(" || exit 0")]
     assert subprocess.run(bare, shell=True, input="{}", capture_output=True, text=True).returncode == 2
     assert subprocess.run(gone, shell=True, input="{}", capture_output=True, text=True).returncode == 0
@@ -1196,10 +1196,9 @@ def test_setup_info_flags_a_hook_whose_script_no_longer_exists(env, tmp_path: Pa
 
     # The repository moves: the hook still names the old path.
     settings = project_dir / ".claude" / "settings.local.json"
-    from backend.routers import setup
     # Paths as the hook line writes them (forward slashes on Windows).
-    old = setup._arg(setup._CAPTURE_SCRIPT)
-    moved = setup._arg(tmp_path / "old-place" / "scripts" / "hooks" / "claude-code-capture.py")
+    old = setup_commands._arg(setup_commands._CAPTURE_SCRIPT)
+    moved = setup_commands._arg(tmp_path / "old-place" / "scripts" / "hooks" / "claude-code-capture.py")
     # The file is JSON: the path stands in it escaped.
     settings.write_text(settings.read_text(encoding="utf-8").replace(json.dumps(old)[1:-1], json.dumps(moved)[1:-1]), encoding="utf-8")
     row = client.get("/api/setup/info").json()["integrations"][0]
@@ -1273,8 +1272,8 @@ def test_a_windows_hook_line_never_ends_a_path_with_a_backslash(monkeypatch) -> 
     """A data folder at a drive's root wrote --data-root "D:\\" : the backslash
     escaped the quote in the tool's shell, and every prompt was refused."""
     from backend.routers import setup as setup_router
-    monkeypatch.setattr(setup_router, "_windows", lambda: True)
-    line = setup_router._hook_command("app", Path("D:\\"))
+    monkeypatch.setattr(setup_commands, "_windows", lambda: True)
+    line = setup_commands.hook_command("app", Path("D:\\"))
     assert '\\"' not in line and '--data-root "D:/"' in line
     unc = setup_router._cursor_hook_command("app", Path("\\\\nas\\sp"))
     assert '--data-root "//nas/sp' in unc and '\\"' not in unc
@@ -1283,11 +1282,10 @@ def test_a_windows_hook_line_never_ends_a_path_with_a_backslash(monkeypatch) -> 
 def test_the_codex_hook_line_on_windows_is_powershell(monkeypatch) -> None:
     """Codex runs a hook in PowerShell on Windows: the line calls the program
     with & and ends in ; exit 0 (no ||, which Windows PowerShell 5.1 lacks)."""
-    from backend.routers import setup as setup_router
-    monkeypatch.setattr(setup_router, "_windows", lambda: True)
-    line = setup_router._hook_command("app", Path("D:\\data"), tool="codex")
+    monkeypatch.setattr(setup_commands, "_windows", lambda: True)
+    line = setup_commands.hook_command("app", Path("D:\\data"), tool="codex")
     assert line.startswith("& ") and line.endswith("; exit 0") and "||" not in line and "--tool codex" in line
-    assert setup_router._hook_command("app", Path("D:\\data")).endswith(" || exit 0")      # Claude Code keeps its shape
+    assert setup_commands.hook_command("app", Path("D:\\data")).endswith(" || exit 0")      # Claude Code keeps its shape
 
 
 def test_codex_home_follows_codex_home(monkeypatch, tmp_path) -> None:
@@ -1312,11 +1310,10 @@ def test_a_folder_name_sh_would_read_is_quoted_so_it_is_not(tmp_path: Path) -> N
     runs the lines). Ordinary names keep their double-quoted line."""
     import os
     import subprocess
-    from backend.routers import setup as _setup
     if os.name == "nt":
         return
     odd = tmp_path / "it's $HOME `echo x`"
-    line = _setup._hook_command("alpha", odd)
+    line = setup_commands.hook_command("alpha", odd)
     words = subprocess.run(["/bin/sh", "-c", 'printf "%s\\n" ' + line.split(" || ")[0].split(" ", 1)[1]],
                            capture_output=True, text=True).stdout.splitlines()
     assert words[words.index("--data-root") + 1] == str(odd)
@@ -1326,9 +1323,9 @@ def test_a_line_names_its_data_root_back_in_either_quotes(tmp_path: Path) -> Non
     from backend.routers import setup as _setup
     plain, odd = tmp_path / "plain dir", tmp_path / "it's $HOME"
     # Unchanged for ordinary names (Windows writes the path with forward slashes).
-    assert _setup._hook_command("alpha", plain).count(f'"{_setup._arg(plain)}"') == 1
+    assert setup_commands.hook_command("alpha", plain).count(f'"{setup_commands._arg(plain)}"') == 1
     for root in (plain, odd):
-        assert _setup._data_root_of(_setup._statusline_base(root)) == _setup._arg(root)
+        assert _setup._data_root_of(_setup._statusline_base(root)) == setup_commands._arg(root)
 
 
 def test_existing_codex_and_claude_hooks_gain_role_events_without_changing_foreign_matchers(tmp_path):

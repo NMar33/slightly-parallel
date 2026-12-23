@@ -3,6 +3,7 @@ import '@testing-library/jest-dom/vitest'
 import { configure } from '@testing-library/react'
 
 import { loadDictionaries } from '../i18n'
+import { guardConsole } from './consoleGuard'
 
 // waitFor and findBy* give up after 1 second by default. A full run on a busy
 // machine takes three times longer than a quiet one, and a page's first answer
@@ -27,3 +28,6 @@ if (typeof window !== 'undefined' && !window.matchMedia) {
 // The Russian dictionaries load on demand in the app (main.tsx); the tests
 // switch languages freely, so they have them from the start.
 await loadDictionaries()
+
+// React reports duplicate keys and missed act() calls only on the console.
+guardConsole('/src/features/agentops/')

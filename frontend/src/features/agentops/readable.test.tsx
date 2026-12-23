@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from '@testing-library/react'
-import { afterEach, expect, it } from 'vitest'
-import { label, Place, Revision } from './Display'
+import { afterEach, expect, it, vi } from 'vitest'
+import { label, localTime, Place, Revision, Stamp } from './Display'
 import { WorkTable } from './Activity'
 import { projectView } from './snapshot'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
@@ -44,4 +44,31 @@ it('counts distinct visible participants with an explicit shared directory and n
   expect(screen.getAllByText('Shared project directory · 2')).toHaveLength(3)
   expect(screen.getByText(nova.id).closest('tr')).not.toHaveTextContent('Shared project directory')
   expect(screen.queryByText('Own copy')).toBeNull()
+})
+
+it('names a folder of its own in the preview and the work table', () => {
+  const team = projectView({ ...fixture, objects: fixture.objects.map(row => row.type !== 'Workspace' ? row
+    : { ...row, workspace_type: 'directory' }) }).teams[0]!
+  expect(team.hubs.flatMap(h => h.members)[0].workspaceKind).toBe('directory')
+  render(<><Place value={{ type: 'directory', path: 'app/Nova' }} />
+    <Place value={{ type: 'existing', resource_id: 'place', access: 'reader' }} /><WorkTable team={team} /></>)
+  expect(screen.getByText('After launch: Own folder · app/Nova')).toBeVisible()
+  expect(screen.getByText('After launch: Ready workspace · place · Read')).toBeVisible()
+  expect(screen.getAllByText('Own folder').length).toBeGreaterThan(0)
+})
+
+it('shows one moment the same way whichever zone it was stored in', () => {
+  vi.stubEnv('TZ', 'Asia/Tokyo')
+  vi.useFakeTimers({ now: new Date('2026-12-23T03:05:00Z'), toFake: ['Date'] })
+  try {
+    for (const at of ['2026-12-23T03:00:00Z', '2026-12-23T06:00:00+03:00', '2026-12-22T22:00:00-05:00']) expect(localTime(at)).toBe('23 Dec, 12:00')
+    expect(localTime('2025-12-31T15:30:00Z')).toBe('1 Jan, 00:30')
+    expect(localTime('2027-01-01T03:00:00Z')).toBe('1 Jan 2027, 12:00')
+    expect(localTime('Atlas')).toBe('Atlas')
+    render(<Stamp at="2026-12-23T03:00:00Z" ago />)
+    expect(screen.getByText('5m ago')).toHaveAttribute('title', '23 Dec, 12:00')
+  } finally {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+  }
 })

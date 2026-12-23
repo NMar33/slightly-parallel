@@ -59,7 +59,9 @@ from .. import (
 )
 from ..config import Settings
 from ..db import ViewStore
+from ..file_safety import FileSafetyError
 from ..agentops.freeze import replacing
+from ..agentops import mode as agentops_mode, restore_active
 from ..agentops.wake_warning import warn_transfers
 from ..terminal_hub import (
     MAX_TERMINAL_VIEWS, PLAIN_POLL_CACHE_S, TerminalHub, _NoScreen, _TooMany, _cfg, _confirm_folder, _group_or_422,
@@ -76,7 +78,7 @@ TMUX_INPUT_MODE_POLL_S = 0.01
 # Tmux 3.8 can defer applying a successive resize to the pane's tty by 250 ms.
 TMUX_PANE_RESIZE_TIMEOUT_S = 0.4
 TMUX_PANE_RESIZE_POLL_S = 0.015
-_DisplayGen = tuple[Path, tuple[int, int, int] | None, int, int, str, float]
+_DisplayGen = tuple[Path, tuple[int, int, int] | None, int, int, str, float, bool]
 
 # The folder rule moved to termlib; the old name stays for its callers.
 resolve_terminal_cwd = termlib.resolve_cwd
@@ -280,7 +282,7 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
             return None
         return stamp.st_mtime_ns, stamp.st_size, stamp.st_ino
 
-    def display_generation(root: Path, store: ViewStore) -> _DisplayGen:
+    def display_generation(root: Path, store: ViewStore, private: bool) -> _DisplayGen:
         return (
             root,
             registry_signature(root),
@@ -288,10 +290,11 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
             hub.display_revision,
             notelib.feed_stamp(store),
             float(getattr(store, "view_mtime", 0.0) or 0.0),
+            private,
         )
 
     def read_sessions(root: Path, project: str, store: ViewStore, notes: str | None = None, *,
-                      fresh: bool = False) -> tuple[Response, int, bool]:
+                      fresh: bool = False, private: bool = False) -> tuple[Response, int, bool]:
         display = None if fresh else terminal_limit.DisplayProcesses()
         items = hub.listing(root, polling=not fresh, fresh_links=fresh, display=display)
         if project:
@@ -299,6 +302,9 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
             from .. import memberships
             listed = memberships.listing(store, project)
             items = [x for x in items if listed.has(x.get("project"), x.get("agent_id"))]
+        if private:
+            items = [dict(row) for row in items]
+            restore_active.annotate(store, items, project=project)
         counts = {state: sum(1 for row in items if row["state"] == state)
                   for state in ("shell", "working", "waiting", "running", "ended", "asleep")}
         starting = any(row.get("starting") for row in items)
@@ -308,7 +314,7 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         network = {"down_since": datetime.fromtimestamp(down).isoformat(timespec="seconds") if down else None}
         return JSONResponse({"sessions": items, "counts": counts, "network": network,
                              "notes_revision": notelib.feed_stamp(store) if notes is None else notes},
-                            headers={"Cache-Control": "no-store"} if fresh or starting else None), len(items), starting
+                            headers={"Cache-Control": "no-store"} if fresh or starting or private else None), len(items), starting
 
     async def refresh_display(
         root: Path, store: ViewStore, gen: _DisplayGen,
@@ -317,13 +323,13 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         display_reads += 1
         number = display_reads   # taken before the read begins: a read begun later has a larger one
         notes = gen[4]
-        response, count, starting = await request_profile.timed_worker(read_sessions, root, "", store, notes)
+        response, count, starting = await request_profile.timed_worker(read_sessions, root, "", store, notes, private=gen[-1])
         body = bytes(response.body)
         headers = {"Cache-Control": response.headers["Cache-Control"]} if "Cache-Control" in response.headers else {}
         # A starting label requires current liveness and has a deadline.
         # Of two reads of one generation the one begun later keeps the cache, whichever ends last.
         older = display_cache is not None and display_cache[0] == gen and display_cache[4] < number
-        if not starting and display_generation(root, store) == gen:
+        if not starting and display_generation(root, store, gen[-1]) == gen:
             if display_cache is None or display_cache[0] != gen or older:
                 display_cache = (gen, time.monotonic(), body, count, number)
         elif starting and older:
@@ -338,19 +344,22 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         profile = request_profile.counts.get()
         if profile is not None and not fresh:
             profile.observe_terminal_display()
+        private = _operator_page(request.headers, request.app) and agentops_mode.team_enabled(root)
         if fresh or project or PLAIN_POLL_CACHE_S <= 0:
-            response, count, _ = await request_profile.timed_worker(read_sessions, root, project, store, fresh=fresh)
+            response, count, _ = await request_profile.timed_worker(
+                read_sessions, root, project, store, fresh=fresh, private=private)
             if profile is not None:
                 profile.response_rows = count
             return response
-        gen = display_generation(root, store)
+        gen = display_generation(root, store, private)
         now = time.monotonic()
         if display_cache is not None:
             cached_gen, sampled, body, count, _ = display_cache
             if cached_gen == gen and now - sampled < PLAIN_POLL_CACHE_S:
                 if profile is not None:
                     profile.response_rows = count
-                return Response(body, media_type="application/json")
+                headers = {"Cache-Control": "no-store"} if private else None
+                return Response(body, media_type="application/json", headers=headers)
         # Every poll past the cache reads for itself: a read that began before
         # an agent took a tab never answers a poll that began after it.
         body, headers, count = await refresh_display(root, store, gen)
@@ -686,6 +695,11 @@ def _register_terminal_sessions(router: APIRouter, hub: TerminalHub) -> None:
                       expected=expected)
         except termlib.TmuxError as exc:
             raise _tmux_503(exc, "the terminal was not closed.") from None
+        except FileSafetyError:
+            # What ran in it may have ended already; closing again takes it off the list.
+            raise HTTPException(
+                status_code=503, detail="The disk is busy: the terminal was not closed. Close it again in a moment.",
+            ) from None
         return {"closed": sid}
 
 
@@ -735,10 +749,6 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
             warn_transfers(store, [(session.get("agent_id") or session.get("remembered_agent"), result)])
         return result
 
-    def _restore_refs(store: ViewStore) -> dict[str, str]:
-        return {str(agent["agent_id"]): str(agent["session_ref"]) for agent in store.agents()
-                if agent.get("agent_id") and agent.get("session_ref")}
-
     @router.get("/api/terminal/services")
     def terminal_services(request: Request) -> dict[str, Any]:
         """The control socket and the processes in saved server tabs."""
@@ -785,18 +795,30 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
         """Lost terminals and the progress of the current restore, if any."""
         _guard(request)
         root = request.app.state.settings.data_root
+        private = _operator_page(request.headers, request.app)
         with restore_change:
             progress = ({key: restoring[key] for key in ("total", "current")}
                         | {"results": list(restoring["results"])}) if restoring is not None else None
+            if restoring is not None and restoring["active_only"] and not private:
+                progress = None
+        refs = restore_active.session_refs(store)
         items = [{**r, "wake": termlib.wake_command(r, "" if termlib.role_of(r) == "server" else _resume_of(store, r))}
-                 for r in hub.lost(root, _restore_refs(store))]
+                 for r in hub.lost(root, refs)]
+        if private:
+            restore_active.annotate(store, items, refs, places=True)
         return {"needed": len(items), "sessions": items, "progress": progress}
 
-    def _restore_one(root: Path, cfg: dict[str, Any], store: ViewStore, refs: dict[str, str], row: dict[str, Any]) -> dict:
+    def _restore_one(root: Path, cfg: dict[str, Any], store: ViewStore, refs: dict[str, str],
+                     row: dict[str, Any], active_only: bool) -> dict:
         sid = row["id"]
         label = row.get("label") or ""
         try:
-            got = hub.restore(root, cfg, row, store, refs)
+            if active_only:
+                got = hub.restore(root, cfg, row, store, refs, active_only=True)
+                if got and got.get("status") == "skipped":
+                    return got
+            else:
+                got = hub.restore(root, cfg, row, store, refs)
             if got is None:
                 return {"id": sid, "label": label, "ok": True, "status": "already_open", "error": "", "command": ""}
             status = got.get("restore_status") or "restored"
@@ -822,17 +844,21 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
         if not isinstance(ids, list) or any(not isinstance(sid, str) for sid in ids):
             raise HTTPException(status_code=422, detail="ids must be a list of strings")
         only = frozenset(ids)
+        active_only = restore_active.requested(body, root)
+        if active_only and not _operator_page(request.headers, request.app):
+            raise HTTPException(403, "Only the operator can restore active team members")
         batch: dict[str, Any]
         while True:
             with restore_change:
                 if restoring is None:
                     batch = {"done": threading.Event(), "total": 0, "current": "", "results": [], "only": only}
+                    batch["active_only"] = active_only
                     restoring = batch
                     lead = True
                     break
                 batch = restoring
             batch["done"].wait()
-            if batch["only"] == only:
+            if batch["only"] == only and batch["active_only"] == active_only:
                 if "error" in batch:
                     raise HTTPException(status_code=503, detail="The shared restore did not finish.")
                 lead = False
@@ -840,14 +866,15 @@ def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
         if lead:
             try:
                 cfg = _cfg(root)
-                refs = _restore_refs(store)
+                refs = restore_active.session_refs(store)
                 rows = [r for r in hub.lost(root, refs) if not only or r["id"] in only]
                 with restore_change:
                     batch["total"] = len(rows)
                 for row in rows:
                     with restore_change:
                         batch["current"] = row.get("label") or row["id"]
-                    result = _restore_one(root, cfg, store, refs, row)
+                    skip = restore_active.skipped(store, row, refs) if active_only else None
+                    result = skip or _restore_one(root, cfg, store, refs, row, active_only)
                     with restore_change:
                         batch["results"].append(result)
                 warn_transfers(store, [(row.get("agent_id"), result)
@@ -1052,6 +1079,10 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         except _TooMany as exc:
             await websocket.close(code=4429, reason=str(exc) or "too many terminals")
             return
+        except FileSafetyError as exc:
+            log.warning("terminal %s was not attached: %s", session_id, exc)
+            await websocket.close(code=4500, reason="the disk is busy: open this terminal again in a moment")
+            return
         except Exception as exc:  # noqa: BLE001 — Windows: no shell, no pseudo console
             failed = str(exc) or type(exc).__name__
             log.warning("terminal %s did not open: %s", session_id, failed)
@@ -1217,7 +1248,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                         # Off the event loop: ending a shell's tree takes a while on Windows.
                         try:
                             await run_in_threadpool(hub.close, root, session_id, session)
-                        except termlib.TmuxError as exc:
+                        except (termlib.TmuxError, FileSafetyError) as exc:
                             log.warning("terminal %s did not close: %s", session_id, exc)
                         break
         except WebSocketDisconnect:

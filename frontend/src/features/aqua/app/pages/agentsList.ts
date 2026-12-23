@@ -3,6 +3,7 @@
  * filtered, sorted and grouped. Pure; tested in pages.test.tsx.
  */
 
+import type { TeamFacts } from '../../../agentops/view'
 import { agentToolLabelOf, agentToolSlugOf, toolLabelOf } from '../../../../utils/agentLabel'
 import { isAsleep, type AquaSession } from '../model'
 import { AGENT_NAME } from '../tabs/Plus'
@@ -10,7 +11,7 @@ import { activity, lastStop, type Activity } from './activity'
 import type { ResumeCmd } from './batch'
 
 /** One chat, as GET /api/terminal/project-agents gives it. */
-export interface ProjectAgent {
+export interface ProjectAgent extends TeamFacts {
   agent_id: string
   name: string
   tool: string

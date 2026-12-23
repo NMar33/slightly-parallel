@@ -55,7 +55,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, cpuprofile, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
 from . import chatstore
@@ -226,7 +226,42 @@ def _keep_git_history(data_root: Path) -> None:
     gitwork.keep_history_on_disk(disk_catalogue.folder(data_root) / "git-history" if on else None)
 
 
-def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.Event) -> None:
+#: The start's heavy background work waits until the server used less than
+#: this share of a core for two samples in a row, or for the limit.
+STARTUP_QUIET_SHARE = 0.6
+STARTUP_QUIET_SAMPLE_S = 5.0
+STARTUP_QUIET_LIMIT_S = 600.0
+#: One such work at a time.
+_startup_work = threading.Lock()
+
+
+def _when_quiet(stop: threading.Event) -> bool:
+    """Wait until the first pages after a start have their answers. False
+    when the server stops first."""
+    deadline = time.monotonic() + STARTUP_QUIET_LIMIT_S
+    calm = 0
+    while calm < 2 and time.monotonic() < deadline:
+        at, used = time.monotonic(), time.process_time()
+        if stop.wait(STARTUP_QUIET_SAMPLE_S):
+            return False
+        calm = calm + 1 if time.process_time() - used < STARTUP_QUIET_SHARE * (time.monotonic() - at) else 0
+    return not stop.is_set()
+
+
+def _breather(stop: threading.Event) -> Callable[[], None]:
+    """For a long loop: after 50 ms of work, as long a rest for the requests."""
+    since = time.monotonic()
+
+    def rest() -> None:
+        nonlocal since
+        if (worked := time.monotonic() - since) >= 0.05:
+            stop.wait(worked)
+            since = time.monotonic()
+    return rest
+
+
+def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.Event,
+                  quiet: Callable[[threading.Event], bool] | None = None) -> None:
     try:
         # What the last run knew of git, before the walk and before the first reads.
         gitwork.load_histories_from_disk(stop)
@@ -234,7 +269,7 @@ def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.E
     finally:
         gitwork.end_history_discovery(stop)
         git_done.set()
-    if stop.is_set() or not complete:
+    if stop.is_set() or not complete or (quiet is not None and not quiet(stop)):
         return
     # The task statistics and the analytics copy stand on those logs: the
     # first project page after a start paid 4–6 s for them. Same caches the
@@ -242,7 +277,8 @@ def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.E
     t1 = time.perf_counter()
     try:
         from . import analytics
-        analytics.schema(store)
+        with _startup_work:
+            analytics.schema(store)
     except Exception:  # noqa: BLE001 — a request computes them again
         log.exception("task statistics not warmed")
     log.info("task statistics warm", extra={"ms": int((time.perf_counter() - t1) * 1000)})
@@ -275,34 +311,39 @@ _BACKFILL_WRITE_GATE: ContextVar[Any] = ContextVar("sp_backfill_write_gate", def
 _WATCH_WRITE_GATE: ContextVar[Any] = ContextVar("sp_watch_write_gate", default=None)
 
 
-def _backfill_turn_times(root: Path) -> None:
+def _backfill_turn_times(root: Path, rest: Callable[[], None] | None = None) -> None:
     try:
         from .turntimes import backfill
-        n = backfill(root, write_gate=_BACKFILL_WRITE_GATE.get())
+        n = backfill(root, write_gate=_BACKFILL_WRITE_GATE.get(), rest=rest)
         if n:
             log.info("turn times: %d answers timed from the transcripts", n)
     except Exception:  # noqa: BLE001 — a missing time is shown as an estimate
         log.exception("turn times not backfilled")
 
 
-def _backfill_usage(root: Path) -> None:
+def _backfill_usage(root: Path, rest: Callable[[], None] | None = None) -> None:
     from .usagebackfill import run_once
-    run_once(root, write_gate=_BACKFILL_WRITE_GATE.get())
+    run_once(root, write_gate=_BACKFILL_WRITE_GATE.get(), rest=rest)
 
 
-def _backfill_from_logs(root: Path, *, write_gate: Any = None) -> None:
+def _backfill_from_logs(root: Path, *, write_gate: Any = None, stop: threading.Event | None = None) -> None:
     """The start's backfills from the tools' own logs, one after the other
     in one thread: the helper chats recorded before the hooks marked them
     (helperbackfill.py) first, so their commands stop acting soonest; the
     answers' ends; then the tokens of the chats recorded before the hooks
-    kept them (usagebackfill.py)."""
+    kept them (usagebackfill.py). ``stop``: the server's; with it the two
+    long ones wait for the first pages and give way to requests."""
     from .helperbackfill import run_once as mark_helpers
     t0 = time.perf_counter()
     token = _BACKFILL_WRITE_GATE.set(write_gate)
     try:
         mark_helpers(root, write_gate=write_gate)
-        _backfill_turn_times(root)
-        _backfill_usage(root)
+        if stop is not None and not _when_quiet(stop):
+            return
+        with _startup_work:
+            rest = _breather(stop) if stop is not None else None
+            _backfill_turn_times(root, rest)
+            _backfill_usage(root, rest)
     finally:
         _BACKFILL_WRITE_GATE.reset(token)
     log.info("start backfills finished", extra={"ms": int((time.perf_counter() - t0) * 1000)})
@@ -479,6 +520,7 @@ async def _memory_loop(app: FastAPI) -> None:
     from collections import deque
 
     history: deque = deque(maxlen=3)
+    scale = cpuprofile.Scale()
     next_memory = 0.0
     while True:
         try:
@@ -488,6 +530,8 @@ async def _memory_loop(app: FastAPI) -> None:
             if time.monotonic() >= next_memory:
                 logbook.note_memory()
                 next_memory = time.monotonic() + logbook.MEMORY_EVERY_S
+            if ultralog.enabled():
+                ultralog.emit("scale", **await asyncio.to_thread(scale.sample, app.state.store))
         except Exception:
             log.exception("server resources not recorded")
         await asyncio.sleep(logbook.RESOURCE_EVERY_S)
@@ -673,7 +717,9 @@ PING_TICK_SECONDS = 60.0
 async def _ping_loop(app: FastAPI) -> None:
     """Try keep-alives once a minute without blocking the server."""
     from . import msgdeliver
+    from .agentops.scan_tick import Schedule
 
+    scans = Schedule()
     while True:
         await asyncio.sleep(PING_TICK_SECONDS)
         try:
@@ -682,6 +728,10 @@ async def _ping_loop(app: FastAPI) -> None:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
             log.exception("keep-alives not tried")
+        try:
+            await scans.run(app.state)
+        except Exception:  # noqa: BLE001 — retry next minute
+            log.exception("Registry scans not completed")
 
 
 RESURFACE_INTERVAL_SECONDS = 60
@@ -1711,7 +1761,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_refusal(request: Request, exc: StarletteHTTPException) -> Response:
-        if request.url.path.startswith("/api/agentops/") and isinstance(exc.detail, dict):
+        if request.url.path.startswith("/api/agentops/") and isinstance(exc.detail, (dict, str)):
             from .routers.agentops import refusal
             if (response := refusal(exc.status_code, exc.detail)) is not None:
                 return response
@@ -1936,13 +1986,15 @@ async def _running_app(
             threading.Thread(
                 target=_backfill_from_logs,
                 args=(app.state.settings.data_root,),
-                kwargs={"write_gate": app.state.run_background_write},
+                kwargs={"write_gate": app.state.run_background_write, "stop": network_stop},
+                name="sp-backfill",
                 daemon=True,
             ).start()
             # A folder connected before the status line existed gets it
             # now, beside its hooks: Claude Code's plan limits need it.
             from .routers.setup import ensure_statuslines
-            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
+            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), name="sp-statuslines",
+                             daemon=True).start()
             # The server's own network check (netcheck.py): a tab says «no
             # network» by this measure. The served app only — never a test
             # or a sandbox — and off by its setting. Reads the active root
@@ -1976,7 +2028,8 @@ async def _running_app(
         _keep_git_history(app.state.settings.data_root)
         gitwork.begin_history_discovery(git_warm_stop)
         threading.Thread(
-            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done), daemon=True,
+            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done, _when_quiet),
+            name="sp-warm-start", daemon=True,
         ).start()
     try:
         yield

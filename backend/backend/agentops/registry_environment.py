@@ -24,14 +24,8 @@ def target(store, data):
     return agent, meta["session_ref"]
 
 
-def record(store, data):
-    from . import registry
-
+def registration(store, data):
     project = data["project"]
-    owner, _ = target(store, data)
-    if data.get("kind") != "environment" or "expires_at" not in data:
-        raise HTTPException(422, "Choose an environment and its expiry or null")
-    address = name(data.get("address"))
     purpose = name(data.get("purpose"))
     work_ids = data.get("work_ids", [])
     if not isinstance(work_ids, list) or not all(isinstance(key, str) for key in work_ids):
@@ -40,9 +34,21 @@ def record(store, data):
         work = store.find(c.Work, key)
         if not work or work.project != project:
             refuse(c.ErrorCode.FORBIDDEN, "Work unavailable")
+    return purpose, work_ids
+
+
+def record(store, data):
+    from . import registry
+
+    project = data["project"]
+    owner, _ = target(store, data)
+    if data.get("kind") != "environment" or "expires_at" not in data:
+        raise HTTPException(422, "Choose an environment and its expiry or null")
+    address = name(data.get("address"))
+    purpose, work_ids = registration(store, data)
     other = registry.existing(store, "environment", address)
     if other:
-        if other.project == project and other.owner == owner and other.status in ("active", "review"):
+        if other.project == project and other.owner == owner and other.status in c.LIVE_STATUSES:
             return {"resource_id": other.id, "version": other.version}
         details = {}
         if other.project == project and access.visible_agent(store.view_store, other.owner, project):

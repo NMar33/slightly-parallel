@@ -6,6 +6,7 @@ Out of routers/deps.py so a library can use them without importing a router
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from .db import ViewStore
@@ -55,3 +56,13 @@ def rows_or_empty(store: ViewStore, sql: str, params: tuple = ()) -> list[dict[s
 def clean(row: dict[str, Any]) -> dict[str, Any]:
     """Drop NULLs so Pydantic model defaults win for optional fields."""
     return {k: v for k, v in row.items() if v is not None}
+
+
+#: For ``id IN (...)`` with the one parameter ``joined_ids`` gives. DuckDB
+#: looks for pandas anew on each value it binds, those of a list too: with
+#: one value per id that was most of a read.
+JOINED_IDS = "SELECT unnest(string_split(?, chr(31)))"
+
+
+def joined_ids(ids: Iterable[str]) -> str:
+    return "\x1f".join(ids)

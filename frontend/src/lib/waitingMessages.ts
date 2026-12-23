@@ -1,10 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
 import { getJson } from './getJson'
 import { scoped } from '../i18n'
+import type { Delivery } from './messages'
 
 const { t, tn } = scoped('messages')
 const WAITING_POLL_MS = 5_000
 const reasons = {
+  hard_busy: [() => t('The AgentOps journal is busy or unavailable.'), () => t('Wait for the next delivery attempt.')],
+  hard_unavailable: [() => t('Urgent delivery is unavailable.'), () => t('Check team mode, the permission and the agent’s project membership.')],
   startup: [() => t('The agent is waiting for an answer to its startup question.'), () => t('Answer the question in the recipient’s terminal.')],
   permission: [() => t('The agent is waiting for operator permission.'), () => t('Approve or cancel the request in the recipient’s terminal.')],
   action: [() => t('The agent is waiting for action in agy.'), () => t('Answer or close the prompt in the recipient’s terminal.')],
@@ -36,6 +39,8 @@ export interface WaitingMessage {
   sent_at: string
   reason: keyof typeof reasons
   age_seconds?: number
+  /** Absent from a server that does not name it yet. */
+  delivery?: Delivery
 }
 
 export function useWaitingMessages() {

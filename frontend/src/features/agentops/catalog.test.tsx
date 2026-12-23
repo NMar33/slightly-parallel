@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import AgentOpsPage from './AgentOpsPage'
 import { ModelResult } from './ModelFields'
+import { localTime } from './Display'
 import { MODE } from './snapshot'
 import type { Values } from './view'
 
@@ -18,13 +19,14 @@ const binding = { ...subject, type: 'AgentRole', id: 'assigned', version: 5, rol
   overrides: individual, effective: individual, sources: { count: 'agent', enabled: 'agent' } }
 const grant = { ...subject, type: 'Grant', id: 'grant', issuer: 'operator', actions: ['graph'], expires_at: expiry, version: 3 }
 
-function mount(after: Values, mode = true, template: Values = role, current: Values = binding) {
+function mount(after: Values, mode = true, template: Values = role, current: Values = binding, extra: Values = {}) {
   const commands: Values[] = []
   const reads = vi.fn(() => ({
     project: 'app', team_mode: mode, agents: [subject], sessions: [], states: {},
     objects: [settings, template, current, grant],
     actions: { project: { allowed: ['ops_config', 'catalog', 'preview_access'], blocked: {} },
       Atlas: { allowed: ['ops_access'], blocked: {} } },
+    ...extra,
   }))
   vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
     if (path === '/api/settings') return Response.json({ groups: [{ settings: [{ key: MODE, value: mode }] }] })
@@ -43,7 +45,8 @@ function mount(after: Values, mode = true, template: Values = role, current: Val
 const click = async (name: string | RegExp, role = 'button') => fireEvent.click(await screen.findByRole(role, { name }))
 async function access() {
   await click('Roles', 'radio')
-  await click(/Atlas · Atlas/)
+  // Nobody named this chat, so its ID stands once.
+  await click('Atlas')
 }
 
 it('opens Registry independently and does not write until confirmation', async () => {
@@ -81,12 +84,12 @@ it('shows sources and resets only the selected field on upgrade', async () => {
   await access()
   await click('Individual values')
   expect(screen.getByText('Individual · 0')).toBeVisible()
-  expect(screen.getByText('Individual · false')).toBeVisible()
+  expect(screen.getByText('Individual · Off')).toBeVisible()
   fireEvent.click(screen.getAllByRole('button', { name: 'Restore default' })[0])
   expect(screen.getByLabelText('Internal reviewers')).toHaveValue(null)
   expect(screen.getByText('Preview shows defaults from the pinned version.')).toBeVisible()
   await click('Use latest version', 'switch')
-  expect(screen.getByText('Keep individual values · enabled')).toBeVisible()
+  expect(screen.getByText('Keep individual values · Internal review')).toBeVisible()
   await click('Save role')
   await waitFor(() => expect(commands[0]).toMatchObject({ role_id: role.id, expected_role_version: 2, expected_version: 5, overrides: { count: null }, preview: true }))
 })
@@ -94,7 +97,7 @@ it('shows sources and resets only the selected field on upgrade', async () => {
 it('shows expiry and dependencies before revoking the grant separately', async () => {
   const { commands } = mount(grant)
   await access()
-  expect(screen.getByText(new Date(expiry).toLocaleString())).toHaveAttribute('datetime', expiry)
+  expect(screen.getByText(localTime(expiry))).toHaveAttribute('datetime', expiry)
   await click('Revoke')
   expect(await screen.findByText('Dependent grants · Nova')).toBeVisible()
   await click('Revoke')
@@ -139,7 +142,7 @@ it('distinguishes the provisional expiry from the saved grant timestamp', async 
   await click('Confirm role and permissions')
   expect(await screen.findByText(/Estimated expiry/)).toBeVisible()
   await click('Save changes')
-  expect(await screen.findByRole('status')).toHaveTextContent(new Date(expiry).toLocaleString())
+  expect(await screen.findByRole('status')).toHaveTextContent(localTime(expiry))
 })
 
 it('drops the latest instructions when cancelling a template upgrade after reset', async () => {
@@ -153,4 +156,77 @@ it('drops the latest instructions when cancelling a template upgrade after reset
   expect(screen.getByLabelText('Instructions')).toHaveValue('Nova')
   await click('Use latest version', 'switch')
   expect(screen.getByLabelText('Instructions')).toHaveValue('')
+})
+
+it('previews a zero scan interval separately from the escalation delay with team mode off', async () => {
+  const change = { scan_interval_minutes: 0, escalation_minutes: 15 }
+  const { commands } = mount({ ...settings, ...change }, false)
+  await click('Settings', 'radio')
+  await click('Registry')
+  await click('Registry', 'switch')
+  expect(screen.getByText(/Skip temporary files/)).toBeVisible()
+  const interval = screen.getByLabelText('Scan interval (minutes)')
+  const delay = screen.getByLabelText('Escalation delay (minutes)')
+  expect(interval).toHaveValue(60)
+  expect(delay).toHaveValue(60)
+  fireEvent.change(interval, { target: { value: '0' } })
+  fireEvent.change(delay, { target: { value: '15' } })
+  await click('Review changes')
+  expect(await screen.findByText('Escalation delay (minutes)', { selector: 'dt' })).toBeVisible()
+  await click('Save changes')
+  await waitFor(() => expect(commands).toHaveLength(2))
+  expect(commands[0]).toMatchObject({ preview: true, settings: change })
+  expect(commands[1]).toMatchObject({ expected_version: 4, settings: change })
+})
+
+it('shows the authorized Registry without a team and uses the server count and scan state', async () => {
+  const resource = { type: 'Resource', id: 'Sol', version: 2, project: 'app', status: 'review', purpose: 'Vega',
+    kind: 'environment', address: 'Nova', remaining_users: 3, owner: 'Atlas', created_at: expiry,
+    expires_at: null, history: [{ at: expiry, owner: 'Sirius', version: 1 }] }
+  const { commands, reads } = mount(settings, false, role, binding, {
+    registry: true, agents: [{ ...subject, name: 'Sol' }], scan: { at: expiry, status: 'partial', errors: 2 },
+    objects: [{ ...settings, registry: true, scan_active: false }, resource,
+      { ...resource, id: 'Astra', address: 'site', project: 'site' },
+      { type: 'Workspace', project: 'app', directory: 'app/Sol', id: 'Vega', owned: [], shared: ['Sol'] },
+      { type: 'Use', id: 'Nova', resource_id: 'Sol', agent_id: 'Astra', workspace_id: 'Vega', ended_at: expiry }],
+  })
+  await waitFor(() => expect(screen.getByRole('switch', { name: 'Team mode' })).toBeEnabled())
+  expect(screen.queryByRole('radio', { name: 'Teams' })).toBeNull()
+  expect(reads).not.toHaveBeenCalled()
+  await click('Registry', 'radio')
+  expect(await screen.findByText('Needs review')).toBeVisible()
+  expect(screen.getByText(/Partial scan/)).toHaveTextContent('Scan errors · 2')
+  expect(screen.getByText('3')).toBeVisible()
+  expect(screen.getByText('∞')).toBeVisible()
+  expect(screen.getByText('Sol · Atlas')).toBeVisible()
+  expect(screen.queryByText('site')).toBeNull()
+  fireEvent.click(screen.getByText('Nova'))
+  expect(screen.getByText('Shared dependency')).toBeVisible()
+  expect(screen.getByText(/Sirius/)).toBeVisible()
+  expect(screen.getByText(/Used by/)).toHaveTextContent('Astra')
+  expect(commands).toHaveLength(0)
+})
+
+it('checks the project only on request, separating candidates from missing resources', async () => {
+  const { commands } = mount(settings, false, role, binding, {
+    registry: true, actions: { project: { allowed: ['scan'], blocked: {} } },
+    scan: { at: expiry, status: 'partial', errors: 1, candidates: [
+      { kind: 'branch', address: 'Sirius', repository: 'Sol', released_at: expiry },
+      { kind: 'directory', address: 'Nova', repository: null, released_at: null },
+    ] },
+    objects: [{ ...settings, registry: true, scan_active: false },
+      { type: 'Resource', id: 'Vega', version: 1, project: 'app', status: 'active',
+        kind: 'directory', address: 'Astra', discrepancy: 'missing', created_at: expiry }],
+  })
+  await waitFor(() => expect(screen.getByRole('switch', { name: 'Team mode' })).toBeEnabled())
+  await click('Registry', 'radio')
+  const candidates = await screen.findByRole('table', { name: 'Unregistered resources' })
+  expect(candidates).toHaveTextContent('Sirius')
+  expect(candidates).toHaveTextContent('Nova')
+  expect(candidates).not.toHaveTextContent('Astra')
+  expect(screen.getByText('Resource missing')).toBeVisible()
+  expect(commands).toHaveLength(0)
+  await click('Check now')
+  await waitFor(() => expect(commands).toHaveLength(1))
+  expect(commands[0]).toMatchObject({ project: 'app', action: 'scan' })
 })

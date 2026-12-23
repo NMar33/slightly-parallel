@@ -36,6 +36,7 @@ from ..entities import (
     AGENT_LINK_STYLES,
 )
 from ..file_safety import acquire_flock, atomic_write_json, given_path
+from ..viewrows import JOINED_IDS, joined_ids
 from .deps import (
     agent_meta_path,
     not_found,
@@ -252,12 +253,12 @@ def profile_rows(store: ViewStore, agent_ids: list[str]) -> dict[str, dict[str, 
     out: dict[str, dict[str, list[dict]]] = {name: {} for name in (*_PROFILE_SQL, "links")}
     if not ids:
         return out
-    ph = ",".join("?" * len(ids))
+    ph, joined = JOINED_IDS, joined_ids(ids)
     for name, sql in _PROFILE_SQL.items():
-        for r in rows_or_empty(store, sql.format(ph=ph), tuple(ids)):
+        for r in rows_or_empty(store, sql.format(ph=ph), (joined,)):
             out[name].setdefault(str(r.pop("_aid") or ""), []).append(r)
     wanted = set(ids)
-    for r in rows_or_empty(store, _LINKS_SQL.format(ph=ph), tuple(ids) * 2):
+    for r in rows_or_empty(store, _LINKS_SQL.format(ph=ph), (joined, joined)):
         for end in {str(r.get("from_id") or ""), str(r.get("to_id") or "")} & wanted:
             out["links"].setdefault(end, []).append(r)
     return out

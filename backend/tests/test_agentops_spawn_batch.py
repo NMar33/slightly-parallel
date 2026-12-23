@@ -43,7 +43,7 @@ def test_three_outcomes_and_retry(setup, monkeypatch):  # noqa: F811
     vega, nova, failed = result["items"]
     assert [vega["stage"], nova["stage"], failed["stage"]] == ["ready", "ready", "failed"]
     assert failed["error"] == "occupied" and failed["retry"]
-    assert "Start now" in e.cli.briefs[0] and "Wait for" in e.cli.briefs[1]
+    assert "start now" in e.cli.briefs[0] and "wait for go" in e.cli.briefs[1]
     retry = body | {"retry": failed["id"], "expected_version": failed["version"], "request_id": "L8",
                     "items": [last | {"workspace": last["workspace"] | {"path": "Sirius"}}]}
     fixed = run(e, retry)
@@ -96,7 +96,7 @@ def test_whole_packet_preflight(setup, monkeypatch, cause):  # noqa: F811
         actor = ATLAS
         with Store.open(e.root, "operator", write=True) as store:
             store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas",
-                      agent_id=ATLAS, actions=["spawn", "connect"],
+                      agent_id=ATLAS, actions=["spawn", "connect", "graph"],
                       scope=c.Scope(projects=["app"], limits={"spawn": 2}))
     if cause == "limit":
         items = spawn.run(e.view, actor, body, hub=None)["items"]
@@ -134,7 +134,7 @@ def test_replay_keeps_successful_siblings_visible(setup, monkeypatch):  # noqa: 
 def grant(e):
     with Store.open(e.root, "operator", write=True) as store:
         store.add(c.Grant, "grant", issuer="operator", session_ref="session-Atlas",
-                  agent_id=ATLAS, actions=["spawn", "connect", "create_resource"],
+                  agent_id=ATLAS, actions=["spawn", "connect", "graph", "create_resource"],
                   scope=c.Scope(projects=["app"], limits={"spawn": 3}))
 
 

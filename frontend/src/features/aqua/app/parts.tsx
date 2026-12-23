@@ -1,3 +1,5 @@
+import { RestoreActions, restoreCaption, restoreError } from '../../agentops/RestoreActions'
+import { WorkspaceState } from '../../agentops/WorkspaceState'
 import { PingMark, usePingDescription } from './PingMark'
 /**
  * The small parts of SP Aqua's window: the state dot, a workspace swatch,
@@ -356,26 +358,28 @@ export function ServicesMenu({ services }: { services: ServiceStatus[] }) {
   )
 }
 
-/** After the laptop restarted: the terminals that ended without being put to sleep, and one button that brings them back. */
-export function RestoreCard({ rows, results, progress, failedRequest, running, services, onRun, onClose }: {
+/** After the laptop restarted: the terminals that ended without being put to sleep, and the actions that bring them back. */
+export function RestoreCard({ rows, results, progress, failedRequest, running, services, onRun, onActive, onClose }: {
   rows: RestoreRow[]; results: RestoreResult[] | null; progress?: RestoreProgress | null; failedRequest: boolean
-  running: boolean; services?: ServiceStatus[]; onRun: () => void; onClose: () => void
+  running: boolean; services?: ServiceStatus[]; onActive?: () => void; onRun: () => void; onClose: () => void
 }) {
   const finished = progress?.results ?? results
-  const pending = finished?.filter((r) => !r.ok) ?? []
+  const pending = finished?.filter((r) => !r.ok && r.status !== 'skipped') ?? []
+  const facts = new Map(rows.map(row => [row.id, row]))
   const completed = new Set(finished?.map((r) => r.id))
   const visible = [...(finished ?? []), ...(running || !finished ? rows.filter((r) => !completed.has(r.id))
     .map((r) => ({ id: r.id, label: r.label, ok: false, status: 'pending' as const })) : [])]
-  const canRetry = failedRequest || !results || pending.some((r) => r.status !== 'waiting')
+  const canRetry = failedRequest || !results || pending.some((r) => r.status !== 'waiting') || !!finished?.some(r => r.status === 'skipped')
   return (
-    <div role="status" className={serviceCardClass} style={serviceCardStyle}>
+    <div role="status" className={serviceCardClass} style={onActive ? { ...serviceCardStyle, width: 560, maxHeight: 'calc(100% - 92px)', overflow: 'auto' } : serviceCardStyle}>
       <div className="flex items-center gap-10">
         <RotateCcw size={16} style={{ color: 'var(--brand)' }} aria-hidden />
         <b className="text-13">{running ? t('Restoring…') : failedRequest || pending.length ? t('Restore needs attention')
-          : results?.length ? t('Restored') : tn(rows.length, '{n} terminal ended without being put to sleep', '{n} terminals ended without being put to sleep')}</b>
-        {canRetry && <button type="button" className="aq-btn solid ml-auto" disabled={running} onClick={onRun}>{t('Restore all')}</button>}
-        <button type="button" className={`aq-btn icon ${canRetry ? '' : 'ml-auto'}`} aria-label={t('Close')} onClick={onClose}><X size={12} /></button>
+          : results?.length ? results.every(r => r.status === 'skipped') ? t('All terminals skipped') : t('Restored') : tn(rows.length, '{n} terminal ended without being put to sleep', '{n} terminals ended without being put to sleep')}</b>
+        {canRetry && !onActive && <button type="button" className="aq-btn solid ml-auto" disabled={running} onClick={onRun}>{t('Restore all')}</button>}
+        <button type="button" className={`aq-btn icon ${canRetry && !onActive ? '' : 'ml-auto'}`} aria-label={t('Close')} onClick={onClose}><X size={12} /></button>
       </div>
+      {canRetry && onActive && <RestoreActions rows={rows} running={running} onRun={onRun} onActive={onActive} />}
       {failedRequest && <span className="text-12" style={{ color: 'var(--status-red)' }}>{t('Restore did not run')}</span>}
       {progress?.current && <span className="text-12 aq-ink2">
         {t('{done} of {total} checked · {tab}', { done: progress.results.length, total: progress.total, tab: progress.current })}
@@ -383,20 +387,24 @@ export function RestoreCard({ rows, results, progress, failedRequest, running, s
       {!running && !results && <span className="text-12 aq-ink2">{t('The layout is kept; nothing runs. Sleeping chats stay asleep.')}</span>}
       <ul className="m-0 p-0 list-none grid grid-cols-2 gap-x-16 gap-y-2">
         {visible.map((r) => {
-          const waiting = r.status === 'pending' || r.status === 'waiting'
+          const skipped = r.status === 'skipped'
+          const caption = restoreCaption(facts.get(r.id), r, !!onActive)
+          const waiting = skipped || r.status === 'pending' || r.status === 'waiting'
           const color = waiting ? 'var(--text-tertiary)' : r.ok ? 'var(--status-green)' : 'var(--status-red)'
           return (
-            <li key={r.id} className="flex items-center gap-6 text-11 font-mono min-w-0">
-              <span style={{ color }} aria-label={waiting ? t('waiting') : r.status === 'already_open' ? t('Already open') : r.ok ? t('restored') : t('failed')}>
-                {waiting ? (running ? '…' : '·') : r.ok ? '✓' : '✕'}</span>
+            <li key={r.id} className="flex flex-wrap items-center gap-6 text-11 font-mono min-w-0">
+              <span style={{ color }} aria-label={skipped ? undefined : waiting ? t('waiting') : r.status === 'already_open' ? t('Already open') : r.ok ? t('restored') : t('failed')}>
+                {skipped ? '–' : waiting ? (running ? '…' : '·') : r.ok ? '✓' : '✕'}</span>
               <span className="truncate aq-ink2" title={r.label}>{r.label || r.id}</span>
+              {caption && <span className="truncate" title={caption}>{caption}</span>}
+              {onActive && !r.ok && <WorkspaceState check={facts.get(r.id)?.workspace_check} />}
             </li>
           )
         })}
       </ul>
       {pending.map((r) => (
         <span key={r.id} className="text-12" style={{ color: r.status === 'waiting' ? 'var(--text-tertiary)' : 'var(--status-red)' }}>
-          {r.label || r.id}: {r.error || (r.status === 'waiting' ? t('Waiting for input') : t('it did not come back'))}
+          {r.label || r.id}: {restoreError(r.error) || (r.status === 'waiting' ? t('Waiting for input') : t('it did not come back'))}
         </span>
       ))}
       {services?.length ? (

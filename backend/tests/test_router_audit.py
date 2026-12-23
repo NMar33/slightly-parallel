@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import setup_commands
 from backend import csvio
 from backend.server import create_app
 from tests.conftest import make_task
@@ -242,8 +243,8 @@ def test_codex_setup_round_trips_toml_strings(client: TestClient, tmp_path: Path
     monkeypatch.setattr(setup_router, "CODEX_CONFIG_PATH", cfg)
     monkeypatch.setattr(setup_router, "_CODEX_SCRIPT", script)
     # On Windows the interpreter is this same checkout's, or python without one.
-    monkeypatch.setattr(setup_router, "_venv_python", lambda: data_root / "backend" / ".venv" / "Scripts" / "python.exe")
-    monkeypatch.setattr(setup_router, "mcp_server_entry", lambda _url: entry)
+    monkeypatch.setattr(setup_commands, "_venv_python", lambda: data_root / "backend" / ".venv" / "Scripts" / "python.exe")
+    monkeypatch.setattr(setup_commands, "mcp_server_entry", lambda _url: entry)
 
     response = client.post("/api/setup/codex", json={"action": "install"})
     assert response.status_code == 200, response.text

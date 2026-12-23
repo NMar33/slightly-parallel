@@ -1,8 +1,11 @@
+import { Registry } from './Registry'
 import { useState } from 'react'
 import { Button } from '../../components/primitives/Button'
 import { t } from '../../i18n/scope/aqua'
 import { Access } from './Access'
-import { GraphEditor } from './GraphEditor'
+import { GraphEditor, type Selection } from './GraphEditor'
+import { withId } from './Display'
+import { hubNames } from './graphData'
 import { RoleEditor } from './RoleEditor'
 import { RuleDetails } from './Routes'
 import { SettingsEditor, type SettingTarget } from './SettingsEditor'
@@ -24,7 +27,7 @@ function Roles({ view }: { view: ProjectView }) {
     </div>)}
     <h3>{t('Role and permissions')}</h3>
     {view.agents.map(a => <div key={a.id} className="flex items-center gap-8 flex-wrap">
-      <Button onClick={() => pick(a.sessionRef)}>{a.name} · {a.id}</Button>
+      <Button onClick={() => pick(a.sessionRef)}>{withId(a)}</Button>
       {a.role && <span>{a.roleName ?? a.role} · {t('Version')} {a.templateVersion}</span>}
     </div>)}
     {role !== undefined && (!role || view.roles.some(r => r.id === role)) &&
@@ -39,21 +42,22 @@ function choice(model?: ModelChoice) {
 
 export function Catalog({ section, view, team }: { section: string; view: ProjectView; team?: TeamView }) {
   const [target, edit] = useState<SettingTarget>()
-  const [creating, create] = useState(false)
+  const [editing, open] = useState<Selection>()
   const config = view.settings
   const graph = team && view.permission(team.id, 'ops_graph')
-  const names = new Map(view.teams.flatMap(group => group.hubs.map(h => [h.id, h.name] as const)))
+  const names = hubNames(view)
   return <div className="flex flex-col gap-12 text-13">
     {section === 'roles' && <Roles view={view} />}
     {section === 'types' && <>
       {view.graph.types.map(r => <details key={r.id}>
         <summary className="cursor-pointer">{r.purpose} · {t('Version')} {r.version}</summary>
         <RuleDetails rules={r} names={names} />
+        {graph?.allowed && <Button onClick={() => open({ typeEditor: true, editType: r.id })}>{t('Edit connection type')}</Button>}
       </details>)}
-      <div><Button disabled={!graph?.allowed} onClick={() => create(true)}>{t('Create connection type')}</Button>
+      <div><Button disabled={!graph?.allowed} onClick={() => open({ typeEditor: true })}>{t('Create connection type')}</Button>
         {!graph?.allowed && <p>{team ? graph?.reason ?? t('Unavailable') : t('No teams yet')}</p>}
       </div>
-      {creating && team && <GraphEditor team={team} view={view} initial={{ typeEditor: true }} close={() => create(false)} />}
+      {editing && team && <GraphEditor team={team} view={view} initial={editing} close={() => open(undefined)} />}
     </>}
     {section === 'models' && <>
       <h3>{t('Default model')}</h3>
@@ -62,6 +66,7 @@ export function Catalog({ section, view, team }: { section: string; view: Projec
       <div><Button onClick={() => edit('tier')}>{t('Tiers')}</Button></div>
       {Object.entries(config.tiers ?? {}).map(([name, item]) => <p key={name}>{name} · {choice(item)}</p>)}
     </>}
+    {section === 'registry' && <Registry view={view} settings={() => edit('registry')} />}
     {section === 'settings' && <>
       <div><Button onClick={() => edit('registry')}>Registry</Button> {config.registry ? t('On') : t('Off')}</div>
       <p>{t('Creation roots')} · {config.create_roots?.join(', ') || '—'}</p>

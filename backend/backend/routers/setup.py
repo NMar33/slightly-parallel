@@ -30,9 +30,8 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from .. import example, storage_sync, ultralog
+from .. import example, mcp_args, setup_commands, storage_sync, ultralog
 from ..data_root import home_data_root
-from ..config import Settings
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..memberships import LedgerUnreadable
 from ..project_admin import (
@@ -43,23 +42,22 @@ from ..date_utils import today_yymm_dd
 from ..db import ViewStore
 from ..file_safety import FileSafetyError, atomic_write_json, read_with_windows_retry, write_in_place
 from ..setup_work import OPENCODE_WATCH_IGNORES, PROJECT_CODE_RE, EditedHook, hook_line
-from ..server_address import loopback_url
 from ..hookshared import (
     agent_tool_of, codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
 )
 from ..integration_text import (
-    ANTIGRAVITY_SCRIPT, BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, CODEX_NOTIFY_SCRIPT, END_MARK,
+    ANTIGRAVITY_SCRIPT, BEGIN_MARK, BRIDGE_FILE, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, CODEX_NOTIFY_SCRIPT, END_MARK,
     HOOK_TOOL_OF_FOLDER, MCP_SERVER, _drop_json_key,
     _is_our_codex_notify, antigravity_hooks, _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
     _remove_hooks, _upsert_block, _upsert_bridge, _upsert_codex_mcp, _upsert_cursor_hooks,
     _upsert_hooks, _upsert_json_key, _remove_statusline, _upsert_statusline,
-    CODEX_MCP_KEPT_NOTICE, codex_edit_refusal, codex_edit_stays_ours, codex_mcp_left_alone, codex_notify_forms,
+    CODEX_MCP_KEPT_NOTICE, codex_edit_refusal, codex_edit_stays_ours, codex_mcp_left_alone, codex_mcp_tools, codex_notify_forms,
     codex_notify_spans, cut_toml_statements, has_our_codex_notify,
     is_codex_notify_form, our_hook_command, toml_newline,
     remove_bridge, remove_codex_mcp, remove_shared_agents, shared_instructions, statusline_key_of,
     strip_toml_spans, upsert_shared_agents,
 )
-from .deps import get_store, windows_reserved
+from .deps import api_url, get_store, windows_reserved
 # What Setup left in a project folder, read by this page and by #sp alike
 # (folderstate.py: a library, so the checkup imports no router).
 from ..folderstate import (  # noqa: E402,F401
@@ -112,110 +110,6 @@ def _compose_block(
     return "\n".join([BEGIN_MARK, body, END_MARK])
 
 
-# ---------------------------------------------------------------------------
-# OpenCode plugin — automatic verbatim capture
-# ---------------------------------------------------------------------------
-
-_OPENCODE_TEMPLATE = _REPO_ROOT / "scripts" / "hooks" / "slightly-parallel-opencode.js"
-_CAPTURE_CLI = _REPO_ROOT / "scripts" / "hooks" / "capture-cli.py"
-
-
-def _compose_opencode_plugin(project_code: str, data_root: Path) -> str:
-    """The shipped plugin template with this project's values baked in."""
-    template = _OPENCODE_TEMPLATE.read_text(encoding="utf-8")
-    config = (
-        "const SP = {\n"
-        "  // Written by the Slightly Parallel Setup page — re-integrate to refresh.\n"
-        # JSON strings are JavaScript strings: a quote in a path stays text.
-        f"  python: {json.dumps(_plugin_python())},\n"
-        f"  captureCli: {json.dumps(str(_CAPTURE_CLI))},\n"
-        f"  project: {json.dumps(project_code)},\n"
-        f"  dataRoot: {json.dumps(str(data_root))},\n"
-        "}"
-    )
-    start = template.index("const SP = {")
-    end = template.index("}", template.index("dataRoot")) + 1
-    return template[:start] + config + template[end:]
-
-
-# ---------------------------------------------------------------------------
-# Claude Code hooks — automatic verbatim capture
-# ---------------------------------------------------------------------------
-
-_CAPTURE_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "claude-code-capture.py"
-
-
-def _windows() -> bool:
-    return os.name == "nt"
-
-
-def _venv_python() -> Path:
-    """The backend's own interpreter, where each system puts it."""
-    v = _REPO_ROOT / "backend" / ".venv"
-    return v / "Scripts" / "python.exe" if _windows() else v / "bin" / "python"
-
-
-def _plugin_python() -> list[str]:
-    """The interpreter for the OpenCode plugin, as argv words (its shell
-    template spreads an array). The same choice as the hooks: python3 where
-    it exists; on Windows the backend's own interpreter, else the py launcher."""
-    if not _windows():
-        return ["python3"]
-    venv = _venv_python()
-    return [str(venv)] if venv.exists() else ["py", "-3"]
-
-
-def _hook_python() -> str:
-    """What a hook command starts with. Linux and macOS: python3, as always
-    (a changed line would read as an outdated install). Windows has no
-    python3: the backend's own interpreter by its full path, else the py
-    launcher."""
-    if not _windows():
-        return "python3"
-    venv = _venv_python()
-    return f'"{_arg(venv)}"' if venv.exists() else "py -3"
-
-
-def _arg(path: Path) -> str:
-    """A path inside the quotes of a hook line, with forward slashes. Python
-    takes them on Windows too, and a backslash before the closing quote
-    (a data folder at a drive's root, D:\\) escaped it in the shell the
-    tool runs, which then refused every prompt; a UNC path lost a slash."""
-    return str(path).replace("\\", "/") if _windows() else str(path)
-
-
-#: Characters sh reads inside double quotes: a folder named with one was
-#: another folder (``$HOME``), or ran a command (`` `x` ``), in every hook line.
-_SH_SPECIAL = set('$`\\"!')
-
-
-def _q(path: Path) -> str:
-    """A path as one word of a hook line: in double quotes, as always (an
-    unchanged line is an unchanged install), unless sh would read something
-    in it; then in single quotes, which sh reads as written (round 5)."""
-    text = _arg(path)
-    if not _windows() and _SH_SPECIAL & set(text):
-        import shlex
-        return shlex.quote(text)
-    return f'"{text}"'
-
-
-def _hook_command(project_code: str, data_root: Path, tool: str = "claude-code") -> str:
-    """The hook line. It ends in ``|| exit 0`` (read the same by sh and
-    cmd): when the script is gone — the repository moved, renamed or
-    deleted — python exits 2, and Claude Code reads exit 2 on
-    UserPromptSubmit as "block this prompt" and on Stop as "keep going".
-    A hook must never do either."""
-    # Built by the function the readers rebuild Setup's lines with (setup_work.hook_line).
-    name = {"claude-code": "claude", "codex": "codex"}[tool]
-    if tool == "codex" and _windows():
-        # Codex runs a hook in PowerShell on Windows: a quoted path there is a
-        # string, not a command, without the call operator, and Windows
-        # PowerShell 5.1 has no ||. The hook failed on every prompt.
-        return hook_line(name, _hook_python(), _q(_CAPTURE_SCRIPT), project_code, _q(data_root), "powershell")
-    return hook_line(name, _hook_python(), _q(_CAPTURE_SCRIPT), project_code, _q(data_root))
-
-
 _STATUSLINE_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "statusline.py"
 #: The user's Claude Code settings (where an operator's own status line
 #: usually is). Tests point it at a temporary file (conftest).
@@ -232,7 +126,7 @@ def _claude_user_settings() -> Path:
 
 def _statusline_base(data_root: Path) -> str:
     """Our status line command without the one it wraps."""
-    return f'{_hook_python()} {_q(_STATUSLINE_SCRIPT)} --data-root {_q(data_root)}'
+    return f'{setup_commands._hook_python()} {setup_commands._q(_STATUSLINE_SCRIPT)} --data-root {setup_commands._q(data_root)}'
 
 
 def _inherited_statusline(project_dir: Path) -> dict | None:
@@ -288,7 +182,7 @@ def _statusline_plan(text: str, project_dir: Path, data_root: Path) -> tuple[str
         current = json.loads(text.lstrip("\ufeff") or "{}").get("statusLine")
     except (ValueError, AttributeError):
         current = None
-    new_text, action, own = _upsert_statusline(text, command, _inherited_statusline(project_dir), windows=_windows())
+    new_text, action, own = _upsert_statusline(text, command, _inherited_statusline(project_dir), windows=setup_commands._windows())
     current_cmd = str(current.get("command", "")) if isinstance(current, dict) else ""
     kept = _side_record(current_cmd, data_root, statusline_key_of(current_cmd) or key) \
         if is_sp_statusline(current) else read_statusline_then(data_root, key)
@@ -418,16 +312,16 @@ def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path = _
     reads on stdout. The same ``|| exit 0`` tail as the other hooks: Cursor
     reads exit 2 as "block", and a moved repository must never block a prompt."""
     name = "antigravity" if script.name == ANTIGRAVITY_SCRIPT else "cursor"
-    if _windows():
+    if setup_commands._windows():
         # The desktop client pipes JSON to this command in PowerShell.
         def quoted(path: Path) -> str:
-            escaped = re.sub(r'([`$“”„])', r'`\1', _arg(path))
+            escaped = re.sub(r'([`$“”„])', r'`\1', setup_commands._arg(path))
             return f'"{escaped}"'
 
-        python = _venv_python()
+        python = setup_commands._venv_python()
         interpreter = quoted(python) if python.exists() else "py -3"
         return hook_line(name, interpreter, quoted(script), project_code, quoted(data_root), "powershell")
-    return hook_line(name, _hook_python(), _q(script), project_code, _q(data_root))
+    return hook_line(name, setup_commands._hook_python(), setup_commands._q(script), project_code, setup_commands._q(data_root))
 
 
 def _write_or_remove(path: Path, text: str) -> None:
@@ -467,16 +361,6 @@ def _validated_dir(raw: str, label: str = "project_dir") -> Path:
     return p
 
 
-def _api_url(request: Request) -> str:
-    """The backend's canonical address for agents.
-
-    Derived from settings, not request.base_url — in dev the request arrives
-    through the Vite proxy and base_url would name the dev server's port.
-    """
-    settings: Settings = request.app.state.settings
-    return loopback_url(settings.port, host=settings.host)
-
-
 def tools_installed(home: Path | None = None) -> dict[str, bool]:
     """Which tools this computer has: the command on PATH, or the folder the
     tool keeps its settings in (an app started from a menu leaves that too)."""
@@ -510,7 +394,7 @@ def setup_info(
 ) -> dict:
     """Everything the Setup page needs: detected paths + known integrations."""
     root = _codex_data_root(request)   # once: as the notify and the hook lines name it
-    codex = codex_status(root)
+    codex = codex_status(root, api_url(request))
     from .. import capturewatch
     skip = capturewatch.ignored(store.data_root)
     gone = capturewatch.check(store).get("lost", [])
@@ -561,7 +445,7 @@ def setup_info(
         "data_root": str(store.data_root),
         # The example project (example.py): on, there, being played.
         "example": example.describe(request.app),
-        "api_url": _api_url(request),
+        "api_url": api_url(request),
         "integrations": integrations,
         "codex": codex,
         "antigravity_survey": antigravity_survey_status(),
@@ -757,6 +641,11 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         )
     write_opencode_watch = raw_opencode_watch
     write_codex = bool(body.get("write_codex_hooks", False))
+    approvals = body.get("write_codex_tool_approvals", False)
+    if not isinstance(approvals, bool):
+        raise HTTPException(status_code=422, detail="write_codex_tool_approvals must be a boolean")
+    if approvals and body.get("write_codex_hooks") is not True:
+        raise HTTPException(status_code=422, detail="write_codex_tool_approvals requires write_codex_hooks")
     write_antigravity = bool(body.get("write_antigravity_hooks", False))
     raw_disable_ag = body.get("disable_antigravity_survey", False)
     if not isinstance(raw_disable_ag, bool):
@@ -770,7 +659,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     ag_settings = _read_antigravity_settings() if disable_antigravity_survey else None
     # Plan opencode.json before touching any project file so an invalid config
     # or receipt fails cleanly without partial writes.
-    opencode_mcp = mcp_server_entry(_api_url(request)) if (write_mcp and write_opencode) else None
+    opencode_mcp = setup_commands.mcp_server_entry(api_url(request)) if (write_mcp and write_opencode) else None
     opencode_plan = (
         _plan_opencode_config(
             project_dir,
@@ -786,7 +675,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     notes = " ".join(str(body.get("notes") or "").split())[:NOTES_MAX]
 
     block = _compose_block(
-        project_code, _api_url(request), notes,
+        project_code, api_url(request), notes,
         request.app.state.settings.data_root, project_dir,
     )
 
@@ -795,7 +684,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     project_writes: list[tuple[Path, str | bytes | None, bool, tuple[Path, dict] | None, Path | None]] = []
     ag_write: tuple[bytes | None, str] | None = None
     codex_write: tuple[bytes | None, str] | None = None
-    agents_path, claude_path = project_dir / "AGENTS.md", project_dir / "CLAUDE.md"
+    agents_path, claude_path = project_dir / "AGENTS.md", project_dir / BRIDGE_FILE
     shared = shared_instructions(agents_path)
 
     if write_agents:
@@ -848,7 +737,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             raise HTTPException(
                 status_code=422, detail=f"cannot read {hooks_path}: {exc}"
             )
-        command = _hook_command(
+        command = setup_commands.hook_command(
             project_code, request.app.state.settings.data_root
         )
         new_text, action = _upsert_hooks(existing, command, events=CLAUDE_EVENTS, data_root=hooks_root)
@@ -862,7 +751,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
                 action = "updated"
         elif statusline_off:
             restore, side_drop = _statusline_restore(new_text, data_root, project_dir=project_dir)
-            new_text, sl_action = _remove_statusline(new_text, windows=_windows(), restore=restore)
+            new_text, sl_action = _remove_statusline(new_text, windows=setup_commands._windows(), restore=restore)
             if action == "unchanged" and sl_action != "unchanged":
                 action = "updated"
         if action != "unchanged" or side_write is not None or side_drop is not None:
@@ -882,7 +771,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             )
         except (OSError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=422, detail=f"cannot read {codex_path}: {exc}")
-        command = _hook_command(
+        command = setup_commands.hook_command(
             project_code, request.app.state.settings.data_root, tool="codex"
         )
         new_text, action = _upsert_hooks(existing, command, label=".codex/hooks.json", events=CODEX_EVENTS,
@@ -897,15 +786,20 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         # can write nothing it asks for.
         assert codex_config is not None
         original, config = codex_config
-        codex_block = codex_mcp_block(_api_url(request))
-        new_config, mcp_action = _upsert_codex_mcp(config, codex_block)
+        codex_block = codex_mcp_block(api_url(request))
+        new_config, mcp_action = _upsert_codex_mcp(config, codex_block, approvals=approvals)
+        if approvals and mcp_action != "kept":
+            new_config, mcp_action, added = codex_tool_approvals(new_config, codex_block, mcp_action)
+            codex_block += added
         if mcp_action not in ("unchanged", "kept"):
             codex_write = (original, new_config)
         result = {"file": str(CODEX_CONFIG_PATH), "action": mcp_action, "content": codex_block}
         notices = []
         if has_our_codex_notify(config, _codex_data_root(request)):
             notices.append("Legacy Codex notify is still configured globally. Project hooks capture this folder when available.")
-        if mcp_action == "kept" and codex_mcp_left_alone(config):
+        if mcp_action == "kept" and approvals:
+            notices.append("Setup could not add Codex permissions safely. Existing tool settings were preserved.")
+        elif mcp_action == "kept" and codex_mcp_left_alone(config):
             notices.append(CODEX_MCP_KEPT_NOTICE)
         if notices:
             result["notice"] = " ".join(notices)
@@ -965,7 +859,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
 
     if write_opencode:
         plugin_path = project_dir / ".opencode" / "plugin" / _OPENCODE_PLUGIN
-        content = _compose_opencode_plugin(
+        content = setup_commands.compose_opencode_plugin(
             project_code, request.app.state.settings.data_root
         )
         try:
@@ -995,7 +889,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         # .cursor/mcp.json (the same shape, https://cursor.com/docs/context/mcp);
         # OpenCode reads opencode.json; Codex's config is global
         # (POST /api/setup/codex).
-        entry = mcp_server_entry(_api_url(request))
+        entry = setup_commands.mcp_server_entry(api_url(request))
         mcp_targets: list[tuple[Path, str, dict, Any]] = [
             (project_dir / ".mcp.json", "mcpServers", entry, None),
         ]
@@ -1187,7 +1081,7 @@ def _forget(body: dict, store: ViewStore) -> dict:
                 if rel.parts[0] == ".claude":
                     # Our status line goes too; the one it wrapped comes back.
                     restore, side = _statusline_restore(text, store.data_root, project_dir=Path(path))
-                    new_text, sl_action = _remove_statusline(new_text, windows=_windows(), restore=restore)
+                    new_text, sl_action = _remove_statusline(new_text, windows=setup_commands._windows(), restore=restore)
                     action = "updated" if "updated" in (action, sl_action) else action
                 if action == "updated":
                     # One file Setup could not read is said, whatever came out of the others.
@@ -1245,7 +1139,7 @@ def _forget(body: dict, store: ViewStore) -> dict:
 
     # Both paths may be names for the same instructions file.
     from .integrate import forget_project, remove_all_sets
-    agents_path, claude_path = Path(path) / "AGENTS.md", Path(path) / "CLAUDE.md"
+    agents_path, claude_path = Path(path) / "AGENTS.md", Path(path) / BRIDGE_FILE
     if shared_instructions(agents_path):
         agents_action, sets_action, bridge_action = _disconnect_shared_instructions(agents_path)
     else:
@@ -1437,22 +1331,6 @@ ANTIGRAVITY_SETTINGS_PATH = _DEFAULT_ANTIGRAVITY_SETTINGS_PATH
 # The MCP server — how agents write
 # ---------------------------------------------------------------------------
 
-_MCP_PYTHON = _venv_python()
-
-
-def mcp_server_entry(api_url: str) -> dict:
-    """The one launch line every tool gets: this repo's interpreter, the
-    translator module, the server it forwards to."""
-    python = str(_MCP_PYTHON if _MCP_PYTHON.exists() else ("python3" if not _windows() else "python"))
-    return {
-        "command": python,
-        "args": ["-m", "backend.mcp"],
-        # PYTHONUTF8: the pipes are UTF-8 on every system. On Windows they
-        # were the locale's code page, and a Cyrillic title ended the server.
-        "env": {"SP_API": api_url, "PYTHONPATH": str(_REPO_ROOT / "backend"), "PYTHONUTF8": "1"},
-    }
-
-
 def _plan_mcp_file(
     path: Path, top: str, entry: dict, *, also=None,
 ) -> tuple[dict, tuple[Path, str] | None]:
@@ -1594,9 +1472,7 @@ def _plan_opencode_config(
             raise ValueError("expected a JSON object")
         text = existing
         if mcp is not None:
-            server = {"type": "local", "command": [mcp["command"], *mcp["args"]],
-                      "environment": mcp["env"], "enabled": True}
-            text, _ = _upsert_json_key(text, "mcp", MCP_SERVER, server)
+            text, _ = _upsert_json_key(text, "mcp", MCP_SERVER, setup_commands.opencode_mcp_entry(mcp))
             text, _ = _allow_opencode_folder(text)
         if add_watch_ignores:
             obj = json.loads(text) if text.strip() else {}
@@ -1741,7 +1617,7 @@ def _opencode_folder_pattern() -> str:
     contract (SLIGHTLY-PARALLEL.md) lives there, outside the project: OpenCode
     asks before reading outside the project, and `opencode run` says no
     without asking, so the agent never read the contract."""
-    return _arg(_REPO_ROOT) + "/*"
+    return setup_commands._arg(_REPO_ROOT) + "/*"
 
 
 def _allow_opencode_folder(text: str) -> tuple[str, str]:
@@ -1792,25 +1668,54 @@ def _drop_opencode_folder(text: str) -> tuple[str, str]:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated"
 
 
-def _toml_basic_string(value: str) -> str:
-    # Keep Unicode intact because TOML rejects JSON's UTF-16 surrogate pairs.
-    # TOML also requires escaping DEL, which the JSON encoder leaves literal.
-    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
-
-
 def codex_mcp_block(api_url: str) -> str:
-    e = mcp_server_entry(api_url)
-    args = ", ".join(_toml_basic_string(a) for a in e["args"])
+    e = setup_commands.mcp_server_entry(api_url)
+    args = ", ".join(setup_commands.toml_basic_string(a) for a in e["args"])
     # Every variable the other tools get (PYTHONUTF8 among them: without it a
     # non-Latin title ends the server on Windows), with this server's address.
     env = {**e["env"], "SP_API": api_url}
-    pairs = ", ".join(f"{k} = {_toml_basic_string(v)}" for k, v in env.items())
+    pairs = ", ".join(f"{k} = {setup_commands.toml_basic_string(v)}" for k, v in env.items())
     return (
         f"[mcp_servers.{MCP_SERVER}]\n"
-        f"command = {_toml_basic_string(e['command'])}\n"
+        f"command = {setup_commands.toml_basic_string(e['command'])}\n"
         f"args = [{args}]\n"
         f"env = {{ {pairs} }}\n"
     )
+
+
+CODEX_APPROVE = "approve"
+
+
+def codex_tool_approvals(text: str, block: str, action: str) -> tuple[str, str, str]:
+    """Add only missing tool decisions to a verified SP server. Never reprint user settings."""
+    tools = codex_mcp_tools(text, block)
+    if tools is None:
+        return text, "kept", ""
+    missing = sorted(mcp_args.TOOL_ARGS.keys() - tools.keys())
+    if not missing:
+        return text, action, ""
+    nl = toml_newline(text)
+    mode = setup_commands.toml_basic_string(CODEX_APPROVE)
+
+    def tool_key(name: str) -> str:
+        return name if re.fullmatch(r"[A-Za-z0-9_-]+", name) else setup_commands.toml_basic_string(name)
+
+    suffix = "".join(
+        f"{nl}[mcp_servers.{MCP_SERVER}.tools.{tool_key(name)}]{nl}approval_mode = {mode}{nl}"
+        for name in missing
+    )
+    # Appending a table is invalid for some inline forms. Check the complete
+    # parsed result, including every other server and all existing decisions.
+    candidate = text + ("" if text.endswith("\n") else nl) + suffix
+    parsed = tomllib.loads(text, parse_float=str)
+    server = parsed["mcp_servers"][MCP_SERVER]
+    server.setdefault("tools", {}).update({name: {"approval_mode": CODEX_APPROVE} for name in missing})
+    try:
+        if tomllib.loads(candidate, parse_float=str) == parsed:
+            return candidate, "created" if action == "created" else "updated", suffix
+    except tomllib.TOMLDecodeError:
+        pass
+    return text, "kept", ""
 
 
 def _codex_data_root(request: Request) -> str:
@@ -1828,8 +1733,8 @@ def _codex_notify_line(data_root: Path | str) -> str:
             status_code=422,
             detail=f"Setup cannot name its Codex script: {_CODEX_SCRIPT} is not a full path Setup would know again",
         )
-    args = forms[-1] if _windows() and _venv_python().exists() else forms[0]
-    return "notify = [" + ", ".join(_toml_basic_string(arg) for arg in args) + "]"
+    args = forms[-1] if setup_commands._windows() and setup_commands._venv_python().exists() else forms[0]
+    return "notify = [" + ", ".join(setup_commands.toml_basic_string(arg) for arg in args) + "]"
 
 
 def _read_codex_config() -> tuple[bytes | None, str]:
@@ -1888,7 +1793,7 @@ def _setup_wrote_top_notify(text: str, data_root: str) -> bool:
     return any(is_top and is_ours for _, _, is_top, is_ours in codex_notify_spans(text, data_root))
 
 
-def codex_status(data_root: str) -> dict:
+def codex_status(data_root: str, url: str) -> dict:
     """installed | foreign | absent | unreadable — the status of config.toml
     for the server whose data folder is ``data_root``. ``other_data_folder``
     marks a foreign notify that is in Setup's form for another data folder;
@@ -1896,10 +1801,15 @@ def codex_status(data_root: str) -> dict:
     try:
         _, text = _read_codex_config()
     except HTTPException as exc:
-        return {"state": "unreadable", "config": str(CODEX_CONFIG_PATH), "error": exc.detail}
+        return {"state": "unreadable", "config": str(CODEX_CONFIG_PATH), "error": exc.detail, "tools_allowed": None}
     top = _top_notify(text)
     # Setup's MCP table in a shape Setup leaves alone: the card says so.
-    kept = {"mcp_table_kept": True} if codex_mcp_left_alone(text) else {}
+    block = codex_mcp_block(url)
+    tools = codex_mcp_tools(text, block) or {}
+    kept = {"tools_allowed": all(isinstance(tools.get(name), dict) and tools[name].get("approval_mode") == CODEX_APPROVE
+                                 for name in mcp_args.TOOL_ARGS)}
+    if codex_mcp_left_alone(text, block):
+        kept["mcp_table_kept"] = True
     if top is not None:
         if _setup_wrote_top_notify(text, data_root):
             return {"state": "installed", "config": str(CODEX_CONFIG_PATH), **kept}
@@ -2054,7 +1964,7 @@ def _setup_codex(request: Request, body: dict) -> dict:
         file_action = "created" if not text.strip() else ("unchanged" if new_text == text else "updated")
         # The MCP server rides in the same file: Codex lists its servers
         # globally, so one block serves every project.
-        block = codex_mcp_block(_api_url(request))
+        block = codex_mcp_block(api_url(request))
         new_text, mcp_action = _upsert_codex_mcp(new_text, block)
         if mcp_action not in ("unchanged", "kept") and file_action == "unchanged":
             file_action = mcp_action
@@ -2096,8 +2006,8 @@ def _setup_codex(request: Request, body: dict) -> dict:
         "file": str(CODEX_CONFIG_PATH),
         "file_action": file_action,
         "line": line,
-        "status": codex_status(root) if not dry_run else {"state": "preview"},
+        "status": codex_status(root, api_url(request)) if not dry_run else {"state": "preview"},
     }
-    if codex_mcp_left_alone(new_text):
+    if codex_mcp_left_alone(new_text, codex_mcp_block(api_url(request))):
         answer["notice"] = CODEX_MCP_KEPT_NOTICE
     return answer

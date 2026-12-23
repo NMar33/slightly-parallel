@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .. import app_settings, example, request_profile, termlib, ultralog
+from ..agentops import mode
 from ..db import ViewStore
 from .deps import get_store, operator_only
 from .terminal import enabled as terminal_on
@@ -62,6 +63,7 @@ def update_settings(
     if "agents.mcp_only" in updates:
         operator_only(body, "Changing agents.mcp_only")
     try:
+        mode.pause_before_enabling(store.data_root, store, updates)
         values = app_settings.save(store.data_root, updates)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))

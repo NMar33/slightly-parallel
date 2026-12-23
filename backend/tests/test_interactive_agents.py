@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 
+from backend import setup_commands
 from backend import skilllib
 from backend.routers import setup
 from backend.server import create_app
@@ -76,10 +77,10 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencod
             "import runpy, sys, time\n"
             "if sys.argv[sys.argv.index('--phase') + 1] == 'complete':\n"
             "    time.sleep(2)\n"
-            f"sys.argv[0] = {str(setup._CAPTURE_CLI)!r}\n"
+            f"sys.argv[0] = {str(setup_commands._CAPTURE_CLI)!r}\n"
             "runpy.run_path(sys.argv[0], run_name='__main__')\n", encoding="utf-8",
         )
-        monkeypatch.setattr(setup, "_CAPTURE_CLI", adapter)
+        monkeypatch.setattr(setup_commands, "_CAPTURE_CLI", adapter)
     drive_trust = cli == "claude-code" and os.environ.get("SP_TEST_CLAUDE_TRUST") == "1"
     space = Space(tmp_path, free_port())
     space.home.mkdir()
@@ -93,7 +94,7 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencod
     # the product server and the test share the same interpreter.
     codex_config = space.home / ".codex" / "config.toml"
     monkeypatch.setattr(setup, "CODEX_CONFIG_PATH", codex_config)
-    monkeypatch.setattr(setup, "_MCP_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(setup_commands, "_MCP_PYTHON", Path(sys.executable))
     monkeypatch.setenv("CODEX_HOME", str(codex_config.parent))
     model_log, trace = tmp_path / "model.jsonl", tmp_path / "terminal.log"
     with ExitStack() as stack:
@@ -326,7 +327,7 @@ def test_cli_runs_full_core_against_the_local_model(cli, monkeypatch, tmp_path):
     tool = tools()[cli]
     config = space.home / ".codex" / "config.toml"
     monkeypatch.setattr(setup, "CODEX_CONFIG_PATH", config)
-    monkeypatch.setattr(setup, "_MCP_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(setup_commands, "_MCP_PYTHON", Path(sys.executable))
     monkeypatch.setenv("SP_PORT", str(space.port))
     monkeypatch.setenv("CODEX_HOME", str(config.parent))
 
@@ -475,7 +476,7 @@ def test_interactive_cli_delivers_over_untracked_cyrillic_draft(cli, prepared_op
     monkeypatch.setenv("SP_PORT", str(space.port))
     codex_config = space.home / ".codex" / "config.toml"
     monkeypatch.setattr(setup, "CODEX_CONFIG_PATH", codex_config)
-    monkeypatch.setattr(setup, "_MCP_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(setup_commands, "_MCP_PYTHON", Path(sys.executable))
     monkeypatch.setenv("CODEX_HOME", str(codex_config.parent))
     if cli == "codex":
         monkeypatch.setattr(codexdelivery, "try_delivery", lambda *_a, **_k: (_ for _ in ()).throw(codexdelivery.SocketUnavailable()))

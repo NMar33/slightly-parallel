@@ -74,6 +74,18 @@ def check_actor(store, body):
 
 def run(view, actor, operation, body, *, hub=None):
     result = execute(view, actor, operation, body, hub=hub)
+    if operation == "ops_replace" and body.get("preview"):
+        from .registry_transfer import last_seen
+        with Store.open(view.data_root, actor, view) as store:
+            previous = store.get(c.Participation, body["participation_id"])
+            seen = last_seen(store, previous)
+        result.update(replacement.presence(view.data_root, hub, previous, seen))
+        if result.get("workspace"):
+            if result["session_stopped"] or not result["stop_required"]:  # The folder itself goes over. No copy is needed.
+                result["next_step"] = None
+                result.pop("next_step_code", None)
+            from .workspace_recovery import preview as check_workspace
+            result["workspace_check"] = check_workspace(view.data_root, result["workspace"]["id"])
     if operation in ("ops_graph", "ops_work", "ops_request", "ops_result", "ops_team", "ops_replace") and not body.get("preview"):
         from .delivery import flush
         flush(view, body["project"])
@@ -90,8 +102,15 @@ def admit(root, operation, body, *, store=None):
         refuse(c.ErrorCode.TEAM_STOPPED, "Team mode is off", 409)
 
 
+def check_cursor(store, body):
+    if "expected_cursor" in body:
+        expected = body["expected_cursor"]
+        if type(expected) is not int or expected != store.cursor:
+            refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh the preview", 409, fields=["cursor"])
+
+
 def execute(view, actor, operation, body, *, hub=None):
-    from . import registry
+    from . import registry, registry_transfer
 
     root = view.data_root
     admit(root, operation, body)
@@ -100,6 +119,12 @@ def execute(view, actor, operation, body, *, hub=None):
         # Validate first use before opening a write transaction, then check again under lock.
         run(view, actor, operation, body | {"preview": True})
     try:
+        if operation == "ops_resource" and (outside := registry_transfer.outside(body)):
+            from . import registry_branch, registry_candidate, registry_scan
+
+            modules = {"registry_branch": registry_branch, "registry_candidate": registry_candidate,
+                       "registry_scan": registry_scan}
+            return modules[outside].run(view, actor, body)
         if "revision" in body:
             requests.revision(body["revision"])
         guard = (replacement.barrier(view, actor, body, hub)
@@ -120,9 +145,7 @@ def execute(view, actor, operation, body, *, hub=None):
                            else requests.withdraw}[operation]
                 def perform():
                     cursor = store.cursor
-                    if "expected_cursor" in body and (
-                            type(body["expected_cursor"]) is not int or body["expected_cursor"] != cursor):
-                        refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh the preview", 409, fields=["cursor"])
+                    check_cursor(store, body)
                     result = handler(store, body)
                     if body.get("preview") and operation in ("ops_replace", "ops_team", "ops_resource"):
                         result["cursor"] = cursor
@@ -139,8 +162,10 @@ def execute(view, actor, operation, body, *, hub=None):
 
 
 def read_own(view, actor, body):
-    from .snapshot import summarize, wire
+    from .snapshot import summarize, wire, with_membership
+    from .overview import Overview, coordinated_teams
     project, team = body["project"], body.get("team_id")
+    facts = None
     with Store.open(view.data_root, actor, view) as store:
         check_actor(store, body)
         enabled, registry = mode.flags(view.data_root, project, store=store)
@@ -148,7 +173,13 @@ def read_own(view, actor, body):
             refuse(c.ErrorCode.TEAM_STOPPED, "Team mode and Registry are off", 409)
         records = []
         actions = {}
+        agents = []
         if enabled:
+            binding = memberships.agent_view(view, actor, for_write=True)
+            if not binding or project not in binding.members:
+                refuse(c.ErrorCode.NO_MEMBERSHIP, "Current project member required")
+            current = c.Agent(agent_id=actor, session_ref=body["session_id"], home=binding.home)
+            agents.append(with_membership(store, project, current))
             teams = {t.id: t for t in store.all(c.Team) if project in t.projects and (not team or team == t.id)}
             hubs = {h.id: h for h in store.all(c.Hub) if h.team_id in teams}
             seats = [p for p in access.active_seats(store, actor, body["session_id"]) if p.hub_id in hubs]
@@ -169,12 +200,27 @@ def read_own(view, actor, body):
                 records.append(role)
             objects = [wire(r) for r in records]
             from . import pool
+            shown = list(seats)
+            leading = coordinated_teams(store, project, actor) & visible if body.get("overview") else ()
             for peer in store.all(c.Participation):
                 hub = hubs.get(peer.hub_id)
                 if (hub and hub.team_id in visible and peer.agent_id != actor
                         and pool.valid(store, project, peer)):
+                    if hub.team_id in leading:
+                        shown.append(peer)
                     objects.append({"type": "Participation", **peer.model_dump(
                         mode="json", include={"id", "version", "agent_id", "hub_id", "capacity"})})
+            if body.get("overview"):
+                facts = Overview(store, project, shown, hubs)
+                known = {str(row["id"]) for row in objects}
+                for job in store.all(c.Assignment):
+                    if job.participation_id in facts.seats and job.work_id in works and job.id not in known:
+                        # The address and reason of a wait are in the overview, with its mask.
+                        objects.append({"type": "Assignment", **job.model_dump(
+                            mode="json", exclude={"waiting_for", "reason", "result"})})
+                        if job.work_id not in known:
+                            known.add(job.work_id)
+                            objects.append(wire(works[job.work_id]))
             summarize(store, objects, actions)
         else:
             objects = []
@@ -184,8 +230,11 @@ def read_own(view, actor, body):
             from .snapshot import writer_places
             objects.extend(writer_places(store, project, body["session_id"], team))
             scan = registry_read.project_records(store, project, objects, actions)
-        return c.Snapshot(project=project, scan=scan, version=max(1, store.cursor), team_mode=enabled, registry=registry,
-                          cursor=store.cursor, actions=actions, objects=objects).model_dump(mode="json")
+        cursor = store.cursor
+    if facts:
+        facts.complete(view, objects)
+    return c.Snapshot(project=project, scan=scan, version=max(1, cursor), team_mode=enabled, registry=registry,
+                      cursor=cursor, actions=actions, objects=objects, agents=agents).model_dump(mode="json")
 
 
 def review_records(store, project, hubs, works, actor=None):

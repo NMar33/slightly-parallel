@@ -54,6 +54,9 @@ const alnumPrefixes = AGENT_TOOLS
   .map((spec) => spec.prefix)
   .join('|')
 
+/** The CLIs that can branch a chat, as termlib.fork_command on the server. */
+export const canFork = (tool: string) => tool === 'claude-code' || tool === 'codex'
+
 /** Body of a strict 8-char chat agent id (no surrounding anchors or boundaries). */
 export const AGENT_ID_BODY = String.raw`(?:(?:${hexPrefixes})-[0-9a-f]{8}|(?:${alnumPrefixes})-(?=[a-z]{0,7}[0-9])[0-9a-z]{8})`
 

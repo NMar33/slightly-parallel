@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight, Info } from 'lucide-react'
 import { locale, t } from '../../../i18n/scope/aqua'
 import { getJson } from '../../../lib/getJson'
 import { TERMINAL_AGENT_KINDS, type TerminalAgentKind, type TerminalLimitSession } from '../../../lib/terminalLimit'
+import { WorkspaceState } from '../../agentops/WorkspaceState'
 import { limitAgents, memoryText, whenText as when } from './limitLabels'
 import { SortHeading, TABLE_CELL } from './sortTable'
 import { triageTerminals, type FilterState, type GroupMode, type SortColumn, type Triage } from './limitModel'
@@ -168,6 +169,7 @@ export function LimitTerminalList({ rows, selected, setSelected, busy, actions }
                         {row.recent_output && <span className="inline-flex items-center gap-4 text-11"><span className="aq-dot working" />{t('Running')}</span>}
                         {row.attached && <span className="text-11 aq-ink3">{t('Attached')}</span>}
                       </div>
+                      <WorkspaceState check={row.workspace_check} leaving />
                     </td>
                     <td className={bodyCell}>{row.project || t('No project')}</td>
                     <td className={bodyCell}>{limitAgents[row.agent_kind] ?? t('Shell')}</td>

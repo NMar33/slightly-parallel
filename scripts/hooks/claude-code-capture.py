@@ -624,6 +624,8 @@ def write_breadcrumb(data_root: str, project: str, session_id: str, cwd: str,
             payload = {**crumb, "pids": ancs}
             if tool == "codex" and shared.codex_daemon_above(ancs):
                 payload["shared_daemon"] = True
+            # Replaced, never written in place: the tab list does not read a
+            # folder again whose time did not move (tablink.process_breadcrumbs).
             own_tmp.write_text(json.dumps(payload), encoding="utf-8")
             shared.replace_file(own_tmp, own)
             for old in mine.glob("*.json"):
@@ -827,10 +829,22 @@ def main() -> int:
             return 0
         if event == "UserPromptSubmit":
             transcript = str(payload.get("transcript_path") or "")
+            spawn_ref = ""
             if args.tool == "claude-code":
                 path = Path(transcript)
-                if not session_id or path.name != f"{session_id}.jsonl" or not path.is_file():
+                if not session_id or path.name != f"{session_id}.jsonl":
                     session_ref = ""
+                elif not path.is_file():
+                    # After folder trust Claude may create the transcript only
+                    # after this prompt. Its event still identifies the launch,
+                    # but the turn cannot link to a file that does not exist.
+                    session_ref = ""
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        spawn_ref = session_id
+                    except OSError:
+                        pass  # Neither an inaccessible path nor a directory proves a missing file.
             prompt = str(payload.get("prompt") or "")
             if is_system_payload(prompt) or (args.tool == "claude-code" and injected_prompt(payload, prompt)):
                 return 0
@@ -863,6 +877,7 @@ def main() -> int:
                 deliver=True,
                 session_ref=session_ref,
                 transcript_path=transcript,
+                spawn_ref=spawn_ref,
                 defer_restore=args.tool == "claude-code",
             )
             fork_hint = ""

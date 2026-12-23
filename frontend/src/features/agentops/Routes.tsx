@@ -4,6 +4,7 @@ import { useRef } from 'react'
 import { Button } from '../../components/primitives/Button'
 import { Readiness, requestStatus, routeStatus } from './Activity'
 import type { Selection } from './GraphEditor'
+import { hubNames } from './graphData'
 import { RequestButtons } from './RequestAction'
 import { t } from '../../i18n/scope/aqua'
 import type { ProjectView, TeamView } from './view'
@@ -17,8 +18,7 @@ export function Routes({ view, team, edit, activity, graph }: { graph?: boolean;
     element?.focus()
   }
   const local = new Set(team.hubs.map(h => h.id))
-  const names = new Map(view.teams.flatMap(group => group.hubs.map(h =>
-    [h.id, local.has(h.id) ? h.name : group.name + ' · ' + h.name] as const)))
+  const names = hubNames(view, team)
   if (activity) for (const group of view.teams) for (const hub of group.hubs) {
     if (local.has(hub.id)) continue
     const members = hub.members.map(m => m.name).filter(name => name !== hub.name)
@@ -61,11 +61,13 @@ export function Routes({ view, team, edit, activity, graph }: { graph?: boolean;
           {rules && <RuleDetails rules={rules} names={names} />}
           {enabled && rules && edit && local.has(from) && view.permission(team.id, 'ops_request').allowed &&
             <Button size="sm" className="self-start" onClick={() => edit({ from, to, requestType: rules.id, route: id })}>{t('Request now')}</Button>}
+          {enabled && edit && local.has(from) && view.permission(team.id, 'ops_graph').allowed &&
+            <Button size="sm" className="self-start" onClick={() => edit({ from, to, disconnect: id })}>{t('Disconnect route')}</Button>}
           {requests.map(r => <article key={r.id} tabIndex={-1} className="flex flex-col gap-4 break-words mt-8"
             ref={element => { if (element) anchors.current.set(r.id, element); else anchors.current.delete(r.id) }}>
             <strong>{r.author === 'operator' ? label('operator') : r.author} · {requestStatus(r)}{r.round && ' · R' + r.round}</strong>
             <code className="text-11 text-tertiary">{r.id} · {r.work}</code><Revision value={r.revision} />
-            {r.reason && <p>{r.reason}</p>}
+            {r.why && <p>{r.why}</p>}
             {r.rules && (!rules || r.rules.version !== rules.version) && <>
               <p>{r.rules.purpose} · {t('Version')} {r.rules.version}</p>
               <RuleDetails rules={r.rules} names={names} />

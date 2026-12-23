@@ -1,10 +1,12 @@
 import { Link } from 'react-router-dom'
 import { MessagesSquare } from 'lucide-react'
+import { Badge } from '../components/primitives/Badge'
 import { PageHeader } from '../components/PageHeader'
 import { ErrorBanner, LoadingSkeleton } from '../components/states'
 import { scoped, locale } from '../i18n'
 import { DraftRecovery, ForceDeliveryNotice, useSavedDrafts } from '../features/terminal/DraftRecovery'
-import { useWaitingMessages, waitAge, waitingReason } from '../lib/waitingMessages'
+import { deliveryLabel, whyWaiting } from '../lib/messages'
+import { useWaitingMessages, waitAge } from '../lib/waitingMessages'
 import { isProgram } from '../lib/programs'
 
 const { t } = scoped('messages')
@@ -39,8 +41,9 @@ export default function WaitingMessagesPage() {
                   {(message.reason === 'draft' || message.reason === 'stall_draft_stuck') ? waitAge(message.age_seconds)
                     : new Date(message.sent_at).toLocaleString(locale())}
                 </time>
+                {message.delivery && message.delivery !== 'normal' && <Badge>{deliveryLabel(message.delivery)}</Badge>}
               </div>
-              <p className="text-13 text-secondary">{waitingReason(message.reason)}</p>
+              <p className="text-13 text-secondary">{whyWaiting(message.delivery ?? 'normal', message.reason)}</p>
             </li>
           ))}
         </ul>

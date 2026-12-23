@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from .. import gitwork
-from ..server_address import DEFAULT_PORT
+from ..server_address import DEFAULT_PORT, loopback_url
 from .. import frontmatter, request_profile
 from ..chatstore import PROJECT_CODE_RE  # noqa: F401 — one folder name under projects/, never a path; re-exported
 from ..db import ViewStore
@@ -147,6 +147,16 @@ def material_for(store: ViewStore, code: str, agent_id: str, cwd: str) -> dict[s
             raise HTTPException(status_code=403, detail=line)
     warning = folder_warning(store, code, str(cwd or "").strip())
     return {"folder_warning": warning} if warning else {}
+
+
+def api_url(request: Request) -> str:
+    """The backend's canonical address for agents.
+
+    Derived from settings, not request.base_url — in dev the request arrives
+    through the Vite proxy and base_url would name the dev server's port.
+    """
+    settings = request.app.state.settings
+    return loopback_url(settings.port, host=settings.host)
 
 
 def known_project(store: ViewStore, project: Any) -> str:

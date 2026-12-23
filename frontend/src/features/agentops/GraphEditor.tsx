@@ -1,11 +1,14 @@
-import { Revision } from './Display'
-import { blankRule, RuleFields, rulesForSave, validRule } from './RuleFields'
+import { useQuery } from '@tanstack/react-query'
+import { api, qk } from '../../lib/api'
+import { label, Revision, withId } from './Display'
+import { blankRule, RuleFields, rulesForEdit, rulesForSave, validRule } from './RuleFields'
 import { useReview } from './commands'
+import { hubNames } from './graphData'
 import { useState } from 'react'
 import { Modal } from '../../components/Modal'
 import { PillGroup } from '../../components/PillGroup'
 import { Button } from '../../components/primitives/Button'
-import { FIELD, LABEL } from '../../components/ui'
+import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { GraphReview } from './GraphReview'
 import type { ProjectView, TeamView } from './view'
@@ -13,8 +16,22 @@ import type { ProjectView, TeamView } from './view'
 const actions = {
   hub: t('Create hub'), rename: t('Rename hub'), manager: t('Assign manager'),
   join: t('Add participant'), connect: t('Connect'), connection_type: t('Create connection type'), inbound: t('One-time requests'),
+  add_project: label('add_project'), remove_project: label('remove_project'),
 }
-export interface Selection { typeEditor?: boolean; requestType?: string; route?: string; from?: string; to?: string }
+/** What changes the whole team, so it needs no hub. */
+const WHOLE = ['hub', 'connection_type', 'add_project', 'remove_project']
+
+function ProjectChoice({ team, add, value, change }: { team: TeamView; add: boolean; value: string; change: (code: string) => void }) {
+  const all = useQuery({ queryKey: qk.snapshot(), queryFn: ({ signal }) => api.snapshot(signal), enabled: add })
+  const codes = add ? all.data?.projects.map(p => p.code).filter(code => !team.projects.includes(code)) ?? [] : team.projects
+  return <>
+    <PillGroup wrap label={t('Project')} value={value} onChange={change} options={codes.map(code => [code, code])} />
+    {add && all.isError && <p role="alert">{all.error.message}</p>}
+    {add && all.isSuccess && !codes.length && <p>{t('The team is already in every project')}</p>}
+    <p className="text-12 text-secondary">{t('Members and permissions stay the same. Only those who are in a project get its work.')}</p>
+  </>
+}
+export interface Selection { typeEditor?: boolean; editType?: string; disconnect?: string; requestType?: string; route?: string; from?: string; to?: string }
 
 export function GraphEditor({ view, team, initial, close }: {
   view: ProjectView; team: TeamView; initial: Selection; close: () => void
@@ -29,20 +46,22 @@ export function GraphEditor({ view, team, initial, close }: {
   const [member, assign] = useState('')
   const [intent, setIntent] = useState(canEdit && !initial.requestType ? '' : 'now')
   const [type, setType] = useState(initial.requestType ?? '')
-  const [rule, setRule] = useState(blankRule)
+  const [oldType] = useState(() => view.graph.types.find(r => r.id === initial.editType))
+  const [rule, setRule] = useState(() => oldType ? rulesForEdit(oldType) : blankRule)
   const [allow, setAllow] = useState('')
   const [assignment, select] = useState('')
   const { edit, review, preview, save, dismiss, back } = useReview(view.project, close)
   const graph = view.graph
   const choices = base.hubs.map(h => [
-    h.id, base.hubs.some(other => other.id !== h.id && other.name === h.name) ? h.name + ' · ' + h.id : h.name, h.id,
+    h.id, base.hubs.some(other => other.id !== h.id && other.name === h.name) ? withId(h) : h.name, h.id,
   ] as const)
   const jobs = graph.assignments.filter(a => a.from === from)
   const job = jobs.find(a => a.id === assignment)
-  const otherHubs = view.teams.filter(t => t.id !== team.id).flatMap(t =>
-    t.hubs.map(h => [h.id, t.name + ' · ' + h.name, h.id] as const))
+  const names = hubNames(view, team)
+  const otherHubs = [...names].filter(([id]) => !team.hubs.some(h => h.id === id)).map(([id, title]) => [id, title, id] as const)
   const targets = [...choices, ...otherHubs].filter(([id]) => id !== from)
   const newType = action === 'connection_type'
+  const projects = action === 'add_project' || action === 'remove_project'
   const connect = action === 'connect'
   const request = connect && intent === 'now'
   const access = view.permission(team.id, request ? 'ops_request' : 'ops_graph')
@@ -50,12 +69,13 @@ export function GraphEditor({ view, team, initial, close }: {
   const sameRoute = request && initial.route && initial.from === from && initial.to === target && initial.requestType === type
   const line = graph.connections.find(c => c.enabled && c.from === from && c.to === target &&
     c.rules?.id === type && (!sameRoute || c.id === initial.route))
-  const ready = (!sameRoute || !!line) && access.allowed && (newType ? validRule(rule) : (action === 'hub' || from) && (
+  const ready = (!sameRoute || !!line) && access.allowed && (initial.disconnect ? true : newType ? validRule(rule) : projects ? !!target : (action === 'hub' || from) && (
     action === 'inbound' ? !!type && !!allow :
     action === 'rename' || action === 'hub' ? !!name.trim()
       : action === 'join' ? !!member
         : action === 'manager' ? !!target
           : target && type && intent && (!request || !!job?.revision)))
+  const title = initial.disconnect ? t('Disconnect route') : oldType ? t('Edit connection type') : t('Edit graph')
   function prepare() {
     if (!ready) return
     const address = { from_hub: from, to_hub: target, type_id: type }
@@ -68,7 +88,11 @@ export function GraphEditor({ view, team, initial, close }: {
       return
     }
     const common = { op: action, hub_id: from }
-    const change = newType ? { op: action, key: 'type', rules: rulesForSave(rule) }
+    const change = initial.disconnect ? { op: 'disconnect', connection_id: initial.disconnect }
+      : newType ? oldType
+        ? { op: action, type_id: oldType.id, expected_version: oldType.version, rules: rulesForSave(rule, null) }
+        : { op: action, key: 'type', rules: rulesForSave(rule) }
+      : projects ? { op: action, project: target }
       : action === 'inbound' ? { ...common, type_id: type, allow: allow === 'yes' }
       : action === 'hub' ? { op: action, key: 'place', purpose, name: name.trim() }
       : action === 'manager' ? { ...common, manager_id: target === 'none' ? null : target }
@@ -77,12 +101,18 @@ export function GraphEditor({ view, team, initial, close }: {
             : { op: 'connect', key: 'route', ...address }
     review({ op: 'ops_graph', body: { team_id: base.id, expected_version: base.version, changes: [change] } })
   }
-  return <Modal label={t('Edit graph')} width="w-[640px]" isolateKeys onClose={dismiss}>
+  return <Modal label={title} width="w-[640px]" isolateKeys onClose={dismiss}>
     <div className="flex flex-col gap-12 text-13">
-      <h2>{t('Edit graph')} · {base.name} · {t('Version')} {base.version}</h2>
-      {edit ? <GraphReview edit={edit} view={view} team={team} close={close} save={save} preview={preview} back={back} /> : <>
-        {canEdit && <PillGroup wrap clearable={false} label={t('Action')} value={action}
-          options={Object.entries(actions).filter(([key]) => key === 'hub' || key === 'connection_type' || choices.length)}
+      <h2>{title} · {base.name} · {t('Version')} {base.version}</h2>
+      {edit ? <GraphReview edit={edit} view={view} team={team} close={close} save={save} preview={preview} back={back} /> : initial.disconnect ? <>
+        <strong>{[initial.from, initial.to].map(id => names.get(id ?? '') ?? id).join(' → ')}</strong>
+        <p>{t('No new requests on this route. Those already started finish, and the history stays.')}</p>
+        {!access.allowed && <span role="alert">{access.reason || t('Unavailable')}</span>}
+        <Button className="self-start" disabled={!ready} variant="primary" onClick={prepare}>{t('Review changes')}</Button>
+      </> : <>
+        {oldType && <p className="text-12 text-secondary">{t('New requests follow the new rules. Those already started finish under the old ones.')}</p>}
+        {canEdit && !oldType && <PillGroup wrap clearable={false} label={t('Action')} value={action}
+          options={Object.entries(actions).filter(([key]) => WHOLE.includes(key) || choices.length)}
           onChange={key => {
             choose(key)
             destination('')
@@ -90,7 +120,8 @@ export function GraphEditor({ view, team, initial, close }: {
             rename(key === 'hub' ? '' : base.hubs.find(h => h.id === from)?.name ?? '')
           }} />}
         {newType && <RuleFields team={base} rule={rule} change={setRule} />}
-        {action !== 'hub' && !newType && <PillGroup wrap clearable={false} label={t('Hub')} value={from} options={choices}
+        {projects && <ProjectChoice key={action} team={base} add={action === 'add_project'} value={target} change={destination} />}
+        {!WHOLE.includes(action) && <PillGroup wrap clearable={false} label={t('Hub')} value={from} options={choices}
           onChange={id => {
             source(id)
             rename(base.hubs.find(h => h.id === id)?.name ?? '')
@@ -100,9 +131,9 @@ export function GraphEditor({ view, team, initial, close }: {
         {action === 'hub' && <PillGroup label={t('Direction')} value={purpose} onChange={setPurpose} clearable={false}
           options={[[ 'work', t('Work') ], [ 'coordinate', t('Coordination') ]]} />}
         {(action === 'hub' || action === 'rename') &&
-          <label className={LABEL}>{t('Hub name')} <input className={FIELD} value={name} onChange={e => rename(e.target.value)} /></label>}
+          <label className={FIELD_LABEL}>{t('Hub name')} <input className={FIELD} value={name} onChange={e => rename(e.target.value)} /></label>}
         {action === 'join' && <>
-          <PillGroup label={t('Agent')} wrap value={member} onChange={assign} options={view.agents.map(a => [a.id, a.name + ' · ' + a.id])} />
+          <PillGroup label={t('Agent')} wrap value={member} onChange={assign} options={view.agents.map(a => [a.id, withId(a)])} />
           {replace.reason && <p>{replace.reason}</p>}
         </>}
         {action === 'manager' && <PillGroup label={t('Manager')} wrap value={target} onChange={destination}
@@ -124,7 +155,7 @@ export function GraphEditor({ view, team, initial, close }: {
           </>}
         </>}
         {!access.allowed && <span role="alert">{access.reason || t('Unavailable')}</span>}
-        <Button disabled={!ready} variant="primary" onClick={prepare}>{t('Review changes')}</Button>
+        <Button className="self-start" disabled={!ready} variant="primary" onClick={prepare}>{t('Review changes')}</Button>
       </>}
       <Button disabled={save.isPending} onClick={dismiss}>{t('Close')}</Button>
     </div>

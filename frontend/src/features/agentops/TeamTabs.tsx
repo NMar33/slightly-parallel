@@ -15,8 +15,8 @@ export function GraphTab({ team, selected, open }: { team: TeamView; selected: b
     <button type="button" data-nodrag role="tab" aria-selected={selected} onClick={open}
       className="aq-tab !h-[var(--aq-tab-height,26px)] shrink-0" aria-label={t('Team graph: {name}', { name: team.name })}>
       <Network size={12} />
-      <span className="truncate max-w-[110px]">{team.name}</span>
-      <span className="text-10 tabular-nums">{agents}</span>
+      <span className="shrink-0 truncate max-w-[110px]">{team.name}</span>
+      <span className="shrink-0 text-10 tabular-nums">{agents}</span>
       {!!vacant && <span className="text-10">{t('{n} vacant', { n: vacant })}</span>}
       {!!failed && <span className="text-10 text-status-red">{t('{n} failed', { n: failed })}</span>}
     </button>

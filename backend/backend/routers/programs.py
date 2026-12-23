@@ -15,8 +15,8 @@ from typing import Any
 from fastapi import APIRouter, Body, HTTPException, Request
 
 from .. import programs
-from .deps import operator_only
-from .setup import _api_url, mcp_server_entry
+from .deps import api_url, operator_only
+from ..setup_commands import mcp_server_entry
 from ..integration_text import MCP_SERVER
 
 router = APIRouter()
@@ -24,7 +24,7 @@ router = APIRouter()
 
 def _config(request: Request, key_file: str) -> dict[str, Any]:
     """The MCP server block Setup writes for a project, with the key file."""
-    entry = mcp_server_entry(_api_url(request))
+    entry = mcp_server_entry(api_url(request))
     entry["env"] = {**entry["env"], programs.KEY_FILE_ENV: key_file}
     return {"mcpServers": {MCP_SERVER: entry}}
 

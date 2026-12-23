@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from backend import setup_commands
 from backend import file_safety
 from backend.routers import setup
 
@@ -630,9 +631,9 @@ def test_the_line_setup_writes_is_the_one_it_recognises(client, config_paths, mo
         def exists(self):
             return self.found
 
-    monkeypatch.setattr(setup, "_windows", lambda: True)
+    monkeypatch.setattr(setup_commands, "_windows", lambda: True)
     monkeypatch.setattr(setup, "_CODEX_SCRIPT", PureWindowsPath(r"C:\Users\n\sp\scripts\hooks\codex-capture.py"))
-    monkeypatch.setattr(setup, "_venv_python", lambda: Interpreter(r"C:\Users\n\sp\backend\.venv\Scripts\python.exe"))
+    monkeypatch.setattr(setup_commands, "_venv_python", lambda: Interpreter(r"C:\Users\n\sp\backend\.venv\Scripts\python.exe"))
     for found in (True, False):
         monkeypatch.setattr(Interpreter, "found", found)
         line = setup._codex_notify_line(PureWindowsPath(r"D:\sp data"))
@@ -900,6 +901,103 @@ def test_a_multi_line_value_of_setups_own_key_goes_with_the_table_whole(client, 
     assert ("mcp_servers" in parsed) == (op != "remove") and ("notify" in parsed) == (op != "remove")
     assert "mcp_table_kept" not in client.get("/api/setup/info").json()["codex"]
     assert op == "rewire" or "notice" not in response.json()
+
+
+def test_codex_tool_approvals_are_explicit_and_additive(client, config_paths, monkeypatch):
+    import tomllib
+
+    from backend import mcp_args
+    from backend.integration_text import MCP_SERVER
+
+    config, project = config_paths
+    path = "/api/setup/integrate"
+    body = dict(project_code="atlas", project_dir=str(project), write_codex_hooks=True,
+                write_claude_hooks=False, write_mcp=False)
+
+    def integrate(**changes):
+        response = client.post(path, json=body | changes)
+        assert response.status_code == 200, response.json()
+        return next(r for r in response.json()["results"] if r["file"] == str(config))
+
+    def status():
+        return client.get("/api/setup/info").json()["codex"]
+
+    def tools():
+        return tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"][MCP_SERVER]["tools"]
+
+    for bad in ("false", 1, None):
+        assert client.post(path, json=dict(body, write_codex_tool_approvals=bad)).status_code == 422
+    assert client.post(path, json=dict(body, write_codex_hooks=False, write_codex_tool_approvals=True)).status_code == 422
+    assert not config.exists()
+    assert status()["tools_allowed"] is False
+    opt_in = dict(write_codex_tool_approvals=True)
+    preview = integrate(dry_run=True, **opt_in)
+    assert not config.exists()
+    assert '[mcp_servers.slightly-parallel.tools.ops_read]\napproval_mode = "approve"' in preview["content"]
+    assert integrate(**opt_in)["action"] == "created"
+    assert tools() == {name: {"approval_mode": "approve"} for name in mcp_args.TOOL_ARGS}
+    assert status()["tools_allowed"] is True and "mcp_table_kept" not in status()
+    before = config.read_bytes()
+    assert integrate(**opt_in)["action"] == "unchanged"
+    assert config.read_bytes() == before
+    monkeypatch.setitem(mcp_args.TOOL_ARGS, "nova", mcp_args.TOOL_ARGS["ops_read"])
+    assert status()["tools_allowed"] is False
+    integrate()
+    integrate(write_codex_tool_approvals=False)
+    assert config.read_bytes() == before
+    assert integrate(**opt_in)["action"] == "updated"
+    assert config.read_bytes().startswith(before) and tools()["nova"] == {"approval_mode": "approve"}
+    assert status()["tools_allowed"] is True
+
+
+def test_codex_approvals_preserve_existing_decisions_and_other_servers(client, config_paths, monkeypatch):
+    import tomllib
+
+    config, project = config_paths
+    body = dict(project_code="atlas", project_dir=str(project), write_codex_hooks=True, write_claude_hooks=False)
+
+    def integrate(**changes):
+        response = client.post("/api/setup/integrate", json=body | changes)
+        assert response.status_code == 200, response.json()
+        return next(r for r in response.json()["results"] if r["file"] == str(config))
+
+    integrate()
+    server = config.read_bytes()
+    assert b"approval_mode" not in server
+    before = (server + b'[mcp_servers.slightly-parallel.tools.messages]\napproval_mode = "prompt" # Atlas\n'
+              b'[mcp_servers.sirius.tools.ops_read]\napproval_mode = "prompt"').replace(b"\n", b"\r\n")
+    config.write_bytes(before)
+    integrate(write_codex_tool_approvals=False)
+    assert config.read_bytes() == before
+    integrate(write_codex_tool_approvals=True)
+    after = config.read_bytes()
+    assert after.startswith(before) and b"\n" not in after.replace(b"\r\n", b"")
+    tables = tomllib.loads(after.decode())["mcp_servers"]
+    assert tables["sirius"]["tools"]["ops_read"]["approval_mode"] == "prompt"
+    assert tables["slightly-parallel"]["tools"]["messages"]["approval_mode"] == "prompt"
+    assert tables["slightly-parallel"]["tools"]["ops_read"]["approval_mode"] == "approve"
+    assert client.get("/api/setup/info").json()["codex"]["tools_allowed"] is False
+    integrate(write_codex_tool_approvals=True)
+    assert config.read_bytes() == after
+    monkeypatch.setattr(setup, "api_url", lambda _: "http://127.0.0.1:19001")
+    assert integrate(write_codex_tool_approvals=True)["action"] == "updated"
+    changed = config.read_bytes()
+    assert b"127.0.0.1:19001" in changed
+    assert changed[changed.index(b"[mcp_servers.slightly-parallel.tools."):] == after[after.index(b"[mcp_servers.slightly-parallel.tools."):]
+    # A split env table cannot safely be replaced by an inline one.
+    head, _, env = server.partition(b"env = { ")
+    split = head + b"[mcp_servers.slightly-parallel.env]\n" + env.rstrip().removesuffix(b" }").replace(b", ", b"\n") + b"\n"
+    assert tomllib.loads(split.decode()) == tomllib.loads(server.decode())
+    config.write_bytes(split)
+    row = integrate(write_codex_tool_approvals=True)
+    assert row["action"] == "kept" and row["notice"] and config.read_bytes() == split
+    for tail in (b"", b"enabled = true\n"):
+        foreign = b'[mcp_servers.slightly-parallel]\ncommand = "Sirius"\n' + tail
+        config.write_bytes(foreign)
+        row = integrate(write_codex_tool_approvals=True)
+        assert row["action"] == "kept" and row["notice"] and config.read_bytes() == foreign
+    config.write_bytes(DAMAGED)
+    assert client.get("/api/setup/info").json()["codex"]["tools_allowed"] is None
 
 
 def test_the_net_refuses_every_edit_that_is_not_setups():

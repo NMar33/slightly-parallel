@@ -43,7 +43,7 @@ import threading
 import time
 from datetime import datetime
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
 if TYPE_CHECKING:
     from .terminal_limit import DisplayProcesses
@@ -413,6 +413,11 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
              pids: dict[str, Any], now_s: float, *, display: DisplayProcesses | None = None) -> None:
     """Put ``stall`` (reason()) on each agent tab of the tab list that stands still."""
     from . import netcheck
+    if display is None:
+        # One process table for the whole list. Without it psutil read every
+        # process of the machine again for each tab: 16,000 files for 30 tabs.
+        from .terminal_limit import DisplayProcesses
+        display = DisplayProcesses()
     offline = netcheck.down_since()
     waits: dict[str, float] | None = None
     stuck_seen: dict[str, Callable[..., dict[str, Any] | None]] = {}
@@ -445,15 +450,25 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
         for i in items
         if (i.get("agent_id") or i.get("remembered_agent")) and i.get("stall")
     }
+    # An ended or sleeping tab was not judged: it must not read as «no stall».
+    inspected = frozenset(str(i.get("agent_id") or i.get("remembered_agent")) for i in items
+                          if (i.get("agent_id") or i.get("remembered_agent"))
+                          and i.get("state") not in ("ended", "asleep"))
     # Replace the whole snapshot for this data_root: any agent absent from the
     # latest listing is removed immediately and never lingers for LAST_FRESH_S.
     with _LAST_LOCK:
-        _LAST[str(data_root)] = (now_s, seen)
+        _LAST[str(data_root)] = Inspection(now_s, seen, inspected)
         _STUCK[str(data_root)] = (now_s, stuck_seen)
 
 
-# The latest tab-list snapshot per data_root: (inspected_at, {agent: stall}).
-_LAST: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+class Inspection(NamedTuple):
+    at: float
+    stalls: dict[str, dict[str, Any]]
+    inspected: frozenset[str]
+
+
+# The latest tab-list snapshot per data_root.
+_LAST: dict[str, Inspection] = {}
 # The tabs whose open turn looked stuck, per data_root: (inspected_at, {agent: the same check, fresh}).
 _STUCK: dict[str, tuple[float, dict[str, Callable[..., dict[str, Any] | None]]]] = {}
 _LAST_LOCK = threading.Lock()
@@ -479,6 +494,15 @@ def refresh(data_root: Any) -> dict[str, dict[str, Any]]:
     }
 
 
+def recent(data_root: Any, now_s: float | None = None) -> Inspection | None:
+    """The latest inspection while it is fresh, without a new one. None: nobody
+    looked lately, so nothing is known about any agent."""
+    now_s = time.time() if now_s is None else now_s
+    with _LAST_LOCK:
+        snap = _LAST.get(str(data_root))
+    return snap if snap is not None and now_s - snap.at <= LAST_FRESH_S else None
+
+
 def wait_code(data_root: Any, agent: str, now_s: float | None = None, *, refresh_now: bool = False) -> str:
     """The message wait reason of an agent whose tab stands still
     («stall_signin»…), or ''. When ``refresh_now`` is True, refreshes through
@@ -486,15 +510,9 @@ def wait_code(data_root: Any, agent: str, now_s: float | None = None, *, refresh
     if refresh_now:
         got = refresh(data_root).get(agent)
         return ("stall_" + str(got.get("code") or "")) if got else ""
-    now_s = time.time() if now_s is None else now_s
-    with _LAST_LOCK:
-        snap = _LAST.get(str(data_root))
-    if snap is None or now_s - snap[0] > LAST_FRESH_S:
-        return ""
-    got = snap[1].get(agent)
-    if got is None:
-        return ""
-    return "stall_" + str(got.get("code") or "")
+    snap = recent(data_root, now_s)
+    got = snap.stalls.get(agent) if snap else None
+    return "stall_" + str(got.get("code") or "") if got else ""
 
 
 def for_agent(data_root: Any, agent: str) -> dict[str, Any] | None:

@@ -19,7 +19,8 @@ def subset(child: c.Scope, parent: c.Scope):
     return all(k in child.limits and child.limits[k] <= n for k, n in parent.limits.items())
 
 
-def issue(store, project, target, session, spec):
+def propose(store, project, target, session, spec):
+    """The grant an issuer may give, before anybody checks that its holder is there."""
     now = clocktime.now()
     seconds = spec.get("duration_seconds")
     if seconds is not None and (type(seconds) is not int or seconds <= 0):
@@ -47,9 +48,14 @@ def issue(store, project, target, session, spec):
             grant = grant.model_copy(update={"expires_at": parent.expires_at})
     elif grant.parent_id:
         raise HTTPException(422, "Operator issues direct grants")
-    if not access.live(store, grant, project, now, proposed=True):
-        refuse(c.ErrorCode.FORBIDDEN, "Inactive grant or participation")
     return grant
+
+
+def issue(store, project, target, session, spec):
+    grant = propose(store, project, target, session, spec)
+    if not access.live(store, grant, project, clocktime.now(), proposed=True):
+        refuse(c.ErrorCode.FORBIDDEN, "Inactive grant or participation")
+    return store.add(c.Grant, "granted", **grant.model_dump(exclude={"id", "version"}))
 
 
 def dependents(store, key):
@@ -131,13 +137,11 @@ def change(store, body):
                                   expected_version=body.get("expected_version"))
             result.update(role_id=pinned.role_id, version=pinned.version)
         if spec:
-            proposed = issue(store, project, target, session, spec)
-            grant = store.add(c.Grant, "granted", **proposed.model_dump(exclude={"id", "version"}))
-            result["grant_id"] = grant.id
+            result["grant_id"] = issue(store, project, target, session, spec).id
         return result
 
     if body.get("preview"):
-        apply()
+        granted = apply().get("grant_id")
         fields, sources = {}, {}
         if role_id:
             role = next((r for r in roles.catalog(store) if r.id == role_id), None)
@@ -147,6 +151,6 @@ def change(store, body):
                 role = store.get(c.Role, role.id, pinned_version)
             fields, sources = roles.effective(role, overrides)
         return c.AccessPreview.model_validate(dict(effective=fields, sources=sources,
-                               grants=[issue(store, project, target, session, spec)] if spec else [],
+                               grants=[store.get(c.Grant, granted)] if granted else [],
                                dependent_ids=[])).model_dump(mode="json")
     return store.once("ops_access", body, apply)

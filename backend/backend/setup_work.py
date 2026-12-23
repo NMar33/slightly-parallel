@@ -18,6 +18,7 @@ _HOOK_FILES = {(".claude", "settings.local.json"): "claude-code-capture.py",
                (".codex", "hooks.json"): "claude-code-capture.py",
                (".cursor", "hooks.json"): "cursor-capture.py", (".agents", "hooks.json"): "antigravity_capture.py"}
 _PLUGIN = (".opencode", "plugin", "slightly-parallel.js")
+BRIDGE_FILE = "CLAUDE.md"
 BRIDGE_LINE = "@AGENTS.md"
 BRIDGE_CREATED_MARK = "<!-- slightly-parallel: Setup created this CLAUDE.md and added the next line -->"
 # The literal directory lets OpenCode prune the root before adding watches.
@@ -36,7 +37,7 @@ def is_setup_artifact(root: Path, relative: str) -> bool:
     mcp_key = _MCP_FILES.get(suffix) or _MCP_FILES.get((name,))
     hook = _HOOK_FILES.get(suffix)
     plugin = path.parts[-3:] == _PLUGIN
-    if not (name in ("AGENTS.md", "CLAUDE.md") or mcp_key or hook or plugin):
+    if not (name in ("AGENTS.md", BRIDGE_FILE) or mcp_key or hook or plugin):
         return False
     try:
         full = root.joinpath(*path.parts)
@@ -54,7 +55,7 @@ def is_setup_artifact(root: Path, relative: str) -> bool:
         return False
     if name == "AGENTS.md":
         return _installed_agents(content)
-    if name == "CLAUDE.md":
+    if name == BRIDGE_FILE:
         return content in (BRIDGE_LINE, f"{BRIDGE_CREATED_MARK}\n{BRIDGE_LINE}")
     if plugin:
         return _installed_plugin(content)
@@ -237,7 +238,7 @@ def setup_hook_lines(tool: str, script_path: str, project: str, data_root: str) 
     """Every line a Setup has written into ``tool``'s hooks file for the
     checkout whose capture script is at ``script_path``, this project code
     and this data folder — version by version since 14 Aug 2026 (the
-    history of ``_hook_command`` and ``_cursor_hook_command``), nothing
+    history of ``hook_command`` and ``_cursor_hook_command``), nothing
     else. A line in a hooks file is Setup's only if it is one of these,
     letter for letter."""
     script, _, _ = HOOK_LINE[tool]

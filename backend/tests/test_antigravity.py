@@ -452,15 +452,15 @@ def test_antigravity_dst_transitions_keep_exact_utc_epochs(tmp_path, monkeypatch
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     path = tmp_path / ".gemini/antigravity-cli/brain" / CONVERSATION / ".system_generated/logs/transcript_full.jsonl"
     path.parent.mkdir(parents=True)
-    # Australia/Melbourne:
-    # - Fall-back 2026-04-05 (UTC+11 -> UTC+10): 15:30Z and 16:30Z are both 02:30 local.
-    # - Spring-forward 2026-10-04 (UTC+10 -> UTC+11): 15:30Z is 01:30 local, 16:30Z is 03:30 local.
+    # Europe/Berlin:
+    # - Fall-back 2025-10-26 (UTC+2 -> UTC+1): 00:30Z and 01:30Z are both 02:30 local.
+    # - Spring-forward 2026-03-29 (UTC+1 -> UTC+2): 00:30Z is 01:30 local, 01:30Z is 03:30 local.
     stamps = [
-        ("2026-04-04T15:30:00Z", "2026-04-04T15:35:00Z", "2026-04-05T02:30:00", "2026-04-05T02:35:00"),
-        ("2026-04-04T16:30:00Z", "2026-04-04T16:35:00Z", "2026-04-05T02:30:00", "2026-04-05T02:35:00"),
-        ("2026-04-05T02:45:00+10:00", "2026-04-05T02:50:00+10:00", "2026-04-05T02:45:00", "2026-04-05T02:50:00"),
-        ("2026-10-03T15:30:00Z", "2026-10-03T15:59:00Z", "2026-10-04T01:30:00", "2026-10-04T01:59:00"),
-        ("2026-10-03T16:30:00Z", "2026-10-03T16:35:00Z", "2026-10-04T03:30:00", "2026-10-04T03:35:00"),
+        ("2025-10-26T00:30:00Z", "2025-10-26T00:35:00Z", "2025-10-26T02:30:00", "2025-10-26T02:35:00"),
+        ("2025-10-26T01:30:00Z", "2025-10-26T01:35:00Z", "2025-10-26T02:30:00", "2025-10-26T02:35:00"),
+        ("2025-10-26T02:45:00+01:00", "2025-10-26T02:50:00+01:00", "2025-10-26T02:45:00", "2025-10-26T02:50:00"),
+        ("2026-03-29T00:30:00Z", "2026-03-29T00:59:00Z", "2026-03-29T01:30:00", "2026-03-29T01:59:00"),
+        ("2026-03-29T01:30:00Z", "2026-03-29T01:35:00Z", "2026-03-29T03:30:00", "2026-03-29T03:35:00"),
     ]
     rows = []
     for idx, (u_at, m_at, _u_local, _m_local) in enumerate(stamps, 1):
@@ -473,7 +473,7 @@ def test_antigravity_dst_transitions_keep_exact_utc_epochs(tmp_path, monkeypatch
     base = {"conversationId": CONVERSATION, "transcriptPath": str(path), "cwd": str(tmp_path)}
     try:
         with monkeypatch.context() as zone:
-            zone.setenv("TZ", "Australia/Melbourne")
+            zone.setenv("TZ", "Europe/Berlin")
             time.tzset()
             assert adapter.handle({**base, "hookEventName": "Stop", "fullyIdle": True}, tmp_path, "alpha") == {}
     finally:
@@ -485,11 +485,11 @@ def test_antigravity_dst_transitions_keep_exact_utc_epochs(tmp_path, monkeypatch
 
     expected_epochs = [datetime.fromisoformat(u_at.replace("Z", "+00:00")).timestamp() for u_at, *_ in stamps]
     actual_epochs = [entry[1] for entry in meta["turns"]]
-    assert actual_epochs == [1775316600.0, 1775320200.0, 1775321100.0, 1791041400.0, 1791045000.0]
+    assert actual_epochs == [1761438600.0, 1761442200.0, 1761443100.0, 1774744200.0, 1774747800.0]
     assert actual_epochs == expected_epochs
     assert all(a < b for a, b in zip(actual_epochs, actual_epochs[1:]))
     assert meta["usage_from_t"] == pytest.approx(expected_epochs[0] - adapter.shared.HISTORY_SLACK_S)
-    assert meta["created_date"] == "2604-05"
+    assert meta["created_date"] == "2510-26"
     assert [(t["start"], t["end"]) for t in turns] == [(u_l, m_l) for _, _, u_l, m_l in stamps]
 
 

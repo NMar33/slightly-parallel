@@ -325,11 +325,11 @@ _BAD_REF_BYTES = frozenset(b" ~^:?*[\\")
 MAX_REF_BYTES = 4096
 
 
-def read_ref_bytes(path: Path) -> bytes | None:
-    """Read a git ``HEAD`` or loose ref file up to ``MAX_REF_BYTES``; ``None`` if oversized."""
-    with path.open("rb") as fh:
-        chunk = fh.read(MAX_REF_BYTES + 1)
-    return None if len(chunk) > MAX_REF_BYTES else chunk
+def read_ref_bytes(path: Path, *, opener=None, limit: int = MAX_REF_BYTES) -> bytes | None:
+    """Bound a Git metadata read, optionally using a caller-pinned file."""
+    with (path.open("rb") if opener is None else opener(path)) as fh:
+        chunk = fh.read(limit + 1)
+    return None if len(chunk) > limit else chunk
 
 
 def _is_valid_full_refname(ref: bytes) -> bool:
@@ -433,6 +433,16 @@ def _commondir_of_gitdir(git_dir: Path) -> Path:
     return resolved
 
 
+def parse_gitdir_bytes(raw: bytes, folder: Path, *, source: Path | None = None) -> Path:
+    """Parse a gitfile target without resolving or inspecting it."""
+    dot_git = source if source is not None else folder / ".git"
+    raw = _strip_line_end(raw)
+    if not raw.startswith(b"gitdir: "):
+        raise MirrorError(f"invalid gitfile format in {dot_git}")
+    target_text = _decode_fs_path(raw[8:], str(dot_git))
+    return Path(target_text) if os.path.isabs(target_text) else (folder / target_text)
+
+
 def resolve_git_entry(folder: Path) -> tuple[Path, Path] | None:
     """If ``folder`` has a ``.git`` entry (folder, gitdir file or link), return ``(git_dir, commondir)``.
 
@@ -463,13 +473,10 @@ def resolve_git_entry(folder: Path) -> tuple[Path, Path] | None:
         return git_dir, commondir
     if stat.S_ISREG(st.st_mode):
         try:
-            raw = _strip_line_end(dot_git.read_bytes())
+            raw = dot_git.read_bytes()
         except (OSError, ValueError) as exc:
             raise MirrorError(f"cannot read {dot_git}: {exc}") from exc
-        if not raw.startswith(b"gitdir: "):
-            raise MirrorError(f"invalid gitfile format in {dot_git}")
-        target_text = _decode_fs_path(raw[8:], str(dot_git))
-        target = Path(target_text) if os.path.isabs(target_text) else (folder / target_text)
+        target = parse_gitdir_bytes(raw, folder, source=dot_git)
         try:
             git_dir = _resolve_strict(target)
         except (OSError, ValueError) as exc:

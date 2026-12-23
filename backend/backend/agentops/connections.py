@@ -1,7 +1,9 @@
 """Versioned hub routes and explicitly addressed subscriptions."""
+from typing import get_args
+
 from fastapi import HTTPException
 
-from . import access, pool
+from . import access, pool, reasons
 from . import contract as c
 from .store import refuse
 
@@ -10,7 +12,8 @@ OPERATIONS = ("connection_type", "connect", "disconnect", "inbound", "subscribe"
 
 
 def local_hub(store, project, team, key):
-    hub = pool.address(store, project, key)
+    # A paused team issues no work, but its structure stays editable. An archived one is closed.
+    hub = pool.address(store, project, key, issuing=False)
     if hub.team_id != team.id:
         refuse(c.ErrorCode.FORBIDDEN, "Choose a hub in this team")
     return hub
@@ -48,10 +51,10 @@ def change(store, project, team, data, ids):
         return store.add(c.ConnectionType, "rules", project=project, **rule)
     if op == "connect":
         source = local_hub(store, project, team, resolve("from_hub"))
-        target = pool.address(store, project, resolve("to_hub"))
+        target = pool.address(store, project, resolve("to_hub"), issuing=False)
         rules = rule_for_change(store, project, resolve("type_id"))
         if rules.id not in target.inbound:
-            access.require(store, project, "graph", team_id=target.team_id)
+            access.require_all(store, project, target.team_id, "graph")
         return store.add(c.Connection, "connected", from_hub=source.id, to_hub=target.id,
                          type_id=rules.id, type_version=rules.version)
     if op == "disconnect":
@@ -69,8 +72,12 @@ def change(store, project, team, data, ids):
         return store.edit(target, "inbound", inbound=sorted(allowed))
     if op == "subscribe":
         delivery = data.get("delivery", "soft")
-        if delivery == "hard":
-            access.require(store, project, "hard", team_id=team.id)
+        if delivery == "hard":  # The right belongs to a sender, and an answer is sent by whoever gave it.
+            refuse(c.ErrorCode.FORBIDDEN, reasons.text("subscription_without_hard"))
+        known = get_args(c.SubscriptionEvent)
+        events = data["events"]
+        if not isinstance(events, list) or not events or any(event not in known for event in events):
+            raise HTTPException(422, reasons.text("choose_subscription_events", events=", ".join(known)))
         recipient = c.Address.model_validate(data["recipient"])
         if recipient.kind == "hub":
             key = ids.get(recipient.id, recipient.id)
@@ -78,7 +85,7 @@ def change(store, project, team, data, ids):
         elif not access.member(store.view_store, recipient.id, project):
             refuse(c.ErrorCode.NO_MEMBERSHIP, "Recipient unavailable")
         return store.add(c.Subscription, "subscribed", recipient=recipient, delivery=delivery,
-                         scope=c.Scope(projects=[project], team_ids=[team.id]), events=data["events"])
+                         scope=c.Scope(projects=[project], team_ids=[team.id]), events=events)
     if op == "unsubscribe":
         subscription = store.get(c.Subscription, resolve("subscription_id"))
         if team.id not in (subscription.scope.team_ids or []):

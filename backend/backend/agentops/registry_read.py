@@ -35,6 +35,7 @@ def options(store, item, places, uses, count, can_stop):
 
 def project_records(store, project, objects, actions):
     from .snapshot import wire
+    from . import registry_branch, registry_scan
 
     @cache
     def visible(agent):
@@ -49,12 +50,30 @@ def project_records(store, project, objects, actions):
     stoppable = set()
     work = ({w.id for w in store.all(c.Work) if w.project == project} if operator
             else {r["id"] for r in objects if r["type"] == "Work"})
-    actions.setdefault("project", c.Actions()).allowed.append("register")
+    project_actions = actions.setdefault("project", c.Actions())
+    project_actions.allowed.append("register")
+    try:
+        registry_branch.authorize(store, project)
+    except HTTPException as exc:
+        project_actions.blocked["create_branch"] = action_block(exc.detail)
+    else:
+        project_actions.allowed.append("create_branch")
+    try:
+        registry_scan.authorize(store, project)
+    except HTTPException as exc:
+        project_actions.blocked["scan"] = action_block(exc.detail)
+    else:
+        project_actions.allowed.append("scan")
     existing = {r["id"]: r for r in objects if r["type"] == "Workspace"}
     managed = defaultdict(list)
     for place in places.values():
         for key in place.owned:
             managed[key].append(place)
+        if place.workspace_type == "existing":
+            for key in place.shared:
+                if key in resources and resources[key].address == place.directory:
+                    managed[key].append(place)
+    for place in places.values():
         row = existing.get(place.id)
         if not operator and not any(k in resources for k in (*place.owned, *place.shared)):
             continue
@@ -63,6 +82,12 @@ def project_records(store, project, objects, actions):
             objects.append(row)
         elif not operator:
             row.update(wire(place))
+        if place.workspace_type == "existing":
+            for key in place.shared:
+                resource = resources.get(key)
+                if resource and resource.kind == "worktree":
+                    row["base_sha"] = registry.worktree_facts(resource, managed[key])["base_sha"]
+                    break
         row["writer_id"] = visible(place.writer_id)
         row["owned"] = [key for key in place.owned if key in resources]
         row["shared"] = [key for key in place.shared if key in resources]
@@ -83,6 +108,8 @@ def project_records(store, project, objects, actions):
             stoppable.add(use.resource_id)
     for item in resources.values():
         row = wire(item)
+        if item.kind == "worktree":
+            row.update(registry.worktree_facts(item, managed[item.id]))
         row.pop("notification_key", None)
         if item.owner and not visible(item.owner):
             row["purpose"] = None

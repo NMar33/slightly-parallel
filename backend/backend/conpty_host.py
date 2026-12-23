@@ -32,7 +32,7 @@ def _serve(control: Connection, output: Connection, argv: list[str], cwd: str,
 
         try:
             control.send((terminal.pid, ""))
-            threading.Thread(target=pump, daemon=True).start()
+            threading.Thread(target=pump, name="conpty-pump", daemon=True).start()
             while True:
                 command, arg = control.recv()
                 if command == "write":

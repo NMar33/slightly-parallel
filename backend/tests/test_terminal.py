@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import shutil
 import os
 import sys
 import time
@@ -91,11 +92,11 @@ def test_tmux_wake_rolls_back_when_the_final_registry_write_fails(env, monkeypat
     termlib.put(root, saved)
     update = termlib.update
 
-    def fail_wake(data_root, terminal_id, fields):
+    def fail_wake(data_root, terminal_id, fields, **options):
         if "woken_at" in fields:
             assert termlib.alive_tmux(root, sid)
             raise OSError("injected registry write failure")
-        return update(data_root, terminal_id, fields)
+        return update(data_root, terminal_id, fields, **options)
 
     monkeypatch.setattr(termlib, "update", fail_wake)
     reply = client.post(f"/api/terminal/sessions/{sid}/wake")
@@ -229,10 +230,10 @@ def test_a_rename_after_close_cannot_restore_the_registry_row(env, monkeypatch) 
     termlib.put(root, {"id": sid, "label": "old", "cwd": str(work), "backend": "plain"})
     edit = termlib._edit
 
-    def close_before_edit(data_root, change):
+    def close_before_edit(data_root, change, **options):
         monkeypatch.setattr(termlib, "_edit", edit)
         assert termlib.forget(root, sid)
-        return edit(data_root, change)
+        return edit(data_root, change, **options)
 
     monkeypatch.setattr(termlib, "_edit", close_before_edit)
     response = client.post(f"/api/terminal/sessions/{sid}/rename", json={"label": "late"})
@@ -1041,6 +1042,245 @@ def _open(c, **body) -> dict:
     r = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha", **body})
     assert r.status_code == 201, r.text
     return r.json()["session"]
+
+
+_BOTH_KEEPS = pytest.mark.parametrize("keep", [
+    "plain", pytest.param("tmux", marks=pytest.mark.skipif(not TMUX, reason="tmux is not installed"))])
+
+
+def _outwaits_the_registry(root: Path, monkeypatch, request):
+    """Hold the registry past the ordinary lock timeout, counted from the moment
+    ``request`` reaches it, and return its answer."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from backend import file_safety
+
+    reached, real = Event(), termlib.edit_json
+
+    def edit(*args, **kwargs):
+        reached.set()
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(termlib, "edit_json", edit)
+        with file_safety.acquire_flock(file_safety.lock_path(termlib.registry_path(root))):
+            answer = pool.submit(request)
+            assert reached.wait(20)
+            time.sleep(file_safety.FILE_LOCK_TIMEOUT_S + 0.5)
+            assert not answer.done()
+        return answer.result(timeout=20)
+
+
+@_BOTH_KEEPS
+def test_a_close_outwaits_a_busy_registry_and_can_be_sent_again(env, monkeypatch, keep) -> None:
+    """23 Dec: the disk stood still for 18 seconds under the registry's lock,
+    and three closes that waited for it answered 500 after five."""
+    from backend import file_safety
+
+    c, root, _work = env
+    assert c.post("/api/settings", json={"values": {"terminal.enabled": True, "terminal.keep": keep}}).status_code == 200
+    first, second = _open(c)["id"], _open(c)["id"]
+    lock = file_safety.lock_path(termlib.registry_path(root))
+
+    def close(sid: str):
+        return c.post(f"/api/terminal/sessions/{sid}/close", json={"actor": "operator"})
+
+    assert _outwaits_the_registry(root, monkeypatch, lambda: close(first)).status_code == 200
+    assert termlib.get(root, first) is None
+
+    monkeypatch.setattr(termlib, "OPEN_CLOSE_WAIT_S", 0.2)
+    with file_safety.acquire_flock(lock):
+        busy = close(second)
+    assert busy.status_code == 503 and "disk is busy" in busy.json()["detail"]
+    assert termlib.get(root, second) is not None
+    assert close(second).status_code == 200
+    assert termlib.get(root, second) is None
+    if keep == "tmux":
+        assert not termlib.alive_tmux(root, second)
+
+
+@_BOTH_KEEPS
+def test_an_open_outwaits_a_busy_registry_and_can_be_sent_again(env, monkeypatch, keep) -> None:
+    from backend import file_safety
+
+    c, root, _work = env
+    assert c.post("/api/settings", json={"values": {"terminal.enabled": True, "terminal.keep": keep}}).status_code == 200
+    termlib.folder(root)
+    lock = file_safety.lock_path(termlib.registry_path(root))
+    sid = _outwaits_the_registry(root, monkeypatch, lambda: _open(c))["id"]
+    assert _row(c, sid)["state"] != "ended"
+
+    monkeypatch.setattr(termlib, "OPEN_CLOSE_WAIT_S", 0.2)
+    with file_safety.acquire_flock(lock):
+        busy = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"})
+    assert busy.status_code == 503 and "disk is busy" in busy.json()["detail"]
+    assert [row["id"] for row in termlib.rows(root)] == [sid]
+    again = _open(c)["id"]
+    assert _row(c, again)["state"] != "ended"
+    for opened in (sid, again):
+        assert c.post(f"/api/terminal/sessions/{opened}/close", json={}).status_code == 200
+
+
+def _busy_when(monkeypatch, name: str, writes) -> None:
+    """The registry refuses the writes ``writes(fields)`` names, as after 20 seconds of waiting."""
+    from backend import file_safety
+
+    real = getattr(termlib, name)
+
+    def write(*args, **kwargs):
+        if writes(args[-1]):
+            raise file_safety.FileSafetyError("could not acquire flock on /private/sessions.json.lock")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(termlib, name, write)
+
+
+@pytest.mark.parametrize("field", ["shell_pid", "typed", "both"])
+@pytest.mark.parametrize("entry", ["open", "wake"])
+def test_a_busy_disk_after_the_shell_started_keeps_the_tab_and_its_command(env, monkeypatch, field, entry) -> None:
+    c, root, work = env
+    assert c.post("/api/settings", json={"values": {"terminal.enabled": True, "terminal.keep": "plain"}}).status_code == 200
+    marker = work / "ran"
+    command = f"echo ran >> {marker}"
+    if entry == "wake":
+        sid = "tbeef0001"
+        termlib.put(root, {"id": sid, "kind": "shell", "role": "server", "backend": "plain", "project": "alpha",
+                           "cwd": str(work), "command": command, "wake": command, "asleep": True,
+                           "created": "2026-11-30T10:00:00.000"})
+    hub = c.app.state.terminal_hub
+
+    def lost(fields) -> bool:
+        # The claim carries the pid too: «shell_pid» is the note written alone.
+        first = "typed" not in fields and "shell_pid" in fields
+        return "woken_at" not in fields and (first and field != "typed" or "typed" in fields and field != "shell_pid")
+
+    with monkeypatch.context() as disk:
+        _busy_when(disk, "update", lost)
+        if entry == "open":
+            sid = _open(c, command=command)["id"]
+        else:
+            assert c.post(f"/api/terminal/sessions/{sid}/wake", json={}).status_code == 200
+        # A live shell and its row, never one without the other.
+        assert hub.sessions[sid].alive() and [row["id"] for row in termlib.rows(root)] == [sid]
+        token = c.get("/api/terminal/state").json()["token"]
+        if field != "shell_pid":
+            time.sleep(1)
+            assert not marker.exists()
+            with c.websocket_connect(f"/ws/terminal/{sid}?token={token}") as view:
+                closed = view.receive()
+            assert closed["code"] == 4500 and "disk is busy" in closed["reason"] and "/private" not in closed["reason"]
+            assert hub.sessions[sid].alive()
+    with c.websocket_connect(f"/ws/terminal/{sid}?token={token}"):
+        deadline = time.time() + 10
+        # The shell makes the file before the command writes into it.
+        while not (marker.exists() and marker.read_text()) and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.5)
+    assert marker.read_text() == "ran\n"      # once
+    # The first view also writes which process holds the tab: AgentOps confirms
+    # a Codex without tmux only by it.
+    from backend import hookshared, tablink
+    from backend.agentops import spawn_reconcile
+
+    row = termlib.get(root, sid)
+    assert row["shell_pid"] == hub.sessions[sid].pid and hookshared.process_runs(row["shell_pid"], row["shell_pid_started"])
+    agent = "codex-aabbccdd"
+    monkeypatch.setattr(tablink, "chat_meta", lambda *_: {"terminal": sid, "tool": "codex"})
+    monkeypatch.setattr(tablink, "recorded_tab_holds", lambda *_args, **_kwargs: "process")
+    links = {sid: {"agent_id": agent, "by": "remembered"}}
+    running = {**row, "program": "codex", "state": "waiting", "agent_id": agent}
+    assert spawn_reconcile.live_link(root, sid, running, "codex", links)
+    assert not spawn_reconcile.live_link(root, sid, {**running, "shell_pid_started": 1.0}, "codex", links)
+
+
+def test_a_view_completes_the_shell_note_and_never_spoils_it(env, monkeypatch) -> None:
+    from backend import hookshared
+
+    c, root, _work = env
+    assert c.post("/api/settings", json={"values": {"terminal.enabled": True, "terminal.keep": "plain"}}).status_code == 200
+    with monkeypatch.context() as disk:
+        _busy_when(disk, "update", lambda fields: "shell_pid" in fields)
+        sid = _open(c)["id"]      # no command: nothing to claim, the note goes alone
+    pid = c.app.state.terminal_hub.sessions[sid].pid
+    known = {"shell_pid": pid, "shell_pid_started": hookshared.process_run_start(pid)}
+    token = c.get("/api/terminal/state").json()["token"]
+
+    def after_a_view() -> dict:
+        with c.websocket_connect(f"/ws/terminal/{sid}?token={token}") as view:
+            view.receive_bytes()
+        row = termlib.get(root, sid)
+        return {key: row.get(key) for key in known}
+
+    assert after_a_view() == known
+    termlib.update(root, sid, {"shell_pid_started": 0.0})
+    assert after_a_view() == known
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(hookshared, "process_run_start", lambda _pid: None)
+        assert after_a_view() == known
+
+
+def test_a_plain_tab_proves_its_shell_where_ps_prints_whole_seconds(env, monkeypatch) -> None:
+    """macOS: the start came from ps without a fraction, and the exact check of
+    the same process then never matched."""
+    import math
+
+    from backend import hookshared
+
+    c, root, _work = env
+    assert c.post("/api/settings", json={"values": {"terminal.enabled": True, "terminal.keep": "plain"}}).status_code == 200
+    exact = hookshared.process_started
+    monkeypatch.setattr(hookshared, "_has_procfs", lambda: False)
+    monkeypatch.setattr(hookshared, "process_started", lambda pid: (got := exact(pid)) and float(math.floor(got)) - 1)
+    row = termlib.get(root, _open(c)["id"])
+    assert hookshared.process_runs(row["shell_pid"], row["shell_pid_started"])
+
+
+@pytest.mark.skipif(not TMUX, reason="tmux is not installed")
+@pytest.mark.parametrize("launch, ending", [("run", ""), ("type", ""), ("type", "\r"), ("type", "\n")],
+                         ids=["run", "type", "type with CR", "type with LF"])
+@pytest.mark.parametrize("entry", ["open", "wake"])
+def test_a_command_that_may_have_run_is_never_sent_again_blindly(env, monkeypatch, entry, launch, ending) -> None:
+    """tmux gets the command before the registry's last write. When that write
+    fails, «open it again» would run the command twice."""
+    c, root, work = env
+    # bash gets the text as it is written; for sh it is quoted, and a line end stays inside.
+    # The home folder is empty: nobody's profile runs.
+    monkeypatch.setenv("SHELL", shutil.which("bash") or "bash")
+    monkeypatch.setenv("HOME", str(work))
+    assert c.post("/api/settings", json={"values": {"terminal.enabled": True, "terminal.launch": launch}}).status_code == 200
+    marker = work / "ran"
+    command = f"echo ran >> {marker}{ending}"
+    runs = launch == "run" or bool(ending)
+    sid = "tbeef0002"
+    if entry == "wake":
+        termlib.put(root, {"id": sid, "kind": "shell", "role": "shell", "backend": "tmux", "project": "alpha",
+                           "cwd": str(work), "command": command, "wake": command, "asleep": True,
+                           "created": "2026-11-30T10:00:00.000"})
+
+    def last_write(fields) -> bool:
+        if ("woken_at" if entry == "wake" else "server") not in fields:
+            return False
+        deadline = time.time() + 10
+        while runs and not (marker.exists() and marker.read_text()) and time.time() < deadline:
+            time.sleep(0.05)
+        return True
+
+    with monkeypatch.context() as disk:
+        _busy_when(disk, "update" if entry == "wake" else "put", last_write)
+        if entry == "wake":
+            busy = c.post(f"/api/terminal/sessions/{sid}/wake", json={})
+        else:
+            busy = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha", "command": command})
+    assert busy.status_code == 503, busy.text
+    detail = busy.json()["detail"]
+    assert "disk is busy" in detail and "/private" not in detail
+    if runs:
+        assert marker.read_text() == "ran\n" and "may have run" in detail and "Open it again" not in detail
+    else:
+        assert not marker.exists() and "Open it again" in detail
+    assert not termlib.tmux_panes(root)
+    assert [row["id"] for row in termlib.rows(root)] == ([sid] if entry == "wake" else [])
 
 
 def _row(c, sid: str) -> dict:
@@ -4399,6 +4639,15 @@ def test_resume_remembered_agent_starts_in_same_tab_and_rechecks_ownership(env, 
     response = client.post(url, json={"agent": aid})
     assert response.is_success, response.text
     assert response.json()["status"] == "restored"
+    assert "❯" in _screen(root, sid)
+    assert client.post(url, json={"agent": aid}).status_code == 409
+    termlib.tmux(root, "kill-pane", "-t", termlib.PREFIX + sid)
+    assert _row(client, sid)["state"] == "shell"
+    with monkeypatch.context() as disk:
+        # The agent runs already: the answer must not send the operator to start another.
+        _busy_when(disk, "put", lambda row: row == {"id": sid, "agent_id": aid})
+        response = client.post(url, json={"agent": aid})
+    assert response.status_code == 503 and "was started" in response.json()["detail"], response.text
     assert "❯" in _screen(root, sid)
     assert client.post(url, json={"agent": aid}).status_code == 409
     for switch in (False, True):

@@ -92,6 +92,8 @@ __all__ = [
     "given_path",
     "is_link",
     "lock_path",
+    "file_number",
+    "open_nofollow",
     "own_store",
     "path_touches",
     "replace_file",
@@ -121,6 +123,17 @@ _ReadResult = TypeVar("_ReadResult")
 
 class FileSafetyError(OSError):
     """Raised when a filesystem-safety primitive cannot be honored."""
+
+
+def open_nofollow(path: PathLike, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    """POSIX: refuse a symlink at the final component. The caller pins ancestors."""
+    return os.open(path, flags | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+
+
+def file_number(found: os.stat_result) -> tuple[int, int]:
+    """What tells one file from another: the device and the file's number.
+    On Windows the number alone — ``stat`` and ``fstat`` spell the volume apart there."""
+    return (0 if os.name == "nt" else found.st_dev, found.st_ino)
 
 
 def file_stamp(path: Path, *, include_ctime: bool = False) -> tuple[int, ...]:
@@ -482,7 +495,8 @@ def given_path(raw: Any) -> Path | None:
     return Path(text).expanduser() if text else None
 
 
-def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
+def edit_json(path: PathLike, change: Any, *, default: Any = None,
+              timeout_s: float = FILE_LOCK_TIMEOUT_S) -> Any:
     """Read, change and write one JSON state file under one lock.
 
     Fourteen JSON files at the data root are load-mutate-save cycles inside
@@ -508,7 +522,7 @@ def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
     """
     p = Path(path)
     base = {} if default is None else default
-    with acquire_flock(lock_path(p)):
+    with acquire_flock(lock_path(p), timeout_s=timeout_s):
         try:
             data = safe_read_json(p)
         except FileNotFoundError:
@@ -609,11 +623,12 @@ def cleanup_boundary(path: Path) -> bool:
             or path.is_mount())
 
 
-def contains_linux_mount(path: Path) -> bool:
+def contains_linux_mount(path: Path, *, canonical: bool = False) -> bool:
     """Include same-device bind mounts, which ismount alone cannot identify."""
     if not sys.platform.startswith("linux"):
         return False
-    base = os.fsencode(path.resolve())
+    # A no-follow caller may already hold the canonical directory open.
+    base = os.fsencode(path if canonical else path.resolve())
     # Kernel mountinfo encodes whitespace and backslashes as octal escapes.
     # Match its representation directly; no decoding of arbitrary filenames.
     base = (base.replace(b"\\", br"\134").replace(b" ", br"\040")

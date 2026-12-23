@@ -53,6 +53,13 @@ def prepare(view, ids, seat, key):
                 from_hub=ids["Vega"], to_hub=ids["Sol"], connection_id=ids["edge"])
 
 
+def between_agents(view):
+    """The review traffic. AgentOps itself tells a participant about the assignment."""
+    from backend import msgledger
+
+    return [r for r in msgledger.read_rows(view.data_root) if r["from_agent"] != "prog-agentops"]
+
+
 def test_cancel_and_replace(world):  # noqa: F811
     ids, seat = setup_team(world)
     data = prepare(world, ids, seat, "Atlas")
@@ -167,7 +174,7 @@ def test_interrupted_confirmation(world):  # noqa: F811
     with Store.open(world.data_root, NOVA, world) as store:
         attempt = store.get(c.Attempt, result["attempt"])
         assert attempt.status == "delivered"
-        assert [m["id"] for m in msgledger.read_rows(world.data_root)] == [attempt.message_id]
+        assert [m["id"] for m in between_agents(world)] == [attempt.message_id]
     with pytest.raises(HTTPException) as error:
         call(world, "ops_work", "end", ATLAS, action="complete", assignment=data["assignment"],
              expected_version=3, result="Sol")
@@ -196,7 +203,7 @@ def test_executor_lost(world):  # noqa: F811
 
 
 def test_mcp_request_to_hub(page, world, monkeypatch):  # noqa: F811
-    from backend import mcp, msgledger
+    from backend import mcp
     from tests.test_codex_identity import _Api
 
     ids, seat = setup_team(world)
@@ -205,7 +212,7 @@ def test_mcp_request_to_hub(page, world, monkeypatch):  # noqa: F811
     identity = {"agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"}
     monkeypatch.setattr(translator, "_ask_identity", lambda: identity)
     preview = translator.call("ops_request", {**job, "preview": True})
-    assert preview["round"] == 1 and not msgledger.read_rows(world.data_root)
+    assert preview["round"] == 1 and not between_agents(world)
     request = translator.call("ops_request", job)
     assert request["round"] == 1 and request["executor"] == NOVA
     identity.update(agent_id=NOVA, session_id="Nova")
@@ -266,7 +273,7 @@ def test_recover_hub_reply(world):  # noqa: F811
     assert msgledger.find_return(world.data_root, key)["to_agent"] == ATLAS
     with Store.open(world.data_root, ATLAS, world) as store:
         assert [e.status for e in store.all(c.Effect) if e.operation == key].count("done") == 1
-    assert len(msgledger.read_rows(world.data_root)) == 2
+    assert len(between_agents(world)) == 2
 
 
 def test_private_instructions(world):  # noqa: F811
@@ -426,7 +433,7 @@ def test_revision_entry(world, op, action):  # noqa: F811
     for sha in ("main", "abc1234", "A" * 40, "", "a" * 41, "g" * 64):
         with pytest.raises(HTTPException) as error:
             call(world, op, "invalid", ATLAS, action=action, revision=REV | {"sha": sha})
-        assert error.value.status_code == 422 and "полный SHA" in error.value.detail
+        assert error.value.status_code == 422 and "full lowercase commit SHA" in error.value.detail
 
 
 def test_revision_identifiers():

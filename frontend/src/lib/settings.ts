@@ -211,6 +211,9 @@ export function areasOf(key: readonly unknown[]): string[] | null {
   if (head === 'timelapse') return []
   if (head === 'architecture-page') return ['scans']
   if (head === 'calendar' || head === 'milestone-tasks') return ['tasks', 'rest']
+  // It polls for itself. A chat moving every few seconds would drop its long read and start another,
+  // while the server still works on the dropped one.
+  if (head === 'agentops') return []
   // Not the data root at all: these poll for themselves and the stamp never moves for them.
   if (head === 'monitor' || head === 'terminal' || head === 'logs' || head === 'backups' || head === 'backup'
     || head === 'capture') return []

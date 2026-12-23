@@ -229,6 +229,7 @@ class DebouncedHandler(FileSystemEventHandler):
             if self._timer is not None:
                 self._timer.cancel()
             self._timer = threading.Timer(self._delay, self._fire)
+            self._timer.name = "sp-watch-timer"
             self._timer.daemon = True
             self._timer.start()
 
@@ -260,6 +261,7 @@ class DebouncedHandler(FileSystemEventHandler):
                             if self._timer is not None:
                                 self._timer.cancel()
                             self._timer = threading.Timer(self._delay, self._fire)
+                            self._timer.name = "sp-watch-timer"
                             self._timer.daemon = True
                             self._timer.start()
                         return

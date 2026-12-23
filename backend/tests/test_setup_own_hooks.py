@@ -3,7 +3,7 @@
 What a line is — Setup's for this data folder, Setup's for another, Setup's
 changed by hand, or another program's — is decided HERE, by how each line
 was built, never by asking the product. The lines of earlier versions are
-written out as those versions wrote them (``_hook_command`` and
+written out as those versions wrote them (``hook_command`` and
 ``_cursor_hook_command`` in the history of routers/setup.py).
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ from pathlib import Path, PureWindowsPath
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import setup_commands
 from backend import folderstate
 from backend.integration_text import (
     CLAUDE_EVENTS, CODEX_EVENTS, CURSOR_EVENTS, _remove_cursor_hooks, _remove_hooks, _upsert_cursor_hooks,
@@ -193,14 +194,14 @@ def test_the_lines_setup_writes_are_the_ones_it_recognises(monkeypatch, system, 
     data_root: Path | PureWindowsPath = Path("/srv") / root
     if system != "here":
         data_root = PureWindowsPath("D:\\") / root
-        monkeypatch.setattr(setup, "_windows", lambda: True)
+        monkeypatch.setattr(setup_commands, "_windows", lambda: True)
         monkeypatch.setattr(_Interpreter, "found", system == "windows")
-        monkeypatch.setattr(setup, "_venv_python", lambda: _Interpreter(r"C:\sp\backend\.venv\Scripts\python.exe"))
-        monkeypatch.setattr(setup, "_CAPTURE_SCRIPT", PureWindowsPath(r"C:\sp\scripts\hooks\claude-code-capture.py"))
+        monkeypatch.setattr(setup_commands, "_venv_python", lambda: _Interpreter(r"C:\sp\backend\.venv\Scripts\python.exe"))
+        monkeypatch.setattr(setup_commands, "_CAPTURE_SCRIPT", PureWindowsPath(r"C:\sp\scripts\hooks\claude-code-capture.py"))
         monkeypatch.setattr(setup, "_CURSOR_SCRIPT", PureWindowsPath(r"C:\sp\scripts\hooks\cursor-capture.py"))
     written = {
-        CLAUDE: setup._hook_command("demo", data_root),  # type: ignore[arg-type]
-        CODEX: setup._hook_command("demo", data_root, tool="codex"),  # type: ignore[arg-type]
+        CLAUDE: setup_commands.hook_command("demo", data_root),  # type: ignore[arg-type]
+        CODEX: setup_commands.hook_command("demo", data_root, tool="codex"),  # type: ignore[arg-type]
         CURSOR: setup._cursor_hook_command("demo", data_root, script=setup._CURSOR_SCRIPT),  # type: ignore[arg-type]
         AGY: setup._cursor_hook_command("demo", data_root, script=setup._CURSOR_SCRIPT.with_name(SCRIPT_OF[AGY])),  # type: ignore[arg-type]
     }
@@ -594,18 +595,18 @@ def written_now(monkeypatch, tool: str, system: str, checkout: str, venv: bool, 
     """The line today's writer builds on that system, whatever system the test runs on."""
     flavour = PureWindowsPath if system == "windows" else PurePosixPath
     join = "\\" if system == "windows" else "/"
-    monkeypatch.setattr(setup, "_windows", lambda: system == "windows")
+    monkeypatch.setattr(setup_commands, "_windows", lambda: system == "windows")
     monkeypatch.setattr(_Interpreter, "found", venv)
-    monkeypatch.setattr(setup, "_venv_python", lambda: _Interpreter(checkout + r"\backend\.venv\Scripts\python.exe"))
-    monkeypatch.setattr(setup, "_CAPTURE_SCRIPT", flavour(checkout + join + join.join(("scripts", "hooks", SCRIPT_OF[CLAUDE]))))
+    monkeypatch.setattr(setup_commands, "_venv_python", lambda: _Interpreter(checkout + r"\backend\.venv\Scripts\python.exe"))
+    monkeypatch.setattr(setup_commands, "_CAPTURE_SCRIPT", flavour(checkout + join + join.join(("scripts", "hooks", SCRIPT_OF[CLAUDE]))))
     cursor_script = flavour(checkout + join + join.join(("scripts", "hooks", SCRIPT_OF[CURSOR])))
     monkeypatch.setattr(setup, "_CURSOR_SCRIPT", cursor_script)
     folder = flavour(root)
     assert str(folder) == root, (root, str(folder))     # the string the server compares with
     if tool == CLAUDE:
-        return setup._hook_command("demo", folder)  # type: ignore[arg-type]
+        return setup_commands.hook_command("demo", folder)  # type: ignore[arg-type]
     if tool == CODEX:
-        return setup._hook_command("demo", folder, tool="codex")  # type: ignore[arg-type]
+        return setup_commands.hook_command("demo", folder, tool="codex")  # type: ignore[arg-type]
     script = cursor_script if tool == CURSOR else cursor_script.with_name(SCRIPT_OF[AGY])
     return setup._cursor_hook_command("demo", folder, script=script)  # type: ignore[arg-type]
 

@@ -35,9 +35,10 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from pydantic import BaseModel, BeforeValidator
+from pydantic import BaseModel, BeforeValidator, ValidationError
 
 from .. import chatstore, mcp_args, msgdeliver, msgledger, programs, writekeys
+from ..agentops.contract import Delivery
 from ..actors import identity_of, is_agent, refuse_agent
 
 router = APIRouter()
@@ -69,10 +70,15 @@ class SendBody(InboxBody):
     text: _MessageString = ""
     reply_to: _MessageString = ""
     request_id: object = None
+    delivery: Delivery = "normal"
+    team_id: str = ""
 
 
 def _send_body(body: dict) -> SendBody:
-    return SendBody.model_validate(body)
+    try:
+        return SendBody.model_validate(body)
+    except ValidationError:
+        raise HTTPException(422, "Invalid message delivery or team_id") from None
 
 
 def _inbox_body(body: dict) -> InboxBody:
@@ -121,11 +127,22 @@ def send_message(request: Request, body: SendBody | dict, *, return_key: str = "
     def limits(history: list[tuple[str, str]]) -> str:
         return programs.limit_refusal(history, reply_to)
 
+    options: dict[str, Any] = {}
+    if body.delivery != "normal" or body.team_id:
+        from ..agentops.mode import team_enabled
+        if body.delivery == "normal":
+            raise HTTPException(422, "Choose a delivery mode before specifying team_id")
+        if program or not team_enabled(root):
+            raise HTTPException(403, "Team delivery unavailable")
+        options.update(delivery=body.delivery, team_id=body.team_id)
+
     def record(project: str) -> tuple[dict[str, str], bool]:
         try:
             return msgledger.record(root, project=project, from_agent=sender, to_agent=to, text=text,
                                     reply_to=reply_to, return_key=return_key,
-                                    check=limits if program else None)
+                                    check=limits if program else None, **options)
+        except msgledger.HardDenied as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
         except msgledger.SendRefused as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from None
         except ValueError as exc:

@@ -22,8 +22,9 @@
 import { useQuery } from '@tanstack/react-query'
 
 import { getJson } from '../../../lib/getJson'
+import type { Delivery } from '../../../lib/messages'
 import { entryText, type EntryDetailLike } from '../../../lib/entryText'
-import { agentLabel, agentToolSlugOf } from '../../../utils/agentLabel'
+import { agentLabel, agentToolSlugOf, canFork } from '../../../utils/agentLabel'
 import { parseAlternative, type Alternative } from '../../decisions/data'
 import { monthOfDay } from '../../daybook/data'
 import { splitSkillMd } from '../../skills/frontmatter'
@@ -41,6 +42,8 @@ export interface MessageRecord {
   sent_at: string
   delivered_via: string
   read_at: string
+  /** Absent on a message from before the modes. */
+  delivery?: Delivery
 }
 
 export function useMessageCard(id: string) {
@@ -303,7 +306,7 @@ export function agentView(d: AgentWire): AgentView {
     lastActive: a.last_active || a.created_date || '',
     messages: a.message_count ?? 0,
     canResume: ref && RESUMABLE.has(tool),
-    canBranch: ref && (tool === 'claude-code' || tool === 'codex'),
+    canBranch: ref && canFork(tool),
   }
 }
 

@@ -1,11 +1,15 @@
+import { registryData, type Scan } from './registryData'
 import type { LaunchItem } from './commands'
 import { graphData, rowsByType, type AssignmentView } from './graphData'
 import { useQuery } from '@tanstack/react-query'
 import { postJson } from '../../lib/getJson'
 import { useSettingsValues } from '../../lib/settings'
-import type { HubView, Member, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
+import { helperRecords } from './helperRecords'
+import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
+import type { HubView, Job, Member, Overview, TeamFacts, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
+import { WORKSPACE_KINDS } from './view'
 
-interface Block { reason: string; next_step?: string | null }
+interface Block extends Reasoned, Advised { reason: string }
 interface TerminalSession {
   session_id: string
   agent_id: string | null
@@ -24,8 +28,10 @@ interface Snapshot {
   version: number
   project: string
   team_mode: boolean
+  registry?: boolean
+  scan?: Scan
   objects: Record<string, unknown>[]
-  agents: { agent_id: string; name?: string | null; session_ref: string }[]
+  agents: (TeamFacts & { agent_id: string; name?: string | null; session_ref: string })[]
   sessions: TerminalSession[]
   actions: Record<string, { allowed: string[]; blocked: Record<string, Block> }>
   states: Record<string, { status: string; source: string; at: string }>
@@ -38,15 +44,17 @@ export function projectView(data: Snapshot): ProjectView {
   const { project, objects, actions } = data
   const rows = rowsByType(objects)
   const settings: ProjectSettings = rows('ProjectSettings').find(o => o.project === project) ?? {}
+  const registry = data.registry === true ? registryData(rows, project, data.agents, data.scan) : undefined
   const permission = (id: string, action: string) => ({
     allowed: !!actions[id]?.allowed.includes(action) && !actions[id]?.blocked[action], reason: blocked(id, action),
   })
-  if (data.team_mode !== true) return { project, enabled: false, settings, permission, graph: graphData([]),
+  if (data.team_mode !== true) return { project, enabled: false, settings, registry, permission, graph: graphData([]),
     teams: [], pending: [], agents: [], roles: [] }
+  const helpers = helperRecords(rows, project)
   const byId = new Map(objects.map(row => [row.id, row]))
   function blocked(id: string, action = 'open_terminal') {
     const block = actions[id]?.blocked[action]
-    if (block) return [block.reason, block.next_step].filter(Boolean).join(' · ')
+    if (block) return [reasonText(block), nextStep(block)].filter(Boolean).join(' · ')
   }
 
   const active: AssignmentView[] = []
@@ -61,8 +69,9 @@ export function projectView(data: Snapshot): ProjectView {
       const session = data.sessions.find(s => s.agent_id === id)
       const place = byId.get(p.workspace_id)
       const workspace = place?.type === 'Workspace' && (!place.project || place.project === project) ? place : undefined
-      const kind = workspace?.workspace_type
+      const kind = WORKSPACE_KINDS.find(k => k === workspace?.workspace_type)
       const assignments = rows('Assignment').filter(a => a.participation_id === p.id && a.status !== 'cancelled' && a.status !== 'completed')
+      const jobs: Job[] = []
       const work = assignments.flatMap(a => {
         const job = byId.get(a.work_id)
         if (!job || job.type !== 'Work' || job.project !== project) return []
@@ -70,23 +79,29 @@ export function projectView(data: Snapshot): ProjectView {
           id: String(a.id), from: hub, work: String(job.id), goal: String(job.goal),
           version: Number(job.version), revision: job.revision,
         })
+        jobs.push({ id: String(a.id), version: Number(a.version), goal: String(job.goal), status: String(a.status),
+          goAt: word(a.go_at), startedAt: word(a.started_at), untaken: a.untaken === true })
         return [word(job.goal)]
       }).filter(Boolean).join(' · ')
-      const waits = assignments.filter(a => a.status === 'waiting').map(a => {
-        const address = a.waiting_for as { kind: string; id: string } | null
+      const overview = p.overview as Overview | undefined
+      const waiting: NonNullable<Overview['waiting']> = overview?.waiting ?? assignments.filter(a => a.status === 'waiting')
+        .map(a => ({ value: a.waiting_for as { kind: string; id: string } | null, reason: reasonText(a), source: 'agent' }))
+      const waits = waiting.map(({ value: address, reason, at, source }) => {
         const name = address?.kind === 'agent' ? data.agents.find(a => a.agent_id === address.id)?.name
-          : address && word(byId.get(address.id)?.name)
-        return { reason: word(a.reason), target: name || address?.id }
+          : address?.id && word(byId.get(address.id)?.name)
+        return { reason: reason ?? undefined, target: name || address?.id || undefined, hidden: !!address && !address.id,
+          since: at ?? undefined, source }
       })
       return [{
+        helpers: helpers(p, role?.effective as Values | undefined),
         seat: { id: String(p.id), version: Number(p.version), workspaceVersion: workspace && Number(workspace.version) },
-        id, name: agent.name || id, availability: word(p.availability),
+        id, name: agent.name || id, replacement: agent.replacement, availability: word(p.availability),
         busy: typeof p.busy === 'number' ? p.busy : undefined, capacity: Number(p.capacity) || undefined, role: word(role?.role_name) ?? word(template?.name), cli: session?.cli, model: session?.model ?? undefined,
         workspaceId: word(workspace?.id),
-        workspaceKind: (kind === 'project' || kind === 'worktree') && word(workspace?.directory) ? kind : undefined,
-        workspace: word(workspace?.directory) || word(session?.cwd), branch: word(workspace?.ref), work, state: data.states[id],
+        workspaceKind: word(workspace?.directory) ? kind : undefined,
+        workspace: word(workspace?.directory) || word(session?.cwd), branch: word(workspace?.ref), work, jobs, state: data.states[id],
         terminal: !blocked(id) && actions[id]?.allowed.includes('open_terminal') ? session?.session_id : undefined,
-        waits, wait: waits[0]?.reason,
+        overview, waits, wait: waits[0]?.reason,
         reason: blocked(id),
       }]
     })
@@ -96,7 +111,7 @@ export function projectView(data: Snapshot): ProjectView {
     return rows('Hub').filter(h => h.team_id === team).map(h => {
       const id = String(h.id)
       const failures = rows('Item').filter(i => i.hub_id === id && i.stage === 'failed').map(i => ({
-        id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || word(i.reason) || word(i.error) || word(i.failure) || '—',
+        id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || reasonText(i) || word(i.error) || word(i.failure) || '—',
       }))
       return {
         id, name: String(h.name), purpose: String(h.purpose), manager: word(h.manager_id),
@@ -108,10 +123,10 @@ export function projectView(data: Snapshot): ProjectView {
 
   const launches = (team: unknown) => rows('Launch').filter(l => l.team_id === team && l.project === project)
     .map(l => ({ id: String(l.id), items: rows('Item').filter(i => i.launch_id === l.id).map(i => ({
-      ...i, assignment: word(byId.get(i.assignment_id)?.status),
+      ...i, assignment: word(byId.get(i.assignment_id)?.status), untaken: byId.get(i.assignment_id)?.untaken === true,
     } as unknown as LaunchItem)) })).filter(l => l.items.length)
   const teams = rows('Team').filter(team => Array.isArray(team.projects) && team.projects.includes(project))
-    .map(team => ({ id: String(team.id), version: Number(team.version), status: word(team.status), name: String(team.name), launches: launches(team.id), defaults: (team.model_defaults ?? {}) as ModelChoice, hubs: hubs(String(team.id)) }))
+    .map(team => ({ id: String(team.id), projects: (team.projects as unknown[]).map(String), version: Number(team.version), status: word(team.status), name: String(team.name), launches: launches(team.id), defaults: (team.model_defaults ?? {}) as ModelChoice, hubs: hubs(String(team.id)) }))
   const roles = rows('Role').map(r => ({ id: String(r.id), name: String(r.name),
     builtin: r.builtin === true, fields: (r.fields ?? {}) as Values, version: Number(r.version) }))
   const agents = data.agents.map(a => {
@@ -130,18 +145,18 @@ export function projectView(data: Snapshot): ProjectView {
   const pending = objects.filter(o => (o.type === 'Item' && !['ready', 'failed'].includes(String(o.stage)))
     || (o.type === 'Request' && !['completed', 'cancelled', 'replaced'].includes(String(o.status))))
     .map(o => ({ id: String(o.id), label: [o.name ?? o.id, o.stage ?? o.status].join(' · ') }))
-  return { project, cursor: data.cursor, enabled: true, settings, permission, graph: graphData(objects, active), pending, teams, roles, agents }
+  return { project, cursor: data.cursor, enabled: true, settings, registry, permission, graph: graphData(objects, active), pending, teams, roles, agents }
 }
 
 export const MODE = 'agents.multi_agent_development'
 const REFRESH_MS = 5000
 
-export function projectQuery(project: string) {
+export function projectQuery(project: string, overview = false) {
   return {
-    queryKey: ['agentops', project],
+    queryKey: ['agentops', project, ...(overview ? ['overview'] : [])],
     retry: false,
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
-      const data = await postJson<Snapshot>('/api/agentops/ops_read', { project }, signal)
+      const data = await postJson<Snapshot>('/api/agentops/ops_read', { project, ...(overview && { overview }) }, signal)
       if (data.project !== project) throw new Error('Project mismatch')
       return projectView(data)
     },
@@ -169,8 +184,11 @@ export function useTerminalFacts(project: string, sid: string, agentId: string,
   })
 }
 
-export function useProjectView(project: string, settingsOpen = false) {
+/** `overview` asks for the coordinator's facts in the same read, never in a second one. */
+export function useProjectView(project: string, settingsOpen = false, overview = false) {
   const mode = useSettingsValues()?.[MODE]
-  const query = useQuery({ ...projectQuery(project), enabled: (mode === true || settingsOpen) && !!project })
+  const query = useQuery({ ...projectQuery(project, overview), enabled: (mode === true || settingsOpen) && !!project,
+    // Keep the graph on screen while the read with the other set of facts arrives.
+    placeholderData: (previous?: ProjectView) => previous?.project === project ? previous : undefined })
   return { mode, view: (mode === true || settingsOpen) && query.isSuccess ? query.data : null, error: query.error }
 }

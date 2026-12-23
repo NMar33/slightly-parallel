@@ -764,9 +764,9 @@ SPECS: tuple[SettingSpec, ...] = (
         type="int", default=60, group="Time", unit="s", minimum=10, maximum=600,
     ),
     SettingSpec(
-        key="time.default_mode", label="A new project's timer",
-        description="remind: opening a task or starting an agent with no timer asks whether to track. auto: time counts by itself while you work on the project. manual: only the timer you start.",
-        type="choice", default="remind", group="Time", options=("remind", "auto", "manual"),
+        key="time.default_mode", label="Default timer mode",
+        description="For every project without a mode of its own. remind: opening a task or starting an agent with no timer asks whether to track. auto: time counts by itself while you work on the project. manual: only the timer you start.",
+        type="choice", default="auto", group="Time", options=("remind", "auto", "manual"),
     ),
     # ------------------------------------------------------------ monitor ---
     # The system monitor (sysmon.py): what it samples, how often, how long
