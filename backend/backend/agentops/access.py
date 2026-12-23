@@ -87,6 +87,19 @@ class OneReading:
     def __getattr__(self, name):
         return getattr(self._view, name)
 
+    def ahead(self, members):
+        """Read the files before the journal is locked: every command waits for that lock,
+        and two pages would wait for each other. ``members``: who had a seat a moment ago."""
+        self.exact = members
+        self._read()
+
+    def settle(self, members):
+        """The members as the locked journal has them. Anyone new is read one by one."""
+        if self._named is not None:
+            for agent in members - self.exact:
+                self._origins.pop(agent, None)
+        self.exact = members
+
     def _read(self):
         """The chat in each folder's name, the first by project, as ``msgdeliver.chat_meta`` takes it."""
         if self._named is None:

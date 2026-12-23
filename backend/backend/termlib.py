@@ -4365,7 +4365,6 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
         prepared.append((r, sid, link, p, st, fg, last, chosen))
     out = []
     probes: list[tuple[dict[str, Any], tuple[str, str, str, float]]] = []
-    wake_places: dict[str, str] = {}
     having: Any = ... if parents is None else (set(parents.values()) or None)  # pids with a child
     team_mode = None
     for r, sid, _link, p, st, fg, last, current_agent in prepared:
@@ -4422,10 +4421,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 item["moved_to_label"] = label_of[moved_to]
         if st == "asleep":
             item["wake_revision"] = wake_revision(r)
-            # Sleeping tabs share a few folders: each is resolved once a list.
-            place = str(r.get("cwd") or "")
-            if (cwd := wake_places.get(place)) is None:
-                cwd = wake_places[place] = wake_cwd(r)
+            cwd = wake_cwd(r)
             if cwd_has_controls(cwd):
                 item["wake_cwd_has_controls"] = True
             else:

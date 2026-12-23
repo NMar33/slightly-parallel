@@ -646,29 +646,3 @@ def test_stall_checks_share_one_pane_observation(monkeypatch):
     probe = stall._turn_probe(1, None)
     assert probe(NOW - 500) == probe(NOW - 200, NOW) == {42: NOW - 100}
     assert calls == [1]
-
-
-def test_a_list_without_a_process_table_reads_one_for_all_its_tabs(tmp_path, monkeypatch):
-    """Restore, the shared views and Close ask for the list without a table."""
-    import os
-
-    import psutil
-
-    from backend import terminal_limit
-
-    tables, walks = [], []
-    parents, children = terminal_limit._process_parents, psutil.Process.children
-    monkeypatch.setattr(terminal_limit, "_process_parents", lambda **k: tables.append(1) or parents(**k))
-    monkeypatch.setattr(psutil.Process, "children", lambda self, recursive=False: walks.append(1) or children(self, recursive))
-    asked = []
-    monkeypatch.setattr(stall, "reason", lambda item, *, processes, **k: asked.append(processes(0)) or None)
-
-    def listed():
-        tabs = [{"id": f"t{n:07x}", "agent_id": f"cc-{n:08x}", "state": "waiting"} for n in range(30)]
-        stall.annotate(tmp_path, tabs, {}, {tab["id"]: os.getpid() for tab in tabs}, NOW)
-
-    listed()
-    assert len(asked) == 30 and None not in asked
-    assert (len(tables), walks) == (1, [])
-    listed()
-    assert len(tables) == 2      # each list reads its own

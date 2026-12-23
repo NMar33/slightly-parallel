@@ -1,4 +1,5 @@
 """Operator projection of the selected project. Never expose an unlinked chat."""
+import json
 from typing import get_args
 
 from fastapi import HTTPException
@@ -8,6 +9,7 @@ from .. import agent_roles, memberships, termlib
 from . import session_facts
 from . import roles
 from . import contract as c
+from .journal import journal
 from .overview import Overview
 from .store import Store
 
@@ -15,6 +17,14 @@ from .store import Store
 def with_membership(store, project, agent):
     facts = access.membership_facts(store, agent.agent_id, agent.session_ref, project)
     return agent.model_copy(update=dict(facts))
+
+
+def seated(root) -> frozenset[str]:
+    """Who has a seat by the journal as last read in this process: on purpose ``fold`` and
+    not ``current``, which reads the disk and wants the lock. A hint of whose files to read
+    before the lock; the answer goes by the journal under it."""
+    seats = journal(root / "agentops" / "commands.csv").fold.latest.get("Participation", {}).copy()
+    return frozenset(seat["agent_id"] for seat in map(json.loads, seats.values()) if not seat.get("left_at"))
 
 
 def said_name(meta):
@@ -48,8 +58,12 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
     if finish_terminal_id and mode.team_enabled(root):
         links = termlib.agent_links(root, fresh=True)
     config = {"project": c.Actions(allowed=["ops_config"])}
+    team_mode = mode.team_enabled(root)
+    if team_mode:
+        view.ahead(seated(root))
     with Store.open(root, "operator", view) as store:
-        view.exact = frozenset(p.agent_id for p in store.all(c.Participation) if not p.left_at)
+        store.team_mode(lambda: team_mode)
+        view.settle(frozenset(p.agent_id for p in store.all(c.Participation) if not p.left_at))
         settings = [cfg for cfg in store.all(c.ProjectSettings) if cfg.project == project]
         enabled, registry = mode.flags(root, project, store=store)
         if not enabled:

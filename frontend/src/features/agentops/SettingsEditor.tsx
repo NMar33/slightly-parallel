@@ -81,11 +81,9 @@ export function SettingsEditor({ view, target, team, close }: {
         <label className={FIELD_LABEL}>{fieldLabel('escalation_minutes')}
           <input className={FIELD} type="number" min={1} value={delay} onChange={e => setDelay(e.target.value)} /></label>
         <label className={FIELD_LABEL}>{t('Base revision')} <input className={FIELD} value={ref} onChange={e => setRef(e.target.value)} /></label>
-        <div className="col-start-1 col-span-2 flex items-end gap-8">
-          <label className={`${FIELD_LABEL} flex-1`}>{t('Branch template')} <input className={FIELD} value={branchNames} onChange={e => nameBranches(e.target.value)} /></label>
-          {!branchNames && <Button onClick={() => nameBranches(BRANCH_SAMPLE)}>{t('Insert')} · {BRANCH_SAMPLE}</Button>}
-        </div>
+        <label className={`${FIELD_LABEL} col-start-1`}>{t('Branch template')} <input className={FIELD} value={branchNames} onChange={e => nameBranches(e.target.value)} /></label>
         <label className={FIELD_LABEL}>{t('Folder template')} <input className={FIELD} value={folderNames} onChange={e => nameFolders(e.target.value)} /></label>
+        {!branchNames && <Button className="justify-self-start" onClick={() => nameBranches(BRANCH_SAMPLE)}>{t('Insert')} · {BRANCH_SAMPLE}</Button>}
         <p className="col-span-full">{t('You can use {values}', { values: NAME_VALUES })}</p>
       </div>
     </> : <>

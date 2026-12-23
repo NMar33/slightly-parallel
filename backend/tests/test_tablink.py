@@ -2564,13 +2564,6 @@ def test_turn_link_controls_display_and_typing_across_all_consumers(
         # New proof can arrive after the turn link, without any listing refresh.
         original = world.meta(lock_chat)
         rival_path = crumb_dir / f"{lock_chat}.json"
-
-        def write_crumb(path: Path, crumb: dict) -> None:
-            """As the hooks do: a new file in place of the old one."""
-            fresh = path.with_suffix(".json.tmp")
-            fresh.write_text(json.dumps(crumb), encoding="utf-8")
-            os.replace(fresh, path)
-
         for marked, writer, direct in product((False, True), repeat=3):
             rival = dict(original)
             if marked:
@@ -2579,12 +2572,12 @@ def test_turn_link_controls_display_and_typing_across_all_consumers(
             writer_locks[t2] = lock_chat if writer else ""
             crumb = {"agent_id": lock_chat, "session_id": lock_chat, "at": time.time(),
                      "pids": [p2], "shared_daemon": False}
-            write_crumb(rival_path, crumb if direct else {})
+            rival_path.write_text(json.dumps(crumb if direct else {}), encoding="utf-8")
             actual = query_input(turn_chat)
             expected = [] if marked or writer or direct else [t2]
             assert actual == {k: expected for k in actual}, (marked, writer, direct, actual)
         writer_locks.clear()
-        write_crumb(rival_path, {})
+        rival_path.write_text("{}", encoding="utf-8")
         world.meta_path(lock_chat).write_text(json.dumps(original), encoding="utf-8")
         assert all(tabs == [t2] for tabs in query_input(turn_chat).values())
 
@@ -2614,7 +2607,10 @@ def test_turn_link_controls_display_and_typing_across_all_consumers(
         assert disp2 == {k: [] for k in disp2} and typ2 == {k: [] for k in typ2}
 
         # Now give lock_chat a direct breadcrumb on t2: process > ambiguous turn!
-        write_crumb(rival_path, {"agent_id": lock_chat, "session_id": lock_chat, "at": time.time(), "pids": [p2], "shared_daemon": False})
+        (crumb_dir / f"{lock_chat}.json").write_text(
+            json.dumps({"agent_id": lock_chat, "session_id": lock_chat, "at": time.time(), "pids": [p2], "shared_daemon": False}),
+            encoding="utf-8",
+        )
         world.meta_path(lock_chat).write_text(
             json.dumps(world.meta(lock_chat) | {"terminal": t2, "codex_tab": t2}),
             encoding="utf-8",

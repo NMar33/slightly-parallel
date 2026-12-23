@@ -5,16 +5,18 @@ minutes, and terminals lost their connection. Reads are counted, not seconds: a 
 same on every machine."""
 import json
 import logging
+import os
 import sys
 import threading
 import time
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 
-from backend import app_settings
+from backend import app_settings, memberships, termlib
 from backend.agent_roles import SETTING
 from backend.agentops import access, commands, contract as c, delivery, mirrors, restore_active, snapshot, store as journal_store
 from backend.agentops.store import Store
@@ -204,14 +206,57 @@ def beside_a_busy_thread(*run):
     return max(took)
 
 
-def test_two_pages_do_not_wait_for_a_busy_server(big):
+@pytest.mark.parametrize("recent, seconds", [(TABS, 4), (CHATS, 8)], ids=["the open tabs wrote", "every chat wrote"])
+def test_two_pages_do_not_wait_for_a_busy_server(big, monkeypatch, recent, seconds):
     """Every file call gives the interpreter away and waits for it back. Beside a busy
-    thread the page took 27 s here and 30 s with the operator, and 0.2 s alone."""
+    thread the page took 27 s here and 30 s with the operator, and 0.2 s alone.
+
+    The terminals are looked at again: what is known of them lives three seconds, and
+    whether it ran out within the test depended on the machine. That look reads each chat
+    that wrote in the last minutes. All of them at once is the worst there can be."""
+    for i, meta in enumerate(sorted(big.data_root.glob("projects/app/chats/*/meta.json"))):
+        at = time.time() - (0 if i < recent else 86400)
+        os.utime(meta, (at, at))
+    termlib.agent_links(big.data_root, fresh=True)  # The server has seen the files as they are now.
+
     def page():
         snapshot.read(big, "app", overview=True)
 
     page()
-    assert beside_a_busy_thread(page, page) < 4
+    for name in ("_link_cache", "_link_recent_cache"):
+        root, at, links = getattr(termlib, name)
+        monkeypatch.setattr(termlib, name, (root, at - 60, links))
+    assert beside_a_busy_thread(page, page) < seconds
+
+
+def test_the_journal_is_not_locked_while_files_are_read(big, monkeypatch):
+    """Every command waits for that lock, and one page for another."""
+    locked, inside = [], []
+    watched = journal_store.watched
+
+    @contextmanager
+    def hold(*args):
+        with watched(*args):
+            locked.append(True)
+            try:
+                yield
+            finally:
+                locked.pop()
+
+    monkeypatch.setattr(journal_store, "watched", hold)
+    for name in ("chats_on_disk", "fold_disk"):
+        real = getattr(memberships, name)
+        monkeypatch.setattr(memberships, name, lambda *a, real=real, **k: (inside.append(bool(locked)), real(*a, **k))[1])
+    snapshot.read(big, "app")
+    assert inside and not any(inside)
+
+
+def test_a_seat_taken_after_the_files_were_read_is_read_from_its_file(big):
+    once = access.OneReading(big)
+    once.ahead(frozenset())
+    once.settle(frozenset({"cc-00000001"}))
+    found = reads(lambda: access.member(once, "cc-00000001", "app"))
+    assert found["meta.json"] == 2 and access.member(once, "cc-00000001", "app")
 
 
 def cheapest(run, times=5):

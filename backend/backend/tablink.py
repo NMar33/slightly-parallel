@@ -919,9 +919,6 @@ _crumb_clock = time.time
 #: Each ``.sessions`` folder's parsed breadcrumbs by file path, with the file's
 #: stamp and when it was read.
 _crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]]] = {}
-#: The same for the listing of each chat folder's own subfolder: its stamp,
-#: when it was listed and the breadcrumbs in it.
-_crumb_listings: dict[str, dict[str, tuple[tuple[int, int, int], float, list[str]]]] = {}
 _crumb_lock = threading.Lock()
 
 WHY_MARKED_ELSEWHERE = "the chat does not run in this terminal (a mark on another tab's screen says where it runs)"
@@ -993,47 +990,23 @@ def process_breadcrumbs(
 ) -> list[dict[str, Any]]:
     """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
     written by the capture hook on each prompt): its agent, when, and the
-    processes above the hook then, nearest first.
-
-    The hooks replace a breadcrumb or remove it, never write into it, and on
-    POSIX either one moves its folder's time: a folder that did not move is
-    neither listed again nor its files looked at. The tab list asks for all
-    of them every few seconds, and each look waits for the interpreter while
-    another thread computes."""
+    processes above the hook then, nearest first."""
     store = _crumb_cache if cache is None else cache
-    listings = _crumb_listings if store is _crumb_cache and os.name == "posix" else None
     now_fn = _crumb_clock if clock is None else clock
     base = os.path.join(data_root, ".sessions")
     with _crumb_lock:
         known = store.get(base, {})
-        listed_before = listings.get(base, {}) if listings is not None else {}
-    listed_now: dict[str, tuple[tuple[int, int, int], float, list[str]]] = {}
     seen: dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]] = {}
     out: list[dict[str, Any]] = []
     try:
         with os.scandir(base) as listed:
-            folders = [entry.path for entry in listed if entry.is_dir()]
+            folders = [entry.path for entry in listed]
     except OSError:
         folders = []
     for folder in folders:
         try:
-            if listings is not None:
-                at = os.stat(folder)
-                mark = (at.st_dev, at.st_ino, at.st_mtime_ns)
-                was = listed_before.get(folder)
-                if (was is not None and was[0] == mark and at.st_mtime_ns / 1e9 + _CRUMB_SETTLED_S < was[1]
-                        and all(path in known for path in was[2])):
-                    listed_now[folder] = was
-                    for path in was[2]:
-                        seen[path] = known[path]
-                        if (crumb := known[path][2]) is not None:
-                            out.append({**crumb, "pids": list(crumb["pids"])})
-                    continue
-                listed_at = now_fn()
             with os.scandir(folder) as listed:
                 paths = [entry.path for entry in listed if os.path.normcase(entry.name).endswith(".json")]
-            if listings is not None:
-                listed_now[folder] = (mark, listed_at, paths)
         except OSError:
             continue
         for path in paths:
@@ -1054,8 +1027,6 @@ def process_breadcrumbs(
                 out.append({**crumb, "pids": list(crumb["pids"])})
     with _crumb_lock:
         store[base] = seen
-        if listings is not None:
-            listings[base] = listed_now
     return out
 
 

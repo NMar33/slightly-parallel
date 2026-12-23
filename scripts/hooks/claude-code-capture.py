@@ -624,8 +624,6 @@ def write_breadcrumb(data_root: str, project: str, session_id: str, cwd: str,
             payload = {**crumb, "pids": ancs}
             if tool == "codex" and shared.codex_daemon_above(ancs):
                 payload["shared_daemon"] = True
-            # Replaced, never written in place: the tab list does not read a
-            # folder again whose time did not move (tablink.process_breadcrumbs).
             own_tmp.write_text(json.dumps(payload), encoding="utf-8")
             shared.replace_file(own_tmp, own)
             for old in mine.glob("*.json"):

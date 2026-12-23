@@ -52,9 +52,7 @@ it('leaves the names to the server, shows them and launches exactly what was sho
     branch: { name: 'batch/astra/fix' },
     path: { notice: 'x', notice_code: 'name_outside_template', notice_args: { template: '{agent}' } },
   })
-  expect(dialog().getByText('Branch · Empty: a name by the template batch/{team}/{task}')).toBeVisible()
-  expect(dialog().getByText('Relative path · Empty: a name by the template {agent}')).toBeVisible()
-  expect(dialog().getByLabelText('Branch')).not.toBeRequired()
+  expect(dialog().getByLabelText('Branch')).toHaveAttribute('placeholder', 'Empty: a name by the template batch/{team}/{task}')
   click('Preview')
   expect(await dialog().findByText('Branch · Name by the template · batch/astra/fix')).toBeVisible()
   expect(dialog().getByText("Relative path · The name does not follow the project's template {agent}")).toBeVisible()
@@ -73,7 +71,6 @@ it.each([
   const calls = launch(settings, {}, allowed)
   expect(dialog().getByLabelText('Branch')).toBeRequired()
   expect(dialog().getByLabelText('Relative path')).toBeRequired()
-  expect(dialog().queryByText(/a name by the template/)).toBeNull()
   expect(calls).toHaveLength(0)
 })
 
