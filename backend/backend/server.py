@@ -55,7 +55,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, cpuprofile, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
 from . import chatstore
@@ -520,7 +520,6 @@ async def _memory_loop(app: FastAPI) -> None:
     from collections import deque
 
     history: deque = deque(maxlen=3)
-    scale = cpuprofile.Scale()
     next_memory = 0.0
     while True:
         try:
@@ -530,8 +529,6 @@ async def _memory_loop(app: FastAPI) -> None:
             if time.monotonic() >= next_memory:
                 logbook.note_memory()
                 next_memory = time.monotonic() + logbook.MEMORY_EVERY_S
-            if ultralog.enabled():
-                ultralog.emit("scale", **await asyncio.to_thread(scale.sample, app.state.store))
         except Exception:
             log.exception("server resources not recorded")
         await asyncio.sleep(logbook.RESOURCE_EVERY_S)
@@ -1987,14 +1984,12 @@ async def _running_app(
                 target=_backfill_from_logs,
                 args=(app.state.settings.data_root,),
                 kwargs={"write_gate": app.state.run_background_write, "stop": network_stop},
-                name="sp-backfill",
                 daemon=True,
             ).start()
             # A folder connected before the status line existed gets it
             # now, beside its hooks: Claude Code's plan limits need it.
             from .routers.setup import ensure_statuslines
-            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), name="sp-statuslines",
-                             daemon=True).start()
+            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
             # The server's own network check (netcheck.py): a tab says «no
             # network» by this measure. The served app only — never a test
             # or a sandbox — and off by its setting. Reads the active root
@@ -2028,8 +2023,7 @@ async def _running_app(
         _keep_git_history(app.state.settings.data_root)
         gitwork.begin_history_discovery(git_warm_stop)
         threading.Thread(
-            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done, _when_quiet),
-            name="sp-warm-start", daemon=True,
+            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done, _when_quiet), daemon=True,
         ).start()
     try:
         yield

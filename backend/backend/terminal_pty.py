@@ -152,7 +152,7 @@ class PtySession:
             self.release_client()
 
         if needs_reap:
-            threading.Thread(target=self._process.wait, name="pty-reap", daemon=True).start()
+            threading.Thread(target=self._process.wait, daemon=True).start()
         if self.pump_task is None or self.pump_task.done():
             self.release()
 

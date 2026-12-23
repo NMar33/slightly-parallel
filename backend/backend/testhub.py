@@ -133,7 +133,7 @@ class PeakWatch:
         import threading
         self.entry, self.every, self.peak = entry, every, None
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="sp-test-peak", daemon=True)
+        self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self) -> None:
         while not self._stop.wait(self.every):

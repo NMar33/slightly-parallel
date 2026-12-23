@@ -1173,7 +1173,7 @@ def check_ports(ways: list[dict[str, Any]], *, timeout: float = PORT_TIMEOUT_S,
         for rec in targets[t]:
             rec["why"] = "not checked: too many ports"
     if probes:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(probes)), thread_name_prefix="probes")
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(probes)))
         try:
             futs = {pool.submit(_connect, a, p, timeout): (a, p) for a, p in probes}
             done, _pending = concurrent.futures.wait(futs, timeout=deadline)

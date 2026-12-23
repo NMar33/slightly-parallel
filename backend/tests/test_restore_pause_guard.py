@@ -117,10 +117,6 @@ NON_DATA_ROOT_EXEMPT: dict[tuple[str, str, str], tuple[str, str | None]] = {
         "archives server logs only in log_dir outside data_root",
         None,
     ),
-    ("backend/backend/cpuprofile.py", "Sampler.__init__", "Thread:self._run"): (
-        "reads thread stacks and hands records to the ultra-log, no disk writes",
-        None,
-    ),
     ("backend/backend/ultralog.py", "Recorder.__init__", "Thread:self._run"): (
         "writes telemetry segments only under log_dir outside data_root",
         None,
