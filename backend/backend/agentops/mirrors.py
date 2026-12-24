@@ -8,8 +8,8 @@ from functools import partial
 from itertools import count
 from pathlib import Path
 
+from anyio import to_thread
 from fastapi import HTTPException, WebSocketDisconnect
-from starlette.concurrency import run_in_threadpool
 
 from .. import app_settings, chatstore, memberships, memory_index, termlib
 from ..terminal_pty import _size
@@ -49,10 +49,11 @@ class StaleInput(Exception):
 
 
 class Mirrors:
-    def __init__(self, hub, limit):
+    def __init__(self, hub, limit, workers=None):
         self.hub = hub
         hub.mirrors = self
         self.limit = limit
+        self.workers = workers      # the terminal's own: pages that hold every HTTP worker do not delay a view
         self.legacy = {}
         self.rooms = {}
         self.views = set()
@@ -338,7 +339,7 @@ class Peer:
 
     async def require(self, *, force=False):
         while force or not self.valid():
-            if not await run_in_threadpool(self.current, force=force):
+            if not await to_thread.run_sync(partial(self.current, force=force), limiter=self.room.service.workers):
                 await self.close(4403, "membership required")
                 raise WebSocketDisconnect(4403)
             force = False
@@ -367,7 +368,7 @@ class Peer:
     async def receive(self):
         room = self.room
         if self not in room.peers:
-            if self.redraw and not await run_in_threadpool(self.refresh_client):
+            if self.redraw and not await to_thread.run_sync(self.refresh_client, limiter=self.room.service.workers):
                 await self.close(1011, "terminal redraw unavailable")
                 raise WebSocketDisconnect(1011)
             room.peers.add(self)

@@ -608,7 +608,7 @@ def acquire_flock(
     started = time.perf_counter() if profile is not None else 0
     with hookshared.lock_file(p, mode=mode, timeout_s=timeout_s, poll_s=poll_s) as (fh, held):
         if profile is not None:
-            profile.file_lock_wait_ms += (time.perf_counter() - started) * 1000
+            profile.charge("file_lock_wait_ms", (time.perf_counter() - started) * 1000)
         if not held:
             raise FileSafetyError(f"could not acquire flock on {p} within {timeout_s}s")
         if hookshared.fcntl is None:  # pragma: no cover — the Windows lock moved the position

@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from .. import example, mcp_args, setup_commands, storage_sync, ultralog
+from .. import example, mcp_args, request_profile, setup_commands, storage_sync, ultralog
 from ..data_root import home_data_root
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..memberships import LedgerUnreadable
@@ -237,6 +237,7 @@ def _statusline_restore(text: str, data_root: Path, *, project_dir: Path | None 
     return (own if isinstance(own, dict) else None), statusline_then_path(data_root, key)
 
 
+@request_profile.start_job
 def ensure_statuslines(data_root: Path) -> list[str]:
     """Bring every registered folder that has our hooks up to date, so Claude
     Code's plan limits are read without the operator pressing anything

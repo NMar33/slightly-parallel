@@ -39,6 +39,7 @@ The terminal folder is left out of the file watcher and of backups.
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import logging
@@ -1508,22 +1509,33 @@ def _styled_rows(screen: str) -> list[list[_StyledFullCell]]:
     return rows
 
 
-def _styled_cells(line: str) -> list[tuple[str, bool, str]]:
+_Row = tuple[tuple[str, bool], ...]
+_StyledRow = tuple[tuple[str, bool, str], ...]
+
+#: One look at the tabs asks the same screen several questions (busy? a dialog?
+#: an empty field?), and each reads every row. A parsed row is kept by its bytes,
+#: which are all it depends on, and shared: a tuple, so nobody can change it.
+_PARSED_ROWS_KEPT = 1024
+
+
+@functools.lru_cache(maxsize=_PARSED_ROWS_KEPT)
+def _styled_cells(line: str) -> _StyledRow:
     """A captured row (``capture-pane -e``) as ``(char, dim, fg_sgr)`` triples."""
-    return [(ch, dim, fg) for ch, _bold, dim, fg, _bg in _styled_rows(line)[0]]
+    return tuple((ch, dim, fg) for ch, _bold, dim, fg, _bg in _styled_rows(line)[0])
 
 
-def _cells(line: str) -> list[tuple[str, bool]]:
+@functools.lru_cache(maxsize=_PARSED_ROWS_KEPT)
+def _cells(line: str) -> _Row:
     """A captured row (with tmux's escapes, ``capture-pane -e``) as its
     visible characters, each with whether it was drawn dim (SGR 2)."""
-    return [(ch, dim) for ch, dim, _ in _styled_cells(line)]
+    return tuple((ch, dim) for ch, dim, _ in _styled_cells(line))
 
 
-def _styled_text(cells: list[tuple[str, bool, str]]) -> str:
+def _styled_text(cells: _StyledRow) -> str:
     return "".join(ch for ch, _, _ in cells)
 
 
-def _text(cells: list[tuple[str, bool]]) -> str:
+def _text(cells: _Row) -> str:
     return "".join(c for c, _ in cells)
 
 
@@ -1531,20 +1543,20 @@ def _blank(ch: str) -> bool:
     return ch.isspace() or ch == " "
 
 
-def _typed(cells: list[tuple[str, bool]]) -> bool:
+def _typed(cells: _Row) -> bool:
     """Written Codex cells count as a draft unless they contain dim placeholder text."""
     if not cells:
         return False
     return any(not dim for _, dim in cells) or all(_blank(ch) for ch, _ in cells)
 
 
-def _is_rule(cells: list[tuple[str, bool]]) -> bool:
+def _is_rule(cells: _Row) -> bool:
     """A rule of the input box. Claude Code writes the chat's name into its
     top rule (``──── name ─``): a row that opens with the rule is one."""
     return _text(cells).strip().startswith(_RULE * 3)
 
 
-def _after_prompt(cells: list[tuple[str, bool]], glyph: str) -> list[tuple[str, bool]] | None:
+def _after_prompt(cells: _Row, glyph: str) -> _Row | None:
     """The cells after the prompt glyph when the row opens with it (spaces
     before it allowed), else None."""
     k = 0
@@ -1894,14 +1906,14 @@ def _opencode_busy(display: str) -> bool:
     return False
 
 
-def _opencode_bar_col(row: list[tuple[str, bool, str]], glyph: str) -> int | None:
+def _opencode_bar_col(row: _StyledRow, glyph: str) -> int | None:
     k = 0
     while k < len(row) and _blank(row[k][0]):
         k += 1
     return k if k < len(row) and row[k][0] == glyph else None
 
 
-def _opencode_bottom_span(row: list[tuple[str, bool, str]]) -> tuple[int, int] | None:
+def _opencode_bottom_span(row: _StyledRow) -> tuple[int, int] | None:
     """Return ``(bar_col, box_end)`` for an OpenCode ``╹▀▀▀…`` bottom border row,
     allowing right-sidebar text separated by spaces to the right of ``box_end``."""
     bar_col = _opencode_bar_col(row, "╹")
@@ -1917,7 +1929,7 @@ def _opencode_bottom_span(row: list[tuple[str, bool, str]]) -> tuple[int, int] |
     return bar_col, box_end
 
 
-def _opencode_composer_bounds(rows: list[list[tuple[str, bool, str]]]) -> tuple[int, int, int, int] | None:
+def _opencode_composer_bounds(rows: list[_StyledRow]) -> tuple[int, int, int, int] | None:
     """Return ``(top, bottom, bar_col, box_end)`` of OpenCode's ``┃ … / ╹▀▀▀`` input box."""
     bottom: int | None = None
     bar_col = 0
@@ -1941,8 +1953,8 @@ def _opencode_composer_bounds(rows: list[list[tuple[str, bool, str]]]) -> tuple[
 
 
 def _opencode_placeholder_state(
-    input_cells: list[tuple[str, bool, str]],
-    footer_cells: list[tuple[str, bool, str]],
+    input_cells: _StyledRow,
+    footer_cells: _StyledRow,
 ) -> bool | None:
     """True when ``input_cells`` is styled as OpenCode's muted/dim placeholder,
     False when distinct theme styling proves it is normal typed text, None when ambiguous."""
@@ -1961,7 +1973,7 @@ def _opencode_placeholder_state(
     return True if all(style == muted for style in non_blank) else False
 
 
-def _opencode_input_state(rows: list[list[tuple[str, bool, str]]], *, cursor_row: int | None = None,
+def _opencode_input_state(rows: list[_StyledRow], *, cursor_row: int | None = None,
                           cursor_column: int | None = None) -> bool | None:
     if not (_valid_cursor(cursor_row) and _valid_cursor(cursor_column)):
         return None
@@ -1993,7 +2005,7 @@ def _opencode_input_state(rows: list[list[tuple[str, bool, str]]], *, cursor_row
     return False
 
 
-def _antigravity_bottom_rule(rows: list[list[tuple[str, bool]]], at: int, width: int) -> int | None:
+def _antigravity_bottom_rule(rows: list[_Row], at: int, width: int) -> int | None:
     full_rules = [
         i for i in range(at + 1, len(rows))
         if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)
@@ -2026,7 +2038,7 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
     at = next((i for i in range(len(rows) - 1, -1, -1) if _after_prompt(rows[i], glyph) is not None), None)
     if at is None or (cursor_row is not None and at != cursor_row):
         return None
-    rest = _after_prompt(rows[at], glyph) or []
+    rest = _after_prompt(rows[at], glyph) or ()
     if tool in ("claude-code", "antigravity"):
         if at == 0 or not rows[at] or rows[at][0][0] != glyph or not _is_rule(rows[at - 1]):
             return None
@@ -2103,7 +2115,7 @@ def _codex_rule(text: str) -> bool:
     return len(text) >= _CODEX_RULE_MIN and set(text) == {_RULE}
 
 
-def _codex_rule_like(rows: list[list[tuple[str, bool]]], i: int) -> bool:
+def _codex_rule_like(rows: list[_Row], i: int) -> bool:
     """Is row ``i`` a rule of Codex's composer, wherever in the row it stands?
     Loose on purpose: it only sends the screen to the strict reading."""
     return 0 <= i < len(rows) and _codex_rule(_text(rows[i]).strip())
@@ -2189,7 +2201,7 @@ def _codex_footer_bounds(
     return None
 
 
-def _codex_between_rules(rows: list[list[tuple[str, bool]]], raw_rows: list[str], at: int, end: int,
+def _codex_between_rules(rows: list[_Row], raw_rows: list[str], at: int, end: int,
                          cursor_column: int | None) -> bool | None:
     """Is this exactly Codex's empty composer between two rules? A list of
     what must be there, each thing in its place; nothing is allowed for.
@@ -2349,7 +2361,7 @@ def _codex_composer_boundary(
 
 
 def _codex_composer_end(
-    rows: list[list[tuple[str, bool]]],
+    rows: list[_Row],
     raw_rows: list[str],
     top: int,
     cursor_row: int | None = None,
@@ -3497,19 +3509,21 @@ def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool, on_ente
     target = PREFIX + sid
     # Through a paste buffer, not send-keys: tmux reads a trailing ";" in an
     # argument as a command separator and a leading "-" as an option.
-    buf = f"mk-type-{sid}"
-    load = tmux(data_root, "load-buffer", "-b", buf, "-", input=text)
-    if load.returncode != 0:
-        return False
-    if tmux(data_root, "paste-buffer", "-d", "-b", buf, "-t", target).returncode != 0:
-        return False
+    # tmux makes no buffer from empty text: Enter alone goes straight to send-keys.
+    if text:
+        buf = f"mk-type-{sid}"
+        load = tmux(data_root, "load-buffer", "-b", buf, "-", input=text)
+        if load.returncode != 0:
+            return False
+        if tmux(data_root, "paste-buffer", "-d", "-b", buf, "-t", target).returncode != 0:
+            return False
     if enter:
         pos = pane_pos(data_root, sid) if on_enter is not None else None
         sent = tmux(data_root, "send-keys", "-t", target, "Enter").returncode == 0
         if sent and pos is not None and on_enter is not None:
             on_enter(pos)
         return sent
-    return True
+    return bool(text) or alive_tmux(data_root, sid)
 
 
 def _tmux_session_missing(result: subprocess.CompletedProcess) -> bool:

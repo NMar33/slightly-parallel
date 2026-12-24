@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from anyio import fail_after
+from anyio.to_thread import current_default_thread_limiter
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -46,7 +47,7 @@ def screen(tmp_path, monkeypatch):
         second = path + "&view_id=aov_00000002&window_id=Sol&project=Nova"
         yield SimpleNamespace(connect=client.websocket_connect, first=first, second=second, path=path,
                               sizes=sizes, writes=writes, access=access, session=session, hub=hub, row=row,
-                              root=root, calls=calls, handler=handler, state=state)
+                              root=root, calls=calls, handler=handler, state=state, portal=client.portal)
         app.state.watchers.pop()
         hub.sessions.pop(sid, None)
 
@@ -131,8 +132,8 @@ def test_legacy_and_duplicate(screen, monkeypatch):
         assert not e.calls and not getattr(e.handler, "terminal_views", None)
 
 
-def test_tmux_one_client(screen, monkeypatch):
-    e = screen
+def tmux_client(e, monkeypatch):
+    """The views share one invented tmux client; what is asked of it is listed."""
     calls = []
     e.row["backend"] = "tmux"
     monkeypatch.setattr(mirrors.termlib, "pane_pos", lambda *_: {"cols": 87, "rows": 25})
@@ -159,6 +160,12 @@ def test_tmux_one_client(screen, monkeypatch):
 
     monkeypatch.setattr(e.hub, "attach", attach)
     monkeypatch.setattr(terminal, "_pump", pump)
+    return calls
+
+
+def test_tmux_one_client(screen, monkeypatch):
+    e = screen
+    calls = tmux_client(e, monkeypatch)
     with e.connect(e.first) as first:
         receive(first)
         assert receive(first)["cols"] == 87
@@ -170,6 +177,41 @@ def test_tmux_one_client(screen, monkeypatch):
         assert calls == [(87, 25), "pump", "redraw"]
         assert len(e.session.subscribers) == 1
     assert calls == [(87, 25), "pump", "redraw", "detach"]
+
+
+def test_views_do_not_wait_for_the_pages_workers(screen, monkeypatch):
+    """Every HTTP worker is taken and one terminal worker is left: two views attach, redraw, pass the focus
+    and are refused. One worker also shows that a check gives its place back before its view attaches."""
+    e = screen
+    calls = tmux_client(e, monkeypatch)
+    e.hub.mirrors.workers.total_tokens = 1
+    pages = [object() for _ in range(int(e.portal.call(current_default_thread_limiter).total_tokens))]
+
+    async def take():
+        for page in pages:
+            current_default_thread_limiter().acquire_on_behalf_of_nowait(page)
+
+    async def give_back():
+        for page in pages:
+            current_default_thread_limiter().release_on_behalf_of(page)
+
+    e.portal.call(take)
+    try:
+        with e.connect(e.first) as first:
+            assert receive(first)["type"] == "terminal-ready"
+            receive(first)
+            with e.connect(e.second) as second:
+                assert receive(second)["type"] == "terminal-ready"
+                assert receive(second) == receive(first)
+                assert calls[-1] == "redraw"
+                assert focus(second, 120) == receive(first)
+                e.access.remove("Nova")
+                memory_index.bump_access_epoch(e.root)
+                with pytest.raises(WebSocketDisconnect) as refused:
+                    receive(second)
+                assert refused.value.code == 4403
+    finally:
+        e.portal.call(give_back)
 
 
 def test_revoked_input_and_output(screen):

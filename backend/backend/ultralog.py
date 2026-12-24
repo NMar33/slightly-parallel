@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -17,6 +18,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -72,6 +74,10 @@ def enabled() -> bool:
     return _recorder is not None
 
 
+def current_recorder() -> Recorder | None:
+    return _recorder
+
+
 def emit(kind: str, **fields: Any) -> None:
     recorder = _recorder
     if recorder is not None:
@@ -82,14 +88,33 @@ def elapsed(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 3)
 
 
+def function_name(fn: Any) -> str:
+    """``module:qualname`` of the function itself, under any decorators."""
+    while (inner := getattr(fn, "func", None)) is not None and not hasattr(fn, "__qualname__"):
+        fn = inner      # functools.partial
+    fn = inspect.unwrap(fn)
+    if not hasattr(fn, "__qualname__"):
+        fn = type(fn)
+    return f"{fn.__module__}:{fn.__qualname__}"
+
+
 def measured(kind: str, operation: str):
-    """Instrument one stable operation name with no command payload or arguments."""
+    """Instrument one stable operation name with no command payload or arguments.
+    A ``loop`` is a unit of work of its own (request_profile.py)."""
     def decorator(fn):
+        owner = function_name(fn)
+
         @wraps(fn)
         def run(*args, **kwargs):
             recorder = _recorder
             if recorder is None:
                 return fn(*args, **kwargs)
+            if kind == "loop":
+                from . import request_profile       # the layer above: it imports this module
+
+                work = request_profile.Counts.begin("loop", owner, recorder, operation=operation)
+                with request_profile.current_work(work):
+                    return fn(*args, **kwargs)
             start = time.perf_counter()
             failed = True
             try:
@@ -274,6 +299,11 @@ def read(root: Path, start: float = 0, end: float = math.inf):
                 row = json.loads(line)
                 if start <= row["ts"] < end:
                     yield row
+
+
+#: Set by request_profile.py: writes the slices of long works, on the writer's own thread.
+#: Called with the recorder, and with True once, when it is about to stop.
+write_slices: Callable[[Recorder, bool], None] | None = None
 
 
 class Recorder:
@@ -584,8 +614,13 @@ class Recorder:
         inflight_recovered = False
         spool_errors: list[str] = []
         next_spool = 0.0
+        stopping = False
         try:
             while True:
+                if not stopping:
+                    stopping = self.stop.is_set()
+                    if write_slices is not None:
+                        write_slices(self, stopping)
                 more_hooks = False
                 try:
                     if not inflight_recovered:
@@ -654,7 +689,7 @@ class Recorder:
                     if self.stop.is_set():
                         print(f"ultra-log could not finish writing: {self.error}", file=sys.stderr)
                         return
-                if self.stop.is_set() and self.events.empty() and not queued and not hooks and not more_hooks and not self._old_segments:
+                if stopping and self.events.empty() and not queued and not hooks and not more_hooks and not self._old_segments:
                     return
                 if not self.stop.is_set():
                     self.stop.wait(_SYNC_INTERVAL_S)

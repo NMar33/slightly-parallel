@@ -1016,12 +1016,14 @@ def _register_terminal_typing(router: APIRouter) -> None:
 
 def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
     # Input and reconnect attaches each have their own bound. A burst from
-    # connected or reconnecting views cannot starve independent HTTP requests.
+    # connected or reconnecting views cannot starve independent HTTP requests,
+    # and requests that hold every HTTP worker cannot delay a view. Closing
+    # takes an attach place: a blocked write it would end may hold a write one.
     from ..agentops.mirrors import Mirrors, Peer, StaleInput
 
-    views = Mirrors(hub, MAX_TERMINAL_VIEWS)
     write_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
     attach_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
+    views = Mirrors(hub, MAX_TERMINAL_VIEWS, attach_workers)
 
     @router.websocket("/ws/terminal/{session_id}")
     async def terminal_ws(websocket: WebSocket, session_id: str) -> None:
@@ -1092,7 +1094,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         async def resize_view(width: int, height: int) -> None:
             if isinstance(session, WinPtySession):
                 # A resize shares the host pipe with potentially blocking input.
-                await run_in_threadpool(session.resize, width, height)
+                await to_thread.run_sync(session.resize, width, height, limiter=write_workers)
             else:
                 session.resize(width, height)
 
@@ -1180,7 +1182,8 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                 if typed and pane_resize_deadline:
                     deadline, pane_resize_deadline = pane_resize_deadline, 0.0
                     if deadline > time.monotonic():
-                        await run_in_threadpool(_wait_for_tmux_pane_size, root, session_id, view_size, deadline)
+                        await to_thread.run_sync(
+                            _wait_for_tmux_pane_size, root, session_id, view_size, deadline, limiter=write_workers)
                 # An ordinary click may go to a mouse-aware app. Ask tmux only
                 # before the first text after a left click, and only cancel a
                 # real selection. Wheels, replies and navigation retain their routes.
@@ -1191,12 +1194,12 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                 ):
                     selection_possible = False
                     try:
-                        await run_in_threadpool(termlib.cancel_selection, root, session_id)
+                        await to_thread.run_sync(termlib.cancel_selection, root, session_id, limiter=write_workers)
                     except termlib.TmuxError as exc:
                         log.warning("terminal %s could not cancel its selection: %s", session_id, exc)
                 # Stamp before the shell sees Enter, while the cursor is still on its input line.
                 if b"\r" in b:
-                    await run_in_threadpool(hub.stamp_enter, root, session_id)
+                    await to_thread.run_sync(hub.stamp_enter, root, session_id, limiter=write_workers)
             # Timed for the terminal log (termlog.py): a slow write is a stall.
             with termlog.timed("write", session_id, len(b)):
                 writer = websocket.guarded(session.write) if mirror else session.write
@@ -1247,7 +1250,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
                     elif kind == "close":
                         # Off the event loop: ending a shell's tree takes a while on Windows.
                         try:
-                            await run_in_threadpool(hub.close, root, session_id, session)
+                            await to_thread.run_sync(hub.close, root, session_id, session, limiter=attach_workers)
                         except (termlib.TmuxError, FileSafetyError) as exc:
                             log.warning("terminal %s did not close: %s", session_id, exc)
                         break

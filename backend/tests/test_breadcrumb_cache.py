@@ -192,6 +192,21 @@ def _hook_writes(folder: Path, name: str, n: int) -> None:
     os.replace(tmp, folder / f"{name}.json")
 
 
+def test_a_replaced_or_removed_breadcrumb_moves_its_folders_time(tmp_path):
+    """On every system: what the walk would need to look at folders alone on Windows too."""
+    folder = tmp_path / ".sessions" / "aaa"
+    _hook_writes(folder, "one", 1)
+    _age(folder, 60)
+    aged = folder.stat().st_mtime_ns
+    _hook_writes(folder, "one", 2)
+    replaced = folder.stat().st_mtime_ns
+    _age(folder, 60)
+    (folder / "one.json").unlink()
+
+    assert replaced > aged
+    assert folder.stat().st_mtime_ns > replaced - 30 * 10**9
+
+
 @pytest.mark.skipif(os.name != "posix", reason="only POSIX promises a folder's time for a replaced file")
 def test_a_breadcrumb_folder_that_did_not_move_is_only_looked_at(many, monkeypatch):
     from backend import tablink

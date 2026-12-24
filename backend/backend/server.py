@@ -260,6 +260,7 @@ def _breather(stop: threading.Event) -> Callable[[], None]:
     return rest
 
 
+@request_profile.start_job
 def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.Event,
                   quiet: Callable[[threading.Event], bool] | None = None) -> None:
     try:
@@ -326,6 +327,7 @@ def _backfill_usage(root: Path, rest: Callable[[], None] | None = None) -> None:
     run_once(root, write_gate=_BACKFILL_WRITE_GATE.get(), rest=rest)
 
 
+@request_profile.start_job
 def _backfill_from_logs(root: Path, *, write_gate: Any = None, stop: threading.Event | None = None) -> None:
     """The start's backfills from the tools' own logs, one after the other
     in one thread: the helper chats recorded before the hooks marked them
@@ -1894,6 +1896,18 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(termwin_routes.router)
 
 
+@request_profile.start_job
+def _recover_messages(app: FastAPI, data_root: Path) -> None:
+    """What the last run left half done, before the first request."""
+    from . import msgdeliver
+    msgdeliver.drain_capture_spools(data_root)
+    msgledger.messagedb.initialize(data_root)
+    msgledger.reconcile(data_root)
+    from .agentops.mode import recover
+    recover(data_root, app.state.store)
+    app.state.message_wal.point_at(data_root)
+
+
 @asynccontextmanager
 async def _running_app(
     app: FastAPI, *, watch: bool, run_monitor: bool,
@@ -1927,13 +1941,7 @@ async def _running_app(
         app.state.root_lock = held
     try:
         if data_root.resolve() != FIXTURES.resolve():
-            from . import msgdeliver
-            msgdeliver.drain_capture_spools(data_root)
-            msgledger.messagedb.initialize(data_root)
-            msgledger.reconcile(data_root)
-            from .agentops.mode import recover
-            recover(data_root, app.state.store)
-            app.state.message_wal.point_at(data_root)
+            _recover_messages(app, data_root)
     except BaseException:
         if watch:
             app.state.root_lock.close()

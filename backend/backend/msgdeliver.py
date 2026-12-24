@@ -151,7 +151,7 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
     if not raw_lines or not 0 <= row < len(raw_lines):
         return None
     styled_rows = [_styled_cells(line) for line in raw_lines]
-    rows = [[(ch, dim) for ch, dim, _ in sr] for sr in styled_rows]
+    rows = [tuple((ch, dim) for ch, dim, _ in sr) for sr in styled_rows]
 
     if tool in ("claude-code", "antigravity"):
         glyph = _prompt_glyph(tool)
@@ -200,7 +200,7 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
             return None
         start_col = bar_col + _OPENCODE_INPUT_OFFSET
         right_edge = min(width, box_end)
-        non_empty: list[tuple[int, list[tuple[str, bool, str]], str]] = []
+        non_empty: list[tuple[int, tuple[tuple[str, bool, str], ...], str]] = []
         for idx in range(top, input_end):
             cells = styled_rows[idx][start_col:box_end]
             txt = _styled_text(cells).rstrip(" ")

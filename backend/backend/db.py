@@ -2377,7 +2377,7 @@ class ViewStore:
     def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
         cols, rows = self._read_rows(sql, params)
         if (profile := request_profile.counts.get()) is not None:
-            profile.sql_rows += len(rows)
+            profile.charge("sql_rows", len(rows))
         return [dict(zip(cols, row)) for row in rows]
 
     def query_one(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:
