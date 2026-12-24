@@ -350,7 +350,9 @@ together, every refusal in one answer.
   running Git read for the repository, it carries `git_pending: true`.
   The Chats page refreshes while the server sends that signal.
 - `GET /api/sessions/turns?ids=a,b,c` — the turns of many chats in one
-  round trip, up to 500. Answers: `turns`.
+  round trip, up to 500. Answers: `turns`. In a turn's
+  `work.uncommitted.paths` a folder git has nothing of is one row whose
+  `n` is its number of files; the files the turn touched have their own.
 - `GET /api/sessions/{session_id}` — one chat: turn summaries plus a raw
   excerpt.
 - `GET /api/sessions/{session_id}/diff?…` — the change behind a work line:

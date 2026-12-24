@@ -48,7 +48,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
+import subprocess
 import threading
 import time
 from collections import deque
@@ -919,6 +919,9 @@ _crumb_clock = time.time
 #: Each ``.sessions`` folder's parsed breadcrumbs by file path, with the file's
 #: stamp and when it was read.
 _crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]]] = {}
+#: The same for the listing of each chat folder's own subfolder: its stamp,
+#: when it was listed and the breadcrumbs in it.
+_crumb_listings: dict[str, dict[str, tuple[tuple[int, int, int], float, list[str]]]] = {}
 _crumb_lock = threading.Lock()
 
 WHY_MARKED_ELSEWHERE = "the chat does not run in this terminal (a mark on another tab's screen says where it runs)"
@@ -990,23 +993,47 @@ def process_breadcrumbs(
 ) -> list[dict[str, Any]]:
     """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
     written by the capture hook on each prompt): its agent, when, and the
-    processes above the hook then, nearest first."""
+    processes above the hook then, nearest first.
+
+    The hooks replace a breadcrumb or remove it, never write into it, and on
+    POSIX either one moves its folder's time: a folder that did not move is
+    neither listed again nor its files looked at. The tab list asks for all
+    of them every few seconds, and each look waits for the interpreter while
+    another thread computes."""
     store = _crumb_cache if cache is None else cache
+    listings = _crumb_listings if store is _crumb_cache and os.name == "posix" else None
     now_fn = _crumb_clock if clock is None else clock
     base = os.path.join(data_root, ".sessions")
     with _crumb_lock:
         known = store.get(base, {})
+        listed_before = listings.get(base, {}) if listings is not None else {}
+    listed_now: dict[str, tuple[tuple[int, int, int], float, list[str]]] = {}
     seen: dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]] = {}
     out: list[dict[str, Any]] = []
     try:
         with os.scandir(base) as listed:
-            folders = [entry.path for entry in listed]
+            folders = [entry.path for entry in listed if entry.is_dir()]
     except OSError:
         folders = []
     for folder in folders:
         try:
+            if listings is not None:
+                at = os.stat(folder)
+                mark = (at.st_dev, at.st_ino, at.st_mtime_ns)
+                was = listed_before.get(folder)
+                if (was is not None and was[0] == mark and at.st_mtime_ns / 1e9 + _CRUMB_SETTLED_S < was[1]
+                        and all(path in known for path in was[2])):
+                    listed_now[folder] = was
+                    for path in was[2]:
+                        seen[path] = known[path]
+                        if (crumb := known[path][2]) is not None:
+                            out.append({**crumb, "pids": list(crumb["pids"])})
+                    continue
+                listed_at = now_fn()
             with os.scandir(folder) as listed:
                 paths = [entry.path for entry in listed if os.path.normcase(entry.name).endswith(".json")]
+            if listings is not None:
+                listed_now[folder] = (mark, listed_at, paths)
         except OSError:
             continue
         for path in paths:
@@ -1027,6 +1054,8 @@ def process_breadcrumbs(
                 out.append({**crumb, "pids": list(crumb["pids"])})
     with _crumb_lock:
         store[base] = seen
+        if listings is not None:
+            listings[base] = listed_now
     return out
 
 
@@ -1036,10 +1065,6 @@ def _pane_is_agent_process(pane_pid: int) -> bool:
     import psutil
 
     from . import termlib
-
-    def _stem(raw: str) -> str:
-        base = raw.replace("\\", "/").rsplit("/", 1)[-1].lstrip("-").lower()
-        return re.sub(r"\.(?:c?js|mjs|exe|cmd|bat)$", "", base)
 
     def _node_script(args: list[str]) -> str:
         skip_next = False
@@ -1064,20 +1089,20 @@ def _pane_is_agent_process(pane_pid: int) -> bool:
     except (psutil.Error, OSError):
         return False
     agents = termlib.AGENT_PROGRAMS
-    if _stem(name) in agents:
+    if termlib.program_stem(name) in agents:
         return True
     if cmdline:
-        first = _stem(cmdline[0])
+        first = termlib.program_stem(cmdline[0])
         if first in agents:
             return True
         if first == "node":
             script = _node_script(cmdline[1:])
             if not script:
                 return False
-            if _stem(script) in agents:
+            if termlib.program_stem(script) in agents:
                 return True
             parts = [p.lower() for p in script.replace("\\", "/").split("/") if p]
-            if len(parts) >= 2 and _stem(parts[-1]) == "cli" and parts[-2] in {
+            if len(parts) >= 2 and termlib.program_stem(parts[-1]) == "cli" and parts[-2] in {
                 "claude-code", "codex", "opencode", "antigravity-cli",
             }:
                 return True
@@ -1111,6 +1136,45 @@ def _shared_daemon_breadcrumb(
     return False
 
 
+def _resumed_here(
+    crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int, *,
+    helper_check: Callable[[str], bool] | None, started: Callable[[int], float | None], args_cache: dict[int, list[str]],
+) -> dict[str, Any] | None:
+    """The breadcrumb the pane's own program is, when it was started to resume
+    this chat (``agy --conversation …``: a woken or restored tab). Codex,
+    Antigravity and OpenCode run no hook before the first prompt, so no other
+    says it, and a chat that waits for messages has no prompt to come. None
+    once another chat has prompted in that program."""
+    from . import termlib
+
+    pids, argv = [pane_pid], _cached_process_args(pane_pid, args_cache)
+    if not termlib.resumed_sessions(argv):
+        # A restored tab runs the program itself, a woken one runs it from its shell.
+        try:
+            front = termlib._foreground_process_group(pane_pid) if argv and termlib.program_stem(argv[0]) in termlib.SHELLS else 0
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return None
+        argv = _cached_process_args(front, args_cache) if front > 0 and front != pane_pid else []
+        if not termlib.resumed_sessions(argv):
+            return None
+        pids = _program_chain_to_pane({"tab_program": [front]}, pane_pid)
+    if not pids or any(arg == "fork" or arg.startswith("--fork") for arg in argv):
+        return None             # a fork is a new conversation, that began as the old one
+    names = {hookshared.agent_id_of(tool, ref) for tool, ref in termlib.resumed_sessions(argv)}
+    began = started(pids[0]) if names == {agent_id} else None
+    if began is None:
+        return None
+    # A tab woken right after its chat's last hook may look older than that
+    # hook (PROGRAM_START_SLACK_S). The doubt goes to the program.
+    at = began + PROGRAM_START_SLACK_S
+    for c in crumbs:
+        other = str(c.get("agent_id") or "")
+        if (other != agent_id and c["at"] > began - PROGRAM_START_SLACK_S and pids[0] in c["pids"] and c.get("helper") is not True
+                and not (other and helper_check is not None and helper_check(other))):
+            return None
+    return {"agent_id": agent_id, "pids": pids, "at": at}
+
+
 def occupant_from_breadcrumbs(
     crumbs: list[dict[str, Any]],
     agent_id: str,
@@ -1133,6 +1197,9 @@ def occupant_from_breadcrumbs(
         else (active.args_cache if active is not None else {})
     )
     own = [c for c in crumbs if str(c.get("agent_id") or "") == agent_id]
+    if not any(pane_pid in c["pids"] for c in own):
+        here = _resumed_here(crumbs, agent_id, pane_pid, helper_check=helper_check, started=started_fn, args_cache=pid_args_cache)
+        own += [here] if here else []
     if not own:
         return "no breadcrumb says which processes the chat runs under"
     mine = max(own, key=lambda c: c["at"])
@@ -1679,12 +1746,11 @@ def draft_ancestry(
     finally:
         _HELPER_CHECK.reset(token)
     if not unproved:
-        own = [c for c in crumbs if str(c.get("agent_id") or "") == agent]
+        own = [c for c in crumbs if str(c.get("agent_id") or "") == agent and pane_pid in c["pids"]]
         if not own:
-            return []
-        latest = max(own, key=lambda c: c["at"])
-        ancestry = latest["pids"]
-        return list(ancestry[:ancestry.index(pane_pid) + 1]) if pane_pid in ancestry else []
+            return [pane_pid]       # proved by the pane's own command (_resumed_here)
+        ancestry = max(own, key=lambda c: c["at"])["pids"]
+        return list(ancestry[:ancestry.index(pane_pid) + 1])
     if TURN_ALLOWS_TYPING and linked_by_turn(meta):
         if _turn_input_why(data_root, agent, meta, pane_pid, sid, crumbs):
             return []

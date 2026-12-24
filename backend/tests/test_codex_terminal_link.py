@@ -240,7 +240,7 @@ def test_note_origin_rebinds_by_process_tree_for_all_three_tools(
     })
     monkeypatch.setenv("SP_TERMINAL", stale_env)
     monkeypatch.setattr(capture.shared, "codex_daemon_above", lambda *_a, **_k: False)
-    monkeypatch.setattr(capture, "_live_terminal_pids", lambda _root: {101: "t00000001", 202: "t00000002"})
+    monkeypatch.setattr(capture, "_live_terminal_pids", lambda _root: ({101: "t00000001", 202: "t00000002"}, True))
     monkeypatch.setattr(capture.shared, "ancestors", lambda: [900, 303, 202, 1])
 
     cap = capture.TurnCapture(root, "alpha", agent_id)
@@ -813,3 +813,45 @@ def test_capture_cli_explicit_terminal_override_vs_inherited_env(tmp_path: Path,
     assert r2.returncode == 0
     meta2 = json.loads((root / "projects/alpha/chats/cc-22222222/meta.json").read_text(encoding="utf-8"))
     assert meta2.get("terminal") == sid
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
+@pytest.mark.parametrize("answer,tab", [("silent", "t00000001"), ("error", "t00000001"), ("empty", ""), ("no server", "")])
+def test_only_an_answer_of_tmux_takes_a_tab_from_a_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str, tab: str) -> None:
+    import hashlib
+    import subprocess
+
+    if str(_HOOKS) not in sys.path:
+        sys.path.insert(0, str(_HOOKS))
+    capture = _load("sp_capture_late_tmux", "capture.py")
+    root = tmp_path / "data"
+    (root / "projects" / "alpha").mkdir(parents=True)
+    agent, session = "cc-11112222", "11112222-0000-4000-8000-000000000001"
+    _write_rebind_meta(root, agent, {"tool": "claude-code", "session_ref": session, "terminal": "t00000001"})
+    termlib.put(root, {"id": "t00000002", "backend": "tmux", "asleep": False})
+    termlib.put(root, {"id": "t00000003", "backend": "tmux", "asleep": True})
+    sockets = tmp_path / f"tmux-{os.getuid()}"
+    sockets.mkdir()
+    (sockets / ("sp-" + hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:8])).touch()
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path))
+    monkeypatch.setenv("SP_TERMINAL", "t00000002")
+    monkeypatch.setattr("shutil.which", lambda *_a, **_k: "/usr/bin/tmux")
+
+    def run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if answer == "silent":
+            raise subprocess.TimeoutExpired(cmd, 1.0)
+        said = {"error": "lost server", "no server": "no server running on /tmp/x"}.get(answer, "")
+        return subprocess.CompletedProcess(cmd, 1 if said else 0, "", said)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def recorded(name: str, ref: str) -> str:
+        capture.TurnCapture(root, "alpha", name).note_origin("claude-code", ref, str(tmp_path), prompt_hook=True)
+        return json.loads((root / "projects/alpha/chats" / name / "meta.json").read_text(encoding="utf-8")).get("terminal") or ""
+
+    assert recorded(agent, session) == tab
+    # A chat with no tab yet takes the one its environment names, but not one that sleeps.
+    fresh = "t00000002" if tab else ""
+    assert recorded("cc-33334444", "33334444-0000-4000-8000-000000000002") == fresh
+    monkeypatch.setenv("SP_TERMINAL", "t00000003")
+    assert recorded("cc-55556666", "55556666-0000-4000-8000-000000000003") == ""

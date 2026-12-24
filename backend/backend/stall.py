@@ -413,6 +413,11 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
              pids: dict[str, Any], now_s: float, *, display: DisplayProcesses | None = None) -> None:
     """Put ``stall`` (reason()) on each agent tab of the tab list that stands still."""
     from . import netcheck
+    if display is None:
+        # One process table for the whole list. Without it psutil read every
+        # process of the machine again for each tab: 16,000 files for 30 tabs.
+        from .terminal_limit import DisplayProcesses
+        display = DisplayProcesses()
     offline = netcheck.down_since()
     waits: dict[str, float] | None = None
     stuck_seen: dict[str, Callable[..., dict[str, Any] | None]] = {}

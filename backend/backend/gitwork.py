@@ -410,9 +410,24 @@ def dir_repository(path: Path | None) -> tuple[Path | None, bool]:
     return result
 
 
-# work.jsonl path → (its time and size, its stamps); see read_stamps.
 _WorkLog = tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]
-_stamps_cache: dict[str, tuple[tuple[int, int], _WorkLog]] = {}
+
+
+class _ReadLog(NamedTuple):
+    """One read of a work.jsonl, and where the next one may go on from."""
+    version: tuple[int, int]        # its time and size
+    log: _WorkLog
+    edited_turns: frozenset[int]
+    length: int                     # bytes read; 0 when the last line had no end yet
+    digest: bytes                   # of those bytes
+    lists: dict[str, list[Any]]     # the uncommitted files by their paths_id
+
+
+# work.jsonl path → its last read; see read_stamps.
+_stamps_cache: dict[str, _ReadLog] = {}
+# One reader at a time per work.jsonl and per project's owners: at a start
+# several answers want the same cold log. The owners' lock is taken first.
+_read_locks: dict[str, threading.Lock] = {}
 
 
 def repo_for_chat(chat_path: Path) -> Path | None:
@@ -979,36 +994,95 @@ def read_stamps(chat_path: Path) -> dict[int, dict[str, Any]]:
 def _read_work_log(chat_path: Path) -> _WorkLog:
     """Keep latest stamps for commit readers and each edit-backed snapshot."""
     path = chat_path.parent / "work.jsonl"
+    key = str(path)
+    try:
+        if (hit := _same_version(key, path)) is not None:
+            return hit.log
+        with _read_locks.setdefault(key, threading.Lock()):
+            if (hit := _same_version(key, path)) is not None:
+                return hit.log          # read while this one waited
+            st = path.stat()
+            read = _parse_work_log(path, (st.st_mtime_ns, st.st_size), _stamps_cache.get(key))
+            _stamps_cache[key] = read
+            return read.log
+    except OSError:
+        return {}, []
+
+
+def _same_version(key: str, path: Path) -> _ReadLog | None:
+    st = path.stat()
+    hit = _stamps_cache.get(key)
+    return hit if hit is not None and hit.version == (st.st_mtime_ns, st.st_size) else None
+
+
+def _parse_work_log(path: Path, version: tuple[int, int], last: _ReadLog | None) -> _ReadLog:
+    """Read the log, only its new lines when all before them is unchanged."""
     latest: dict[int, dict[str, Any]] = {}
     edits: list[dict[str, Any]] = []
     edited_turns: set[int] = set()
-    try:
-        st = path.stat()
-        version = (st.st_mtime_ns, st.st_size)
-        hit = _stamps_cache.get(str(path))
-        if hit is not None and hit[0] == version:
-            return hit[1]
+    seen = hashlib.blake2b()
+    length, line, paths = 0, b"\n", None
+    lists: dict[str, list[Any]] = {}
+    with open(path, "rb") as fh:
+        if last is not None and last.length:
+            while length < last.length and (block := fh.read(min(1 << 20, last.length - length))):
+                seen.update(block)
+                length += len(block)
+            if length == last.length and seen.digest() == last.digest:
+                # Copies: a reader may still hold the last read's.
+                latest, edits, edited_turns = dict(last.log[0]), list(last.log[1]), set(last.edited_turns)
+                lists = dict(last.lists)
+                paths = _dirty_paths(next(reversed(latest.values()), None))
+            else:
+                fh.seek(0)
+                seen, length = hashlib.blake2b(), 0
         # On "\n" only, since a subject may contain U+2028.
-        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
-            for line in fh:
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and isinstance(obj.get("turn"), int):
-                    turn = obj["turn"]
-                    latest[turn] = obj
-                    if isinstance(obj.get("dirty"), dict):
-                        if obj.get("touched") or obj.get("dirty_changed"):
-                            edited_turns.add(turn)
-                        if turn in edited_turns:
-                            # A later clean snapshot closes earlier edit evidence.
-                            edits.append(obj)
-    except OSError:
-        return {}, []
-    out = (latest, edits)
-    _stamps_cache[str(path)] = (version, out)
-    return out
+        for line in fh:
+            seen.update(line)
+            length += len(line)
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("turn"), int):
+                turn = obj["turn"]
+                # The same uncommitted files, answer after answer, are kept once.
+                now = _dirty_paths(obj)
+                if now and now == paths:
+                    obj["dirty"]["paths"] = paths
+                elif now:
+                    paths = now
+                _list_by_id(obj, lists)
+                latest[turn] = obj
+                if isinstance(obj.get("dirty"), dict):
+                    if obj.get("touched") or obj.get("dirty_changed"):
+                        edited_turns.add(turn)
+                    if turn in edited_turns:
+                        # A later clean snapshot closes earlier edit evidence.
+                        edits.append(obj)
+    whole = line.endswith(b"\n")
+    return _ReadLog(version, (latest, edits), frozenset(edited_turns), length if whole else 0, seen.digest(), lists)
+
+
+def _list_by_id(stamp: dict[str, Any], lists: dict[str, list[Any]]) -> None:
+    """The hook writes the list of uncommitted files only when it changed;
+    a stamp that names one written before gets that one. None is known when
+    the line that held it is broken: the stamp then has its counts only."""
+    dirty = stamp.get("dirty")
+    key = dirty.get("paths_id") if isinstance(dirty, dict) else None
+    if not isinstance(key, str):
+        return
+    if isinstance(dirty.get("paths"), list):
+        lists[key] = dirty["paths"]
+    elif key in lists:
+        dirty["paths"] = lists[key]
+
+
+def _dirty_paths(stamp: dict[str, Any] | None) -> list[Any] | None:
+    """The stamp's uncommitted files. Stamps next to each other share one list: never change it in place."""
+    dirty = stamp.get("dirty") if stamp else None
+    paths = dirty.get("paths") if isinstance(dirty, dict) else None
+    return paths if isinstance(paths, list) else None
 
 
 class DirtyClaim(NamedTuple):
@@ -1046,6 +1120,8 @@ def dirty_claims(chat: Path, repo: Path, wanted: set[str] | None = None) -> dict
         edits = active.setdefault(turn, {})
         dirty = stamp["dirty"]
         if (remaining := _complete_dirty_paths(stamp)) is not None:
+            # Also one in a folder listed as one line: the hook gives each
+            # file the turn touched or changed so far a line of its own.
             for path in edits.keys() - remaining:
                 del edits[path]
         touched = {_repo_path(repo, cwd, name) for name in stamp.get("touched") or [] if isinstance(name, str)}
@@ -1080,7 +1156,8 @@ def _complete_dirty_paths(stamp: dict) -> set[str] | None:
         return None
     paths = dirty.get("paths")
     count = dirty.get("files")
-    if not isinstance(paths, list) or not isinstance(count, int) or count != len(paths):
+    if (not isinstance(paths, list) or not isinstance(count, int)
+            or count != sum(as_int(item.get("n")) or 1 if isinstance(item, dict) else 1 for item in paths)):
         return None
     return {str(item.get("path") or "") for item in paths if isinstance(item, dict)}
 
@@ -1185,11 +1262,24 @@ def _stamped_by(chat_path: Path) -> dict[str, list[Claim]]:
     # One pass over a task's sessions asks for every commit: the folder is
     # listed again only after OWNERS_RECHECK_S, not once per commit (a
     # thousand listings of a hundred chats made the cores' timeline slow).
-    hit = _owners_cache.get(str(chats))
-    now = time.monotonic()
-    if hit is not None and now - _owners_checked.get(str(chats), 0.0) < OWNERS_RECHECK_S:
+    if (owners := _owners_now(str(chats))) is not None:
+        return owners
+    with _read_locks.setdefault(str(chats), threading.Lock()):
+        if (owners := _owners_now(str(chats))) is not None:
+            return owners               # read while this one waited
+        return _read_owners(chats)
+
+
+def _owners_now(chats: str) -> dict[str, list[Claim]] | None:
+    hit = _owners_cache.get(chats)
+    if hit is not None and time.monotonic() - _owners_checked.get(chats, 0.0) < OWNERS_RECHECK_S:
         return hit[1]
-    _owners_checked[str(chats)] = now
+    return None
+
+
+def _read_owners(chats: Path) -> dict[str, list[Claim]]:
+    hit = _owners_cache.get(str(chats))
+    _owners_checked[str(chats)] = time.monotonic()
     files, key = _stamp_files(chats)
     if hit is not None and hit[0] == key:
         return hit[1]
@@ -1376,7 +1466,8 @@ def session_work(
                     deleted -= int(item.get("del") or 0)
                     continue
                 paths.append({"path": path, "add": int(item.get("add") or 0),
-                              "del": int(item.get("del") or 0), "new": new})
+                              "del": int(item.get("del") or 0), "new": new,
+                              **({"n": int(item["n"])} if item.get("n") else {})})
             if files_n > 0:
                 uncommitted = {"files_n": files_n, "add": max(0, add), "del": max(0, deleted), "paths": paths}
         if not cs and uncommitted is None:

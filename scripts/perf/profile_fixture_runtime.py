@@ -135,7 +135,7 @@ def _run(argv: list[str], env: Mapping[str, str], *, check: bool = True) -> str:
 
 
 def _history(git: list[str], env: Mapping[str, str], count: int, budget: int,
-             random_bytes: random.Random) -> None:
+             random_bytes: random.Random, newest: int) -> None:
     # Reserve an allowance for Git's commit, tree and pack/index metadata so the
     # final object-store size approximates the requested size for large corpora.
     payload = max(count, budget - count * 256)
@@ -151,7 +151,7 @@ def _history(git: list[str], env: Mapping[str, str], count: int, budget: int,
             with stream:
                 for index in range(count):
                     size = base + (index < remainder)
-                    timestamp = COMMIT_TIMESTAMP - count + index
+                    timestamp = newest - count + index
                     message = f"Synthetic history record {index:05d}\n".encode()
                     stream.write(f"blob\nmark :{index + 1}\ndata {size}\n".encode())
                     remaining = size
@@ -177,8 +177,11 @@ def _history(git: list[str], env: Mapping[str, str], count: int, budget: int,
 
 
 def seed_git(work: Path, project_dirs: Mapping[str, Path], *, spec: RuntimeSpec = DEFAULT_RUNTIME,
-             seed: int = SEED, env: Mapping[str, str] | None = None) -> dict:
-    """Generate deterministic reachable history in the first synthetic project directories."""
+             seed: int = SEED, env: Mapping[str, str] | None = None, newest: int = COMMIT_TIMESTAMP) -> dict:
+    """Generate deterministic reachable history in the first synthetic project directories.
+
+    The commits are a second apart and end just before ``newest`` (Unix time).
+    """
     directories = [_inside(work, directory) for _, directory in sorted(project_dirs.items())]
     repository_count = len(spec.repository_commits)
     if len(set(directories)) != len(directories) or len(directories) < repository_count:
@@ -193,7 +196,7 @@ def seed_git(work: Path, project_dirs: Mapping[str, Path], *, spec: RuntimeSpec 
         git = ["git", "-C", str(directory), "-c", "init.templateDir=", "-c", "core.hooksPath=/dev/null",
                "-c", "commit.gpgSign=false", "-c", "gc.auto=0"]
         _run([*git, "init", "--quiet", "--initial-branch=main"], private_env)
-        _history(git, private_env, count, budget, generator)
+        _history(git, private_env, count, budget, generator, newest)
         _run([*git, "reset", "--hard", "--quiet", "HEAD"], private_env)
         commits = int(_run([*git, "rev-list", "--count", "--all"], private_env))
         object_bytes = sum(path.stat().st_size for path in (directory / ".git" / "objects").rglob("*")
