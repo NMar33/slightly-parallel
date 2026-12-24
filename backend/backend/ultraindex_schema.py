@@ -27,7 +27,7 @@ import re
 
 from . import chatstore, membership_fold
 from .entities import ENTITIES, LEDGERS
-from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER
+from .hookshared import AGENT_PREFIXES, DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER
 from .watcher import DebouncedHandler
 
 #: Raised when a table or a step changes: an index of another version is built anew.
@@ -527,10 +527,12 @@ KNOWN_FILES = frozenset({
     "delivery", "task_domain", "capture-stamps", ".message-restore", ".message-restore.gate", ".log.csv.append.tmp",
     "FETCH_HEAD", "HEAD", "packed-refs", "index", "config", "maintenance",
 })
+#: A chat's lock is named by its agent id; the prefixes are hookshared's, the one table of them.
+_AGENTS = "|".join(re.escape(prefix) for prefix in AGENT_PREFIXES)
 _NAME_KINDS = [
     (r"^input-t.*\.lock$", "input-t*.lock"), (r"^deliver-t.*\.lock$", "deliver-t*.lock"), (r"^prog-.*\.lock$", "prog-*.lock"),
     (r"^\.?claude-code-.*\.tmp$", ".claude-code-*.tmp"), (r"^claude-code-.*\.json$", "claude-code-*.json"),
-    (r"^(cc|ag|codex|agy|opencode)-.*\.lock$", "chat-*.lock"), (r"^tmp_(pack|obj|idx)_", "tmp_pack_*"), (r"^pack-", "pack-*"),
+    (rf"^({_AGENTS})-.*\.lock$", "chat-*.lock"), (r"^tmp_(pack|obj|idx)_", "tmp_pack_*"), (r"^pack-", "pack-*"),
 ]
 _SUFFIXES = r"(\.(?:lock|tmp|jsonl|json|csv|md|py|pyc|sqlite|ts|tsx|js|png|svg|log|gz|txt|html|pid|parquet))$"
 _CHANGES = r"IN_(?:MODIFY|CREATE|DELETE|MOVED_TO)(?:\||$)"
