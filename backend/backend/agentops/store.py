@@ -7,8 +7,6 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
-import sys
-import time
 from typing import NoReturn, TypeVar
 
 from fastapi import HTTPException
@@ -20,22 +18,6 @@ from .runtime import runtime, uncertainty
 
 log = logging.getLogger("sp.agentops")
 R = TypeVar("R", bound=c.Record)
-LONG_HOLD_S = 1.0
-
-
-@contextmanager
-def watched(ledger, caller):
-    """Say who kept every other command waiting: readers take the same exclusive lock.
-    The code's own name only, never an agent, a project or a path."""
-    ledger.append_s = 0.0
-    started = time.perf_counter()
-    try:
-        yield
-    finally:
-        held = time.perf_counter() - started
-        if held > LONG_HOLD_S:
-            log.warning("AgentOps journal lock held %.1f s by %s, %.1f s of it writing the journal",
-                        held, caller, ledger.append_s)
 
 
 def refuse(code: c.ErrorCode, reason: str, status: int = 403, **details) -> NoReturn:
@@ -54,7 +36,6 @@ class Store:
         self._receipt = None
         self.input_guard: tuple[str, int, str] | None = None
         self._chat_roles = None
-        self._team_mode = None
 
     @staticmethod
     def exists(root):
@@ -67,7 +48,6 @@ class Store:
             raise ValueError("Actor required")
         folder = Path(root) / "agentops"
         path = folder / "commands.csv"
-        code = sys._getframe(2).f_code  # Past contextlib, whoever wrote ``with Store.open``.
         if not write and not folder.exists():
             yield cls(Fold(), actor, view_store)
             return
@@ -76,9 +56,8 @@ class Store:
             if write:
                 folder.mkdir(exist_ok=True)
             guard = file_safety.acquire_flock(lock, mode="a" if write else "r", timeout_s=timeout_s)
-            ledger = journal(path)
-            with (guard if write or lock.exists() else nullcontext(),
-                  watched(ledger, f"{Path(code.co_filename).stem}.{code.co_name}")):
+            with guard if write or lock.exists() else nullcontext():
+                ledger = journal(path)
                 try:
                     if write:
                         if file_safety.settle_append_receipt(path).status == "refused":
@@ -165,14 +144,6 @@ class Store:
         if self._chat_roles is None:
             self._chat_roles = read()
         return self._chat_roles
-
-    def team_mode(self, read):
-        """The mode's setting: once for an answer, again at every step of a command that writes."""
-        if self._db is not None:
-            return read()
-        if self._team_mode is None:
-            self._team_mode = read()
-        return self._team_mode
 
     def transitions(self, key: str) -> list[tuple[str, str]]:
         """Time and actor of each committed version, the first version first."""

@@ -71,10 +71,10 @@ def _hook_python() -> str:
     if not _windows():
         return "python3"
     venv = _venv_python()
-    return f'"{hook_path(venv)}"' if venv.exists() else "py -3"
+    return f'"{_arg(venv)}"' if venv.exists() else "py -3"
 
 
-def hook_path(path: Path) -> str:
+def _arg(path: Path) -> str:
     """A path inside the quotes of a hook line, with forward slashes. Python
     takes them on Windows too, and a backslash before the closing quote
     (a data folder at a drive's root, D:\\) escaped it in the shell the
@@ -91,7 +91,7 @@ def _q(path: Path) -> str:
     """A path as one word of a hook line: in double quotes, as always (an
     unchanged line is an unchanged install), unless sh would read something
     in it; then in single quotes, which sh reads as written (round 5)."""
-    text = hook_path(path)
+    text = _arg(path)
     if not _windows() and _SH_SPECIAL & set(text):
         import shlex
         return shlex.quote(text)

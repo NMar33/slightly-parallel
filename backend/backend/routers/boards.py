@@ -11,17 +11,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
 from ..db import ViewStore
 from ..file_safety import edit_json, safe_read_json
-from ..slugs import slugify
 from .deps import etag_for, get_store, json_response, maybe_304, not_found
 
 router = APIRouter()
 BOARDS_FILE = "boards.json"
+_CODE_RE = re.compile(r"[^a-z0-9_-]+")
 
 
 def _rows(data: Any) -> list[dict[str, Any]]:
@@ -52,6 +53,10 @@ def _edit(store: ViewStore, change) -> Any:
 
     edit_json(store.data_root / BOARDS_FILE, apply)
     return answer[0]
+
+
+def slugify(name: str) -> str:
+    return _CODE_RE.sub("-", name.strip().lower()).strip("-")[:40]
 
 
 def _clean_projects(raw: Any) -> list[str]:

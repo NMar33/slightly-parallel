@@ -35,13 +35,6 @@ def presence(root, hub, seat, seen=None):
     return {"session_stopped": ended, "stop_reason": why, **reasons.named("stop_reason", why)}
 
 
-def drop_copy_advice(preview):
-    """The folder itself goes over when its writer has stopped or need not stop. No copy is needed."""
-    if preview["session_stopped"] or not preview["stop_required"]:
-        preview["next_step"] = None
-        preview.pop("next_step_code", None)
-
-
 def barrier(view, actor, data, hub):
     """Validate before revoking input. Never take a terminal lock under the writer lock."""
     from importlib import import_module

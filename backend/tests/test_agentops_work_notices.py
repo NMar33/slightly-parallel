@@ -103,6 +103,7 @@ def test_no_message_for_work_never_told_or_own_command(world):  # noqa: F811
 def test_a_stopped_team_or_mode_holds_the_message(world):  # noqa: F811
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
     _, seat = setup_team(world)
     job = assign(world, seat)
     key = delivery.PREFIX + "assigned:" + job["assignment"]
@@ -148,6 +149,7 @@ def test_history_from_before_the_notices_owes_only_what_is_still_unknown(world):
 def test_the_page_offers_exactly_the_steps_the_command_accepts(world):  # noqa: F811
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
     ids, seat = setup_team(world)
 
     def shown(job):

@@ -1,4 +1,4 @@
-import { known, label, PermissionNames, Stamp } from './Display'
+import { label, PermissionNames, Stamp } from './Display'
 import { agentLabel } from '../../utils/agentLabel'
 import { useState } from 'react'
 import { Confirm } from '../../components/Confirm'
@@ -9,21 +9,12 @@ import { showTerminal } from '../../lib/terminal'
 import { useCommand, type LaunchItem } from './commands'
 import { agentName } from './graphData'
 import { ModelResult } from './ModelFields'
-import { namedText, reasonText } from './reasons'
+import { reasonText } from './reasons'
 import { plain } from './RoleFields'
 import { counts } from './projection'
 import type { ProjectView, TeamView, Values } from './view'
 
 type Context = { view: ProjectView; team: TeamView }
-
-/** What the project's templates say about the branch and the folder of a launch. */
-export function TemplateNames({ names = {} }: Pick<LaunchItem, 'names'>) {
-  return ([['branch', t('Branch')], ['path', t('Relative path')]] as const).map(([key, field]) => {
-    const row = names[key]
-    return row && <p key={key} className="break-words">{[field, ...row.name ? [t('Name by the template'), row.name]
-      : [namedText(row, 'notice')]].join(' · ')}</p>
-  })
-}
 
 function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
   const command = useCommand(view.project)
@@ -83,10 +74,10 @@ export function ItemResult({ item }: { item: LaunchItem }) {
     <strong>{item.name ?? String(item.parameters?.name ?? item.key)}</strong>
     <ModelResult parameters={item.parameters} />
     {item.error === 'version_conflict' && <p role="alert">
-      {t('Settings changed after preview. Review again.')} {(item.fields ?? (Array.isArray(item.parameters?.fields) ? item.parameters.fields : [])).map(field => known(field) ?? field).join(', ')}
+      {t('Settings changed after preview. Review again.')} {(item.fields ?? (Array.isArray(item.parameters?.fields) ? item.parameters.fields : [])).join(', ')}
     </p>}
     <p>{[...new Set([...[item.stage, item.failed_step, item.error || item.failure].filter(Boolean).map(label),
-      namedText(item, 'reconciliation'), reason])].filter(Boolean).join(' · ')}</p>
+      reasonText({ reason: item.reconciliation, reason_code: item.reconciliation_code }), reason])].filter(Boolean).join(' · ')}</p>
     {item.start && <p>{tc('ops', 'Start')} · {item.start === 'go' ? t('Start now') : t('Wait')}
       {item.delivery_status && ' · ' + t('Brief') + ' · ' + label(item.delivery_status)}
       {item.delivery_error && ' · ' + label(item.delivery_error)}

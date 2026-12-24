@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .. import file_safety, gitmirror, termlib
+from .. import file_safety, termlib
 
 GIT_TIMEOUT_S = 120
 
@@ -139,22 +139,13 @@ def destination(root: Path, relative: str) -> Path:
     return target
 
 
-def valid_branch(branch: str) -> bool:
-    """A short branch name git takes: its own rules, and no option or HEAD."""
-    if not branch or branch == "HEAD" or branch.startswith(("-", "refs/heads/")):
-        return False
-    try:
-        return gitmirror._is_valid_full_refname(b"refs/heads/" + branch.encode())
-    except UnicodeEncodeError:
-        return False
-
-
 def branch_sha(repository: Path, branch: str, base: str) -> str:
-    if not valid_branch(branch) or not base or base.startswith("-"):
+    if not branch or branch.startswith("-") or branch == "HEAD" or not base or base.startswith("-"):
         raise InvalidWorkspace("Invalid branch or base")
     try:
         if Path(git(checked(repository), "rev-parse", "--show-toplevel")) != repository:
             raise InvalidWorkspace("Select the repository root")
+        git(repository, "check-ref-format", "refs/heads/" + branch)
         sha = git(repository, "rev-parse", "--verify", "--end-of-options", base + "^{commit}")
     except (subprocess.CalledProcessError, ValueError) as exc:
         raise InvalidWorkspace("Invalid repository, branch or base") from exc

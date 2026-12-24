@@ -86,6 +86,5 @@ it('names the next step and the project a reason is about, and keeps an unknown 
   expect(nextStep({ next_step: 'x', next_step_code: 'use_separate_copy' })).toMatch(/^Используйте отдельную копию/)
   expect(nextStep({ next_step: 'Ask Nova' })).toBe('Ask Nova')
   expect(nextStep({})).toBeUndefined()
-  expect(reasonText({ reason: 'x', reason_code: 'preview_changed', reason_args: { fields: 'names, base_sha' } })).toMatch(/Имя по шаблону, base_sha$/)
   expect(reasonText({ reason: 'x', reason_code: 'registry_off_in', reason_args: { project: 'app' } })).toBe('Registry выключен в проекте app')
 })

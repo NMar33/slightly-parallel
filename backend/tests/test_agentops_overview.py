@@ -49,6 +49,7 @@ def teams(world):  # noqa: F811
     app_settings.save(root, {SETTING: True})
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in SESSIONS]
     made = {}
     for lead, worker in ((ATLAS, NOVA), (VEGA, SOL)):
         name = SESSIONS[lead]
@@ -125,9 +126,7 @@ def test_recorded_turn(world, teams):  # noqa: F811
             last = seats(answer)[NOVA]["overview"]["last_event"]
             assert (last["value"], last["source"]) == expected
             assert datetime.fromisoformat(last["at"]).tzinfo is not None
-    # A turn recorded in another project says nothing here. The agent works in both.
-    (world.data_root / "agent_memberships.csv").write_text(
-        f"id,at,agent_id,op,project,value,actor\nmb_00000001,2026-12-01T10:00:00,{NOVA},join,app,,operator\n", encoding="utf-8")
+    # A turn recorded in another project says nothing here.
     at = (clocktime.now() + timedelta(hours=1)).replace(tzinfo=None).isoformat()
     meta.write_text(json.dumps(saved | {"message_count": 5, "last_active": at, "last_answer_at": at,
                                         "project": "other"}), encoding="utf-8")

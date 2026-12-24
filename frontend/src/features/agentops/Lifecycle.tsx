@@ -11,7 +11,7 @@ import { AgentOptions, label, PermissionNames, placeLabel, withId } from './Disp
 import { Affected, ReviewModal } from './GraphReview'
 import { roleName } from './graphData'
 import { impact, permission, targets, type Target, type Transition } from './lifecyclePreview'
-import { namedText, nextStep } from './reasons'
+import { nextStep, reasonText } from './reasons'
 import { WorkspaceState } from './WorkspaceState'
 import type { ProjectView, TeamView } from './view'
 
@@ -130,10 +130,10 @@ function Change({ view, team, action, close }: Context & { action: Action; close
           <WorkspaceState check={shown.workspace_check} leaving />
         </> : <p>{t('No workspace transfer')}</p>}
         <p>{t('Previous session stopped')} · {shown.session_stopped == null ? t('Unknown')
-          : shown.session_stopped ? t('Yes') : t('No')}{shown.stop_reason && ' · ' + namedText(shown, 'stop_reason')}</p>
+          : shown.session_stopped ? t('Yes') : t('No')}{shown.stop_reason && ' · ' + reasonText({ reason: shown.stop_reason, reason_code: shown.stop_reason_code })}</p>
         {shown.stop_required && !shown.session_stopped && <p role="alert">{t('Writer must stop before transfer')}{writing && ' · ' + t('Stop the agent or turn off workspace transfer, then review again.')}</p>}
         {shown.stop_required && shown.session_stopped == null && <p>{t('If you closed the terminal, open the chat again and put the agent to sleep.')}</p>}
-        {shown.resource_notice && <p>{namedText(shown, 'resource_notice')}</p>}
+        {shown.resource_notice && <p>{reasonText({ reason: shown.resource_notice, reason_code: shown.resource_notice_code })}</p>}
         {shown.next_step && <p>{nextStep(shown)}</p>}
         {incompatible && <p role="alert">{t('Turn off workspace transfer and review again.')}</p>}
       </>}

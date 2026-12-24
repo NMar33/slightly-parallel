@@ -86,11 +86,8 @@ export function LaunchFields({ view, team, value, change, defaults, shared }: {
   const options = (items: { id: string; name: string }[]) => items.map(r =>
     <option key={r.id} value={r.id}>{withId(r)}</option>)
   function field(key: 'path' | 'branch' | 'base' | 'purpose' | 'repository', label: string) {
-    // The server names an empty branch or folder by the project's template. Only its preview shows the name.
-    const template = !ready && view.permission(team.id, 'preview_spawn').allowed && (key === 'branch' ? view.settings.branch_template : key === 'path' && view.settings.path_template)
     return <label className={FIELD_LABEL}>{label}
-      <input className={FIELD} value={place?.[key] ?? ''} required={key !== 'base' && !template}
-        placeholder={template ? t('Empty: a name by the template {template}', { template }) : undefined}
+      <input className={FIELD} value={place?.[key] ?? ''} required={key !== 'base'}
         onChange={e => update({ [key]: e.target.value })} />
     </label>
   }

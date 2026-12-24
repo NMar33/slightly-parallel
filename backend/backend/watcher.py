@@ -166,7 +166,10 @@ class DebouncedHandler(FileSystemEventHandler):
     # ``notes-delivery`` holds note subscriptions and dispatch logs
     # (notesubs.py), which no DuckDB view reads: writing a dispatch must not
     # trigger a catalogue rebuild.
-    IGNORED_DIRS = frozenset({"tour_shots", "monitor", ".capture", "terminal", "timer", "programs", "notes-delivery"})
+    # ``optimizer`` holds the optimizer's journal (ultraindex.py), which no
+    # view reads either.
+    IGNORED_DIRS = frozenset({"tour_shots", "monitor", ".capture", "terminal", "timer", "programs", "notes-delivery",
+                              "optimizer"})
 
     # Filter noise: swap files, lock files, anything under a dot folder
     # (the hook's own .sessions registry, which no view reads), obvious junk.

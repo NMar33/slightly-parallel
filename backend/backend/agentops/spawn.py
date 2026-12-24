@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
 from .. import chatstore, clocktime, memberships, msgledger, termlib
-from . import access, contract as c, mode, naming, permissions, registry, roles, spawn_context, spawn_directory, spawn_existing
+from . import access, contract as c, mode, permissions, registry, roles, spawn_context, spawn_directory, spawn_existing
 from . import brief_delivery, spawn_mcp, spawn_reconcile, spawn_repository
 from .preview import Preview, validate_expiry
 from .snapshot import saved_reason
@@ -226,12 +226,9 @@ def plan(store, runners):
     owner = packet_owner(store, runners[0].command)
     accepted = 0
     remaining = len(runners)
-    settings = registry.settings(store, runners[0].command.project)
     for runner in runners:
         try:
             available = runner.check(store, reserve=accepted + 1)
-            runner.name_places(store, settings)
-            runner.confirm_names()
             if accepted >= remaining:
                 refuse(c.ErrorCode.FORBIDDEN, "Spawn limit reached")
             # Only inspect the executable and options here. No terminal effects.
@@ -339,8 +336,6 @@ class Runner:
         self.direct = direct
         self.problem: dict[str, Any] = {}
         self.fields: list[str] = []
-        self.names: dict[str, dict] = {}
-        self.suggested: dict[str, str] = {}
         self.selection: Selection | None = None
         self.source: spawn_context.Source | None = None
         self.spec = spec
@@ -358,21 +353,6 @@ class Runner:
     def transaction(self):
         return Store.open(self.root, self.actor, self.view_store, write=True)
 
-    def name_places(self, store, settings):
-        """Fill the names nobody typed from the project's templates. Only after ``check``:
-        a name repeats the goal of the work, which may be another project's."""
-        work = store.find(c.Work, self.spec.work) if self.spec.work else None
-        place, self.names, self.suggested = naming.fill(settings, self.spec.workspace, {
-            "agent": self.spec.name, "team": store.get(c.Team, self.command.team_id).name,
-            "task": work.goal if work else self.spec.goal})
-        self.spec = self.spec.model_copy(update={"workspace": place})
-
-    def confirm_names(self):
-        """A template, team or work changed after the preview would give a name nobody saw."""
-        if "expected" in self.direct and self.direct["expected"].get("names", {}) != self.suggested:
-            self.fields = ["names"]
-            refuse(c.ErrorCode.VERSION_CONFLICT, "Preview changed: " + ", ".join(self.fields), 409, fields=self.fields)
-
     def check(self, store, *, reserve=0):
         previous = self.selection
         choice = select(store, self.command, self.spec, self.direct)
@@ -384,7 +364,7 @@ class Runner:
         def confirm(selection):
             if "expected" not in self.direct:
                 return
-            expected = {k: v for k, v in self.direct["expected"].items() if k != "names"}
+            expected = self.direct["expected"]
             if self.spec.workspace.type == "worktree":
                 expected = spawn_repository.model_fields(expected)
             known = selection.expected.keys() | {"team_version", "project_version"}
@@ -458,11 +438,9 @@ class Runner:
         spec = self.spec
         previous = self.saved_spec(old)
         self.identity = old.parameters.get("directory_identity")
-        # Chosen for the first attempt and not typed: a retry goes on with the same ones.
-        chosen = {key: getattr(previous.workspace, key) for key in ("root", "branch", "path")
-                  if getattr(previous.workspace, key) and not getattr(spec.workspace, key)}
-        if chosen:
-            spec = self.spec = spec.model_copy(update={"workspace": spec.workspace.model_copy(update=chosen)})
+        if previous.workspace.root and not spec.workspace.root:
+            self.spec = spec.model_copy(update={"workspace": spec.workspace.model_copy(
+                update={"root": previous.workspace.root})})
         allowed = previous
         if old.failed_step in ("workspace", "worktree", "directory") and previous.workspace.type != "existing":
             allowed = previous.model_copy(update={"workspace": previous.workspace.model_copy(
@@ -881,10 +859,6 @@ def run(view_store, actor, body, *, hub, api_url: str = ""):
         for row, runner in zip(result["items"], runners, strict=True):
             details = spawn_repository.preview(runner, settings, snapshot)
             row.update(details)
-            if runner.names:
-                row["names"] = runner.names
-            if runner.suggested:
-                row["expected"]["names"] = runner.suggested
             if "base_sha" in details:
                 row["expected"].update(details)
             row.update(reasons.of(row.get("reason")))

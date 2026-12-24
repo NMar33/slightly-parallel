@@ -26,7 +26,6 @@ const labels = new Map([
   ['ok', t('Scan completed')],
   ['partial', t('Partial scan')],
   ['error', t('Scan failed')],
-  ['names', t('Name by the template')],
   ['scan_interval_minutes', t('Scan interval (minutes)')],
   ['escalation_minutes', t('Escalation delay (minutes)')],
   ['waiting', tc('ops', 'waiting')],

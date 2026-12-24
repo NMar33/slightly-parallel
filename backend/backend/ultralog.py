@@ -19,6 +19,7 @@ import uuid
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -134,6 +135,29 @@ def _files(root: Path) -> dict[Path, Path]:
         if _SEGMENT.fullmatch(path.name):
             result[path.with_suffix("")] = path
     return result
+
+
+@dataclass(frozen=True)
+class Segment:
+    """One file of the archive. ``name`` stays the same when the writer seals it."""
+
+    name: str
+    pid: int
+    path: Path
+
+    @property
+    def sealed(self) -> bool:
+        return self.path.suffix == ".gz"
+
+
+def segments(root: Path) -> list[Segment]:
+    """Every segment once, oldest first; the sealed file where both are there for a moment."""
+    found = []
+    for raw, path in sorted(_files(root).items()):
+        match = _SEGMENT.fullmatch(raw.name)
+        if match is not None:
+            found.append(Segment(raw.name, int(match[2]), path))
+    return found
 
 
 def _timestamp(value: float) -> str:

@@ -2195,7 +2195,7 @@ class ViewStore:
         says_whose = "agent_id" in obj
         # Normalise + fill defaults so response models never explode.
         obj.setdefault("agent_id", meta_path.parent.name)
-        obj.setdefault("agent_name", obj["agent_id"])  # So a nameless chat reads as named by its id.
+        obj.setdefault("agent_name", obj["agent_id"])
         obj.setdefault("chat_title", "")
         obj.setdefault("tool", "")
         obj.setdefault("session_ref", "")

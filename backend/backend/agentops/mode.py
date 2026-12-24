@@ -4,7 +4,6 @@ from typing import NamedTuple
 
 
 from .. import app_settings
-from . import unchanged
 
 SETTING = "agents.multi_agent_development"
 
@@ -14,19 +13,8 @@ class Flags(NamedTuple):
     registry: bool
 
 
-def team_enabled(root, store=None):
-    def read():
-        return app_settings.load(root)[SETTING]
-
-    return read() if store is None else store.team_mode(read)
-
-
-def shown(root):
-    """The mode for an answer that only shows. A command asks ``team_enabled``."""
-    try:
-        return unchanged.read(root / app_settings.SETTINGS_FILENAME, "team mode", lambda: team_enabled(root))
-    except OSError:
-        return team_enabled(root)
+def team_enabled(root):
+    return app_settings.load(root)[SETTING]
 
 
 def pause_before_enabling(root, view, updates):
@@ -53,8 +41,7 @@ def flags(root, project, *, store=None):
             return Flags(team_enabled(root), False)
         with Store.open(root, "operator") as current:
             return flags(root, project, store=current)
-    return Flags(team_enabled(root, store),
-                 any(s.project == project and s.registry for s in store.all(c.ProjectSettings)))
+    return Flags(team_enabled(root), any(s.project == project and s.registry for s in store.all(c.ProjectSettings)))
 
 
 def recover(root, view=None, *, startup=True):
