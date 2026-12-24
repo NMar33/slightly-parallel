@@ -166,9 +166,13 @@ def test_work_stamp_ignores_only_untracked_files_created_by_setup(env, tmp_path,
         END_MARK, "## Manual checklist\n\n- Keep the API stable.\n" + END_MARK), encoding="utf-8")
     mixed = {".claude/settings.local.json", ".mcp.json", "opencode.json", ".cursor/hooks.json",
              ".opencode/plugin/slightly-parallel.js", "AGENTS.md"}
-    current = _capture.work_stamp(str(project_dir))
+    # Touched files have a line each; a folder outside git is one otherwise.
+    current = _capture.work_stamp(str(project_dir), touched=[*editable, *mixed])
     assert current is not None
     assert {f["path"] for f in current["dirty"]["paths"]} == {*editable, *mixed, "CLAUDE.md"}
+    folded = _capture.work_stamp(str(project_dir))
+    assert folded is not None and folded["dirty"]["files"] == current["dirty"]["files"]
+    assert {f["path"]: f["n"] for f in folded["dirty"]["paths"] if "n" in f} == {".cursor/": 2, ".opencode/": 2}
     work, _ = gitwork.session_work(cap.chat_path, "2609-01", "10:01", [{"n": 1, "at": "10:00"}])
     assert work[0] is not None
     assert {f["path"] for f in work[0]["uncommitted"]["paths"]} == {*editable, *mixed}

@@ -63,7 +63,7 @@ export function WorkLine({ work, sessionId }: { work: TurnWork; sessionId: strin
             <div className="flex flex-col gap-2">
               <div className="text-tertiary">{t('Not committed when the turn ended. The diff shows the file as it is now.')}</div>
               {u.paths.map((f) => (
-                <FileRow key={f.path} path={f.path} add={f.add} del={f.del} isNew={f.new}
+                <FileRow key={f.path} path={f.path} add={f.add} del={f.del} isNew={f.new} files={f.n}
                   active={diff?.path === f.path && !diff?.sha}
                   onDiff={() => setDiff(diff?.path === f.path && !diff?.sha ? null : { path: f.path, label: `${f.path} · now` })}
                   onOpen={() => void openFile(f.path)} />
@@ -95,14 +95,18 @@ export function WorkLine({ work, sessionId }: { work: TurnWork; sessionId: strin
   )
 }
 
-function FileRow({ path, add, del: del_, isNew = false, active, onDiff, onOpen }: {
-  path: string; add: number; del: number; isNew?: boolean; active: boolean; onDiff: () => void; onOpen: () => void
+function FileRow({ path, add, del: del_, isNew = false, files, active, onDiff, onOpen }: {
+  path: string; add: number; del: number; isNew?: boolean; files?: number; active: boolean; onDiff: () => void; onOpen: () => void
 }) {
   return (
     <div className={`flex items-baseline gap-6 pl-8 rounded-input ${active ? 'bg-brand-glow' : ''}`}>
-      <button type="button" onClick={onDiff} className={`truncate text-left hover:underline ${active ? 'text-primary' : 'text-secondary'}`} title={t('what changed')}>
-        {path}
-      </button>
+      {files ? (
+        <span className="truncate text-secondary">{path} · {tn(files, '{n} file', '{n} files')}</span>
+      ) : (
+        <button type="button" onClick={onDiff} className={`truncate text-left hover:underline ${active ? 'text-primary' : 'text-secondary'}`} title={t('what changed')}>
+          {path}
+        </button>
+      )}
       {isNew && <span className="text-status-amber">{t('new')}</span>}
       <button type="button" onClick={onOpen} className="text-tertiary hover:text-primary shrink-0" title={t('Open the file on this computer')}>{t('open')}</button>
       <span className="ml-auto tabular shrink-0"><span className="text-status-green">+{add}</span> <span className="text-status-red">−{del_}</span></span>

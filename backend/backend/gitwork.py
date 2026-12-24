@@ -420,6 +420,7 @@ class _ReadLog(NamedTuple):
     edited_turns: frozenset[int]
     length: int                     # bytes read; 0 when the last line had no end yet
     digest: bytes                   # of those bytes
+    lists: dict[str, list[Any]]     # the uncommitted files by their paths_id
 
 
 # work.jsonl path → its last read; see read_stamps.
@@ -1021,6 +1022,7 @@ def _parse_work_log(path: Path, version: tuple[int, int], last: _ReadLog | None)
     edited_turns: set[int] = set()
     seen = hashlib.blake2b()
     length, line, paths = 0, b"\n", None
+    lists: dict[str, list[Any]] = {}
     with open(path, "rb") as fh:
         if last is not None and last.length:
             while length < last.length and (block := fh.read(min(1 << 20, last.length - length))):
@@ -1029,6 +1031,7 @@ def _parse_work_log(path: Path, version: tuple[int, int], last: _ReadLog | None)
             if length == last.length and seen.digest() == last.digest:
                 # Copies: a reader may still hold the last read's.
                 latest, edits, edited_turns = dict(last.log[0]), list(last.log[1]), set(last.edited_turns)
+                lists = dict(last.lists)
                 paths = _dirty_paths(next(reversed(latest.values()), None))
             else:
                 fh.seek(0)
@@ -1049,6 +1052,7 @@ def _parse_work_log(path: Path, version: tuple[int, int], last: _ReadLog | None)
                     obj["dirty"]["paths"] = paths
                 elif now:
                     paths = now
+                _list_by_id(obj, lists)
                 latest[turn] = obj
                 if isinstance(obj.get("dirty"), dict):
                     if obj.get("touched") or obj.get("dirty_changed"):
@@ -1057,7 +1061,21 @@ def _parse_work_log(path: Path, version: tuple[int, int], last: _ReadLog | None)
                         # A later clean snapshot closes earlier edit evidence.
                         edits.append(obj)
     whole = line.endswith(b"\n")
-    return _ReadLog(version, (latest, edits), frozenset(edited_turns), length if whole else 0, seen.digest())
+    return _ReadLog(version, (latest, edits), frozenset(edited_turns), length if whole else 0, seen.digest(), lists)
+
+
+def _list_by_id(stamp: dict[str, Any], lists: dict[str, list[Any]]) -> None:
+    """The hook writes the list of uncommitted files only when it changed;
+    a stamp that names one written before gets that one. None is known when
+    the line that held it is broken: the stamp then has its counts only."""
+    dirty = stamp.get("dirty")
+    key = dirty.get("paths_id") if isinstance(dirty, dict) else None
+    if not isinstance(key, str):
+        return
+    if isinstance(dirty.get("paths"), list):
+        lists[key] = dirty["paths"]
+    elif key in lists:
+        dirty["paths"] = lists[key]
 
 
 def _dirty_paths(stamp: dict[str, Any] | None) -> list[Any] | None:
@@ -1102,6 +1120,8 @@ def dirty_claims(chat: Path, repo: Path, wanted: set[str] | None = None) -> dict
         edits = active.setdefault(turn, {})
         dirty = stamp["dirty"]
         if (remaining := _complete_dirty_paths(stamp)) is not None:
+            # Also one in a folder listed as one line: the hook gives each
+            # file the turn touched or changed so far a line of its own.
             for path in edits.keys() - remaining:
                 del edits[path]
         touched = {_repo_path(repo, cwd, name) for name in stamp.get("touched") or [] if isinstance(name, str)}
@@ -1136,7 +1156,8 @@ def _complete_dirty_paths(stamp: dict) -> set[str] | None:
         return None
     paths = dirty.get("paths")
     count = dirty.get("files")
-    if not isinstance(paths, list) or not isinstance(count, int) or count != len(paths):
+    if (not isinstance(paths, list) or not isinstance(count, int)
+            or count != sum(as_int(item.get("n")) or 1 if isinstance(item, dict) else 1 for item in paths)):
         return None
     return {str(item.get("path") or "") for item in paths if isinstance(item, dict)}
 
@@ -1445,7 +1466,8 @@ def session_work(
                     deleted -= int(item.get("del") or 0)
                     continue
                 paths.append({"path": path, "add": int(item.get("add") or 0),
-                              "del": int(item.get("del") or 0), "new": new})
+                              "del": int(item.get("del") or 0), "new": new,
+                              **({"n": int(item["n"])} if item.get("n") else {})})
             if files_n > 0:
                 uncommitted = {"files_n": files_n, "add": max(0, add), "del": max(0, deleted), "paths": paths}
         if not cs and uncommitted is None:

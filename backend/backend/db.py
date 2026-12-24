@@ -1575,11 +1575,6 @@ class ViewStore:
             self._build_done_at = time.monotonic()
             self._build_cv.notify_all()
 
-    @property
-    def published_revision(self) -> int:
-        """Counts the publications: one for every chat write and every rebuild."""
-        return self._published.revision
-
     def chat_entries(self) -> dict[str, list[Any]] | None:
         """Each signed chat file behind the published chat tables — {key:
         [project, agent, file name, path, mtime, size]} — or None when the

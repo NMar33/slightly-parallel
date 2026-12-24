@@ -194,7 +194,8 @@ export interface TurnWork {
     files_n: number
     add: number
     del: number
-    paths: Array<{ path: string; add: number; del: number; new: boolean }>
+    /** `n`: the path is a folder git has nothing of, with that many files. */
+    paths: Array<{ path: string; add: number; del: number; new: boolean; n?: number }>
   } | null
   /** True when the capture hook stamped the turn; false when attributed by the clock. */
   exact?: boolean

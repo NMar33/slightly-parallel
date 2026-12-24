@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gzip
 import hashlib
-import inspect
 import json
 import logging
 import math
@@ -26,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .hookshared import lock_file, replace_file, try_lock, unlock
-from .logbook import STARTED_AT, redact
+from .logbook import redact
 
 KEY = "monitor.ultra_log"
 SEGMENT_BYTES = 16 * 1024 * 1024
@@ -82,21 +81,9 @@ def elapsed(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 3)
 
 
-def function_name(fn: Any) -> str:
-    """``module:qualname`` of the function itself, under any decorators."""
-    while (inner := getattr(fn, "func", None)) is not None and not hasattr(fn, "__qualname__"):
-        fn = inner      # functools.partial
-    fn = inspect.unwrap(fn)
-    if not hasattr(fn, "__qualname__"):
-        fn = type(fn)
-    return f"{fn.__module__}:{fn.__qualname__}"
-
-
 def measured(kind: str, operation: str):
     """Instrument one stable operation name with no command payload or arguments."""
     def decorator(fn):
-        endpoint = function_name(fn)
-
         @wraps(fn)
         def run(*args, **kwargs):
             recorder = _recorder
@@ -109,7 +96,7 @@ def measured(kind: str, operation: str):
                 failed = False
                 return result
             finally:
-                recorder.emit(kind, operation=operation, endpoint=endpoint, ms=elapsed(start), failed=failed)
+                recorder.emit(kind, operation=operation, ms=elapsed(start), failed=failed)
         return run
     return decorator
 
@@ -269,7 +256,6 @@ class Recorder:
     def __init__(self, root: Path, *, segment_bytes: int = SEGMENT_BYTES) -> None:
         self.root = root
         self.git_projects: dict[Path, str] = {}
-        self.stamp: dict[str, Any] = {}     # in every record this process emits
         self.git_label_key = uuid.uuid4().bytes
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.segment_bytes = segment_bytes
@@ -299,7 +285,7 @@ class Recorder:
             raise
 
     def emit(self, kind: str, **fields: Any) -> None:
-        event = {**self.stamp, **fields, "kind": kind, "ts": time.time()}
+        event = {**fields, "kind": kind, "ts": time.time()}
         if trace := trace_id.get():
             event.setdefault("trace", trace)
         self.events.put(event)
@@ -760,9 +746,6 @@ class _MeasuredProcess(_popen):
 
 def _attach(recorder: Recorder | None) -> None:
     global _recorder, _handler, _original_level
-    from . import cpuprofile        # the layer above: it imports this module
-
-    cpuprofile.stop()       # its last records still go to the recorder in force
     if _handler is not None:
         _logger.removeHandler(_handler)
         _handler = None
@@ -770,15 +753,12 @@ def _attach(recorder: Recorder | None) -> None:
         subprocess.Popen = _popen
     _recorder = recorder
     if recorder is not None:
-        # Two servers can write into one log folder: whose call it was.
-        recorder.stamp = {"started_ts": STARTED_AT}
         _original_level = _logger.level
         _handler = _FullLog(recorder)
         _handler.setFormatter(logging.Formatter("%(message)s"))
         _logger.addHandler(_handler)
         _logger.setLevel(logging.DEBUG)
         subprocess.Popen = _MeasuredProcess
-        cpuprofile.start(recorder.emit)
 
 
 @contextmanager
