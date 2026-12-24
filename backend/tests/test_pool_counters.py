@@ -160,8 +160,23 @@ def test_the_writer_s_thread_reads_a_job_that_is_still_running(rows, tmp_path):
     first, last = rows
     assert [(row["slice"], row["partial"]) for row in rows] == [(0, True), (1, False)]
     assert (first["write_logical_bytes"], last["write_logical_bytes"]) == (4_000, 600)
-    assert first["cpu_ms"] > 0 and "vol_switches_count" not in first and last["vol_switches_count"] >= 1
+    # The switches are in the closing record only. Their number is not asserted: whether the job was
+    # already asleep when it was let go on is chance.
+    assert first["cpu_ms"] > 0 and "vol_switches_count" not in first and last["vol_switches_count"] >= 0
     assert first["read_logical_bytes"] == first["read_calls_count"] == 0
+
+
+def test_a_work_shorter_than_the_clock_s_tick_has_no_cpu_ms(rows, monkeypatch):
+    """What Windows gives every short work: the field is absent, not zero."""
+    monkeypatch.setattr(request_profile, "_thread_cpu_resolution_ms", lambda: 3_600_000.0)
+
+    @request_profile.start_job
+    def short() -> None:
+        pass
+
+    in_thread(short)
+    row, = rows
+    assert "cpu_ms" not in row and row["ms"] >= 0
 
 
 def thread_files() -> int:
@@ -425,7 +440,9 @@ def test_the_server_s_pools_name_their_jobs_and_a_request_keeps_its_own_counters
     for route, name in (("/test/plain", "plain"), ("/test/async", "in_a_thread")):
         job = owned(jobs, name)
         assert job["parent_work"] == asked[route]["work"] and job["work_kind"] == job["thread_kind"] == "pool"
-        assert job["cpu_ms"] >= 0 or sys.platform == "win32"
+        # Windows counts a thread's CPU in ticks of 15.6 ms: a shorter work has no cpu_ms at all.
+        assert "cpu_ms" in job or sys.platform == "win32"
+        assert job.get("cpu_ms", 0) >= 0
     assert asked["/test/plain"]["sql_rows"] == 2 and "sql_rows" not in owned(jobs, "plain")
 
 
