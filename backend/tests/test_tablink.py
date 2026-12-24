@@ -2758,6 +2758,7 @@ def test_macos_ps_and_psutil_paths_reject_zombie_processes(monkeypatch):
     """Without /proc (macOS): ps state Z* is rejected by hookshared.process_started,
     and tablink.program_runs preserves sub-second create_time comparison while
     rejecting STATUS_ZOMBIE."""
+    monkeypatch.setattr(hookshared, "_has_procfs", lambda: False)
     real_isdir = os.path.isdir
     monkeypatch.setattr(
         hookshared.os.path,

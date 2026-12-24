@@ -56,7 +56,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
-from . import csvio, limits, memberships
+from . import csvio, limits, memberships, request_profile
 from .actors import identity_of, is_agent
 from .csvio import append_if_absent, append_row, as_int, read_rows, rewrite_rows, write_version_row
 from .date_utils import as_local, iso_moment, now_iso
@@ -1173,7 +1173,7 @@ def check_ports(ways: list[dict[str, Any]], *, timeout: float = PORT_TIMEOUT_S,
         for rec in targets[t]:
             rec["why"] = "not checked: too many ports"
     if probes:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(probes)))
+        pool = request_profile.WorkPool(max_workers=min(8, len(probes)))
         try:
             futs = {pool.submit(_connect, a, p, timeout): (a, p) for a, p in probes}
             done, _pending = concurrent.futures.wait(futs, timeout=deadline)

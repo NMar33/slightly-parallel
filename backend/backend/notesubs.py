@@ -35,7 +35,7 @@ from typing import Any
 
 from . import membership_fold, memberships, msgdeliver, msgledger, notelib
 from .actors import is_agent
-from .csvio import append_row, read_rows, read_rows_for_write
+from .csvio import append_row, read_rows, read_rows_for_write, read_task_row
 from .date_utils import now_iso
 from .entities import DONE_STATUSES, ENTITIES
 from .file_safety import acquire_flock, atomic_write_json
@@ -121,7 +121,7 @@ def _task_active_chats(
         return set()
     out: set[str] = set()
     if tasks_by_id is None:
-        task_row = next((r for r in read_rows(root / ENTITIES["task"].csv) if r.get("id") == tid), None)
+        task_row = read_task_row(root, tid)
     else:
         task_row = tasks_by_id.get(tid)
     if task_row is None:

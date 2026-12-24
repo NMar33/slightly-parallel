@@ -11,23 +11,39 @@ sealed one in ``parent_work`` and carries ``after_parent``.
 records, and one that lasts longer than ``SLICE_EVERY_S`` is written in slices:
 each holds what was added since the one before, the last has ``partial: false``.
 ``result`` of a slice that is not the last says that nothing has failed so far.
+
+A job of a thread pool is a work too (``WorkPool``; the pool of anyio, where the
+routes that are plain functions run, while the ultra-log is on). A work that runs
+on a pool's thread or on a thread of its own carries what the kernel counted for
+that thread between the work's two ends. A work inside it on the same thread has
+its own part, which is not in the outer one's. What a job of a request does to
+the request's own counters (``sql_rows``, the waits for locks) stays there.
 """
 from __future__ import annotations
 
 import asyncio
 import functools
 import logging
+import os
+import threading
 import time
 import uuid
+import weakref
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
+
+try:
+    import resource
+except ImportError:     # Windows
+    resource = None
 
 from . import logbook, ultralog
 
@@ -44,6 +60,20 @@ SLICE_EVERY_S = 60.0
 _CHARGED = ("sql_rows", "view_wait_ms", "view_hold_ms", "file_lock_wait_ms")
 #: The version of the fields every record of a work has.
 WORK_SCHEMA = 1
+#: Where the kernel counts for the thread that asks. Linux only.
+_THREAD_DIR = "/proc/thread-self"
+_READ_BYTES = 1024
+#: The lines of ``io``, as a record names them.
+_IO_FIELDS = {
+    b"rchar": "read_logical_bytes", b"wchar": "write_logical_bytes",
+    b"syscr": "read_calls_count", b"syscw": "write_calls_count",
+    b"read_bytes": "read_physical_bytes", b"write_bytes": "write_physical_bytes",
+    b"cancelled_write_bytes": "write_cancelled_bytes",
+}
+# The CPU clock of one thread, readable from another. Not on macOS and Windows.
+_clock_of_thread = getattr(time, "pthread_getcpuclockid", None)
+_read_clock = getattr(time, "clock_gettime", None)
+ThreadKind = Literal["pool", "own"]
 WorkKind = Literal["request", "loop", "pool", "task", "rebuild", "start"]
 Result = Literal["ok", "error", "cancelled"]
 log = logging.getLogger("sp.profile")
@@ -162,6 +192,116 @@ class _Slices:
     charged_at: float | None = None
 
 
+class _Reading:
+    """What the kernel had counted for one thread at one moment. A counter that could not be read is not in it."""
+    __slots__ = ("values", "schedstat_size", "io_size")
+
+    def __init__(self, values: dict[str, float], schedstat_size: int, io_size: int) -> None:
+        self.values, self.schedstat_size, self.io_size = values, schedstat_size, io_size
+
+    def since(self, before: _Reading) -> dict[str, float]:
+        """What was counted between two readings, without the readings themselves: the kernel counts the
+        first one's ``io`` after answering it, and the second one's ``schedstat`` before its ``io``."""
+        spent = {name: value - before.values[name] for name, value in self.values.items() if name in before.values}
+        if "read_calls_count" in spent:
+            spent["read_calls_count"] = max(0, spent["read_calls_count"] - 1 - bool(self.schedstat_size))
+            spent["read_logical_bytes"] = max(0, spent["read_logical_bytes"] - before.io_size - self.schedstat_size)
+        return spent
+
+
+def _close(files: tuple[int | None, ...]) -> None:
+    for fd in files:
+        if fd is not None:
+            os.close(fd)
+
+
+class _Thread:
+    """The counters of the thread that made it, and the work that thread is in.
+
+    Its two files are opened once: opening them for every reading costs ten times
+    the reading. They are closed when this object goes, which is when its thread
+    has ended and no work holds it."""
+
+    def __init__(self) -> None:
+        self.kind: ThreadKind = "own"
+        self.lock = Lock()              # its own thread moves on while the writer's looks
+        self.work: Counts | None = None
+        self.last: _Reading | None = None
+        self.clock = _clock_of_thread(threading.get_ident()) if _clock_of_thread is not None else None
+        self.schedstat, self.io = self._open("schedstat"), self._open("io")
+        weakref.finalize(self, _close, (self.schedstat, self.io)).atexit = False
+
+    @staticmethod
+    def _open(name: str) -> int | None:
+        try:
+            return os.open(f"{_THREAD_DIR}/{name}", os.O_RDONLY)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _text(fd: int | None) -> bytes:
+        if fd is None:
+            return b""
+        try:
+            return os.pread(fd, _READ_BYTES, 0)
+        except OSError:         # the thread has ended
+            return b""
+
+    def read(self, *, here: bool) -> _Reading:
+        """``here``: on the thread itself. From another one its faults and switches cannot be asked for."""
+        values: dict[str, float] = {}
+        if here:
+            values["cpu_ms"] = 1000 * time.thread_time()
+        elif self.clock is not None and _read_clock is not None:
+            try:
+                values["cpu_ms"] = 1000 * _read_clock(self.clock)
+            except OSError:
+                pass
+        schedstat, io = self._text(self.schedstat), self._text(self.io)
+        if schedstat:
+            values["runq_ms"] = int(schedstat.split()[1]) / 1e6
+        for line in io.splitlines():
+            name, _, value = line.partition(b": ")
+            if name in _IO_FIELDS:
+                values[_IO_FIELDS[name]] = int(value)
+        if here and resource is not None and hasattr(resource, "RUSAGE_THREAD"):
+            used = resource.getrusage(resource.RUSAGE_THREAD)
+            values.update(vol_switches_count=used.ru_nvcsw, invol_switches_count=used.ru_nivcsw,
+                          minor_faults_count=used.ru_minflt, major_faults_count=used.ru_majflt)
+        return _Reading(values, len(schedstat) if here else 0, len(io))
+
+    def switch(self, to: Counts | None) -> Counts | None:
+        """On the thread itself: what was counted so far goes to the work it was in. Returns that work."""
+        with self.lock:
+            now, was = self.read(here=True), self.work
+            if was is not None and self.last is not None:
+                was.add_used(now.since(self.last))
+            self.work, self.last = to, now if to is not None else None
+        return was
+
+    def used_by(self, work: Counts) -> dict[str, float]:
+        """From any thread: what this work has used, the part that is still going on included."""
+        with self.lock:
+            used = dict(work.used)
+            if self.work is work and self.last is not None:
+                for name, value in self.read(here=False).since(self.last).items():
+                    used[name] = used.get(name, 0) + value
+        return used
+
+
+_threads = threading.local()
+
+
+def _this_thread() -> _Thread | None:
+    """None on the thread of an event loop: there the works take turns, and the thread's counters are nobody's."""
+    if asyncio._get_running_loop() is not None:
+        return None
+    held = getattr(_threads, "held", None)
+    if held is None:
+        held = _threads.held = _Thread()
+    return held
+
+
 @dataclass(frozen=True)
 class _Origin:
     """What a work needs to know of the sealed one it outlived."""
@@ -201,6 +341,12 @@ class Counts:
     children_open: int = 0
     sealed: bool = False
     slices: _Slices | None = None
+    #: What the kernel counted for it, up to the last boundary, and the thread it runs on now.
+    used: dict[str, float] = field(default_factory=dict)
+    thread: _Thread | None = None
+    thread_kind: ThreadKind | None = None
+    #: A request's pool job: what it is charged with is the request's.
+    charges_request: bool = False
     lock: Lock = field(default_factory=Lock)
 
     @classmethod
@@ -214,7 +360,7 @@ class Counts:
             fields["trace"] = trace         # the writer's thread, which writes the slices, does not have it
         work.slices = _Slices(recorder, "loop" if kind == "loop" else "work", fields, now,
                               charged_at=now if until_silent else None)
-        parent = counts.get() if outlived is None else None
+        parent = (_pool_work.get() or counts.get()) if outlived is None else None
         if parent is not None and parent.work:      # none: a request that began before the ultra-log was switched on
             with parent.lock:
                 if parent.sealed:
@@ -237,12 +383,18 @@ class Counts:
         if (late := _outlived(self)) is not None:
             late.charge(name, amount)
 
+    def add_used(self, spent: dict[str, float]) -> None:
+        for name, value in spent.items():
+            self.used[name] = self.used.get(name, 0) + value
+
     def identity(self, result: Result, *, partial: bool = False, slice: int = 0) -> dict[str, Any]:
         """The fields every record of a work has, and those of its parent if there is one."""
         fields: dict[str, Any] = {
             "schema": WORK_SCHEMA, "work": self.work, "work_kind": self.work_kind, "owner": self.owner, "result": result,
             "partial": partial, "slice": slice, "children_open_count": self.children_open,
         }
+        if self.thread_kind is not None:
+            fields["thread_kind"] = self.thread_kind
         if self.parent_work:
             after = self.after_parent or (self.parent is not None and self.parent.sealed)
             fields.update(parent_work=self.parent_work, root_work=self.root_work, after_parent=after)
@@ -253,8 +405,10 @@ class Counts:
     def seal(self, result: Result) -> dict[str, Any]:
         """End the work: nothing changes in it from here on. Returns what its record says of it."""
         with self.lock:
-            self.sealed = True
             fields = self.identity(result)
+            if self.sealed:
+                return fields
+            self.sealed = True
             if self.slices is not None:
                 self._write(result, partial=False)
             parent, self.parent = self.parent, None
@@ -284,13 +438,20 @@ class Counts:
         assert slices is not None
         slices.at = time.perf_counter()
         ended = slices.at if slices.charged_at is None else slices.charged_at
-        now: dict[str, float] = {"ms": 1000 * (ended - self.started), **{name: getattr(self, name) for name in _CHARGED}}
+        thread = self.thread
+        now: dict[str, float] = {
+            "ms": 1000 * (ended - self.started),
+            **{name: value for name in _CHARGED if (value := getattr(self, name)) or not self.charges_request},
+            **(self.used if thread is None else thread.used_by(self)),
+        }
+        if now["ms"] < _thread_cpu_resolution_ms():     # Windows counts a thread's CPU in ticks of 15.6 ms
+            now.pop("cpu_ms", None)
         since = {name: round(value - slices.written.get(name, 0), 3) for name, value in now.items()}
         if slices.record == "loop":
             since["failed"] = result != "ok"
         slices.recorder.emit(slices.record, **slices.fields, **since,
                              **self.identity(result, partial=partial, slice=slices.count))
-        slices.written, slices.count = now, slices.count + 1
+        slices.written, slices.count = {**slices.written, **now}, slices.count + 1
 
     def observe_terminal_display(self) -> None:
         if ultralog.trace_id.get():
@@ -299,6 +460,8 @@ class Counts:
 
 # A worker thread inherits the request context and updates this request's own counters.
 counts: ContextVar[Counts | None] = ContextVar("request_counts", default=None)
+# The work of the pool job this code runs in, where ``counts`` stays the request's.
+_pool_work: ContextVar[Counts | None] = ContextVar("pool_work", default=None)
 
 # The works that write ``work`` records and have not ended, and by the sealed work those of the pool jobs that
 # outlived it. The writer's thread sees a work from the moment it is here: it is put in complete.
@@ -317,25 +480,48 @@ def _result_of(exc: BaseException | None) -> Result:
     return "ok" if exc is None else "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
 
 
-@contextmanager
-def current_work(work: Counts) -> Iterator[Counts]:
-    """Run code in this work, seal it at the end and leave the work found before, if any."""
-    if work.slices is not None and work.slices.record == "work":
-        with _long_lock:
-            _long[work.work] = work
-    token = counts.set(work)
-    result: Result = "error"
-    try:
-        yield work
-        result = "ok"
-    except BaseException as exc:
-        result = _result_of(exc)
-        raise
-    finally:
-        counts.reset(token)
-        work.seal(result)
-        with _long_lock:
-            _long.pop(work.work, None)
+class current_work:
+    """Run code in this work, seal it at the end and leave what was found before: the work, if any, and
+    what the thread was counted for. ``cut_off`` instead, from any thread, when that end will never come."""
+
+    def __init__(self, work: Counts) -> None:
+        self.work = work
+
+    def __enter__(self) -> Counts:
+        work = self.work
+        self.found: Token[Counts | None] | None = None
+        if work.charges_request:
+            self.in_pool = _pool_work.set(work)
+        else:
+            self.found, self.in_pool = counts.set(work), _pool_work.set(None)
+        self.was: Counts | None = None
+        self.thread = _this_thread()
+        if self.thread is not None:
+            self.was = self.thread.switch(work)
+            work.thread, work.thread_kind = self.thread, self.thread.kind
+        if work.slices is not None and work.slices.record == "work":
+            with _long_lock:
+                if not work.sealed:         # cut off while it was beginning
+                    _long[work.work] = work
+        return work
+
+    def __exit__(self, _kind: object, exc: BaseException | None, _where: object) -> None:
+        if self.thread is not None:
+            self.thread.switch(self.was)
+            self.work.thread = None
+        _pool_work.reset(self.in_pool)
+        if self.found is not None:
+            counts.reset(self.found)
+        _end_long(self.work, _result_of(exc))
+
+    def cut_off(self) -> None:
+        _end_long(self.work, "cancelled")
+
+
+def _end_long(work: Counts, result: Result) -> None:
+    work.seal(result)
+    with _long_lock:
+        _long.pop(work.work, None)
 
 
 def start_job(fn: Callable[P, T]) -> Callable[P, T]:
@@ -359,9 +545,9 @@ def _outlived(sealed: Counts) -> Counts | None:
     if recorder is None or not sealed.work:
         return None
     origin = _Origin.of(sealed)
-    found = counts.get()
-    if found is not None and not found.sealed and found.parent_work == origin.work:
-        return found
+    for found in (_pool_work.get(), counts.get()):
+        if found is not None and not found.sealed and found.parent_work == origin.work:
+            return found
     try:
         task = asyncio.current_task()
     except RuntimeError:        # no loop in this thread
@@ -390,9 +576,7 @@ def _task_owner(task: asyncio.Task[Any]) -> str:
 
 def _task_ended(late: Counts, task: asyncio.Task[Any]) -> None:
     # Not exception(): that marks the failure as seen, and asyncio would no longer report it.
-    late.seal("cancelled" if task.cancelled() else _result_of(getattr(task, "_exception", None)))
-    with _long_lock:
-        _long.pop(late.work, None)
+    _end_long(late, "cancelled" if task.cancelled() else _result_of(getattr(task, "_exception", None)))
 
 
 def write_slices(recorder: ultralog.Recorder, last: bool) -> None:
@@ -413,6 +597,171 @@ def write_slices(recorder: ultralog.Recorder, last: bool) -> None:
 ultralog.write_slices = write_slices
 
 
+def _job_owner(fn: Callable[..., Any]) -> str:
+    """The function a pool is to run. A framework hands over a helper of its own with the route's function in it."""
+    name = ultralog.function_name(fn)
+    if isinstance(fn, functools.partial) and name.startswith(("fastapi.", "starlette.")):
+        given = next((value for value in (*fn.args, *fn.keywords.values()) if callable(value)), None)
+        if given is not None:
+            return ultralog.function_name(given)
+    return name
+
+
+class _Job:
+    """One job of a pool, a work from the moment it is handed over until it has run."""
+
+    def __init__(self, fn: Callable[[], Any], recorder: ultralog.Recorder) -> None:
+        self.context: Context | None = None
+        inside = getattr(fn.func, "__self__", None) if isinstance(fn, functools.partial) else None
+        if isinstance(fn, functools.partial) and isinstance(inside, Context) and fn.args:
+            # asyncio.to_thread: a copy of the caller's context, and the function to run in it.
+            self.context = inside
+            fn = functools.partial(fn.args[0], *fn.args[1:], **fn.keywords)
+        self.fn = fn
+        self.work = Counts.begin("pool", _job_owner(fn), recorder)
+        self.work.thread_kind = "pool"
+        self.taken = False
+
+    def _take(self) -> bool:
+        """The pool's thread runs it, or whoever waited has dropped it: not both."""
+        with self.work.lock:
+            taken, self.taken = self.taken, True
+        return not taken
+
+    def __call__(self) -> Any:
+        run = self._run if self._take() else self.fn
+        return run() if self.context is None else self.context.run(run)
+
+    def _run(self) -> Any:
+        work, asked = self.work, counts.get()
+        work.charges_request = asked is not None and asked.work_kind == "request" and not asked.sealed
+        work.used["pool_queue_ms"] = 1000 * (time.perf_counter() - work.started)
+        if (thread := _this_thread()) is not None:
+            thread.kind = "pool"
+        with current_work(work):
+            return self.fn()
+
+    def drop(self) -> None:
+        """It will not run any more, or has run."""
+        if self._take():
+            self.work.seal("cancelled")
+
+
+class WorkPool(ThreadPoolExecutor):
+    """The thread pool of this server: while the ultra-log is on, each job is a work.
+
+    ``one_work`` names the function a pool of one thread serves for its whole life: its
+    many small jobs are one work, which ends with the pool. A terminal's reader has a job
+    for every piece of output, and a record for each would be most of the log."""
+
+    def __init__(self, max_workers: int | None = None, thread_name_prefix: str = "", *,
+                 one_work: Callable[..., Any] | None = None) -> None:
+        super().__init__(1 if one_work is not None else max_workers, thread_name_prefix)
+        self._owner = ultralog.function_name(one_work) if one_work is not None else ""
+        self._recorder: ultralog.Recorder | None = None
+        self._whole: current_work | None = None
+
+    def submit(self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
+        recorder = ultralog.current_recorder()
+        if self._owner:
+            if recorder is not self._recorder:
+                self._change(recorder)
+            return super().submit(fn, *args, **kwargs)
+        if recorder is None:
+            return super().submit(fn, *args, **kwargs)
+        job = _Job(functools.partial(fn, *args, **kwargs) if args or kwargs else fn, recorder)
+        try:
+            future = super().submit(job)
+        except BaseException:
+            job.drop()
+            raise
+        future.add_done_callback(lambda _done: job.drop())
+        return future
+
+    def _change(self, recorder: ultralog.Recorder | None) -> None:
+        """The one work begins and ends on the pool's thread, before and after the jobs it covers."""
+        whole, self._whole, self._recorder = self._whole, None, recorder
+        if whole is not None:
+            try:
+                ending = super().submit(whole.__exit__, None, None, None)
+            except RuntimeError:        # shut down already, or the interpreter is ending
+                whole.cut_off()
+            else:
+                ending.add_done_callback(lambda done: whole.cut_off() if done.cancelled() else None)
+        if recorder is not None:
+            whole = self._whole = current_work(Counts.begin("pool", self._owner, recorder))
+            try:
+                super().submit(self._begin, whole)
+            except RuntimeError:
+                whole.cut_off()
+                raise
+
+    @staticmethod
+    def _begin(whole: current_work) -> None:
+        if (thread := _this_thread()) is not None:
+            thread.kind = "pool"
+        whole.__enter__()
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        if self._recorder is not None:
+            self._change(None)
+        super().shutdown(wait, cancel_futures=cancel_futures)
+
+
+_loop_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, WorkPool] = weakref.WeakKeyDictionary()
+
+
+def install_loop_pool(loop: asyncio.AbstractEventLoop) -> WorkPool | None:
+    """The pool of asyncio.to_thread and run_in_executor(None, …), one for a loop's whole life: a loop that is
+    given another pool forgets the first, and stops only the last one's threads when it ends.
+
+    A pool somebody else gave the loop is left alone (None): whoever made it may still be using it, so it
+    is not ours to stop, and its jobs are only not measured. uvloop does not show the pool it has; there the
+    server is the first to ask, and a pool the loop made for itself ends its threads when it is let go."""
+    pool = _loop_pools.get(loop)
+    if pool is None and getattr(loop, "_default_executor", None) is None:
+        # Under the name the loop would give its own.
+        pool = WorkPool(thread_name_prefix="uvloop" if type(loop).__module__.startswith("uvloop") else "asyncio")
+        loop.set_default_executor(pool)
+        _loop_pools[loop] = pool
+    return pool
+
+
+_plain_run_sync: Callable[..., Any] | None = None
+_anyio_measured = False
+
+
+def measure_anyio_jobs() -> None:
+    """The pool of anyio, which starlette and fastapi use, is not a ThreadPoolExecutor: the one function they
+    all go through is replaced, as the ultra-log replaces ``subprocess.Popen``, and put back by the first call
+    that finds the ultra-log off."""
+    global _plain_run_sync, _anyio_measured
+    if not _anyio_measured:
+        import anyio.to_thread
+
+        _plain_run_sync, _anyio_measured = anyio.to_thread.run_sync, True
+        anyio.to_thread.run_sync = _run_sync
+
+
+async def _run_sync(func: Callable[..., Any], *args: Any, **options: Any) -> Any:
+    global _anyio_measured
+    plain = _plain_run_sync
+    assert plain is not None
+    recorder = ultralog.current_recorder()
+    if recorder is None:
+        import anyio.to_thread
+
+        if anyio.to_thread.run_sync is _run_sync:
+            anyio.to_thread.run_sync = plain
+            _anyio_measured = False
+        return await plain(func, *args, **options)
+    job = _Job(functools.partial(func, *args) if args else func, recorder)
+    try:
+        return await plain(job, **options)
+    finally:
+        job.drop()
+
+
 async def timed_worker(fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
     # Capture hooks import this module through file_safety without server dependencies.
     from starlette.concurrency import run_in_threadpool
@@ -431,6 +780,7 @@ async def timed_worker(fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs)
         if ultralog.enabled():
             loop_ready_at = time.perf_counter()
 
+    @wraps(fn)
     def run() -> T:
         nonlocal entered, completion
         if not ultralog.enabled():
@@ -542,6 +892,7 @@ class RequestProfile:
         count = Counts(started=start)
         if archive:
             count.work = uuid.uuid4().hex
+            measure_anyio_jobs()
         token = counts.set(count)
         trace = ultralog.trace_id.set(count.work) if archive else None
         result: Result = "ok"

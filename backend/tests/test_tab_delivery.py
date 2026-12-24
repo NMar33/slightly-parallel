@@ -44,7 +44,9 @@ def _hooks(folder):
             _o.replace(f, f + ".ran"); _o.replace(f + ".part", f + ".done")
         _w.sleep(0.02)
 _t.Thread(target=_hooks, args=(_y.argv[3],), daemon=True).start()
-""" + _TUI_HARNESS
+""" + (_TUI_HARNESS.replace("prefix + ln", "prefix + wide(ln)").replace('┃  " + ln', '┃  " + wide(ln)')
+       .replace("+ cur_c\n", "+ len(wide(lines[cur_r][:cur_c]))\n")
+       .replace("def render():", 'def wide(text):\n    return text.replace("\\t", "    ")    # a tab is four cells, as Claude Code draws it\n\n\ndef render():'))
 
 # OpenCode loads the plugin SP writes; what it calls of its host is stood in for.
 _OPENCODE = r"""
@@ -416,3 +418,158 @@ def test_a_chat_that_begins_while_tmux_is_late_has_its_tab(world: World) -> None
     tab, session = world.tab(), _session(world)
     world.late(tab, session)
     assert world.reached(session) == [tab], world.why
+
+
+SIMPLE = {"a space": " ", "two spaces": "  ", "a letter": "x", "a short word": "abc", "a word and a space": "abc ",
+          "a word and spaces": "abc   ", "a phrase": "and then", "Cyrillic": "да, но"}
+
+
+def _draft(world: World, text: str, *keys: str) -> tuple[str, str]:
+    """A tab whose chat waits, with this draft on its input line."""
+    from backend import app_settings
+
+    app_settings.save(world.root, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
+    tab, session = world.tab(), _session(world)
+    world.turn(tab, session)
+    pane = termlib.PREFIX + tab
+    assert termlib.tmux(world.root, "load-buffer", "-b", "typed", "-", input=text).returncode == 0
+    assert termlib.tmux(world.root, "paste-buffer", "-p", "-d", "-b", "typed", "-t", pane).returncode == 0
+    for key in keys:
+        assert termlib.tmux(world.root, "send-keys", "-t", pane, key).returncode == 0
+    time.sleep(0.3)
+    return tab, session
+
+
+def _sent(world: World, tab: str, *keys: str) -> list[str]:
+    """What the program got: the message, and what the line held when the operator went on and pressed Enter."""
+    from backend import draftdelivery
+
+    end = time.monotonic() + 10
+    while draftdelivery.saved(world.root, tab) and time.monotonic() < end:
+        msgdeliver.retry_waiting(world.root)
+        time.sleep(0.1)
+    log = world.base / f"{tab}.log"
+    before = len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+    for key in (*keys, "Enter"):
+        assert termlib.tmux(world.root, "send-keys", "-t", termlib.PREFIX + tab, key).returncode == 0
+    while time.monotonic() < end + 5:
+        typed = [json.loads(line)["submitted"] for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+        if len(typed) > before:
+            return typed
+        time.sleep(0.05)
+    raise AssertionError("the line was not submitted")
+
+
+@pytest.mark.parametrize("draft", SIMPLE)
+def test_a_simple_draft_steps_aside_for_a_message_and_comes_back(world: World, draft: str) -> None:
+    """A key hit by chance must not hold a message. Spaces at the end may be lost: the screen does not show them."""
+    text = SIMPLE[draft]
+    tab, session = _draft(world, text)
+    assert world.reached(session, wait=20) == [tab], world.why
+    came_back = _sent(world, tab)[1:]
+    if world.tool == "claude-code":
+        # It puts the line away itself, whole; spaces alone are an empty line to it.
+        assert came_back in ([text], [text.strip()])
+    else:
+        assert came_back == [text.rstrip()]
+
+
+@pytest.mark.parametrize("text,left", [("abc", 1), ("abc", 3), ("abc  ", 4), ("да, но", 2), ("a\tb", 1)])
+def test_a_line_is_read_whole_wherever_the_cursor_is(world: World, text: str, left: int) -> None:
+    """It comes back with the cursor at its end; a tab is seen as spaces, and comes back as them."""
+    tab, session = _draft(world, text, *["Left"] * left)
+    assert world.reached(session, wait=20) == [tab], world.why
+    seen = text if world.tool == "claude-code" else text.replace("\t", "    ").rstrip()
+    assert _sent(world, tab, "!")[1:] == [seen + "!"]
+
+
+@pytest.mark.parametrize("text,up", [("abc\n", 1), ("abc\n  ", 1), ("\nabc", 0), (" \n ", 0), (" \n ", 1), ("abc\n\n", 2),
+                                     (" \t\n", 1), ("\nabc\n", 1), ("  \nabc\n  ", 1)])
+def test_a_line_that_shows_nothing_above_or_below_is_still_a_line(world: World, text: str, up: int) -> None:
+    """The field is higher than one row: the draft must not lose the other line, nor get the message typed into it."""
+    if world.tool == "claude-code":
+        return          # it puts the draft away itself, all lines of it
+    # Up from an empty line comes to the start of the one above: blanks look empty there.
+    tab, session = _draft(world, text, *["Up"] * up, *["C-e"] * (not text.strip()))
+    assert world.reached(session, wait=5) == []
+    assert _sent(world, tab) == [text]
+
+
+@pytest.mark.parametrize("first", ["first line", "   ", ""])
+def test_a_rule_inside_a_draft_does_not_end_the_field(world: World, first: str) -> None:
+    if world.tool == "claude-code":
+        return          # it puts the draft away itself, all lines of it
+    text = f"{first}\n" + "─" * 30 + "\nthird line"
+    tab, session = _draft(world, text, "Up", "Up", "C-e")
+    assert world.reached(session, wait=5) == []
+    assert _sent(world, tab) == [text]
+
+
+def test_a_line_misread_as_the_whole_draft_is_still_in_the_copy(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whatever makes one line look like the whole field: it is cleared, more is there, and
+    delivery stops. No message goes in, and the copy keeps the line."""
+    from backend import draftdelivery
+
+    if world.tool == "claude-code":
+        return
+    tab, session = _draft(world, "first line\nsecond line", "Up", "C-e")
+    monkeypatch.setattr(msgdeliver, "_screen_draft", lambda *_a: ("first line", True))
+    assert world.reached(session, wait=5) == []
+    assert (draftdelivery.saved(world.root, tab) or {})["text"] == "first line"
+
+
+def test_a_copy_left_from_an_earlier_delivery_keeps_the_new_draft_whole(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One copy a tab: while an old one waits for the operator, no key clears what is typed now."""
+    from backend import draftdelivery
+
+    tab, session = _draft(world, "a new draft")
+    old = draftdelivery.Candidate("cc-0ld00001", "codex", ("%9", "$9", "9", "codex", ""), 0, "an old draft", 0)
+    draftdelivery.save(world.root, tab, old, dict(zip(draftdelivery._PANE_FIELDS, old.pane)))
+    pressed: list[str] = []
+    act = msgdeliver._guarded_pane_action
+    monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *a, **k: pressed.append(a[3]) or act(*a, **k))
+    assert world.reached(session, wait=5) == []
+    assert pressed == []
+    assert (draftdelivery.saved(world.root, tab) or {})["text"] == "an old draft"
+    stuck = stall.draft_stuck_for(world.root, tab)
+    assert stuck is not None and stuck["cause"] == "saved_draft_pending"
+
+    # The operator dismisses the old copy: both messages go in, and the new draft is back after them.
+    draftdelivery.dismiss_recovery(world.root, tab)
+    assert world.reached(session, wait=20) == [tab], world.why
+    assert _sent(world, tab)[-1] == "a new draft"
+
+
+def _force_at_once(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The time for a delivery over the draft has come at the first round."""
+    from backend import app_settings
+
+    app_settings.save(world.root, {"agent.draft_force_delivery": True})
+    monkeypatch.setattr(msgdeliver, "_SECONDS_PER_MINUTE", 0)
+
+
+def test_rows_of_spaces_wait_and_no_key_clears_them(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tool's frame is all there is to read there, and it is no draft."""
+    if world.tool == "claude-code":
+        return          # spaces are an empty field to it
+    tab, session = _draft(world, " \n ")
+    pressed: list[str] = []
+    act = msgdeliver._guarded_pane_action
+    monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *a, **k: pressed.append(a[3]) or act(*a, **k))
+    assert world.reached(session, wait=5) == [] and pressed == []
+    assert _sent(world, tab) == [" \n "]
+
+
+@pytest.mark.parametrize("text", ["first line\nsecond line\n" + "─" * 30 + "\nfourth line", "\nsecond line\n", " \n "])
+def test_a_forced_delivery_keeps_the_text_and_pastes_nothing_back(world: World, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    from backend import draftdelivery
+
+    if world.tool == "claude-code":
+        return
+    tab, session = _draft(world, text, *["Up"] * (2 if "first" in text else 0))
+    _force_at_once(world, monkeypatch)
+    assert world.reached(session, wait=20) == [tab], world.why
+    kept = [draftdelivery.read_recovery(world.root, one["id"]) or {} for one in draftdelivery.recoveries(world.root)]
+    assert [one.get("text", "").strip() for one in kept] == ([text.strip()] if text.strip() else [])
+    assert draftdelivery.saved(world.root, tab) is None and draftdelivery.awaiting_automatic_restore(world.root) == []
+    assert _sent(world, tab, "!")[1:] == ["!"]          # the field is empty: no copy, no frame of the tool in it

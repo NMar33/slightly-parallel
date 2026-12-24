@@ -71,23 +71,6 @@ def observe_editor(root: Path, sid: str, revision: int, pane: dict[str, str], wa
     return editor_idle_seconds(root, sid, revision, pane) >= wait
 
 
-def carry_editor_frame(
-    root: Path,
-    sid: str,
-    revision: int,
-    old_pane: dict[str, str],
-    new_pane: dict[str, str],
-) -> None:
-    """Carry the idle timer across an internal cursor probe that did not alter draft text."""
-    old_frame = pane_identity(old_pane) + tuple(old_pane[key] for key in ("cursor_x", "cursor_y", "width", "draft_row"))
-    new_frame = pane_identity(new_pane) + tuple(new_pane[key] for key in ("cursor_x", "cursor_y", "width", "draft_row"))
-    key = root, sid
-    with _lock:
-        previous = _editors.get(key)
-        if previous is not None and previous[:2] == (revision, old_frame):
-            _editors[key] = (revision, new_frame, previous[2])
-
-
 def _directory(root: Path) -> Path:
     return root / termlib.FOLDER / _DIRECTORY
 
@@ -126,7 +109,15 @@ def read_recovery(root: Path, draft_id: str) -> dict[str, Any] | None:
 
 def save(root: Path, sid: str, candidate: Candidate, pane: dict[str, str], *,
          frame: str = "", method: str = "", lossy: bool = False) -> None:
+    """Keep a draft before the first key that clears it: every way that brings
+    a draft back presses such a key only after this. So it refuses, and no key
+    is pressed, when nothing was read, and when a copy is already kept: by
+    then the screen may hold only a part of it."""
+    if not candidate.text:
+        raise ValueError("no draft was read from this terminal")
     path = _path(root, sid)
+    if path.exists():
+        raise ValueError("a copy of this terminal's draft is already kept")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     record: dict[str, Any] = {
         "id": sid, "agent_id": candidate.agent, "tool": candidate.tool, "text": candidate.text,

@@ -162,6 +162,10 @@ NON_DATA_ROOT_EXEMPT: dict[tuple[str, str, str], tuple[str, str | None]] = {
         "request-scoped read-only SQL query",
         None,
     ),
+    ("backend/backend/request_profile.py", "install_loop_pool", "ThreadPoolExecutor:loop default"): (
+        "the event loop's own pool (asyncio.to_thread): what it runs is handed over by the tasks and routes listed here",
+        None,
+    ),
     ("backend/backend/entrypointlib.py", "check_ports", "ThreadPoolExecutor:probes"): (
         "request-scoped read-only entrypoint probe",
         None,
@@ -211,10 +215,12 @@ def _spawn_descriptor(call: ast.Call) -> str | None:
     if func == "multiprocessing.Process" or (func.endswith(".Process") and not func.endswith("psutil.Process") and func != "ps.Process"):
         target_node = _kwarg(call, "target") or (call.args[1] if len(call.args) > 1 else None)
         return f"Process:{_dotted(target_node)}"
-    if func in ("concurrent.futures.ThreadPoolExecutor", "ThreadPoolExecutor"):
+    if func in ("concurrent.futures.ThreadPoolExecutor", "ThreadPoolExecutor", "request_profile.WorkPool", "WorkPool"):
         prefix = _kwarg(call, "thread_name_prefix")
         if isinstance(prefix, ast.Constant) and isinstance(prefix.value, str):
             return f"ThreadPoolExecutor:{prefix.value}"
+        if prefix is not None:
+            return "ThreadPoolExecutor:loop default"
         return "ThreadPoolExecutor:probes"
     if func in ("concurrent.futures.ProcessPoolExecutor", "ProcessPoolExecutor"):
         return "ProcessPoolExecutor"

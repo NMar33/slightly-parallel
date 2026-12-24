@@ -40,7 +40,6 @@ import re
 import secrets
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime
 from functools import partial
@@ -1265,7 +1264,7 @@ async def _pump(session: PtySession, ready: asyncio.Event | None = None) -> None
     send it to every view now, and tell them when the shell has ended."""
     # A pump owns one blocking reader. Streaming a PTY can never grow its
     # worker count, and idle PTYs leave the default executor free for HTTP.
-    reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pty")
+    reader = request_profile.WorkPool(thread_name_prefix="pty", one_work=_pump)
     loop = asyncio.get_running_loop()
     try:
         while not session.closed:

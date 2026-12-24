@@ -368,20 +368,22 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     # The task the chat starts on: the server puts it in doing, in the lane
     # the message names or #now's own (backend/routers/tasks_extra.py). Its
     # text is the operator's message, kept by the server: the agent titles it.
-    "now": ("write-a-task", "MCP tool write_entry, lens task, status doing, title and tags only: "
-            "the server keeps this message as the task's text. Write it first, before the work"),
+    "now": ("write-a-task", "MCP tool write_entry, lens task: title, tags and status doing, no description: "
+            "the server keeps this message as the task's text. Write it first, before the work. "
+            "A finding of yours is status agent, with a description"),
     # #now-<column>: the message filed into that column, not started.
-    **{f"now-{c}": ("write-a-task", f"MCP tool write_entry, lens task, status {s}, title and tags only: "
+    **{f"now-{c}": ("write-a-task", f"MCP tool write_entry, lens task: title, tags and status {s}, no description: "
                     "the server keeps this message as the task's text. File it and go on: it is not "
-                    "started in this chat")
+                    "started in this chat. A finding of yours is status agent, with a description")
        for c, s in (("todo", "todo"), ("to-do", "todo"), ("next", "todo"), ("backlog", "todo"),
                     ("todo-p1", "todo"), ("todo-1", "todo"), ("to-do-p1", "todo"), ("to-do-1", "todo"),
                     ("todo-p2", "todo"), ("todo-2", "todo"), ("to-do-p2", "todo"), ("to-do-2", "todo"),
                     ("todo-p3", "todo"), ("todo-3", "todo"), ("to-do-p3", "todo"), ("to-do-3", "todo"),
                     ("review", "review"), ("parked", "parked"), ("done", "done"))},
     **{f"p{n}": ("", "nothing to write: the server sets the task's queue priority") for n in ("1", "2", "3")},
-    "now-doing": ("write-a-task", "MCP tool write_entry, lens task, status doing, title and tags only: "
-                  "the server keeps this message as the task's text. Write it first, before the work"),
+    "now-doing": ("write-a-task", "MCP tool write_entry, lens task: title, tags and status doing, no description: "
+                  "the server keeps this message as the task's text. Write it first, before the work. "
+                  "A finding of yours is status agent, with a description"),
     "decision": ("log-a-decision", "MCP tool write_entry, lens decision, with a weight"),
     "standup": ("daily-standup", "MCP tool standup_material"),
     "prompt": ("", "nothing to write: the server keeps the message in the prompt library"),
@@ -1904,8 +1906,8 @@ class TurnCapture:
 
     def outgoing_wait_notices(self) -> list[str]:
         try:
-            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(
-                self.data_root, self.agent_name, folder=self.folder, timeout=self._ledger_timeout_s)]
+            return msgs.wait_notices(self.data_root, msgs.claim_wait_notices(
+                self.data_root, self.agent_name, folder=self.folder, timeout=self._ledger_timeout_s))
         except Exception as exc:  # noqa: BLE001 — a notice must not interrupt capture
             self._lost("outgoing waiting messages not reported", exc)
             return []

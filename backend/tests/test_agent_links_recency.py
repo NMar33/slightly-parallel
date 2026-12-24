@@ -31,7 +31,7 @@ class World:
         self.root, self.clock = root, 1000.0
         monkeypatch.setattr(termlib.time, "monotonic", lambda: self.clock)
         for name, value in (("_link_cache", (None, 0.0, {})), ("_link_recent_cache", (None, 0.0, {})),
-                            ("_link_meta_cache", (None, {})), ("_link_walks", {}), ("_link_refreshing", {})):
+                            ("_link_meta_cache", (None, {})), ("_link_walks", {}), ("_link_refreshing", {}), ("_link_watchers", {})):
             monkeypatch.setattr(termlib, name, value)
         monkeypatch.setattr(termlib, "tmux_panes", lambda _root: pytest.fail("the panes are given"))
         self.live = _write(root, "ALPHA", "cc-live0001", terminal="t-live", last_active="2026-12-01T10:00:00")
@@ -289,3 +289,49 @@ def test_a_complete_read_that_was_overtaken_is_done_again(world, monkeypatch):
     assert termlib._link_walks[world.root].complete_due
     assert _agents(world.poll(5))["t-new"] == "cc-none0003"
     assert world.metas_looked() == {"cc-live0001", "cc-gone0002", "cc-none0003"}
+
+
+def _changed(path: Path, **meta) -> None:
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **meta}), encoding="utf-8")
+
+
+def test_while_the_watcher_runs_a_poll_looks_only_at_what_it_reported(world):
+    alive = [True]
+    termlib.watch_links(world.root, lambda: alive[0])
+    world.poll()
+    assert len(world.metas_looked()) == 3                   # the first read after the watcher began is complete
+    os.utime(world.live)                                    # changed a moment ago, and on a live tab
+    world.poll()
+    assert world.metas_looked() == set()
+    _changed(world.live, terminal="t-other")
+    termlib.link_file_changed(str(world.live))
+    world.panes["t-other"] = world.panes["t-live"]
+    assert _agents(world.poll())["t-other"] == "cc-live0001" and world.metas_looked() == {"cc-live0001"}
+    alive[0] = False                                        # its thread died: as without a watcher
+    world.poll()
+    assert "cc-live0001" in world.metas_looked()
+
+
+def test_an_event_that_comes_late_or_never_is_made_up_for(world):
+    """The watcher lags behind a busy server: polls answer as before the change,
+    then the change, and never the old answer again."""
+    termlib.watch_links(world.root, lambda: True)
+    world.poll()
+    world.panes["t-new"] = world.panes["t-live"]
+    _changed(world.live, terminal="t-new")
+    assert "t-new" not in _agents(world.poll())             # no event yet
+    termlib.link_file_changed(str(world.live))
+    assert _agents(world.poll())["t-new"] == "cc-live0001"
+    _changed(world.live, terminal="t-live")                 # an event that is lost
+    seen = [_agents(world.poll()).get("t-live") for _ in range(int(termlib.LINK_COLD_S // 5) + 1)]
+    assert seen[-1] == "cc-live0001" and seen == sorted(seen, key=bool)
+    termlib.link_file_changed(str(world.live))              # it comes after all: nothing goes back
+    assert _agents(world.poll())["t-live"] == "cc-live0001" and "t-new" not in _agents(world.poll())
+
+
+def test_every_other_caller_still_looks_at_every_chat_while_the_watcher_runs(world):
+    termlib.watch_links(world.root, lambda: True)
+    world.poll()
+    for options in ({}, {"fresh": True}):
+        world.other(**options)
+        assert len(world.metas_looked()) == 3

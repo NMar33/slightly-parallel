@@ -35,7 +35,7 @@ import logging
 import threading
 from typing import TYPE_CHECKING, Any
 
-from .csvio import as_int, read_rows, rewrite_rows
+from .csvio import as_int, read_rows, read_task_row, rewrite_rows
 from .date_utils import as_local, now_iso
 from .hookshared import THINK_OFF_TAG_RE, THINK_TAG_RE  # noqa: F401 — one copy, the hook reads it too
 
@@ -113,10 +113,8 @@ def reason(store: "ViewStore", task_id: str, actor: str, what: str,
                 _adopt_locked(store, from_files=True)
     except Exception:  # noqa: BLE001 — as deps.adopt_when_changed
         log.warning("the #think adoption failed; the mark on the row decides", exc_info=True)
-    from .entities import ENTITIES
     try:
-        row = next((row for row in read_rows(store.data_root / ENTITIES["task"].csv)
-                    if row.get("id") == task_id), None)
+        row = read_task_row(store.data_root, task_id)
     except (OSError, ValueError, csv.Error):
         row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
     return marked_reason(task_id, row, what, asked)

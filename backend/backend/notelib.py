@@ -45,7 +45,7 @@ from typing import Any, Callable, Iterator
 
 from . import chatstore, limits, memberships, writekeys
 from .actors import identity_of, is_agent
-from .csvio import append_row, as_int, lock_path, prepare_append, read_rows, read_rows_for_write, rewrite_rows
+from .csvio import append_row, as_int, lock_path, prepare_append, read_rows, read_rows_for_write, read_task_row, rewrite_rows
 from .date_utils import now_iso, today_yymm_dd
 from .db import ViewStore
 from .docs_md import build_detail, read_detail, resolve_under
@@ -546,10 +546,6 @@ def entities_of(store: ViewStore, ids: set[str], *, review_candidates: bool = Fa
                 out[r["id"]] = {"title": str(r.get("title") or ""), "project": str(r.get("project") or ""),
                                 "status": kind_of(r)}
     return out
-
-
-def _task_row(store: ViewStore, task_id: str) -> dict[str, str] | None:
-    return next((r for r in read_rows_for_write(store.data_root / ENTITIES["task"].csv) if r.get("id") == task_id), None)
 
 
 # ---------------------------------------------------------------------------
@@ -1083,7 +1079,7 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
     # under the task lock. Older task IDs may predate the hex ID format.
     attached_report = bool(report_for and task_id == report_for and kind == "report")
     if task_id and not attached_report:
-        if not re.match(r"^tk_[0-9a-f]{8}$", task_id) or _task_row(store, task_id) is None:
+        if not re.match(r"^tk_[0-9a-f]{8}$", task_id) or read_task_row(store.data_root, task_id, for_write=True) is None:
             raise NoteRefused(f"{task_id} is not a task; give the tk_… id of the task the note is for, or leave it out")
     if ep_id:
         from . import entrypointlib as E

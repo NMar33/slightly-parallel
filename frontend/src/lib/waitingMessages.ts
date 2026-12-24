@@ -30,6 +30,7 @@ const reasons = {
   stall_offline: [() => t('Waiting for delivery: there is no network.'), () => t('Check the network; the agents go on when it is back.')],
   stall_draft_stuck: [() => t('Waiting for delivery: a draft could not be moved cleanly.'), () => t('Send or clear the draft, or check draft delivery settings.')],
   stall_asleep: [() => t('Waiting for delivery: the recipient sleeps.'), () => t('Wake it with a line in its terminal.')],
+  undelivered: [() => t('Not delivered: the recipient cannot be reached.'), () => t('Open the chat; its messages go in by themselves.')],
 } satisfies Record<string, readonly [() => string, () => string]>
 
 export interface WaitingMessage {

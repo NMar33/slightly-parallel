@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import re
 import threading
 import time
@@ -91,6 +92,7 @@ from .termlib import (
     _cells as _cells,
     _claude_draft_frame as _claude_draft_frame,
     _codex_between_rules as _codex_between_rules,
+    _codex_bottom_rule as _codex_bottom_rule,
     _codex_composer_end as _codex_composer_end,
     _codex_rule as _codex_rule,
     _codex_rule_like as _codex_rule_like,
@@ -137,10 +139,12 @@ def _strip_continuation_indent(line: str) -> str:
 def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> tuple[str, bool] | None:
     """Extract the composer draft from physical ``capture-pane -pe`` output.
 
-    Returns ``(text, complete)`` where ``complete`` is True ONLY when a single
-    non-empty input line is provably visible in full (no dim placeholder cells,
-    no wrap/scroll near the right edge, no trailing invisible spaces, and no
-    control chars or attachment markers). When ``complete`` is False, ``text``
+    Returns ``(text, complete)`` where ``complete`` is True ONLY when the field is
+    one row high and shows its line in full, wherever the cursor is (no dim
+    placeholder cells, no wrap/scroll near the right edge, and no control chars
+    or attachment markers). Spaces at the line's end are not seen, and a tab is
+    seen as spaces; when spaces are all that was typed, the cursor tells how many.
+    When ``complete`` is False, ``text``
     is the best-effort visible composer text for force-delivery only.
     Uses ``_styled_cells`` so tool suggestions/placeholders are never treated as drafts.
     """
@@ -177,11 +181,10 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
         text0 = _text(body0).rstrip(" ")
         has_dim0 = any(dim and not _blank(ch) for ch, dim in body0)
         end_col = _INPUT_START_COLUMN + _display_width(text0)
-        if (bottom == top + 1 and row == top and text0 and not has_dim0
+        if (bottom == top + 1 and row == top and (text0 or column > _INPUT_START_COLUMN) and not has_dim0
                 and not _has_unsafe_draft_chars(text0)
-                and column == end_col
-                and end_col < width - _RIGHT_MARGIN_CELLS):
-            return text0, True
+                and max(column, end_col) < width - _RIGHT_MARGIN_CELLS):
+            return text0 or " " * (column - _INPUT_START_COLUMN), True
         lines = [text0] + [_strip_continuation_indent(_text(r).rstrip(" ")) for r in rows[top + 1:bottom]]
         while len(lines) > 1 and not lines[-1]:
             lines.pop()
@@ -206,16 +209,18 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
             txt = _styled_text(cells).rstrip(" ")
             if txt:
                 non_empty.append((idx, cells, txt))
-        if not non_empty:
-            return None
-        if len(non_empty) == 1 and non_empty[0][0] == row:
-            _, cells0, text0 = non_empty[0]
+        # OpenCode draws an empty row above the text and one below it, in a window
+        # of any size: one line is a field of three rows, and nothing else is.
+        if row == top + 1 and input_end == top + 3 and all(idx == row for idx, _, _ in non_empty):
+            cells0 = styled_rows[row][start_col:box_end]
+            text0 = _styled_text(cells0).rstrip(" ")
             has_dim0 = any(dim and not _blank(ch) for ch, dim, _ in cells0)
             end_col = start_col + _display_width(text0)
-            if (not has_dim0 and not _has_unsafe_draft_chars(text0)
-                    and column == end_col
-                    and end_col < right_edge - _RIGHT_MARGIN_CELLS):
-                return text0, True
+            if ((text0 or column > start_col) and not has_dim0 and not _has_unsafe_draft_chars(text0)
+                    and max(column, end_col) < right_edge - _RIGHT_MARGIN_CELLS):
+                return text0 or " " * (column - start_col), True
+        if not non_empty:
+            return None
         return "\n".join(txt for _, _, txt in non_empty), False
 
     if tool == "codex":
@@ -223,7 +228,10 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
                     if _after_prompt(rows[i], _CODEX_PROMPT) is not None), None)
         if top is None or row < top:
             return None
-        if _input_state(screen, "codex", cursor_column=column) is not False:
+        # A first row that shows nothing can make the field unreadable here, though
+        # text stands below it: that text is told, and is never called complete.
+        state = _input_state(screen, "codex", cursor_column=column)
+        if state is True:
             return None
         comp_end = _codex_composer_end(rows, raw_lines, top, cursor_row=row)
         if row >= comp_end:
@@ -234,12 +242,17 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
         text0 = _text(body0).rstrip(" ")
         has_dim0 = any(dim and not _blank(ch) for ch, dim in body0)
         end_col = _INPUT_START_COLUMN + _display_width(text0)
-        extra_non_empty = [r for r in rows[top + 1:comp_end] if _text(r).strip()]
-        if (not extra_non_empty and row == top and text0 and not has_dim0
+        # Without rules one empty row parts the field from the status line; one
+        # more is a line of the draft that shows nothing. Under a rule that
+        # nothing closes, the field's height is not known.
+        parted = _codex_bottom_rule(rows, top) is not None or (
+            not _codex_rule(_text(rows[top - 1]).rstrip() if top > 0 else "")
+            and top + 2 < len(rows) and not _text(rows[top + 1]).strip() and bool(_text(rows[top + 2]).strip()))
+        if (state is False and comp_end == top + 1 and parted and row == top
+                and (text0 or column > _INPUT_START_COLUMN) and not has_dim0
                 and not _has_unsafe_draft_chars(text0)
-                and column == end_col
-                and end_col < width - _RIGHT_MARGIN_CELLS):
-            return text0, True
+                and max(column, end_col) < width - _RIGHT_MARGIN_CELLS):
+            return text0 or " " * (column - _INPUT_START_COLUMN), True
         lines = [text0] + [_strip_continuation_indent(_text(r).rstrip(" ")) for r in rows[top + 1:comp_end]]
         while len(lines) > 1 and not lines[-1]:
             lines.pop()
@@ -781,85 +794,6 @@ def _extract_pane_screen_draft(pane: dict[str, str], tool: str) -> tuple[str, bo
     return _screen_draft(physical, tool, row, col, width)
 
 
-def _screen_draft_start_col(pane: dict[str, str], tool: str) -> int | None:
-    if tool in ("claude-code", "antigravity", "codex"):
-        return _INPUT_START_COLUMN
-    if tool == "opencode":
-        phys = pane.get("draft_physical")
-        if not isinstance(phys, str) or not phys:
-            return None
-        bounds = _opencode_composer_bounds([_styled_cells(line) for line in phys.splitlines()])
-        if bounds is None:
-            return None
-        _, _, bar_col, _ = bounds
-        return bar_col + _OPENCODE_INPUT_OFFSET
-    return None
-
-
-def _prove_screen_draft_end(
-    root: Path,
-    sid: str,
-    agent: str,
-    pane: dict[str, str],
-    identity: tuple[str, ...],
-    revision: int,
-    tool: str,
-    text: str,
-) -> tuple[dict[str, str] | None, dict[str, str]]:
-    """Prove via C-a -> C-e that no invisible trailing whitespace sits past ``text``.
-
-    Returns ``(proved_pane, latest_pane)``. ``proved_pane`` is non-None ONLY when
-    C-a moves the cursor to ``start_col`` and C-e moves it back to exactly ``end_col``.
-    If C-e lands past ``end_col`` (invisible trailing spaces/tabs), the draft is left
-    untouched on screen and the idle timer carries onto the updated cursor frame.
-    """
-    start_col = _screen_draft_start_col(pane, tool)
-    if start_col is None:
-        return None, pane
-    end_col = start_col + _display_width(text)
-    if end_col <= start_col or int(pane.get("cursor_x") or -1) != end_col:
-        return None, pane
-    if _guarded_pane_action(root, sid, pane, f"send-keys -t {pane['id']} C-a") is not True:
-        return None, pane
-    at_start: dict[str, str] | None = None
-    for _ in range(_DRAFT_REDRAW_ATTEMPTS):
-        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
-            return None, pane
-        cur = _draft_check(root, sid, agent, draft_probe=True)
-        if (cur is not None and draftdelivery.pane_identity(cur) == identity
-                and int(cur["cursor_x"]) == start_col):
-            got = _extract_pane_screen_draft(cur, tool)
-            if got is not None and got[0] == text:
-                at_start = cur
-                break
-        time.sleep(_DRAFT_REDRAW_WAIT_S)
-    if at_start is None:
-        return None, pane
-    if _guarded_pane_action(root, sid, at_start, f"send-keys -t {at_start['id']} C-e") is not True:
-        draftdelivery.carry_editor_frame(root, sid, revision, pane, at_start)
-        return None, at_start
-    at_end: dict[str, str] | None = None
-    for _ in range(_DRAFT_REDRAW_ATTEMPTS):
-        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
-            return None, at_start
-        cur = _draft_check(root, sid, agent, draft_probe=True)
-        if (cur is not None and draftdelivery.pane_identity(cur) == identity
-                and int(cur["cursor_x"]) >= end_col):
-            at_end = cur
-            break
-        time.sleep(_DRAFT_REDRAW_WAIT_S)
-    if at_end is None:
-        draftdelivery.carry_editor_frame(root, sid, revision, pane, at_start)
-        return None, at_start
-    if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
-        return None, at_end
-    got_end = _extract_pane_screen_draft(at_end, tool)
-    if got_end == (text, True) and int(at_end["cursor_x"]) == end_col:
-        return at_end, at_end
-    draftdelivery.carry_editor_frame(root, sid, revision, pane, at_end)
-    return None, at_end
-
-
 def _single_line_clear_action(tool: str, target: str) -> str:
     if tool == "codex":
         return f"send-keys -t {target} C-a ; send-keys -t {target} C-k"
@@ -934,13 +868,16 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
     2. Lossless move first:
        - Claude Code native stash (C-s) when no stash is already present (lossless for
          single-line, multi-line and attachments alike);
-       - Screen-copy (primary for all 4 tools, works without SP_DRAFT_EDITOR) when a
-         single-line draft is provably visible in full;
+       - Screen-copy (primary for all 4 tools, works without SP_DRAFT_EDITOR) when the
+         field is one row high and shows its line in full. Spaces at its end may be lost,
+         a tab comes back as spaces, and the cursor stands at the end; a line of nothing
+         but spaces is cleared and not brought back;
        - External editor (SP_DRAFT_EDITOR) when connected and screen is incomplete.
     3. When lossless move is impossible: emit stall ``draft_stuck`` + throttled warning.
        If ``agent.draft_force_delivery`` is enabled and the same draft stays unchanged for
-       ``agent.draft_force_minutes`` (default 45 min), copy what is visible to draft-recovery
-       with ``lossy=True``, clear the composer, and deliver (restoring best-effort afterwards).
+       ``agent.draft_force_minutes`` (default 45 min), copy the field's visible text to the
+       saved drafts with ``lossy=True``, clear the composer, and deliver. That copy is not
+       pasted back: the operator takes it from the saved drafts.
     """
     try:
         with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
@@ -976,34 +913,37 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                     _clear_draft_stuck(root, sid)
                     return moved_claude
                 stuck_cause = "stash_failed"
+                if draftdelivery.saved(root, sid):
+                    _note_draft_stuck(root, sid, agent, stuck_cause)
+                    return None, None       # the stash is in doubt: its copy stays, and nothing more is pressed
 
             # Path B: Primary lossless screen-copy (all 4 tools, no SP_DRAFT_EDITOR needed).
             if extracted is not None and extracted[1] is True:
                 text = extracted[0]
-                proved, latest = _prove_screen_draft_end(root, sid, agent, pane, identity, revision, tool, text)
-                pane = latest
-                if termlib.operator_editing(root, sid) or termlib.operator_revision(root, sid) != revision:
+                candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, text, 0)
+                draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="screen")
+                fresh = _draft_check(root, sid, agent, draft_probe=True)
+                if (fresh != pane or termlib.operator_editing(root, sid)
+                        or termlib.operator_revision(root, sid) != revision):
+                    draftdelivery.discard_saved(root, sid)
                     return None, None
-                if proved is not None:
-                    candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, text, 0)
-                    draftdelivery.save(root, sid, candidate, proved, frame=proved["draft_row"], method="screen")
-                    fresh = _draft_check(root, sid, agent, draft_probe=True)
-                    if (fresh != proved or termlib.operator_editing(root, sid)
-                            or termlib.operator_revision(root, sid) != revision):
-                        draftdelivery.discard_saved(root, sid)
-                        return None, None
-                    cleared = _guarded_pane_action(root, sid, proved, _single_line_clear_action(tool, proved["id"]))
-                    if cleared is True:
-                        empty = _wait_for_empty_composer(root, sid, agent, identity, revision)
-                        if empty is not None:
-                            _clear_draft_stuck(root, sid)
+                cleared = _guarded_pane_action(root, sid, pane, _single_line_clear_action(tool, pane["id"]))
+                if cleared is True:
+                    empty = _wait_for_empty_composer(root, sid, agent, identity, revision)
+                    if empty is not None:
+                        _clear_draft_stuck(root, sid)
+                        if text.strip():
                             return empty, candidate
-                    after_clear = _draft_check(root, sid, agent, draft_probe=True)
-                    if cleared is False or (after_clear is not None and after_clear.get("draft_row") == proved["draft_row"]):
-                        draftdelivery.discard_saved(root, sid)
-                    stuck_cause = "clear_failed"
-                else:
-                    stuck_cause = "trailing_whitespace"
+                        draftdelivery.discard_saved(root, sid)      # spaces are not brought back
+                        return empty, None
+                after_clear = _draft_check(root, sid, agent, draft_probe=True)
+                if cleared is not False and after_clear != pane:
+                    # Some of the line may be gone: what is left on the screen is
+                    # no draft to move, and the copy is the only whole one.
+                    _note_draft_stuck(root, sid, agent, "clear_failed")
+                    return None, None
+                draftdelivery.discard_saved(root, sid)
+                stuck_cause = "clear_failed"
 
             # Path C: Secondary lossless external editor (multi-line / wrapped / markers).
             if connection is not None and not (tool == "claude-code" and _claude_stash_present(root, pane) is not False):
@@ -1021,20 +961,25 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                 _note_draft_stuck(root, sid, agent, stuck_cause)
                 return None, None
 
-            # Hard delivery after threshold: save best-effort visible text, clear composer, deliver.
-            best_text = extracted[0] if extracted is not None else _fallback_visible_text(pane)
-            candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, best_text, 0)
-            draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="force", lossy=True)
+            # Hard delivery after threshold: keep the field's text as far as it is seen (nothing
+            # of the frame around it), clear the composer, deliver. The operator asked for this
+            # delivery even where the copy may be incomplete, so no key waits for one here; and
+            # such a copy is never pasted back by itself: it stands among the saved drafts.
+            best_text = extracted[0] if extracted is not None else ""
+            if best_text.strip():
+                candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, best_text, 0)
+                draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="force", lossy=True)
             empty = _clear_composer_force(root, sid, agent, pane, identity, revision, tool)
             if empty is not None:
                 draftdelivery.note_force_delivery(root, agent, force_minutes)
                 _clear_draft_stuck(root, sid)
                 log.warning("force-moved unmovable draft in %s (%s) after %d min (%s)",
                             sid, agent, force_minutes, stuck_cause)
-                return empty, candidate
-            after_force = _draft_check(root, sid, agent, draft_probe=True)
-            if after_force is not None and after_force.get("draft_row") == pane["draft_row"]:
+                draftdelivery.archive_lossy(root, sid, restored=False)
+                return empty, None
+            if _draft_check(root, sid, agent, draft_probe=True) == pane:
                 draftdelivery.discard_saved(root, sid)
+            draftdelivery.archive_lossy(root, sid, restored=False)
             _note_draft_stuck(root, sid, agent, "force_clear_failed")
     except (OSError, ValueError, termlib.TmuxError):
         log.warning("could not move the saved terminal draft in %s", sid)
@@ -1699,6 +1644,15 @@ def waiting_reason(agent: str, why: str) -> str:
     return "codex"
 
 
+def refused_when_sent(data_root: Path, agent: str, why: str) -> tuple[str, str]:
+    """(the wait reason to keep, what the sender is told) for a message its
+    chat did not take when it was sent."""
+    since = msgledger.undelivered_since(data_root, agent) if waiting_reason(agent, why) in _UNREACHABLE else ""
+    if since:
+        return msgledger.UNDELIVERED, f"{why}: out of reach since {since[:16].replace('T', ' ')}, earlier messages are undelivered"
+    return delivery_wait_reason(data_root, agent, why), why
+
+
 def track_waiting(data_root: Path, reasons: dict[str, str]) -> None:
     try:
         msgledger.remember_waiting(data_root, reasons)
@@ -1727,7 +1681,9 @@ UNREADABLE_MAX_PAUSE_S = 12.0
 #: There is nobody to type to: the chat has no live tab, and Codex does not
 #: answer. The pause doubles from the first failure: 30 s, 1, 2, 4, 5, 5 …
 #: minutes. The chat's own hook, or any tab that opens, wakes or closes, ends
-#: it at the loop's next round (_reach_stamp).
+#: it at the loop's next round (_reach_stamp). Once a message to it is
+#: undelivered (msgledger.undelivered_hours), the tries end where the pause
+#: would stop growing, and only such a change begins them again.
 _UNREACHABLE = ("codex_offline", "terminal")
 UNREACHABLE_FIRST_PAUSE_S = 30.0
 UNREACHABLE_MAX_PAUSE_S = 300.0
@@ -1798,7 +1754,8 @@ def clear_backoff(data_root: Path, agent: str) -> None:
     _end_backoff((str(data_root), agent), "typed when sent")
 
 
-def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float, reach: tuple[Any, ...] = ()) -> None:
+def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float, reach: tuple[Any, ...] = (),
+                given_up: bool = False) -> None:
     key = (str(data_root), agent)
     if sent:
         _end_backoff(key, "sent", now)
@@ -1813,6 +1770,8 @@ def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float
     fails = b.fails + 1 if b is not None else 1
     held_since = b.held_since if b is not None else 0.0
     pause = _pause(reason, fails)
+    if given_up and reason in _UNREACHABLE and pause >= UNREACHABLE_MAX_PAUSE_S:
+        pause = math.inf
     # Held from the first pause longer than the loop's own step.
     if pause > UNREADABLE_FIRST_PAUSE_S and not held_since:
         held_since = now
@@ -1914,6 +1873,7 @@ def retry_waiting(data_root: Path) -> int:
     refused: dict[str, str] = {}                # recipient → the reason that holds all its messages this round
     reach: dict[str, tuple[Any, ...]] = {}
     stalls: dict[str, dict[str, Any]] | None = None
+    given_up = {r["to_agent"] for r in msgledger.long_waiting(data_root, rows)}
     for r in rows:
         agent = r["to_agent"]
         if _held_back(data_root, agent, now):
@@ -1932,7 +1892,9 @@ def retry_waiting(data_root: Path) -> int:
             ok, why = False, ""
         typed += ok
         code = "" if ok else waiting_reason(agent, why)
-        if not ok:
+        if code in _UNREACHABLE and agent in given_up:
+            told = msgledger.UNDELIVERED
+        elif not ok:
             if code == "draft":
                 stalls = None
             if stalls is None and code not in ("startup", "permission", "action"):
@@ -1954,7 +1916,7 @@ def retry_waiting(data_root: Path) -> int:
         if ok or agent not in rounds:
             rounds[agent] = (bool(ok), backoff_code)
     for agent, (sent, code) in rounds.items():
-        _note_round(data_root, agent, sent, code, now, reach.get(agent, ()))
+        _note_round(data_root, agent, sent, code, now, reach.get(agent, ()), agent in given_up)
     # A recipient with nothing waiting any more (its messages went another
     # way: a Stop or prompt hook, the inbox) starts from nothing next time.
     waiting_for = {r["to_agent"] for r in rows}

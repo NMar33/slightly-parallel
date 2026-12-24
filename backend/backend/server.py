@@ -1926,6 +1926,7 @@ async def _running_app(
         app.state.retention_active = True
         logbook.configure_retention(app_settings.server_log_limit_source(app.state.store.data_root))
     ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
+    request_profile.install_loop_pool(asyncio.get_running_loop())
     # Terminals kept by tmux from before this start wear the scheme in force now.
     from . import termlib
     termlib.apply_scheme_at_start(data_root, start_settings)

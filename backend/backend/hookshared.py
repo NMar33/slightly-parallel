@@ -2242,6 +2242,7 @@ def _ancestors(limit: int) -> list[int]:
     return out
 
 
+@cache
 def _has_procfs() -> bool:
     """/proc lists the processes (Linux); macOS has no /proc."""
     return os.path.isdir("/proc/self")

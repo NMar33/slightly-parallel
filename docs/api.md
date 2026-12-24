@@ -961,7 +961,9 @@ To export the current ledger, run `python3 sp.py export messages > export.csv`.
 - `POST /api/messages/inbox` — `{agent_id}` (the MCP tool `messages`): the
   chat's `unread` messages, marked read now, then its `recent` read ones
   and its newest outgoing messages in `sent` (`?recent=`, default 10 per list).
-  If a send gets no answer, check `sent` for it before retrying.
+  If a send gets no answer, check `sent` for it before retrying. `late` is
+  there when unread messages waited `agent.message_undelivered_hours` or
+  longer: how many, how old, and that they may be out of date.
 - `GET /api/messages?agent_id=&project=&limit=` — the ledger, newest first
   (one chat's sent and received, one project's, or all). No write.
 - `GET /api/messages/waiting` — `{total, messages}`: waiting messages with a
@@ -972,6 +974,10 @@ To export the current ledger, run `python3 sp.py export messages > export.csv`.
   tab, including sleeping or ended tabs. The sender receives the warning in
   a prompt or in the agent-visible Stop reason, including during a keep-alive
   turn. A Stop continuation that cannot block leaves it for the next prompt.
+  A chat that cannot be reached is tried less and less often; after
+  `agent.message_undelivered_hours` (4) its messages are `undelivered`: the
+  tries end, the sender is told once for all of them, and they go in when the
+  chat's hook runs or its tab is back.
 - `GET /api/messages/{message_id}` — `{message, thread}`. The thread is the
   connected replies between the same two participants, in ledger order.
   Only `message` includes `delivery`. Older messages default to `normal`.

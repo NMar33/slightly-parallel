@@ -119,6 +119,13 @@ def read_rows(csv_path: Path, *, strict: bool = False) -> list[dict[str, str]]:
         return list(rd)
 
 
+def read_task_row(data_root: Path, task_id: str, *, for_write: bool = False) -> dict[str, str] | None:
+    """The task's row as its file has it now, or None. The view (tasks_mutual) adds
+    the overlays' columns, but under a write lock it can be behind the file."""
+    read = read_rows_for_write if for_write else read_rows
+    return next((r for r in read(data_root / ENTITIES["task"].csv) if r.get("id") == task_id), None)
+
+
 def _damaged_csv(path: Path, line: int | None, reason: str) -> DamagedFile:
     location = f" near line {line}" if line is not None else ""
     repair = "Fix that line" if line is not None else "Fix the file"

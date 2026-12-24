@@ -541,7 +541,7 @@ _IGNORED = DebouncedHandler.IGNORED_DIRS | {GIT_BACKUP_FOLDER, DATA_BACKUP_FOLDE
 # ---------------------------------------------------------------- pieces of SQL
 
 
-def _quoted(items) -> str:
+def quoted(items) -> str:
     return "(" + ", ".join("'" + str(i).replace("'", "''") + "'" for i in sorted(items)) + ")"
 
 
@@ -568,7 +568,7 @@ _STACK_ID = f"md5_number_lower(array_to_string({_FRAMES}, chr(10)))"
 def _name_sql() -> str:
     kinds = " ".join(f"WHEN regexp_matches(base, '{rx}') THEN '{label}'" for rx, label in _NAME_KINDS)
     return (f"CASE WHEN base='' THEN '(folder)' WHEN area='catalogue' AND base LIKE '%.parquet' THEN base "
-            f"WHEN base='manifest.json' OR regexp_replace(base, '\\.lock$', '') IN {_quoted(KNOWN_FILES)} THEN base {kinds} "
+            f"WHEN base='manifest.json' OR regexp_replace(base, '\\.lock$', '') IN {quoted(KNOWN_FILES)} THEN base {kinds} "
             f"ELSE 'other*' || regexp_extract(base, '{_SUFFIXES}', 1) END")
 
 
@@ -592,7 +592,7 @@ def _watcher_sql() -> str:
         WHEN {hidden} THEN 'hidden' ELSE 'other' END AS area FROM placed),
     judged AS (SELECT message, area, {_name_sql()} AS name, mask,
         coalesce(inside AND regexp_matches(mask, '{_CHANGES}') AND NOT contains(mask, 'IN_ISDIR')
-          AND parts[-1]<>'' AND parts[1] NOT IN {_quoted(_IGNORED)} AND NOT {hidden}
+          AND parts[-1]<>'' AND parts[1] NOT IN {quoted(_IGNORED)} AND NOT {hidden}
           AND NOT (parts[1]='{chatstore.PROJECTS}' AND (coalesce(parts[3], '')='{memory}' OR coalesce(parts[5], '') IN ('{memory}', '{spool}')))
           AND NOT regexp_matches(rel, '(~|\\.swp|\\.swo|\\.tmp|\\.lock)$') AND NOT contains(parts[-1], 'sqlite'), false) AS is_record_change,
         TRY_CAST(regexp_extract(rel, '^\\.catalogue/v(\\d+)', 1) AS INTEGER) AS version FROM named)
@@ -744,19 +744,34 @@ HARM_MIN_REQUESTS = 10
 FINISHED_LIVES = f"""CREATE OR REPLACE TEMP TABLE finished AS
     SELECT * FROM (SELECT server_pid, started_at_us, lead(started_at_us) OVER (ORDER BY started_at_us) AS ended_at_us, code_version FROM ({starts_sql()}))
     WHERE ended_at_us IS NOT NULL"""
-STORE_LIVES = [
-    """DELETE FROM finished f WHERE EXISTS (SELECT 1 FROM server_lives l WHERE l.server_pid=f.server_pid AND l.started_at_us=f.started_at_us)""",
-    f"""CREATE OR REPLACE TEMP TABLE called AS
-    SELECT f.server_pid, f.started_at_us, w.record_kind, w.owner_key, w.ms, w.cpu_ms, w.cpu_scope, w.ended_at_us
-    FROM ({works_sql()}) w JOIN finished f ON w.ended_at_us>=f.started_at_us AND w.ended_at_us<f.ended_at_us
-    WHERE NOT w.is_partial AND w.ms IS NOT NULL AND w.record_kind IN ('request', 'loop', 'work')""",
-    f"""INSERT INTO life_route_prices
-    SELECT server_pid, started_at_us, record_kind, owner_key, count(*), median(ms), quantile_disc(ms, 0.95), median(cpu_ms) FILTER (cpu_scope='work')
-    FROM called WHERE ended_at_us>=started_at_us+{SETTLE_S * 1_000_000} GROUP BY ALL""",
-    f"""INSERT INTO server_lives
-    WITH harm AS (SELECT server_pid, started_at_us, minute FROM (
-        SELECT server_pid, started_at_us, ended_at_us//60000000+o AS minute, ms FROM called, range(0, {HARM_WINDOW_MINUTES}) t(o) WHERE owner_key IN {_quoted(TERMINAL_ROUTES)})
+
+
+def called_sql(lives: str, works: str) -> str:
+    """The finished works of each life of ``lives``."""
+    return f"""SELECT f.server_pid, f.started_at_us, w.record_kind, w.owner_key, w.ms, w.cpu_ms, w.cpu_scope, w.ended_at_us
+    FROM {works} w JOIN {lives} f ON w.ended_at_us>=f.started_at_us AND w.ended_at_us<f.ended_at_us
+    WHERE NOT w.is_partial AND w.ms IS NOT NULL AND w.record_kind IN ('request', 'loop', 'work')"""
+
+
+def prices_sql(called: str) -> str:
+    """The rows of ``life_route_prices`` for the works of ``called``."""
+    return f"""SELECT server_pid, started_at_us, record_kind, owner_key, count(*) AS calls, median(ms) AS p50_ms, quantile_disc(ms, 0.95) AS p95_ms,
+      median(cpu_ms) FILTER (cpu_scope='work') AS p50_cpu_ms
+    FROM {called} WHERE ended_at_us>=started_at_us+{SETTLE_S * 1_000_000} GROUP BY ALL"""
+
+
+def harm_sql(lives: str, called: str) -> str:
+    """The rows of ``server_lives`` for ``lives``."""
+    return f"""WITH harm AS (SELECT server_pid, started_at_us, minute FROM (
+        SELECT server_pid, started_at_us, ended_at_us//60000000+o AS minute, ms FROM {called}, range(0, {HARM_WINDOW_MINUTES}) t(o) WHERE owner_key IN {quoted(TERMINAL_ROUTES)})
       WHERE minute*60000000>=started_at_us+{SETTLE_S * 1_000_000} GROUP BY ALL HAVING count(*)>={HARM_MIN_REQUESTS} AND quantile_disc(ms, 0.95)>{HARM_P95_MS})
     SELECT f.server_pid, f.started_at_us, f.ended_at_us, f.code_version,
-      (SELECT count(*) FROM harm h WHERE h.server_pid=f.server_pid AND h.started_at_us=f.started_at_us AND h.minute*60000000<f.ended_at_us) FROM finished f""",
+      (SELECT count(*) FROM harm h WHERE h.server_pid=f.server_pid AND h.started_at_us=f.started_at_us AND h.minute*60000000<f.ended_at_us) AS harm_minutes FROM {lives} f"""
+
+
+STORE_LIVES = [
+    """DELETE FROM finished f WHERE EXISTS (SELECT 1 FROM server_lives l WHERE l.server_pid=f.server_pid AND l.started_at_us=f.started_at_us)""",
+    f"CREATE OR REPLACE TEMP TABLE called AS {called_sql('finished', f'({works_sql()})')}",
+    f"INSERT INTO life_route_prices {prices_sql('called')}",
+    f"INSERT INTO server_lives {harm_sql('finished', 'called')}",
 ]

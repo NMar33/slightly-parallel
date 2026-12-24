@@ -54,6 +54,7 @@ import time
 from collections import deque
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -924,6 +925,68 @@ _crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | Non
 _crumb_listings: dict[str, dict[str, tuple[tuple[int, int, int], float, list[str]]]] = {}
 _crumb_lock = threading.Lock()
 
+
+@dataclass(frozen=True)
+class WatchedRead:
+    """One read begun: complete, or only of what the file watcher reported."""
+
+    generation: int
+    began: float
+    quick: bool
+    touched: frozenset[str]
+
+
+@dataclass
+class WatchedReads:
+    """What the reads of one set of files last saw. The file watcher reports
+    changes into ``touched``, and a quick read looks at those only. A read that
+    comes COLD_S after the last complete one is complete: it makes up for a
+    lost event. The caller holds its own lock around each call."""
+
+    generation: int = 0               # counts the reads whose view was kept
+    complete_at: float | None = None  # monotonic time of the last read that looked at everything
+    complete_due: bool = False        # the next read looks at everything
+    touched: set[str] = field(default_factory=set)   # paths the watcher reported
+
+    COLD_S = 30.0
+
+    def begin(self, now: float, quick: bool, known: Any = None) -> WatchedRead:
+        """``quick``: the caller would take a quick read. A report of a path
+        that is not in ``known`` makes the read complete."""
+        touched, self.touched = frozenset(self.touched), set()
+        quick = (quick and not self.complete_due and self.complete_at is not None
+                 and now - self.complete_at < self.COLD_S and (known is None or touched <= known))
+        if not quick:
+            self.complete_due = False
+        return WatchedRead(self.generation, now, quick, touched)
+
+    def keep(self, read: WatchedRead) -> bool:
+        """May this read's view replace the kept one? Not when another read
+        overtook it: it would put back what that one had just replaced."""
+        if self.generation != read.generation:
+            return False
+        self.generation += 1
+        if not read.quick:
+            self.complete_at = read.began
+        return True
+
+    def give_back(self, read: WatchedRead) -> None:
+        """The read was not kept: the next one looks at what this one was told of."""
+        self.touched |= read.touched
+        if not read.quick:
+            self.complete_due = True
+
+
+_crumb_reads: dict[str, WatchedReads] = {}
+
+
+def crumb_file_changed(path: str) -> None:
+    """The file watcher saw a file of ``.sessions/<folder>/`` change: the next
+    poll looks into that folder. Called from the watcher's thread."""
+    folder = os.path.dirname(path)
+    with _crumb_lock:
+        _crumb_reads.setdefault(os.path.dirname(folder), WatchedReads()).touched.add(folder)
+
 WHY_MARKED_ELSEWHERE = "the chat does not run in this terminal (a mark on another tab's screen says where it runs)"
 WHY_AMBIGUOUS_MARK = "more than one chat holds a live mark on this terminal"
 WHY_TURN_UNTYPED = "the chat's tab was matched from a prompt on its screen, which is used for display only"
@@ -990,6 +1053,7 @@ def process_breadcrumbs(
     *,
     cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]]] | None = None,
     clock: Callable[[], float] | None = None,
+    watched: bool = False,
 ) -> list[dict[str, Any]]:
     """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
     written by the capture hook on each prompt): its agent, when, and the
@@ -999,7 +1063,10 @@ def process_breadcrumbs(
     POSIX either one moves its folder's time: a folder that did not move is
     neither listed again nor its files looked at. The tab list asks for all
     of them every few seconds, and each look waits for the interpreter while
-    another thread computes."""
+    another thread computes.
+
+    ``watched``: a page's poll while the file watcher runs. It looks only at
+    the folders the watcher reported, and at all of them as WatchedReads says."""
     store = _crumb_cache if cache is None else cache
     listings = _crumb_listings if store is _crumb_cache and os.name == "posix" else None
     now_fn = _crumb_clock if clock is None else clock
@@ -1007,15 +1074,27 @@ def process_breadcrumbs(
     with _crumb_lock:
         known = store.get(base, {})
         listed_before = listings.get(base, {}) if listings is not None else {}
+        reads = _crumb_reads.setdefault(base, WatchedReads()) if listings is not None else WatchedReads()
+        read = reads.begin(time.monotonic(), watched and listings is not None and base in listings)
     listed_now: dict[str, tuple[tuple[int, int, int], float, list[str]]] = {}
     seen: dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]] = {}
     out: list[dict[str, Any]] = []
     try:
-        with os.scandir(base) as listed:
-            folders = [entry.path for entry in listed if entry.is_dir()]
+        if read.quick:
+            folders = [*listed_before, *(read.touched - listed_before.keys())]
+        else:
+            with os.scandir(base) as listed:
+                folders = [entry.path for entry in listed if entry.is_dir()]
     except OSError:
         folders = []
     for folder in folders:
+        if read.quick and folder not in read.touched and all(path in known for path in listed_before[folder][2]):
+            listed_now[folder] = listed_before[folder]
+            for path in listed_before[folder][2]:
+                seen[path] = known[path]
+                if (crumb := known[path][2]) is not None:
+                    out.append({**crumb, "pids": list(crumb["pids"])})
+            continue
         try:
             if listings is not None:
                 at = os.stat(folder)
@@ -1053,9 +1132,12 @@ def process_breadcrumbs(
             if crumb is not None:
                 out.append({**crumb, "pids": list(crumb["pids"])})
     with _crumb_lock:
-        store[base] = seen
-        if listings is not None:
-            listings[base] = listed_now
+        if not reads.keep(read):
+            reads.give_back(read)
+        else:
+            store[base] = seen
+            if listings is not None:
+                listings[base] = listed_now
     return out
 
 

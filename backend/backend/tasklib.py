@@ -24,7 +24,7 @@ from . import app_settings, hookshared, limits, mcp_args, taskreview, thinklib, 
 from .actors import HOUSE_ACTORS as _HOUSE_ACTORS
 from .actors import AGENT_REFUSED, identity_of, refuse_agent
 from .answers import create_answer, not_found
-from .csvio import as_int, read_rows, read_rows_for_write, rewrite_rows
+from .csvio import as_int, read_rows, read_rows_for_write, read_task_row, rewrite_rows
 from .date_utils import now_iso
 from .db import ViewStore
 from .docs_md import build_detail, resolve_under
@@ -724,7 +724,7 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
     decides the column and the lane: ``#task`` → the `agent` column,
     ``#now`` → `doing`, ``#now-todo`` and the rest → that column, with the
     lane named in braces or #now's own. A #now task's text is the
-    operator's message itself: the agent sends the title and tags only.
+    operator's message itself: the agent sends the title, tags and status.
     """
     agent = identity_of(body)
     if agent in _HOUSE_ACTORS:
@@ -769,14 +769,14 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
     if command == "now" and status != column:
         why.add(
             f"the operator's #now puts this task in `{column}`",
-            f"send status \"{column}\" (or none), not {status!r}", code="status", field="status",
+            f"send status \"{column}\", not {status!r}", code="status", field="status",
         )
     if command == "now":
         if str(body.get("description") or "").strip():
             why.add(
                 ("the operator's #now already has its card and keeps the operator's message"
                  if enrich_now else "a #now task's text is the operator's message, kept as it was written"),
-                "send the title and tags only; the server writes the message in as the text",
+                f"send the title, tags and status \"{column}\", no description; the server writes the message in as the text",
                 code="own_card", field="description",
             )
         body["description"] = message
@@ -952,7 +952,7 @@ def _legacy_now_matches(task: dict, body: dict) -> bool:
 def _unfinished_now(store: ViewStore, attempt: CreateAttempt, body: dict) -> tuple[dict | None, bool]:
     """Find an accepted row still owed its history, or a pre-row attempt."""
     task_id = attempt.target
-    task = next((r for r in read_rows(store.data_root / ENTITIES["task"].csv) if r.get("id") == task_id), None)
+    task = read_task_row(store.data_root, task_id)
     if task is None:
         if not attempt.matches():
             return None, False

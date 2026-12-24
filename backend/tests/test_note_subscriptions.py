@@ -824,7 +824,7 @@ def test_delivery_status_and_feed_do_constant_file_reads_for_many_notes(
         notelib.comment(store, nid, {"text": f"Pending comment on {nid}", "request_id": f"req-p-{nid}"})
 
     counts = {"read_rows": 0, "chat_meta": 0, "find": 0, "find_many": 0}
-    real_read_rows = notesubs.read_rows
+    real_read_rows, real_read_task_row = notesubs.read_rows, notesubs.read_task_row
     real_chat_meta = notesubs.msgdeliver.chat_meta
     real_find = msgledger.find
     real_find_many = msgledger.find_many
@@ -832,6 +832,10 @@ def test_delivery_status_and_feed_do_constant_file_reads_for_many_notes(
     def spy_read_rows(path: Path, *args, **kwargs):
         counts["read_rows"] += 1
         return real_read_rows(path, *args, **kwargs)
+
+    def spy_read_task_row(*args, **kwargs):
+        counts["read_rows"] += 1  # one task's row costs a read of the whole file
+        return real_read_task_row(*args, **kwargs)
 
     def spy_chat_meta(data_root: Path, agent_id: str):
         counts["chat_meta"] += 1
@@ -846,6 +850,7 @@ def test_delivery_status_and_feed_do_constant_file_reads_for_many_notes(
         return real_find_many(*args, **kwargs)
 
     monkeypatch.setattr(notesubs, "read_rows", spy_read_rows)
+    monkeypatch.setattr(notesubs, "read_task_row", spy_read_task_row)
     monkeypatch.setattr(notesubs.msgdeliver, "chat_meta", spy_chat_meta)
     monkeypatch.setattr(msgledger, "find", spy_find)
     monkeypatch.setattr(msgledger, "find_many", spy_find_many)

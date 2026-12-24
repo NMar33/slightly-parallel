@@ -75,6 +75,11 @@ RECEIPT_BATCH_ROWS = 64
 WAIT_MINUTES_DEFAULT = 5
 WAIT_MINUTES_MAX = 1440
 WAIT_REMINDER_S = 30 * 60
+#: A message to a chat out of reach is undelivered after this long: the server
+#: stops trying, tells its sender once, and hands it over when the chat is back.
+UNDELIVERED_HOURS_DEFAULT = 4
+UNDELIVERED_HOURS_MAX = 24
+UNDELIVERED = "undelivered"
 _STORAGE_COLUMNS = messagedb.FIELDS
 COLUMNS = _STORAGE_COLUMNS[:-1]
 _RETURN_KEY = "_return_key"
@@ -863,7 +868,9 @@ def _observation(root, folder, where, args, kind, *, timeout: float | None = Non
             changes = {key: row[key] for key in _HOOK_FIELDS if row[key] != before[row["id"]][key]}
             if not changes:
                 continue
-            event = "reminder" if kind == "waiting" and "wait_reminded_at" in changes else kind
+            event = kind
+            if kind == "waiting" and "wait_reminded_at" in changes:
+                event = UNDELIVERED if row["wait_reason"] == UNDELIVERED else "reminder"
             receipt = dict(id=row["id"], attempt=row["attempt"], kind=event, changes=changes)
             directory.mkdir(exist_ok=True)
             path = directory / f"{time.time_ns()}-{secrets.token_hex(4)}.json"
@@ -923,7 +930,7 @@ def _apply_receipts(root, files):
                 if row is None or row["attempt"] != attempt:
                     log.warning("unmatched message receipt %s", path)
                     continue
-                if kind in ("waiting", "reminder"):
+                if kind in ("waiting", "reminder", UNDELIVERED):
                     valid = row["from_agent"] == actor and changes.keys() <= {"wait_reported_at", "wait_reminded_at"}
                 elif kind == "stray":
                     valid = (actor != row["to_agent"] and "strayed" in changes
@@ -1350,18 +1357,56 @@ WAIT_REASONS = {
     "stall_offline": ("there is no network", "check the machine’s network; the agents go on when it is back"),
     "stall_draft_stuck": ("a draft blocks delivery and could not be moved cleanly", "send or clear the draft, or check draft delivery settings"),
     "stall_asleep": ("the recipient sleeps", "wake it with a line in its terminal"),
+    UNDELIVERED: ("not delivered: the recipient cannot be reached", "open the chat; its messages go in by themselves"),
 }
 
 
-def _wait_seconds(data_root: Any) -> int:
+def _agent_setting(data_root: Any, name: str, default: int, most: int) -> int:
     """Shared by the server and path-loaded hooks, including older settings files."""
     try:
-        value = json.loads((Path(data_root) / "settings.json").read_text(encoding="utf-8-sig"))["agent"]["message_wait_minutes"]
+        value = json.loads((Path(data_root) / "settings.json").read_text(encoding="utf-8-sig"))["agent"][name]
     except (OSError, ValueError, KeyError, TypeError):
-        value = WAIT_MINUTES_DEFAULT
-    if type(value) is not int or not 1 <= value <= WAIT_MINUTES_MAX:
-        value = WAIT_MINUTES_DEFAULT
-    return value * 60
+        return default
+    return value if type(value) is int and 1 <= value <= most else default
+
+
+def _wait_seconds(data_root: Any) -> int:
+    return _agent_setting(data_root, "message_wait_minutes", WAIT_MINUTES_DEFAULT, WAIT_MINUTES_MAX) * 60
+
+
+def undelivered_hours(data_root: Any) -> int:
+    return _agent_setting(data_root, "message_undelivered_hours", UNDELIVERED_HOURS_DEFAULT, UNDELIVERED_HOURS_MAX)
+
+
+def long_waiting(data_root: Any, rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Those of these messages that waited the whole time after which one is
+    undelivered: until now, or until they were delivered."""
+    limit = undelivered_hours(data_root) * 3600
+    now = _shared.now_epoch()
+    ages = ((row, _shared.epoch_of(row["sent_at"]), _shared.epoch_of(row["delivered_at"]) or now) for row in rows)
+    return [row for row, sent, until in ages if sent is not None and until - sent >= limit]
+
+
+def undelivered_since(data_root: Any, agent_id: str) -> str:
+    """When the oldest undelivered message to this chat was sent; '' with none."""
+    if not ledger_path(data_root).is_file():
+        return ""
+    with messagedb.connection(data_root) as db:
+        found = db.execute(f"SELECT MIN(sent_at) FROM messages WHERE {messagedb.PENDING} AND to_agent=? AND wait_reason=?",
+                           (agent_id, UNDELIVERED)).fetchone()
+    return found[0] or ""
+
+
+def late_note(data_root: Any, rows: list[dict[str, str]]) -> str:
+    """What the recipient is told of messages that come after hours undelivered."""
+    late = long_waiting(data_root, rows)
+    if not late:
+        return ""
+    oldest = min(_shared.epoch_of(row["sent_at"]) or 0 for row in late)
+    hours = int((_shared.now_epoch() - oldest) // 3600)
+    count = "1 message" if len(late) == 1 else f"{len(late)} messages, the oldest"
+    return (f"{count} sent {hours} h ago, while this chat could not be reached: {', '.join(row['id'] for row in late)}. "
+            "They may be out of date: check with the sender before acting on them.")
 
 
 def _wait_code(row: dict[str, str], now: datetime) -> str:
@@ -1445,6 +1490,7 @@ def claim_wait_notices(data_root: Any, sender: str, folder=None, *, timeout: flo
     due: list[dict[str, str]] = []
     at = _shared.now_epoch()
     cutoff = at - _wait_seconds(data_root)
+    limit = undelivered_hours(data_root) * 3600
     now = datetime.fromtimestamp(at)
     stamp = now.astimezone().isoformat()
 
@@ -1458,6 +1504,15 @@ def claim_wait_notices(data_root: Any, sender: str, folder=None, *, timeout: flo
         for row in rows:
             if row["from_agent"] != sender or not _overdue(row, cutoff):
                 continue
+            if row["wait_reason"] == UNDELIVERED:
+                # Told once, when its time is over; one sent to a chat already
+                # out of reach said so in the answer to its sender.
+                over = (_shared.epoch_of(row["sent_at"]) or 0) + limit
+                if at < over or (_shared.epoch_of(row["wait_reminded_at"]) or 0) >= over:
+                    continue
+                row["wait_reminded_at"] = stamp
+                due.append({**_wait_view(row, now), "reason": UNDELIVERED})
+                continue
             earlier = _shared.epoch_of(row["wait_reported_at"])
             if earlier is None:
                 row["wait_reported_at"] = stamp
@@ -1467,6 +1522,21 @@ def claim_wait_notices(data_root: Any, sender: str, folder=None, *, timeout: flo
                 continue
             due.append(_wait_view(row, now))
     return due
+
+
+def wait_notices(data_root: Any, claimed: list[dict[str, str]]) -> list[str]:
+    """The claimed notices as lines: one for each message that waits, and one
+    for all that are undelivered."""
+    lost: dict[str, list[str]] = {}
+    for row in claimed:
+        if row["reason"] == UNDELIVERED:
+            lost.setdefault(row["to_agent"], []).append(row["id"])
+    lines = [wait_notice(row) for row in claimed if row["reason"] != UNDELIVERED]
+    if lost:
+        chats = "; ".join(f"{agent} ({len(ids)}: {', '.join(ids)})" for agent, ids in lost.items())
+        lines.append(f"[slightly-parallel] not delivered in {undelivered_hours(data_root)} h, the recipient cannot be reached: {chats}. "
+                     f"The messages are kept and go in when the chat is back. To clear: {WAIT_REASONS[UNDELIVERED][1]}.")
+    return lines
 
 
 def wait_notice(row: dict[str, str]) -> str:

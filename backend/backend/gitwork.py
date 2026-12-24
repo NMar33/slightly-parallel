@@ -487,27 +487,13 @@ def forget() -> None:
 
 
 def head(repo: Path) -> str:
-    """HEAD's sha, read from the repository's own files when they say it
-    plainly; git answers when they do not (a packed ref, a worktree).
+    """HEAD's sha, read from the repository's own files (head_commit: a linked
+    worktree and a packed ref too); git answers when they do not say it.
 
     Every session's turns ask for it, and a process per ask made the whole
     history — 261 sessions — a three-second request.
     """
-    dot = repo / ".git"
-    try:
-        if dot.is_dir():
-            ref = (dot / "HEAD").read_text(encoding="utf-8").strip()
-            if ref.startswith("ref: "):
-                target = dot / ref[5:]
-                if target.is_file():
-                    sha = target.read_text(encoding="utf-8").strip()
-                    if len(sha) in (40, 64):
-                        return sha
-            elif len(ref) in (40, 64):
-                return ref
-    except (OSError, UnicodeDecodeError):
-        pass
-    return (git(repo, "rev-parse", "HEAD") or "").strip()
+    return head_commit(repo)[1] or (git(repo, "rev-parse", "HEAD") or "").strip()
 
 
 def cached_history_count(repo: Path) -> int | None:

@@ -286,6 +286,9 @@ class DebouncedHandler(FileSystemEventHandler):
         and is never worked out again from the file's path."""
         for path in (event.src_path, getattr(event, "dest_path", "")):
             name = os.fsdecode(path) if path else ""
+            if os.path.basename(os.path.dirname(os.path.dirname(name))) == ".sessions":
+                from .tablink import crumb_file_changed
+                crumb_file_changed(name)
             if os.path.basename(name) == "meta.json" and os.path.basename(os.path.dirname(os.path.dirname(name))) == "chats":
                 from .termlib import link_file_changed
                 link_file_changed(name)
@@ -293,12 +296,21 @@ class DebouncedHandler(FileSystemEventHandler):
                     from . import tablink
                     tablink.meta_changed(self._root, name, write_gate=getattr(self, "_write_gate", None))   # a mark waiting in it is looked for on the tabs' screens
 
+    def _chat_folder_changed(self, event: FileSystemEvent) -> None:
+        """A new folder of breadcrumbs: its first file may come before the
+        observer watches it, and then has no event of its own."""
+        name = os.fsdecode(event.src_path)
+        if event.event_type != "modified" and os.path.basename(os.path.dirname(name)) == ".sessions":
+            from .tablink import crumb_file_changed
+            crumb_file_changed(os.path.join(name, "new"))
+
     def on_any_event(self, event: FileSystemEvent) -> None:  # type: ignore[override]
         if event.event_type not in self.CHANGES:
             return
         if listener := getattr(self, "terminal_views", None):
             listener(event)
         if event.is_directory:
+            self._chat_folder_changed(event)
             # A folder's own "modified" says nothing a child's event does not
             # say (created, deleted, moved all pass below), and on Windows
             # NTFS writes a child's times into the folder when a read handle
@@ -414,6 +426,9 @@ class Watcher:
             obs = PollingObserver(timeout=POLLING_TIMEOUT_S)
             self._start_observer(obs)
         self._observer = obs
+        if self.recursive:
+            from .termlib import watch_links
+            watch_links(self.path, obs.is_alive)
         log.info("watching %s (recursive=%s, %s)", self.path, self.recursive, type(obs).__name__)
 
     def _start_observer(self, obs: BaseObserver) -> None:
@@ -431,6 +446,9 @@ class Watcher:
         self._handler.close()
         if self._observer is None:
             return
+        if self.recursive:
+            from .termlib import watch_links
+            watch_links(self.path, None)
         self._observer.stop()
         self._observer.join(timeout=OBSERVER_JOIN_TIMEOUT_S)
         self._observer = None

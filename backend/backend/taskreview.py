@@ -21,7 +21,7 @@ from . import actors, backup, csvio, docs_md, evidence_items, gitwork, limits
 from . import msgdeliver, msgledger, notelib, nowlib, taskevents, taskretry, turns, writekeys
 from .actors import HOUSE_ACTORS, identity_of, is_agent
 from .answers import not_found
-from .csvio import as_int, read_rows, read_rows_for_write, rewrite_rows
+from .csvio import as_int, read_rows, read_rows_for_write, read_task_row, rewrite_rows
 from .date_utils import now_iso, today_yymm_dd
 from .entities import (
     CONTROL_CENTER_BATCH_COLUMNS,
@@ -1133,10 +1133,7 @@ def _validate_op_record(record: Any, expected_task_id: str, filename: str) -> di
 
 
 def _board_sync_guard_landed(data_root: Path, task_id: str, guard: dict[str, Any]) -> bool:
-    task_row = next(
-        (r for r in read_rows_for_write(data_root / ENTITIES["task"].csv) if r.get("id") == task_id),
-        None,
-    )
+    task_row = read_task_row(data_root, task_id, for_write=True)
     if task_row is None:
         return False
     if "done_move" in guard:
@@ -2094,7 +2091,7 @@ def _adopt_pending_chat_marks(store: "ViewStore") -> None:
 def _probe_task_git_outside_lock(store: "ViewStore", task_id: str) -> gitwork.TaskGitProbe | None:
     """Run targeted bounded git verification for task_id BEFORE acquiring task_domain.lock."""
     root = store.data_root
-    task_row = next((r for r in read_rows(root / ENTITIES["task"].csv) if r.get("id") == task_id), None)
+    task_row = read_task_row(root, task_id)
     if task_row is None:
         return None
     code = str(task_row.get("project") or "")
@@ -4105,7 +4102,7 @@ def flush_review_outbox(
     csv_path = root / ent.csv
 
     with acquire_task_domain_lock(root):
-        row = next((r for r in read_rows_for_write(csv_path) if r.get("id") == task_id), None)
+        row = read_task_row(root, task_id, for_write=True)
         task_project = str((row or {}).get("project") or "")
         entries = list(pending_messages(row)) if row is not None else []
 
@@ -4444,10 +4441,9 @@ def stage_board_operator_sync_intent(
 
         src_row = prior_row
         if src_row is None:
-            src_row = next(
-                (r for r in read_rows_for_write(store.data_root / ENTITIES["task"].csv) if r.get("id") == task_id),
-                {"id": task_id},
-            )
+            src_row = read_task_row(store.data_root, task_id, for_write=True)
+            if src_row is None:
+                src_row = {"id": task_id}
         if state_rows:
             latest = max(state_rows, key=lambda r: as_int(r.get("seq")))
         else:

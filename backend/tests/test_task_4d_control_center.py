@@ -725,6 +725,7 @@ def test_g_4d_priority_tags_looping_review_and_human_attention_rules(tmp_path: P
                 "created_date": "2612-10",
                 "created_time": "10:15",
                 "title": "Agent internal refactor",
+                "status": "agent",
                 "tags": "ag_debt",
             },
         )

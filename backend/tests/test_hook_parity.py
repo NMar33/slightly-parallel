@@ -370,7 +370,8 @@ def test_now_with_a_column_is_one_command_with_its_own_notice(tmp_path) -> None:
     assert cap.open_turn("the login drops, look later #now-todo")["commands"] == ["now-todo"]
     note = capture.format_signals({"commands": ["now-todo"]})
     assert "#now-todo — the skill write-a-task" in note and "status todo" in note and "not started" in note
-    assert "title and tags only" in capture.format_signals({"commands": ["now"]})
+    assert "title, tags and status todo, no description" in note and "status agent, with a description" in note
+    assert "title, tags and status doing, no description" in capture.format_signals({"commands": ["now"]})
 
 
 def test_done_notice_shows_confirmed_tasks_and_doubt_with_the_copyable_command(monkeypatch) -> None:

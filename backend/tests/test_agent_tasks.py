@@ -262,7 +262,7 @@ def test_now_with_a_lane_and_the_lane_from_settings(tmp_path: Path) -> None:
 def test_a_now_task_text_written_by_the_agent_is_refused(tmp_path: Path) -> None:
     c = _board(tmp_path / "data", "#now fix the login timeout, it drops after ten minutes")
     r = _post(c, expect=422)            # the helper sends a description of its own
-    assert "operator's message" in r["detail"] and "title and tags only" in r["detail"]
+    assert "operator's message" in r["detail"] and 'title, tags and status "doing", no description' in r["detail"]
     c.__exit__(None, None, None)
 
 

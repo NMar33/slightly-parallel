@@ -200,7 +200,8 @@ def send_message(request: Request, body: SendBody | dict, *, return_key: str = "
     if typed:
         msgdeliver.clear_backoff(root, to)
     else:
-        msgdeliver.track_waiting(root, {row["id"]: msgdeliver.delivery_wait_reason(root, to, why)})
+        reason, why = msgdeliver.refused_when_sent(root, to, why)
+        msgdeliver.track_waiting(root, {row["id"]: reason})
     row = msgledger.find(root, row["id"]) or row
     return _send_result(row, typed, why)
 
@@ -243,7 +244,8 @@ def inbox(request: Request, body: Annotated[InboxBody, Depends(_inbox_body)],
     if got.get("unread"):
         from ..agentops.observations import attach
         attach(request.app.state.store, who, got)
-    return {**got, "how_to_reply": "MCP tool message {to: <from_agent>, text, reply_to: <id>}"}
+    late = msgledger.late_note(_root(request), got["unread"])
+    return {**got, **({"late": late} if late else {}), "how_to_reply": "MCP tool message {to: <from_agent>, text, reply_to: <id>}"}
 
 
 @router.get("/api/messages")

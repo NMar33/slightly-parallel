@@ -1185,16 +1185,17 @@ def render():
         col_1 = 3 + cur_c
     else:  # opencode
         box_w = 60
-        out.append("  OpenCode synthetic TUI\r\n\r\n")
+        # An empty row above the text and one below it, as OpenCode 1.19.3 draws at every size.
+        out.append("  OpenCode synthetic TUI\r\n\r\n  ┃\r\n")
         for i, ln in enumerate(lines):
             if i == 0 and len(lines) == 1 and ln == "":
                 out.append("  ┃  \x1b[2mAsk anything...\x1b[0m\r\n")
             else:
                 out.append("  ┃  " + ln + "\r\n")
-        out.append("  ┃  Build · Model-X\r\n")
+        out.append("  ┃\r\n  ┃  Build · Model-X\r\n")
         out.append("  ╹" + "▀" * box_w + "\r\n")
         out.append("   /demo ctrl+p commands")
-        row_1 = 3 + cur_r
+        row_1 = 4 + cur_r
         col_1 = 6 + cur_c
     out.append(f"\x1b[{row_1};{col_1}H")
     sys.stdout.write("".join(out))
@@ -1260,6 +1261,12 @@ try:
             if pending.startswith("\x1b[B"):  # Down
                 if cur_r + 1 < len(lines):
                     cur_r += 1
+                    cur_c = min(cur_c, len(lines[cur_r]))
+                pending = pending[3:]
+                continue
+            if pending.startswith("\x1b[A"):  # Up
+                if cur_r > 0:
+                    cur_r -= 1
                     cur_c = min(cur_c, len(lines[cur_r]))
                 pending = pending[3:]
                 continue
@@ -1601,16 +1608,15 @@ def test_real_tmux_draft_stuck_and_two_consecutive_force_deliveries(tmp_path, mo
         notice = draftdelivery.force_delivery_notice(tmp_path)
         assert notice == {"agent_id": agent, "minutes": 45}
 
-        # Automatic restore pastes best-effort copy and archives lossy copy so t*.json is cleared!
-        [(w_sid, auto)] = draftdelivery.awaiting_automatic_restore(tmp_path)
-        assert w_sid == sid
-        assert msgdeliver.restore_draft(tmp_path, sid, automatic=auto) is True
+        # The copy stands among the saved drafts, holds nothing back and is never pasted by itself.
+        assert draftdelivery.awaiting_automatic_restore(tmp_path) == []
         assert draftdelivery.saved(tmp_path, sid) is None
         recs1 = draftdelivery.recoveries(tmp_path)
-        assert len(recs1) == 1 and recs1[0]["lossy"] is True and recs1[0]["restored"] is True
+        assert len(recs1) == 1 and recs1[0]["lossy"] is True and recs1[0]["restored"] is False
         assert recs1[0]["terminal_id"] == sid
+        assert (draftdelivery.read_recovery(tmp_path, recs1[0]["id"]) or {})["text"] == multi1
 
-        # Confirm agy (and all tools) is still alive with the pasted draft back in the composer!
+        # Confirm agy (and all tools) is still alive.
         pane_after = msgdeliver._pane(tmp_path, sid)
         assert pane_after is not None and pane_after["dead"] == "0"
 
@@ -1618,15 +1624,16 @@ def test_real_tmux_draft_stuck_and_two_consecutive_force_deliveries(tmp_path, mo
         draftdelivery.dismiss_force_notice(tmp_path)
         assert draftdelivery.force_delivery_notice(tmp_path) is None
 
-        # SECOND consecutive force delivery WITHOUT dismissing the first lossy copy!
-        # Since operator_revision and the restored draft frame stayed unchanged past the 45-min threshold,
-        # the second message force-delivers without waiting another 45 minutes and without blocking on copy #1.
+        # SECOND consecutive force delivery WITHOUT dismissing the first lossy copy: copy #1 blocks nothing.
+        assert termlib.tmux(tmp_path, "load-buffer", "-b", "ext", "-", input=multi1 + " и ещё").returncode == 0
+        assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "ext", "-t", pane_id).returncode == 0
+        time.sleep(0.15)
         msg2 = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent, text="second force")
         clock[0] = 5000.0
+        assert msgdeliver.try_delivery(tmp_path, msg2["id"]) == (False, msgdeliver.WHY_INPUT)
+        clock[0] += 45 * 60 + 5
         ok2, why2 = msgdeliver.try_delivery(tmp_path, msg2["id"])
         assert ok2 and why2 == "", f"second force delivery failed on {tool}: {why2}"
-        [(w_sid2, auto2)] = draftdelivery.awaiting_automatic_restore(tmp_path)
-        assert msgdeliver.restore_draft(tmp_path, sid, automatic=auto2) is True
 
         # Both unseen lossy copies survive side by side, and the one-time notice stays dismissed!
         recs2 = draftdelivery.recoveries(tmp_path)
@@ -1642,31 +1649,63 @@ def test_real_tmux_draft_stuck_and_two_consecutive_force_deliveries(tmp_path, mo
         cleanup()
 
 
-def test_screen_draft_rejects_dim_placeholders_markers_trailing_spaces_and_near_edge():
-    """Tool suggestions (dim), markers ([Image]/[Pasted]), trailing invisible spaces,
-    and right-edge lines are never treated as 100% lossless screen drafts."""
+def test_screen_draft_is_one_row_seen_in_full_wherever_the_cursor_is():
+    """Tool suggestions (dim), markers ([Image]/[Pasted]), right-edge lines and a field
+    higher than one row are never taken for a one-line draft."""
     rule = "─" * 40
+
+    def agy(line: str, below: str = "") -> str:
+        return f"{rule}\n> {line}\n{below}{rule}\n? for shortcuts"
+
+    def codex(line: str, below: str = "") -> str:
+        return f"\x1b[2m{rule}\x1b[0m\n› {line}\n{below}\x1b[2m{rule}\x1b[0m\n  stub-model · /demo\n  \x1b[1m?\x1b[0m for shortcuts"
+
+    def opencode(*lines: str) -> str:
+        bar = "\x1b[38;5;33m┃\x1b[0m  "
+        return "\n".join([*(bar + line for line in lines), bar, "\x1b[38;5;33m╹\x1b[0m" + "▀" * 38])
+
     # 1. Dim suggestion in Claude/Antigravity -> NOT a draft (None).
-    dim_screen = f"{rule}\n> \x1b[2mTry asking something\x1b[0m\n{rule}\n? for shortcuts"
-    assert msgdeliver._screen_draft(dim_screen, "antigravity", 1, 2, 40) is None
-    # 2. Normal Cyrillic single-line draft with cursor at exact end -> (text, True).
-    ok_screen = f"{rule}\n> abвг\n{rule}\n? for shortcuts"
-    assert msgdeliver._screen_draft(ok_screen, "antigravity", 1, 6, 40) == ("abвг", True)
-    # 3. Cursor beyond visible text (trailing space) -> complete=False.
-    assert msgdeliver._screen_draft(ok_screen, "antigravity", 1, 7, 40) == ("abвг", False)
-    # 3b. Cursor inside line (cannot rule out trailing spaces) -> complete=False on all tools.
-    spaced_agy = f"{rule}\n> abвг  \n{rule}\n? for shortcuts"
-    assert msgdeliver._screen_draft(spaced_agy, "antigravity", 1, 4, 40) == ("abвг", False)
-    spaced_cx = f"\x1b[2m{rule}\x1b[0m\n› abвг  \n\x1b[2m{rule}\x1b[0m\n  stub-model · /demo\n  \x1b[1m?\x1b[0m for shortcuts"
-    assert msgdeliver._screen_draft(spaced_cx, "codex", 1, 4, 40) == ("abвг", False)
-    assert msgdeliver._screen_draft(spaced_cx, "codex", 1, 6, 40) == ("abвг", True)
-    spaced_oc = (
-        "\x1b[38;5;33m┃\x1b[0m  abвг  \n"
-        "\x1b[38;5;33m┃\x1b[0m  \n"
-        "\x1b[38;5;33m╹\x1b[0m" + "▀" * 38
-    )
-    assert msgdeliver._screen_draft(spaced_oc, "opencode", 0, 5, 40) == ("abвг", False)
-    assert msgdeliver._screen_draft(spaced_oc, "opencode", 0, 7, 40) == ("abвг", True)
+    assert msgdeliver._screen_draft(agy("\x1b[2mTry asking something\x1b[0m"), "antigravity", 1, 2, 40) is None
+    # 2. One row -> (text, True) at its end, inside it, and past it, where spaces are that nobody sees.
+    for column in (3, 4, 6, 8):
+        assert msgdeliver._screen_draft(agy("abвг"), "antigravity", 1, column, 40) == ("abвг", True)
+        assert msgdeliver._screen_draft(codex("abвг  "), "codex", 1, column, 40) == ("abвг", True)
+        assert msgdeliver._screen_draft(opencode("", "abвг", ""), "opencode", 1, 3 + column, 40) == ("abвг", True)
+    # 2b. Nothing seen and the cursor past the start: so many spaces, and nothing else.
+    assert msgdeliver._screen_draft(agy(""), "antigravity", 1, 4, 40) == ("  ", True)
+    assert msgdeliver._screen_draft("\n".join(REAL_CODEX_SPACE), "codex", 1, 3, 80) == (" ", True)
+    assert msgdeliver._screen_draft(opencode("", "", ""), "opencode", 1, 4, 40) == (" ", True)
+    # 3. A row more, though it shows nothing -> not one line.
+    for tool, screen, row, column in (
+        ("antigravity", agy("abвг", "  \n"), 1, 6), ("codex", codex("abвг", "\n"), 1, 6), ("codex", codex("", "\n"), 1, 3),
+        ("opencode", opencode("", "abвг", "", ""), 1, 9), ("opencode", opencode("", "", "abвг", ""), 2, 9),
+        ("opencode", opencode("", "", "abвг", "", ""), 2, 9), ("opencode", opencode("", "", "", ""), 1, 6),
+        # OpenCode always has its two empty rows; without them the field is not the one known.
+        ("opencode", opencode("abвг"), 0, 9), ("opencode", opencode("", "abвг"), 1, 9),
+    ):
+        got = msgdeliver._screen_draft(screen, tool, row, column, 40)
+        assert got is None or got[1] is False, (tool, screen)
+    # Codex, a rule in the chat right above a field without rules, and a field whose lower rule is off the screen.
+    status = "\x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/demo\x1b[39m"
+    for above in ("  " + "─" * 30, "─" * 20, "─" * 80):
+        frame = "\n".join([above, "› first line", " ", " ", f"  {status}"])
+        got = msgdeliver._screen_draft(frame, "codex", 1, 4, 80)
+        assert got is None or got[1] is False, above
+    inner = "  " + "─" * 25
+    for above, below in (("  " + "─" * 30, [" ", f"  {status}"]), ("─" * 80, ["─" * 80, f"  {status}"]), ("─" * 80, [])):
+        frame = "\n".join([above, "› first line", "  second line", inner, "  fourth line", *below])
+        got = msgdeliver._screen_draft(frame, "codex", 2, 13, 80)
+        assert got == ("first line\nsecond line\n" + "─" * 25 + "\nfourth line", False), (above, got)
+    # Codex, a first row that shows nothing: the text below it is told, and is never the whole.
+    ruled = "\x1b[2m" + "─" * 80 + "\x1b[0m"
+    assert msgdeliver._screen_draft("\n".join([ruled, "›", "  second line", "", ruled, f"  {status}"]), "codex", 3, 2, 80) == ("\nsecond line", False)
+    # Codex without rules, on a shaded field or none: one empty row before the status line, or a line of the draft.
+    for shade in ("\x1b[48;5;237m ", " "):
+        for line in ("abвг", "", "abвг  "):
+            for below, one in (((), True), ((shade,), False), (("",), False), ((shade, shade), False)):
+                frame = "\n".join([shade, f"{shade.rstrip()}› {line}", *below, f"{shade}\x1b[0m", f"  {status}", "  \x1b[1m?\x1b[0m for shortcuts"])
+                got = msgdeliver._screen_draft(frame, "codex", 1, 6, 80)
+                assert (got == (line.rstrip() or " " * 4, True)) if one else (got is None or got[1] is False), (frame, got)
     # 4. Attachment marker -> complete=False.
     marker_screen = f"{rule}\n> look [Image #1]\n{rule}\n? for shortcuts"
     assert msgdeliver._screen_draft(marker_screen, "antigravity", 1, 17, 40) == ("look [Image #1]", False)
@@ -1676,74 +1715,22 @@ def test_screen_draft_rejects_dim_placeholders_markers_trailing_spaces_and_near_
     assert msgdeliver._screen_draft(edge_screen, "antigravity", 1, 39, 40) == (near_edge, False)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
-@pytest.mark.parametrize("tool,agent,sid", [
-    ("codex", "codex-66cc77dd", "t66cc77dd"),
-    ("opencode", "oc-77dd88ee", "t77dd88ee"),
-    ("antigravity", "ag-88ee99ff", "t88ee99ff"),
-])
-def test_real_tmux_trailing_spaces_not_truncated_when_cursor_inside_or_before_spaces(tmp_path, monkeypatch, tool, agent, sid):
-    """Regression: trailing spaces after 'abвг  ' must NEVER be silently stripped on the
-    lossless screen path — neither when the cursor is inside the word (column < end_col)
-    nor when the cursor sits right after 'с' (column == end_col, before the 2 spaces)."""
-    import time
+def test_a_kept_copy_is_never_written_over(tmp_path):
+    pane = {"id": "%1", "session": "$1", "pid": "100", "fg": "codex", "clients": ""}
 
-    from backend import app_settings, codexdelivery, stall
+    def draft(text: str) -> draftdelivery.Candidate:
+        return draftdelivery.Candidate("codex-11223344", "codex", draftdelivery.pane_identity(pane), 0, text, 0)
 
-    if termlib.tmux_path() is None:
-        pytest.skip("tmux is not installed")
-    if tool == "codex":
-        monkeypatch.setattr(codexdelivery, "try_delivery", lambda *_a, **_k: (_ for _ in ()).throw(codexdelivery.SocketUnavailable()))
-
-    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
-    pane_id, _submitted_log, cleanup = _setup_real_tmux_tui(tmp_path, sid=sid, agent=agent, tool=tool)
-    try:
-        clock = [2000.0]
-        monkeypatch.setattr(draftdelivery.time, "monotonic", lambda: clock[0])
-
-        # Paste "abвг  " (4 visible chars + 2 trailing spaces).
-        assert termlib.tmux(tmp_path, "load-buffer", "-b", "sp", "-", input="abвг  ").returncode == 0
-        assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "sp", "-t", pane_id).returncode == 0
-        time.sleep(0.15)
-        full_pane = msgdeliver._pane(tmp_path, sid)
-        assert full_pane is not None
-        full_end_x = int(full_pane["cursor_x"])
-
-        msg = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent, text="must not strip spaces")
-
-        # Subcase A: move cursor INSIDE "abвг" (3x Left -> column < end_col).
-        for _ in range(3):
-            assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "Left").returncode == 0
-        time.sleep(0.15)
-        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
-        clock[0] = 2005.0
-        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
-        assert draftdelivery.saved(tmp_path, sid) is None
-        assert stall.draft_stuck_for(tmp_path, sid) is not None
-
-        # Subcase B: move cursor right to end of visible "abвг" (C-e then 2x Left -> column == end_col,
-        # with 2 invisible trailing spaces STILL after the cursor!).
-        assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "C-e").returncode == 0
-        time.sleep(0.1)
-        for _ in range(2):
-            assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "Left").returncode == 0
-        time.sleep(0.15)
-        stall.clear_draft_stuck(tmp_path, sid)
-        clock[0] = 2010.0
-        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
-        clock[0] = 2015.0
-        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
-        # Must NOT have cleared or saved a truncated copy; C-a -> C-e revealed trailing spaces!
-        assert draftdelivery.saved(tmp_path, sid) is None
-        stuck = stall.draft_stuck_for(tmp_path, sid)
-        assert stuck is not None and stuck["cause"] == "trailing_whitespace"
-        # Prove both trailing spaces are still intact on the line.
-        assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "C-e").returncode == 0
-        time.sleep(0.1)
-        after = msgdeliver._pane(tmp_path, sid)
-        assert after is not None and int(after["cursor_x"]) == full_end_x
-    finally:
-        cleanup()
+    with pytest.raises(ValueError):
+        draftdelivery.save(tmp_path, SID, draft(""), pane)          # nothing was read: nothing may be cleared
+    assert draftdelivery.saved(tmp_path, SID) is None
+    draftdelivery.save(tmp_path, SID, draft("the whole draft"), pane)
+    with pytest.raises(ValueError):
+        draftdelivery.save(tmp_path, SID, draft("a part of it"), pane)
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "the whole draft"
+    draftdelivery.discard_saved(tmp_path, SID)
+    draftdelivery.save(tmp_path, SID, draft("another"), pane)
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "another"
 
 
 def test_saved_draft_pending_emits_draft_stuck_not_silence(tmp_path, monkeypatch):
@@ -2046,6 +2033,7 @@ def test_width_generator_opencode_and_codex_composers(width: int):
     oc_draft = "\n".join([
         oc_row("", "Context"),
         oc_row(draft, "/workspace/demo-project-alpha/"),
+        oc_row(""),
         oc_row("Build · Demo-Model-4.5 ExampleOrg", "sample:master"),
         oc_row("▀" * box_w, "LSPs disabled", glyph="╹"),
     ])
@@ -2288,7 +2276,8 @@ def test_generative_codex_draft_paragraphs_indents_dots_blanks_cross_footers():
                         complete_out is False and text_out.startswith(expected_text)
                     ), (body_name, footer_name, got)
                 else:
-                    assert (text_out, complete_out) == (expected_text, True), (body_name, footer_name, got)
+                    # With nothing at all below it the field's height is not known: read, not moved.
+                    assert (text_out, complete_out) == (expected_text, footer_name != "no_footer"), (body_name, footer_name, got)
             else:
                 assert complete_out is False, (body_name, footer_name, got)
                 if footer_name.startswith("no_spacer_"):
@@ -2296,3 +2285,13 @@ def test_generative_codex_draft_paragraphs_indents_dots_blanks_cross_footers():
                 else:
                     assert text_out == expected_text, (body_name, footer_name, got, expected_text)
     assert cases_checked == len(draft_bodies) * len(footers)
+
+
+# Codex 0.179 with one space typed: its hint is gone and the row ends at the glyph.
+REAL_CODEX_SPACE = [
+    '\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────',
+    '\x1b[1m\x1b[39m›\x1b[0m',
+    '\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────',
+    '\x1b[39m  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/demo\x1b[39m',
+    '                                                      ⚠ \x1b[38;5;179m2 warnings\x1b[39m · \x1b[1mf2\x1b[0m to view',
+]

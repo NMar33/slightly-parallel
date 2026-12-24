@@ -12,7 +12,7 @@ command: #easy <tk_…> | The operator marks a task as clear enough for an agent
 command: #easy-off <tk_…> | The operator clears the mark and the claim on the named tasks (section 4)
 command: #due <task or with #now / #task> | Allow one scheduling update for the tasks this message names or creates (section 4)
 command: #sudo | The operator approves the full numbered task proposal in this chat (section 4)
-brief: **Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title and tags only; a note of yours goes after it with `task_update {id, comment}`. `task_update` changes the title, text and day only of a task you created; on the operator's or another agent's, add a comment. `{lane}` after the tag names the board lane. Write the card immediately. A similar spelling leaves a choice on the card. An exact agent lane named by the operator moves onto the board. An agent can name a lane for its own card when the operator supplied none. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_commits`. The skill `write-a-task` holds the steps. With `#due`, call `task_due {turn, changes}` once in the granting turn, for cards that message names by ID or creates. Set only the requested due date, return date or repeat interval, then report the saved values.
+brief: **Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title, the tags and the status of the column (`doing` for `#now`, `todo` for `#now-todo`, and so on), no description. A finding of your own is another card: status `agent`, with a description. A note of yours goes after it with `task_update {id, comment}`. `task_update` changes the title, text and day only of a task you created; on the operator's or another agent's, add a comment. `{lane}` after the tag names the board lane. Write the card immediately. A similar spelling leaves a choice on the card. An exact agent lane named by the operator moves onto the board. An agent can name a lane for its own card when the operator supplied none. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_commits`. The skill `write-a-task` holds the steps. With `#due`, call `task_due {turn, changes}` once in the granting turn, for cards that message names by ID or creates. Set only the requested due date, return date or repeat interval, then report the saved values.
 ---
 
 **Agent task — `#task <hint>` / `#now <text>` → `write_entry {lens: "task"}`.**
@@ -24,17 +24,18 @@ and when the work happens:
   conversation holds everything else. The card lands in the `agent`
   column; the operator drags it out, which is the review.
 - `#now` — the task this chat starts on, now. Its text is the operator's
-  message, exactly as written: the server takes it from the captured chat.
-  You send the `title` and `tags` only; a `description` is refused. The
-  card lands in `doing`, in the lane for `#now` (Settings › Tasks; `Now`
-  unless changed), marked for today, with "started in the chat" in its
-  history. Write it first, then do the work. `#done` closes it (the skill
-  `finish-a-task`). A turn that ends with no card gets one from the server,
-  titled with the operator's own words; a later write is refused and names
-  that card: retitle it with `task_update {id, title}`. A note of yours
-  goes after the operator's text with `task_update {id, comment}` (each
-  call adds one, under `--- comment from agent:`); the card's own text is
-  the operator's and is not rewritten.
+  message, exactly as written: the server takes it from the captured chat. You
+  send the `title`, the `tags` and `status: "doing"`; a `description` is
+  refused. The card lands in `doing`, in the lane for `#now` (Settings ›
+  Tasks; `Now` unless changed), marked for today, with "started in the chat"
+  in its history. Write it first, then do the work. `#done` closes it (the
+  skill `finish-a-task`). A turn that ends with no card gets one from the
+  server, titled with the operator's own words. Your later write with the
+  status of its column still titles that card, once; without a status it makes
+  a second card. After that, retitle it with `task_update {id, title}`. A note
+  of yours goes after the operator's text with `task_update {id, comment}`
+  (each call adds one, under `--- comment from agent:`); the card's own text
+  is the operator's and is not rewritten.
 - `#now-todo` — the same card, filed in To do instead, and not started:
   write it, say so in one line, and go on with what the chat was doing.
   `#now-next`, `#now-backlog`, `#now-review`, `#now-parked` and
@@ -125,9 +126,10 @@ existing lane or create one in the collapsed Agents group. A close
 spelling in an agent's write is refused with the matching names.
 
 1. Find it. `#now` (any column): the operator's message is the task; you
-   only title it — skip to step 3, title and tags. Once that card is on
-   the board, what you write next while working (a bug found, a thing
-   left undone) is an ordinary task: `status: "agent"`, as with `#task`.
+   only title it — skip to step 3: title, tags and the status of the
+   column. Once that card is on the board, what you write next while
+   working (a bug found, a thing left undone) is an ordinary task:
+   `status: "agent"` with a `description`, as with `#task`.
    `#task`: go back through the conversation to where this thing came up
    — a bug noticed, an idea raised, a step deferred, a thing left undone.
    Empty hint = the last such thing not yet done. Two things fit → ask
@@ -144,9 +146,10 @@ spelling in an agent's write is refused with the matching names.
    wanted, and where. `title`: the thing, in the user's words, ≤ 80
    chars. `description`: 2–6 plain lines from step 2, nothing added.
    `tags`: 1–3 of `ag_debt · ag_bug · ag_followup · ag_idea ·
-   ag_decision`, the first is the main one. `status`: `agent` for `#task`,
-   `doing` for `#now`, the named column for `#now-todo` and the rest, or
-   none — the server knows which the operator wrote and refuses another.
+   ag_decision`, the first is the main one. `status`, always:
+   `agent` for `#task` and for a finding of your own, `doing` for `#now`,
+   `todo` for `#now-todo`, `#now-next` and `#now-backlog`, and `review`,
+   `parked` or `done` for theirs. The server refuses another.
    For any `#now` there is no `description`: the server writes the
    operator's message in. For an agent's own card, `lane` can select an
    existing lane or start one in Agents when the operator did not name a

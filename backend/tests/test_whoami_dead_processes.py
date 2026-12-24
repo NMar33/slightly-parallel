@@ -42,6 +42,7 @@ def test_without_proc_the_answer_still_comes_from_ps(monkeypatch):
     """Another system, imitated: no /proc. The lookup goes through ps."""
     real_isdir = os.path.isdir
     monkeypatch.setattr(hookshared.os.path, "isdir", lambda p: False if str(p).startswith("/proc") else real_isdir(p))
+    monkeypatch.setattr(hookshared, "_has_procfs", lambda: False)
     monkeypatch.setattr(hookshared.os, "name", "posix")
     calls: list[list[str]] = []
 
@@ -58,6 +59,7 @@ def test_without_proc_the_answer_still_comes_from_ps(monkeypatch):
 def _no_proc(monkeypatch):
     real_isdir = os.path.isdir
     monkeypatch.setattr(hookshared.os.path, "isdir", lambda p: False if str(p).startswith("/proc") else real_isdir(p))
+    monkeypatch.setattr(hookshared, "_has_procfs", lambda: False)
     monkeypatch.setattr(hookshared.os, "name", "posix")
     calls: list[list[str]] = []
 

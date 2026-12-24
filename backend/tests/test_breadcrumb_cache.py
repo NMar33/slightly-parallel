@@ -176,6 +176,7 @@ def many(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tablink, "_crumb_cache", {})
     monkeypatch.setattr(tablink, "_crumb_listings", {}, raising=False)
+    monkeypatch.setattr(tablink, "_crumb_reads", {}, raising=False)
     base = tmp_path / ".sessions"
     for n in range(300):
         _hook_writes(base / f"{n:012x}", "one", n)
@@ -238,3 +239,61 @@ def test_new_replaced_and_removed_breadcrumbs_show_in_the_next_reading(many):
     assert {f"cc-{n:08x}" for n in (3, 1001, 1002, 1003)} <= seen and not {"cc-00000004", "cc-00000005"} & seen
     _hook_writes(base / f"{4:012x}", "one", 1004)                        # again at once, in the same time step
     assert "cc-000003ec" in now()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="only POSIX promises a folder's time for a replaced file")
+def test_a_watched_poll_looks_only_into_the_folders_that_were_reported(many, monkeypatch):
+    from backend import tablink
+    from backend.watcher import DebouncedHandler
+    from watchdog.events import DirCreatedEvent, FileMovedEvent
+
+    clock = [1000.0]
+    monkeypatch.setattr(tablink.time, "monotonic", lambda: clock[0])
+    tablink.process_breadcrumbs(many)
+    looks: list[str] = []
+    stat, scan = os.stat, os.scandir
+    monkeypatch.setattr(tablink.os, "stat", lambda p, *a, **k: looks.append(str(p)) or stat(p, *a, **k))
+    monkeypatch.setattr(tablink.os, "scandir", lambda p: looks.append(str(p)) or scan(p))
+
+    def poll() -> set[int]:
+        looks.clear()
+        return {crumb["at"] for crumb in tablink.process_breadcrumbs(many, watched=True)}
+
+    folder = many / ".sessions" / f"{7:012x}"
+    assert len(poll()) == 300 and looks == []
+    _hook_writes(folder, "one", 5000)
+    assert 5010 not in poll()                               # its event has not come
+    handler = DebouncedHandler(lambda: None, root=many)
+    handler._chat_meta_changed(FileMovedEvent(str(folder / "one.json.1.tmp"), str(folder / "one.json")))
+    assert 5010 in poll() and {str(folder)} == {p for p in looks if not p.endswith(".json")}
+    new = many / ".sessions" / "abcdefabcdef"
+    _hook_writes(new, "one", 6000)
+    handler._chat_folder_changed(DirCreatedEvent(str(new)))
+    assert {5010, 6010} <= poll()
+    _hook_writes(folder, "one", 7000)                       # an event that is lost
+    assert 7010 not in poll()
+    clock[0] += tablink.WatchedReads.COLD_S
+    assert 7010 in poll() and len(looks) > 300
+    assert {5010} & poll() == set()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="only POSIX promises a folder's time for a replaced file")
+def test_a_slow_full_reading_does_not_put_back_what_a_poll_replaced(many, monkeypatch):
+    from backend import tablink
+
+    tablink.process_breadcrumbs(many)
+    folder = many / ".sessions" / f"{0:012x}"
+    real, overtaken = os.scandir, []
+
+    def scandir(path):
+        got = real(path)
+        if not overtaken and str(path) == str(many / ".sessions"):
+            overtaken.append(True)
+            _hook_writes(folder, "one", 5000)
+            tablink.crumb_file_changed(str(folder / "one.json"))
+            assert 5010 in {crumb["at"] for crumb in tablink.process_breadcrumbs(many, watched=True)}
+        return got
+
+    monkeypatch.setattr(tablink.os, "scandir", scandir)
+    tablink.process_breadcrumbs(many)
+    assert overtaken and 5010 in {crumb["at"] for crumb in tablink.process_breadcrumbs(many, watched=True)}

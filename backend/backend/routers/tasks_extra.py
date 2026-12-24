@@ -16,7 +16,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 from fastapi.responses import JSONResponse
 
 from .. import easychat, easylib, hookshared, limits, mcp_args, taskretry, taskreview, thinklib, titlelib
-from ..csvio import read_rows, read_rows_for_write, rewrite_rows
+from ..csvio import read_rows, read_task_row, rewrite_rows
 from ..date_utils import now_iso
 from ..db import ViewStore
 from ..docs_md import resolve_under
@@ -235,7 +235,7 @@ def _update_task(
     # mark, the operator's switches, the card's owner), then the values.
     # The row read here decides the owner and the status; the same checks
     # run again in mutate, under the lock, for a card changed meanwhile.
-    current = next((r for r in read_rows_for_write(csv_path) if r.get("id") == task_id), None)
+    current = read_task_row(store.data_root, task_id, for_write=True)
     if current is None:
         raise not_found("task", task_id)
     why = Reasons()
@@ -820,7 +820,7 @@ def _send_review_message(task_id: str, return_id: str, request: Request, store: 
 
     task = ENTITIES["task"]
     csv_path = store.data_root / task.csv
-    row = next((r for r in read_rows_for_write(csv_path) if r["id"] == task_id), None)
+    row = read_task_row(store.data_root, task_id, for_write=True)
     if row is None:
         raise not_found("task", task_id)
     pending = next((p for p in taskreview.pending_messages(row) if p["id"] == return_id), None)
@@ -1006,7 +1006,7 @@ def tasks_delete(task_id: str, store: ViewStore = Depends(get_store)) -> dict:
             taskreview.resume_task_ops(store, task_id)
             root = store.data_root
             unfinished = _unfinished_task_trash(root, task_id)
-            live_row = next((r for r in read_rows_for_write(root / ent.csv) if r.get("id") == task_id), None)
+            live_row = read_task_row(root, task_id, for_write=True)
             if live_row is None and unfinished is None:
                 raise not_found("task", task_id)
             row = live_row

@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.csvio import DamagedFile, read_task_row
 from backend.db import ViewStore
 from backend.server import create_app
 
@@ -59,6 +60,21 @@ def test_task_update_succeeds_with_legacy_events_file(
         assert events.status_code == 200
         fields = [e["field"] for e in events.json()["events"]]
         assert "status" in fields
+
+
+def test_one_tasks_row_is_read_and_a_write_refuses_a_damaged_file(mixed_endings_root: Path, tmp_path: Path) -> None:
+    root = mixed_endings_root
+    for for_write in (False, True):
+        row = read_task_row(root, "tk_x1", for_write=for_write)
+        assert row is not None and row["title"] == "Fix the flaky test"
+        assert read_task_row(root, "tk_none", for_write=for_write) is None
+        assert read_task_row(tmp_path / "no-ledger-yet", "tk_x1", for_write=for_write) is None
+
+    with open(root / "tasks.csv", "a", encoding="utf-8") as fh:
+        fh.write("tk_wide" + "," * 40 + "\n")  # more cells than the header has
+    assert read_task_row(root, "tk_x1") is not None
+    with pytest.raises(DamagedFile):
+        read_task_row(root, "tk_x1", for_write=True)
 
 
 def test_rebuild_survives_binary_garbage_events_file(tmp_path: Path) -> None:

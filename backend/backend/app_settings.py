@@ -188,6 +188,12 @@ SPECS: tuple[SettingSpec, ...] = (
         type="int", default=msgledger.WAIT_MINUTES_DEFAULT, group="Agent signals", unit="min",
         minimum=1, maximum=msgledger.WAIT_MINUTES_MAX,
     ),
+    SettingSpec(
+        key="agent.message_undelivered_hours", label="Undelivered message",
+        description="When a recipient cannot be reached this long, stop trying and tell the sender once. The message is kept and goes in when the chat is back.",
+        type="int", default=msgledger.UNDELIVERED_HOURS_DEFAULT, group="Agent signals", unit="h",
+        minimum=1, maximum=msgledger.UNDELIVERED_HOURS_MAX,
+    ),
     # The server's own network check (netcheck.py, tk_2a3fd762): it connects
     # out to these addresses once a minute, so «no network» on a tab is its
     # own measure, not a guess from a screen. Off: no connection is made and

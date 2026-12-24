@@ -324,8 +324,22 @@ def test_head_is_read_from_the_repo_without_starting_git(tmp_path, monkeypatch):
     monkeypatch.setattr(gitwork, "git", counting)
     assert gitwork.head(repo) == expected
     assert calls["n"] == 0, "HEAD is in .git/HEAD and the ref file; no process needed"
-    # A packed ref, or anything the files do not say plainly, still asks git.
-    subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True)
+    # A linked worktree on a branch of its own, one on a plain commit, and a packed ref: the files say it too.
+    linked, detached = tmp_path / "linked", tmp_path / "detached"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "side", str(linked)], cwd=repo, check=True)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(detached)], cwd=repo, check=True)
+    (linked / "b").write_text("2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=linked, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "two"], cwd=linked, check=True)
+    side = subprocess.run(["git", "rev-parse", "HEAD"], cwd=linked, check=True, capture_output=True, text=True).stdout.strip()
+    assert side != expected
+    for packed in (False, True):
+        if packed:
+            subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True)
+        assert [gitwork.head(place) for place in (repo, linked, detached)] == [expected, side, expected]
+    assert calls["n"] == 0
+    # What the files do not say is still asked of git.
+    monkeypatch.setattr(gitwork, "head_commit", lambda _repo: ("", ""))
     assert gitwork.head(repo) == expected
     assert calls["n"] == 1
 

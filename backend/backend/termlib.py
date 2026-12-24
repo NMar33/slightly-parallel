@@ -65,6 +65,7 @@ from .csvio import read_rows
 from .docs_md import resolve_under
 from .file_safety import FILE_LOCK_TIMEOUT_S, FileSafetyError, acquire_flock, atomic_write, edit_json, lock_path, safe_read_json
 from . import chatstore, termlog
+from .tablink import WatchedReads
 
 if TYPE_CHECKING:
     from .terminal_limit import DisplayProcesses
@@ -162,8 +163,12 @@ _link_meta_cache: tuple[Path | None, _LinkMetadataCache] = (None, {})
 #: chat and a chat the file watcher reported are looked at on every read.
 #: Every other chat is looked at again within LINK_COLD_S: the read that
 #: comes this long after the last complete one is complete again.
+#: While the file watcher runs, a poll looks only at what it reported (and at
+#: new chats): each look waits for the interpreter behind a busy thread, and
+#: hundreds of them made a poll wait seconds. An event that never came is made
+#: up for by the complete read.
 LINK_HOT_S = 600.0
-LINK_COLD_S = 30.0
+LINK_COLD_S = WatchedReads.COLD_S
 #: A folder's list of chats is used again only when the folder was last
 #: changed this long before it was listed (file times move in steps).
 LINK_SETTLED_S = 2.0
@@ -173,19 +178,29 @@ _link_clock = time.time
 
 
 @dataclass
-class _LinkWalk:
-    """What the reads of one data root's links last saw."""
+class _LinkWalk(WatchedReads):
+    """What the reads of one data root's links last saw; ``touched`` are meta.json paths."""
 
-    generation: int = 0               # counts the reads whose view was kept
-    complete_at: float | None = None  # monotonic time of the last read that looked at every chat
-    complete_due: bool = False        # the next read looks at every chat
     folders: dict[str, tuple[tuple[int, int, int], float, list[str]]] = field(default_factory=dict)
-    touched: set[str] = field(default_factory=set)       # meta.json paths the watcher reported
     unlinked: frozenset[str] = frozenset()                # live tabs with an agent in front and no link
 
 
 _link_walks: dict[Path, _LinkWalk] = {}
+_link_watchers: dict[Path, Callable[[], bool]] = {}
 _link_recent_cache: tuple[Path | None, float, dict[str, dict[str, Any]]] = (None, 0.0, {})
+
+
+def watch_links(root: Path, alive: Callable[[], bool] | None) -> None:
+    """A file watcher began to report this data root's changes (``alive``:
+    does it still run), or None: it stopped. What changed before it began was
+    not reported, so the next read looks at every chat."""
+    with _link_lock:
+        if alive is None:
+            _link_watchers.pop(root, None)
+        else:
+            _link_watchers[root] = alive
+        if (walk := _link_walks.get(root)) is not None:
+            walk.complete_due = True
 
 
 def link_file_changed(path: str) -> None:
@@ -2366,6 +2381,16 @@ def _codex_composer_boundary(
     return at_plain, _CODEX_RULE_MIN - 3
 
 
+def _codex_bottom_rule(rows, top: int) -> int | None:
+    """The rule that closes Codex's field starting at ``top``: the same as the
+    one above it, from the first column. A rule of a draft is indented as its
+    text is, and so is one in the chat above."""
+    rule = _text(rows[top - 1]).rstrip() if top > 0 else ""
+    if not _codex_rule(rule):
+        return None
+    return next((i for i in range(len(rows) - 1, top, -1) if _text(rows[i]).rstrip() == rule), None)
+
+
 def _codex_composer_end(
     rows: list[_Row],
     raw_rows: list[str],
@@ -2373,10 +2398,8 @@ def _codex_composer_end(
     cursor_row: int | None = None,
 ) -> int:
     """Upper-exclusive row index of Codex's input area starting at ``top`` for draft extraction."""
-    if _codex_rule_like(rows, top - 1):
-        bottom = next((i for i in range(top + 1, len(rows)) if _codex_rule_like(rows, i)), None)
-        if bottom is not None:
-            return bottom
+    if (bottom := _codex_bottom_rule(rows, top)) is not None:
+        return bottom
     floor_end = max(top + 1, (top if cursor_row is None else cursor_row) + 1)
     styled_full = _styled_rows("\n".join(raw_rows))
     top_cells = styled_full[top] if 0 <= top < len(styled_full) else []
@@ -4000,11 +4023,13 @@ def _read_link_metadata(meta_path: Path) -> dict[str, Any] | None:
 
 
 def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[str, dict[str, Any]] | None = None,
-                      walk: _LinkWalk | None = None, recent: bool = False, touched: frozenset[str] = frozenset()):
+                      walk: _LinkWalk | None = None, recent: bool = False, touched: frozenset[str] = frozenset(),
+                      watched: bool = False):
     """``panes``: tmux's panes when the caller has just read them (the terminal list).
     ``walk`` keeps the folders' listings between reads. ``recent``: a poll's
     read by recency (see LINK_HOT_S); without it every chat is looked at.
-    ``touched``: the meta.json paths the watcher reported since the last read."""
+    ``touched``: the meta.json paths the watcher reported since the last read;
+    ``watched``: it runs, and what it did not report has not changed."""
     from . import tablink
 
     next_cache: _LinkMetadataCache = {}
@@ -4028,10 +4053,10 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
         meta_path = os.path.join(chat, "meta.json") if recent else str(Path(chat) / "meta.json")
         cached = meta_cache.get(meta_path)
         look = True
-        if recent and cached is not None and meta_path not in touched and cached[0][3] < hot_after_ns:
+        if recent and cached is not None and meta_path not in touched and (watched or cached[0][3] < hot_after_ns):
             # Not changed for a while: looked at only while a live tab is its chat's.
             kept = cached[1]
-            if kept is None:
+            if watched or kept is None:
                 look = False
             elif panes is not None:
                 pane = panes.get(str(kept["terminal"]))
@@ -4062,7 +4087,7 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
     def get_crumbs() -> list[dict[str, Any]]:
         nonlocal crumbs
         if crumbs is None:
-            crumbs = tablink.process_breadcrumbs(root)
+            crumbs = tablink.process_breadcrumbs(root, watched=watched)
         return crumbs
 
     for agent, meta in entries:
@@ -4150,39 +4175,32 @@ def agent_links(data_root: Path, *, fresh: bool = False, panes: dict[str, dict[s
             while len(_link_walks) >= _LINK_WALKS_KEPT:
                 del _link_walks[next(iter(_link_walks))]
             walk = _link_walks[root] = _LinkWalk()
-        touched, walk.touched = frozenset(walk.touched), set()
-        generation = walk.generation
         # A changed meta.json these reads have not seen (a new chat, or the
         # watcher names the file another way) makes the read complete.
-        by_recency = (recent and not fresh and not walk.complete_due and bool(meta_cache)
-                      and walk.complete_at is not None and now - walk.complete_at < LINK_COLD_S
-                      and touched <= meta_cache.keys())
+        read = walk.begin(now, recent and not fresh and bool(meta_cache), meta_cache.keys())
+        by_recency = read.quick
+        alive = _link_watchers.get(root)
+        watched = by_recency and alive is not None and alive()
         if not by_recency:
-            walk.complete_due = False
             _link_refreshing[root] = _link_refreshing.get(root, 0) + 1
     kept = False
     try:
-        out, next_cache = _scan_agent_links(root, meta_cache, panes, walk, by_recency, touched)
+        out, next_cache = _scan_agent_links(root, meta_cache, panes, walk, by_recency, read.touched, watched)
         with _link_lock:
             # Each read starts from the kept view of every chat and writes it
-            # back whole. A read that another one overtook would put back what
-            # that one had just replaced: it answers its caller and keeps nothing.
-            if walk.generation == generation and _link_walks.get(root) is walk:
-                walk.generation += 1
+            # back whole; one that another overtook answers its caller and keeps nothing.
+            if _link_walks.get(root) is walk and walk.keep(read):
                 kept = True
                 _link_meta_cache = (root, next_cache)
                 if by_recency:
                     _link_recent_cache = (root, now, out)
                 else:
                     _link_cache = (root, now, out)
-                    walk.complete_at = now
         return out
     finally:
         with _link_lock:
             if not kept:
-                walk.touched |= touched  # not kept: the next read looks at them
-                if not by_recency:
-                    walk.complete_due = True
+                walk.give_back(read)
             if not by_recency:
                 _link_refreshing[root] -= 1
                 if not _link_refreshing[root]:

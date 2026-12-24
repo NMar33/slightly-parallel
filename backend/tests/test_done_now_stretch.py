@@ -91,14 +91,14 @@ class Chat:
         _chat(self.root, self.turns)
         self.store().rebuild()
 
-    def agent_card(self, text: str) -> str:
+    def agent_card(self, text: str, **fields: str) -> str:
         """The agent writes the card for the chat's latest #now, half a minute
         after the chat's latest turn."""
         last = datetime.fromisoformat(self.turns[-1][0])
         self.c.event_clock.at = last + timedelta(seconds=30)  # type: ignore[attr-defined]
         r = self.c.post("/api/tasks", json={
             "created_date": "2609-01", "created_time": "10:00", "project": "alpha",
-            "agent_id": AGENT, "title": text, "tags": "ag_idea",
+            "agent_id": AGENT, "title": text, "tags": "ag_idea", **fields,
         })
         assert r.status_code == 201, r.text
         return r.json()["metadata"]["id"]
@@ -332,13 +332,13 @@ def test_a_second_card_in_the_now_turn_has_no_exact_turn(env) -> None:
 
 
 def test_an_agent_card_after_the_servers_now_card(env) -> None:
-    # The turn ended without a card, so the server wrote it; the agent's
-    # write after it is an ordinary agent card, with no exact turn.
+    # The turn ended without a card, so the server wrote it; a finding the
+    # agent files after it is an ordinary agent card, with no exact turn.
     c, root, _ids = env
     ch = Chat(c, root, "server")
     ch.say("hello")
     a = ch.now("build the export")
-    b = ch.agent_card("a finding of the work")
+    b = ch.agent_card("a finding of the work", status="agent")
     assert _status(c, b) == "agent"
     ch.say("work")
     ch.say(f"#done {a} {b}")
