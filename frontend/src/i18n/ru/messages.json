@@ -47,6 +47,7 @@
   "Could not load waiting messages": "Не удалось загрузить ожидающие сообщения",
   "No messages are waiting for delivery.": "Нет сообщений, ожидающих доставки.",
   "Your terminal draft was saved.": "Черновик из терминала сохранён.",
+  "An earlier draft of this terminal was saved in full.": "Прежний черновик этого терминала сохранён целиком.",
   "Your terminal draft could not be saved losslessly and was restored best-effort (may be incomplete).": "Черновик в терминале не удалось сохранить без потерь: его вернули приблизительно (мог сохраниться не полностью).",
   "Your terminal draft could not be saved losslessly; a visible copy was saved.": "Черновик в терминале не удалось сохранить без потерь; видимая копия сохранена.",
   "Restore draft": "Восстановить черновик",

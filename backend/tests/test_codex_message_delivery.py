@@ -1,21 +1,24 @@
 """Delivery via the real API and a sandbox Unix-socket Codex protocol peer."""
 
+import gc
 import json
 import os
 import shlex
 import socket
 import sys
 import time
+import tracemalloc
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from websockets.sync.server import unix_serve
 
-from backend import msgdeliver, msgledger, termlib
+from backend import codexdelivery, hookshared, msgdeliver, msgledger, termlib
 from backend.server import create_app
 
 
@@ -43,7 +46,14 @@ def delivery(tmp_path, monkeypatch):
         sends=[],
         attempts=[],
         history=[],
+        read=[],
+        gone=False,
+        error=0,
+        answers=Event(),
+        taken_back=None,
     )
+
+    state["answers"].set()
 
     def peer(ws):
         for raw in ws:
@@ -60,6 +70,9 @@ def delivery(tmp_path, monkeypatch):
                 response = {}
             elif method == "thread/loaded/list":
                 response = dict(data=state["loaded"], nextCursor=None)
+            elif method == "thread/read" and state["gone"]:
+                ws.send(json.dumps(dict(id=r["id"], error=dict(code=-32600, message="thread not found"))))
+                continue
             elif method == "thread/read":
                 response = dict(
                     thread=dict(
@@ -69,7 +82,21 @@ def delivery(tmp_path, monkeypatch):
                     )
                 )
             elif method == "thread/turns/list":
-                response = dict(data=state["history"][::-1], nextCursor=None)
+                assert p.get("sortDirection") == "desc"
+                at, newest_first = int(p.get("cursor") or 0), state["history"][::-1]
+                page = newest_first[at:at + p["limit"]]
+                if state["gone"]:
+                    ws.send(json.dumps(dict(id=r["id"], error=dict(code=-32600, message="thread not found"))))
+                    continue
+                state["answers"].wait(30)
+                if p.get("itemsView") == "full":
+                    state["read"] += [turn["id"] for turn in page]
+                elif p.get("itemsView") == "notLoaded":
+                    page = [{**turn, "items": []} for turn in page]
+                    if state["taken_back"]:
+                        state["history"] = [turn for turn in state["history"] if turn["id"] != state["taken_back"]]
+                more = at + p["limit"] < len(newest_first)
+                response = dict(data=page, nextCursor=str(at + p["limit"]) if more else None)
             elif method in ("turn/start", "turn/steer"):
                 assert p["threadId"] == target
                 state["attempts"].append(method)
@@ -86,6 +113,9 @@ def delivery(tmp_path, monkeypatch):
                             )
                         )
                     )
+                    continue
+                if state["error"]:
+                    ws.send(json.dumps(dict(id=r["id"], error=dict(code=state["error"], message="it went wrong"))))
                     continue
                 if method == "turn/steer":
                     assert p["expectedTurnId"] == "active"
@@ -125,6 +155,7 @@ def delivery(tmp_path, monkeypatch):
             ) as c:
                 yield root, c, state, agent, target, sock
         finally:
+            state["answers"].set()
             server.shutdown()
             thread.join()
 
@@ -181,6 +212,136 @@ def test_reserved_before_crash_requires_history_check_before_fallback(delivery):
     assert [r["id"] for r in msgledger.claim_for_hook(root, agent)] == [row["id"]]
     assert [r["id"] for r in msgledger.inbox(root, agent)["unread"]] == [row["id"]]
     assert not msgledger.inbox(root, agent)["unread"]
+
+
+def _turn(name, ended, *texts, weight=0):
+    items = [dict(type="userMessage", content=[dict(type="text", text=text)]) for text in texts]
+    if weight:
+        items.append(dict(type="mcpToolCall", result="x" * weight))
+    return dict(id=name, status="completed", completedAt=ended, items=items)
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+def test_whether_a_message_arrived_is_read_from_a_chat_of_heavy_turns(delivery, arrived):
+    """One such turn is more than SP used to take (16 MB): it never learned, and asked for days."""
+    root, _, state, agent, target, _sock = delivery
+    row = msgledger.add(root, project="demo", from_agent="operator", to_agent=agent, text="interrupted")
+    assert msgledger.claim_codex(root, row["id"], target)
+    now = int(hookshared.epoch_of(msgledger.find(root, row["id"])["sent_at"]) or 0)
+    notice = [msgledger.wake_text(msgledger.find(root, row["id"]), root)] if arrived else []
+    state["history"] = [
+        _turn("long ago", now - 7200, weight=20_000_000),
+        _turn("before it was sent", now - 2, weight=20_000_000),
+        _turn("at work then", now - 1, *notice, weight=20_000_000),     # Codex's seconds are whole
+        _turn("later", now + 120, "something else", weight=20_000_000),
+        dict(id="cut off", status="interrupted", completedAt=None, items=[]),
+        dict(id="now", status="inProgress", items=[]),
+    ]
+    msgdeliver.retry_waiting(root)
+    kept = msgledger.find(root, row["id"])
+    assert (kept["delivered_via"], kept["codex_checked"]) == (("codex", "") if arrived else ("", "1"))
+    assert state["read"] == ["now", "cut off", "later", "at work then"], "turns that ended before it was sent are not read"
+    msgdeliver.retry_waiting(root)
+    assert msgledger.waiting(root) == [] and not state["attempts"], "one answer is enough, and nothing is sent again"
+
+
+def test_a_turn_taken_back_meanwhile_does_not_open_the_whole_chat(delivery):
+    """The list named it, the reading never meets it: the date still ends the reading."""
+    root, _, state, agent, target, _sock = delivery
+    row = msgledger.add(root, project="demo", from_agent="operator", to_agent=agent, text="interrupted")
+    assert msgledger.claim_codex(root, row["id"], target)
+    now = int(time.time())
+    state["history"] = [_turn("ancient", now - 7200), _turn("old", now - 3600), _turn("undone", now + 60)]
+    state["taken_back"] = "undone"
+    msgdeliver.retry_waiting(root)
+    assert state["read"] == ["old"]
+    assert msgledger.find(root, row["id"])["codex_checked"] == "1"
+
+
+@pytest.mark.parametrize("why", ["a turn over the limit", "Codex does not show the chat"])
+def test_a_message_codex_can_never_tell_about_is_left_to_the_inbox(delivery, monkeypatch, why):
+    """Otherwise it stayed on its way for ever: asked about every 30 seconds, and hidden from the chat."""
+    root, _, state, agent, target, _sock = delivery
+    row = msgledger.add(root, project="demo", from_agent="operator", to_agent=agent, text="interrupted")
+    assert msgledger.claim_codex(root, row["id"], target)
+    if why == "a turn over the limit":
+        monkeypatch.setattr(codexdelivery, "_MAX_ANSWER_BYTES", 1_000_000)
+        state["history"] = [_turn("huge", int(time.time()) + 60, weight=2_000_000)]
+    else:
+        state["gone"] = True
+    msgdeliver.retry_waiting(root)
+    assert msgledger.waiting(root) == [] and not state["attempts"]
+    [given] = msgledger.inbox(root, agent)["unread"]
+    assert given["text"] == "interrupted" and "do not do it again" in given["note"]
+
+
+@pytest.mark.parametrize("trouble", ["Codex is off", "its answers come too late", "it refuses SP"])
+def test_a_message_unconfirmed_for_a_day_goes_to_the_inbox_with_a_note(delivery, monkeypatch, trouble):
+    root, _, state, agent, target, sock = delivery
+    row = msgledger.add(root, project="demo", from_agent="operator", to_agent=agent, text="interrupted")
+    assert msgledger.claim_codex(root, row["id"], target)
+    if trouble == "Codex is off":
+        sock.unlink()
+    elif trouble == "it refuses SP":
+        state["reject"] = True
+    else:
+        monkeypatch.setattr(codexdelivery, "_SEARCH_S", 0.1)
+        state["answers"].clear()
+    # 24 hours of real time, also where the clocks change that day.
+    sent = hookshared.epoch_of(msgledger.find(root, row["id"])["sent_at"]) or 0
+    day = datetime.fromtimestamp(sent + msgledger.TERMINAL_RETRY_S, timezone.utc)
+    monkeypatch.setenv("SP_NOW", (day - timedelta(seconds=1)).isoformat())
+    msgdeliver.retry_waiting(root)
+    assert msgledger.find(root, row["id"])["codex_checked"] == ""
+    assert msgledger.inbox(root, agent)["unread"] == []
+    monkeypatch.setenv("SP_NOW", day.isoformat())
+    assert [r["id"] for r in msgledger.waiting(root)] == [row["id"]]
+    msgdeliver.retry_waiting(root)
+    assert msgledger.waiting(root) == [] and not state["attempts"], "it is neither asked about nor sent again"
+    [given] = msgledger.inbox(root, agent)["unread"]
+    assert given["text"] == "interrupted" and "do not do it again" in given["note"]
+    assert msgledger.inbox(root, agent)["unread"] == []
+
+
+@pytest.mark.parametrize("code,taken", [(-32603, True), (-32602, False)])
+def test_an_error_at_the_send_leaves_the_message_to_be_asked_about_only_if_codex_may_have_it(delivery, code, taken):
+    root, c, state, agent, target, _sock = delivery
+    state["error"] = code
+    row = c.post("/api/messages", json=dict(to=agent, text="hello")).json()["message"]
+    kept = msgledger.find(root, row["id"])
+    assert (kept["codex_thread"], kept["wait_reason"]) == ((target, "confirm") if taken else ("", "codex"))
+    assert state["attempts"] == ["turn/start"]
+
+
+def test_a_reply_that_is_only_late_is_asked_for_again(delivery, monkeypatch):
+    root, _, state, agent, target, _sock = delivery
+    row = msgledger.add(root, project="demo", from_agent="operator", to_agent=agent, text="interrupted")
+    assert msgledger.claim_codex(root, row["id"], target)
+    monkeypatch.setattr(codexdelivery, "_SEARCH_S", 0.1)
+    state["answers"].clear()
+    msgdeliver.retry_waiting(root)
+    assert [r["id"] for r in msgledger.waiting(root)] == [row["id"]] and not state["attempts"]
+    assert msgledger.inbox(root, agent)["unread"] == [], "it may still be on its way"
+
+
+def test_a_heavy_answer_is_not_kept_once_it_is_read(delivery):
+    """An answer may be 64 MB: asking again and again must not add them up."""
+    root, _, state, agent, target, _sock = delivery
+    row = msgledger.add(root, project="demo", from_agent="operator", to_agent=agent, text="interrupted")
+    assert msgledger.claim_codex(root, row["id"], target)
+    claimed, weight = msgledger.find(root, row["id"]), 20_000_000
+    state["history"] = [_turn("heavy", int(time.time()) + 60, weight=weight)]
+    held = []
+    tracemalloc.start()
+    try:
+        for _ in range(4):
+            assert codexdelivery.try_delivery(root, claimed, {}) == (False, codexdelivery.AWAITING_CONFIRMATION)
+            gc.collect()
+            held.append(tracemalloc.get_traced_memory()[0])
+    finally:
+        tracemalloc.stop()
+    assert state["read"] == ["heavy"] * 4
+    assert max(held) < weight, f"bytes still held after each answer: {held}"
 
 
 @pytest.fixture

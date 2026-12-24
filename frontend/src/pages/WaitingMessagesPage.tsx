@@ -21,7 +21,7 @@ export default function WaitingMessagesPage() {
     <div className="flex flex-col gap-16">
       <PageHeader icon={MessagesSquare} title={t('Messages')} tagline={t('Messages still waiting for delivery')} />
       {savedDrafts.map((draft, idx) => (
-        <DraftRecovery key={draft.id} draft={draft}
+        <DraftRecovery key={`${draft.id} ${draft.copy ?? ''}`} draft={draft}
           forceNotice={idx === noticeIdx ? forceNotice : undefined} />
       ))}
       {noticeIdx < 0 && forceNotice && <ForceDeliveryNotice notice={forceNotice} />}

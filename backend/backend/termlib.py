@@ -2235,17 +2235,22 @@ def _codex_between_rules(rows: list[_Row], raw_rows: list[str], at: int, end: in
           ? for shortcuts  Codex's shortcuts, the last thing on the screen
 
     Only spaces to the right of a row are free. Frames too short or missing
-    the composer prompt prefix return None (unreadable)."""
+    the composer prompt prefix return None (unreadable). After a resize Codex
+    draws an empty first row as the glyph alone: with more rows down to the
+    closing rule, and a status under it, that is a draft."""
     if (cursor_column is None or not _is_int(cursor_column) or cursor_column < _INPUT_START_COLUMN
             or at < 1 or end < at + 4 or end > len(rows) or end > len(raw_rows)):
         return None
     if cursor_column != _INPUT_START_COLUMN:
         return False
     row = rows[at]
+    bottom = _codex_bottom_rule(rows, at)
+    if _text(row) == _CODEX_PROMPT and bottom is not None and bottom > at + 1 and any(
+            not _blank(ch) for below in rows[bottom + 1:end] for ch, _ in below):
+        return False
     if len(row) < _INPUT_START_COLUMN or row[0][0] != _CODEX_PROMPT or row[1][0] != " ":
         return None
-    rule = _text(rows[at - 1]).rstrip(" ")
-    if not _codex_rule(rule) or _text(rows[at + 1]).rstrip(" ") != rule:
+    if bottom != at + 1:
         return False
     hint = _text(row[_INPUT_START_COLUMN:]).rstrip(" ")
     if (not hint or _blank(hint[0])
@@ -2382,13 +2387,15 @@ def _codex_composer_boundary(
 
 
 def _codex_bottom_rule(rows, top: int) -> int | None:
-    """The rule that closes Codex's field starting at ``top``: the same as the
-    one above it, from the first column. A rule of a draft is indented as its
-    text is, and so is one in the chat above."""
-    rule = _text(rows[top - 1]).rstrip() if top > 0 else ""
+    """The rule that closes Codex's field starting at ``top``: the nearest one
+    like the rule above it, from the first column, with nothing but spaces to
+    the right of either. Not the last one, as with Claude Code and Antigravity:
+    their drafts can hold a rule in the first column, while Codex indents every
+    row of a draft, and a panel under the field can have rules of its own."""
+    rule = _text(rows[top - 1]).rstrip(" ") if top > 0 else ""
     if not _codex_rule(rule):
         return None
-    return next((i for i in range(len(rows) - 1, top, -1) if _text(rows[i]).rstrip() == rule), None)
+    return next((i for i in range(top + 1, len(rows)) if _text(rows[i]).rstrip(" ") == rule), None)
 
 
 def _codex_composer_end(

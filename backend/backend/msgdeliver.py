@@ -226,8 +226,8 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
     if tool == "codex":
         top = next((i for i in range(len(rows) - 1, -1, -1)
                     if _after_prompt(rows[i], _CODEX_PROMPT) is not None), None)
-        if top is None or row < top:
-            return None
+        if top is None or row < top or column < _INPUT_START_COLUMN:
+            return None         # left of the field the cursor marks a line of a menu
         # A first row that shows nothing can make the field unreadable here, though
         # text stands below it: that text is told, and is never called complete.
         state = _input_state(screen, "codex", cursor_column=column)
@@ -253,6 +253,9 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
                 and not _has_unsafe_draft_chars(text0)
                 and max(column, end_col) < width - _RIGHT_MARGIN_CELLS):
             return text0 or " " * (column - _INPUT_START_COLUMN), True
+        if (text0 and not _blank(text0[0]) and all(dim or _blank(ch) for ch, dim in body0)
+                and row == top and column == _INPUT_START_COLUMN and comp_end == top + 1):
+            text0 = ""          # Codex's hint: the whole field, with the cursor before it
         lines = [text0] + [_strip_continuation_indent(_text(r).rstrip(" ")) for r in rows[top + 1:comp_end]]
         while len(lines) > 1 and not lines[-1]:
             lines.pop()
@@ -883,7 +886,7 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
         with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
             if replacing(root, sid):
                 return None, None
-            if draftdelivery.saved(root, sid):
+            if draftdelivery.holds_tab(root, sid):
                 _note_draft_stuck(root, sid, agent, "saved_draft_pending")
                 return None, None
             pane = _draft_check(root, sid, agent, draft_probe=True)
@@ -904,6 +907,8 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
             tool = _tool_of_agent(agent)
             extracted = _extract_pane_screen_draft(pane, tool)
             connection = _draft_connection(root, sid, agent, pane)
+            if connection is not None:
+                draftdelivery.make_room(root, sid)      # an editor's key comes before the save
             stuck_cause = "no_editor_connection"
 
             # Path A: Claude Code native stash (lossless even for multi-line/images).
@@ -913,7 +918,7 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                     _clear_draft_stuck(root, sid)
                     return moved_claude
                 stuck_cause = "stash_failed"
-                if draftdelivery.saved(root, sid):
+                if draftdelivery.holds_tab(root, sid):
                     _note_draft_stuck(root, sid, agent, stuck_cause)
                     return None, None       # the stash is in doubt: its copy stays, and nothing more is pressed
 
@@ -952,6 +957,9 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                     _clear_draft_stuck(root, sid)
                     return moved_editor
                 stuck_cause = "transfer_failed"
+                if draftdelivery.holds_tab(root, sid):
+                    _note_draft_stuck(root, sid, agent, stuck_cause)
+                    return None, None       # the editor took the text: its copy stays, and nothing more is pressed
 
             # Lossless move was impossible: check hard delivery threshold (same observe_editor clock).
             force_on = _hard_target.get() != agent and bool(cfg.get("agent.draft_force_delivery", True))
@@ -966,7 +974,8 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
             # delivery even where the copy may be incomplete, so no key waits for one here; and
             # such a copy is never pasted back by itself: it stands among the saved drafts.
             best_text = extracted[0] if extracted is not None else ""
-            if best_text.strip():
+            kept = bool(best_text.strip())       # else a copy in the tab is of an earlier draft: not touched below
+            if kept:
                 candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, best_text, 0)
                 draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="force", lossy=True)
             empty = _clear_composer_force(root, sid, agent, pane, identity, revision, tool)
@@ -975,11 +984,13 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                 _clear_draft_stuck(root, sid)
                 log.warning("force-moved unmovable draft in %s (%s) after %d min (%s)",
                             sid, agent, force_minutes, stuck_cause)
-                draftdelivery.archive_lossy(root, sid, restored=False)
+                if kept:
+                    draftdelivery.archive(root, sid, restored=False)
                 return empty, None
-            if _draft_check(root, sid, agent, draft_probe=True) == pane:
+            if kept and _draft_check(root, sid, agent, draft_probe=True) == pane:
                 draftdelivery.discard_saved(root, sid)
-            draftdelivery.archive_lossy(root, sid, restored=False)
+            elif kept:
+                draftdelivery.archive(root, sid, restored=False)
             _note_draft_stuck(root, sid, agent, "force_clear_failed")
     except (OSError, ValueError, termlib.TmuxError):
         log.warning("could not move the saved terminal draft in %s", sid)
@@ -1183,10 +1194,14 @@ def _frame_body(frame: str) -> str:
 
 
 def _retire_automatic(root: Path, sid: str, record: dict[str, Any]) -> None:
+    """SP gives up bringing the draft back. Never raises: the round that calls
+    it has other chats' messages to deliver, and the copy is safe where it is."""
+    draftdelivery.manual(root, sid)
     if record.get("lossy"):
-        draftdelivery.archive_lossy(root, sid, restored=False)
-    else:
-        draftdelivery.manual(root, sid)
+        try:
+            draftdelivery.archive(root, sid, restored=False)
+        except OSError:
+            log.warning("the kept draft of %s stays the tab's: it could not be moved among the saved ones", sid)
 
 
 def _paste_and_verify_screen(
@@ -1295,7 +1310,7 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
                 ok_screen = _paste_and_verify_screen(root, sid, agent, pane, identity, text, revision,
                                                      tool=tool, lossy=is_lossy)
                 if is_lossy:
-                    draftdelivery.archive_lossy(root, sid, restored=ok_screen)
+                    draftdelivery.archive(root, sid, restored=ok_screen)
                     return ok_screen
                 if ok_screen:
                     draftdelivery.forget(root, sid)
@@ -1864,6 +1879,8 @@ def retry_waiting(data_root: Path) -> int:
                 restore_draft(data_root, sid, automatic=automatic)
         except FileSafetyError:
             continue
+        except OSError:      # one tab's trouble holds up no other chat's messages
+            log.warning("could not look after the kept draft of %s", sid, exc_info=True)
     msgledger.reconcile(data_root)
     rows = msgledger.waiting(data_root)
     typed = 0

@@ -1214,7 +1214,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         </div>
       )}
       {recoverables.map((recoverable) => (
-        <DraftRecovery key={recoverable.id} draft={recoverable}
+        <DraftRecovery key={`${recoverable.id} ${recoverable.copy ?? ''}`} draft={recoverable}
           forceNotice={recoverable.id === noticeOwnerDraftId ? forceNotice : undefined} />
       ))}
       {!noticeOwnerDraftId && forceNotice && x.id === activeId && <ForceDeliveryNotice notice={forceNotice} />}

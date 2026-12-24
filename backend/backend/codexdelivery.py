@@ -12,15 +12,21 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
 from websockets.sync.client import connect
 
-from . import msgledger
+from . import hookshared, msgledger
 
 
 SOCKET_UNAVAILABLE = "local Unix socket unavailable"
 AWAITING_CONFIRMATION = "awaiting confirmation of the earlier send"
 _OPEN_TIMEOUT_S = 1
+#: The largest answer taken from Codex, and how long the search for a message
+#: may take: one turn that worked for hours, with all its tool calls, was
+#: 43 MB and took a second (24 Dec).
+_MAX_ANSWER_BYTES = 64 * 1024 * 1024
+_SEARCH_S = 15
+_TOO_BIG = 1009     # the WebSocket close code of an answer over the limit
 
 
 class SocketUnavailable(Exception):
@@ -69,7 +75,9 @@ class Client:
                 return
 
 
-def _seen(client, thread, envelope):
+def _seen(client, thread, envelope, sent_at=None):
+    """Is the message in the chat? Only turns that had not ended when it was
+    sent can hold it: the list of turns without their contents tells which."""
     def contains(turns):
         return any(
             msgledger.same_notice(part.get("text") or "", envelope)
@@ -79,19 +87,56 @@ def _seen(client, thread, envelope):
             for part in item.get("content", [])
         )
 
+    def before(turn):
+        ended = turn.get("completedAt")
+        # Codex tells whole seconds, and nothing for a turn that was cut off.
+        return sent_at is not None and type(ended) in (int, float) and 0 < ended < sent_at - 1
+
+    def since_sent():
+        params = {"threadId": thread, "sortDirection": "desc"}
+        left = set()
+        for turn in client.pages("thread/turns/list", {**params, "itemsView": "notLoaded", "limit": 100}):
+            if before(turn):
+                break
+            left.add(turn["id"])
+        turns = client.pages("thread/turns/list", {**params, "itemsView": "full", "limit": 1})
+        # A turn of the list may be taken back meanwhile: the date ends the reading too.
+        while left and (turn := next(turns, None)) is not None and not before(turn):
+            left.discard(turn["id"])
+            yield turn
+
     try:
-        return contains(
-            client.pages(
-                "thread/turns/list",
-                {"threadId": thread, "itemsView": "full", "limit": 8},
-            )
-        )
+        return contains(since_sent())
     except Rejected:
         return contains(
             client.call("thread/read", {"threadId": thread, "includeTurns": True})[
                 "thread"
             ]["turns"]
         )
+
+
+def _arrived(client, thread, envelope, sent_at):
+    """``_seen``, or None where asking again tells no more: Codex refuses to show
+    the chat, or a turn of it is larger than SP takes."""
+    client.deadline = time.monotonic() + _SEARCH_S
+    try:
+        return _seen(client, thread, envelope, sent_at)
+    except Rejected:
+        return None
+    except ConnectionClosed as exc:
+        if exc.sent is not None and exc.sent.code == _TOO_BIG:
+            return None
+        raise
+
+
+def _no_answer(root, row):
+    """An earlier send stays unconfirmed. After a day of that the chat may take
+    the message from its inbox, with a note; the wake is not repeated. At
+    worst the chat reads it twice."""
+    sent_at = hookshared.epoch_of(row["sent_at"])
+    if row["codex_thread"] and sent_at is not None and hookshared.now_epoch() - sent_at >= msgledger.TERMINAL_RETRY_S:
+        msgledger.checked_absent(root, row["id"], sure=False)
+    return False, AWAITING_CONFIRMATION
 
 
 def _operation(client, thread):
@@ -159,7 +204,7 @@ def control_status() -> tuple[str, str, bool]:
 def try_delivery(root, row, meta):
     if os.name != "posix":
         if row["codex_thread"]:
-            return False, AWAITING_CONFIRMATION
+            return _no_answer(root, row)
         raise SocketUnavailable
     thread = row["codex_thread"] or str(meta.get("session_ref") or "")
     try:
@@ -179,7 +224,7 @@ def try_delivery(root, row, meta):
                 sock=local,
                 open_timeout=max(0, deadline - time.monotonic()),
                 close_timeout=1,
-                max_size=16 * 1024 * 1024,
+                max_size=_MAX_ANSWER_BYTES,
                 proxy=None,
             ) as ws,
         ):
@@ -190,10 +235,11 @@ def try_delivery(root, row, meta):
             )
             ws.send(json.dumps({"method": "initialized"}))
             if row["codex_thread"]:
-                if _seen(client, thread, envelope):
+                arrived = _arrived(client, thread, envelope, hookshared.epoch_of(row["sent_at"]))
+                if arrived:
                     msgledger.finish_codex(root, row["id"], confirmed=True)
                 else:
-                    msgledger.checked_absent(root, row["id"])
+                    msgledger.checked_absent(root, row["id"], sure=arrived is not None)
                 return False, AWAITING_CONFIRMATION
             matches = [
                 t
@@ -215,6 +261,7 @@ def try_delivery(root, row, meta):
             for attempt in range(2):
                 if attempt and not guard.allowed(root):
                     msgledger.finish_codex(root, row["id"], confirmed=False)
+                    reserved = False
                     return False, "request no longer available"
                 try:
                     client.call(
@@ -240,17 +287,20 @@ def try_delivery(root, row, meta):
                             raise
                     if stale or exc.code in (-32601, -32602):
                         msgledger.finish_codex(root, row["id"], confirmed=False)
+                        reserved = False
                     raise
             msgledger.finish_codex(root, row["id"], confirmed=True)
             reserved = False
             return True, ""
     except SocketUnavailable:
         if reserved:
-            return False, AWAITING_CONFIRMATION
+            return _no_answer(root, row)
         raise
     except Rejected as exc:
+        if reserved:
+            return _no_answer(root, row)
         return False, f"Codex rejected the request: {exc}"
     except (OSError, WebSocketException, ValueError, KeyError) as exc:
         # A write can have reached Codex even if its reply was lost. The saved
         # claim survives a restart; a later pass only searches the thread.
-        return False, AWAITING_CONFIRMATION if reserved else str(exc)
+        return _no_answer(root, row) if reserved else (False, str(exc))

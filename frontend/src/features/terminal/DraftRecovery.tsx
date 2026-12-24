@@ -11,6 +11,7 @@ export interface SavedDraft {
   id: string
   agent_id: string
   terminal_id?: string
+  copy?: string
   lossy?: boolean
   restored?: boolean
 }
@@ -49,33 +50,34 @@ export function DraftRecovery({ draft, forceNotice }: { draft: SavedDraft; force
     },
   })
   const dismiss = useMutation({
-    mutationFn: () => postJson<{ dismissed: boolean }>(`${path}/dismiss`, {}),
-    onSuccess: () => query.invalidateQueries({ queryKey: draftKey }),
+    mutationFn: () => postJson<{ dismissed: boolean }>(`${path}/dismiss`, draft.copy ? { copy: draft.copy } : {}),
+    onSettled: () => query.invalidateQueries({ queryKey: draftKey }),
   })
   const dismissNotice = useMutation({
     mutationFn: () => postJson<{ dismissed: boolean }>('/api/terminal/drafts/force-notice/dismiss', {}),
     onSuccess: () => query.invalidateQueries({ queryKey: draftKey }),
   })
   const isLossy = !!draft.lossy
+  const inTab = !draft.terminal_id || draft.terminal_id === draft.id   // not yet moved out of the tab's way
   const headline = isLossy
     ? (draft.restored
       ? t('Your terminal draft could not be saved losslessly and was restored best-effort (may be incomplete).')
       : t('Your terminal draft could not be saved losslessly; a visible copy was saved.'))
-    : t('Your terminal draft was saved.')
+    : (inTab
+      ? t('Your terminal draft was saved.')
+      : t('An earlier draft of this terminal was saved in full.'))
   return (
     <div className="flex flex-col gap-6 rounded-card border border-border-subtle bg-surface px-12 py-8 text-13 text-primary">
       <div className="flex flex-wrap items-center gap-8">
         <span>{headline} {draft.agent_id && <span className="text-secondary">{draft.agent_id}</span>}</span>
-        {!isLossy && (
+        {!isLossy && inTab && (
           <button className="hover:underline disabled:opacity-60" type="button" disabled={restore.isPending}
             onClick={() => restore.mutate()}>{t('Restore draft')}</button>
         )}
         <button className="hover:underline disabled:opacity-60" type="button" disabled={copy.isPending}
           onClick={() => copy.mutate()}>{t('Copy draft')}</button>
-        {isLossy && (
-          <button className="hover:underline disabled:opacity-60 text-secondary" type="button" disabled={dismiss.isPending}
-            onClick={() => dismiss.mutate()}>{t('Dismiss')}</button>
-        )}
+        <button className="hover:underline disabled:opacity-60 text-secondary" type="button" disabled={dismiss.isPending}
+          onClick={() => dismiss.mutate()}>{t('Dismiss')}</button>
         {restore.isError && <span role="status" className="text-secondary">{t('The draft could not be restored to this terminal.')}</span>}
         {copy.isError && <span role="status" className="text-secondary">{t('Could not copy the saved draft.')}</span>}
         {dismiss.isError && <span role="status" className="text-secondary">{t('Could not dismiss the saved draft.')}</span>}

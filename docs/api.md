@@ -2611,8 +2611,9 @@ Every route refuses a foreign `Origin` or a cross-site request.
   operator messages or tmux history lines. Returns `kind`, `first`, and `last`.
   Both reads leave the session and its history untouched.
 - `GET /api/terminal/drafts` — `{drafts}` lists saved drafts by `id` (terminal ID
-  for exact drafts, or `lossy-<sid>-<ms>-<hex4>` for best-effort copies with
-  `terminal_id`, `lossy: true`, and `restored`) and `agent_id`. Includes
+  for the copy a tab still holds, with `copy` naming that very text, or `lossy-<sid>-<ms>-<hex4>` for a copy moved
+  out of the tab's way, with `terminal_id`, `lossy` (`false` for a complete
+  text), and `restored`) and `agent_id`. Includes
   `force_delivery_notice: {agent_id, minutes}` once when force draft delivery
   has run for the first time and has not yet been dismissed. A draft can remain
   after its terminal closes.
@@ -2622,7 +2623,11 @@ Every route refuses a foreign `Origin` or a cross-site request.
   verified idle tmux composer. Returns `{restored: true}` after confirmation,
   or `409` with the saved copy available for recovery.
 - `POST /api/terminal/drafts/{sid}/dismiss` — delete one saved or best-effort
-  draft recovery copy by ID. Returns `{dismissed: true}`.
+  draft recovery copy by ID; for the copy a tab still holds the body gives its
+  `copy`. Returns `{dismissed: true}`, or `409` while the draft is being moved
+  out or brought back, or when the tab holds another draft by then. After a
+  restart SP puts no draft back by itself: its copy stays the tab's until it is
+  restored, dismissed, or moved among the saved drafts for the next one.
 - `POST /api/terminal/drafts/force-notice/dismiss` — permanently dismiss the
   one-time force-delivery notice. Returns `{dismissed: true}`. All five routes
   require the operator's page and send `Cache-Control: no-store`.

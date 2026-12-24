@@ -210,7 +210,8 @@ def test_sp_delivers_in_two_real_tuis(tmp_path, monkeypatch):
             eventually(lambda mid=mid: mid in screen("a"))
             assert mid not in screen("b")
         for pane in ("a", "b"):
-            assert "DRAFT-" + pane in screen(pane)
+            # Codex draws its screen anew after a turn: the draft is off it for a moment.
+            eventually(lambda pane=pane: "DRAFT-" + pane in screen(pane))
             assert "#done" not in screen(pane)
             probe.deadline = time.monotonic() + 5
             history = probe.call(

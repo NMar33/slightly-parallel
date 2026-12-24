@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -1734,18 +1735,200 @@ def test_a_kept_copy_is_never_written_over(tmp_path):
 
 
 def test_saved_draft_pending_emits_draft_stuck_not_silence(tmp_path, monkeypatch):
-    """When draft-recovery/<sid>.json holds an unrecovered exact copy, _move_draft
-    surfaces stall draft_stuck (saved_draft_pending) instead of returning silently."""
+    """While SP still brings a copy back, _move_draft surfaces stall draft_stuck
+    (saved_draft_pending) instead of returning silently, and the copy stays the tab's."""
     from backend import stall
 
     stall.forget()
     pane = {"id": "%1", "session": "$1", "pid": "100", "fg": "agy", "clients": ""}
     cand = draftdelivery.Candidate("ag-11223344", "antigravity", draftdelivery.pane_identity(pane), 0, "old draft", 0)
     draftdelivery.save(tmp_path, SID, cand, pane)
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, cand)
     assert msgdeliver._move_draft(tmp_path, SID, "ag-11223344") == (None, None)
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "old draft"
     stuck = stall.draft_stuck_for(tmp_path, SID)
     assert stuck is not None and stuck["cause"] == "saved_draft_pending"
     assert "old draft" not in str(stuck)
+
+
+def _keep(root, text, **more):
+    pane = {"id": "%1", "session": "$1", "pid": "100", "fg": "agy", "clients": ""}
+    kept = draftdelivery.Candidate("ag-11223344", "antigravity", draftdelivery.pane_identity(pane), 0, text, 0)
+    draftdelivery.save(root, SID, kept, pane, **more)
+    return kept
+
+
+def _listed(root):
+    return {(draftdelivery.read_recovery(root, r["id"]) or {})["text"]: r for r in draftdelivery.recoveries(root)}
+
+
+def test_only_the_operator_deletes_a_kept_copy(tmp_path):
+    """Copies moved out of the tab's way stand side by side through later moves
+    and a restart, each under its own label; Dismiss takes away that one only."""
+    for text, more in (("complete", {}), ("a part", {"lossy": True}), ("complete again", {})):
+        _keep(tmp_path, text, **more)
+        draftdelivery.archive(tmp_path, SID, restored=False)
+        assert draftdelivery.saved(tmp_path, SID) is None
+    _keep(tmp_path, "in the tab")
+    draftdelivery._automatic.clear()        # what a restart forgets
+    draftdelivery._editors.clear()
+    listed = _listed(tmp_path)
+    assert {text: bool(r.get("lossy")) for text, r in listed.items()} == {
+        "complete": False, "a part": True, "complete again": False, "in the tab": False}
+    assert [r["terminal_id"] for text, r in listed.items() if text != "in the tab"] == [SID] * 3
+    copy = listed["in the tab"]["copy"]
+    assert listed["in the tab"] == {"id": SID, "agent_id": "ag-11223344", "copy": copy} and copy
+
+    assert draftdelivery.dismiss_recovery(tmp_path, listed["complete"]["id"]) is True
+    assert set(_listed(tmp_path)) == {"a part", "complete again", "in the tab"}
+    assert draftdelivery.dismiss_recovery(tmp_path, SID, copy) is True
+    assert set(_listed(tmp_path)) == {"a part", "complete again"}
+
+
+def test_a_copy_that_cannot_be_moved_stays_where_it_was(tmp_path, monkeypatch):
+    _keep(tmp_path, "the only copy")
+
+    def full(*_a, **_k):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(draftdelivery, "replace_file", full)
+    with pytest.raises(OSError):
+        draftdelivery.archive(tmp_path, SID, restored=False)
+    assert set(_listed(tmp_path)) == {"the only copy"}
+
+
+@pytest.mark.parametrize("operator_typed", [True, False])
+def test_a_disk_that_refuses_holds_up_no_other_message(tmp_path, monkeypatch, operator_typed):
+    """SP gives up bringing a draft back and cannot move its copy: the round
+    goes on to the other messages, and the operator sees the copy."""
+    kept = _keep(tmp_path, "the only copy", method="claude_stash", lossy=True)
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, kept)
+
+    def refused(*_a, **_k):
+        raise PermissionError("the file is open")
+
+    monkeypatch.setattr(draftdelivery, "replace_file", refused)
+    monkeypatch.setattr(termlib, "operator_revision", lambda *_a: 1 if operator_typed else 0)
+    if not operator_typed:
+        monkeypatch.setattr(msgdeliver, "_check", refused)
+    reconciled: list[object] = []
+    monkeypatch.setattr(msgdeliver.msgledger, "reconcile", reconciled.append)
+    msgdeliver.retry_waiting(tmp_path)
+    assert reconciled == [tmp_path]
+    assert draftdelivery.awaiting_automatic_restore(tmp_path) == []
+    assert set(_listed(tmp_path)) == {"the only copy"}
+
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, kept)
+    monkeypatch.setattr(msgdeliver, "restore_draft", refused)       # nor does any other fault of one tab
+    msgdeliver.retry_waiting(tmp_path)
+    assert reconciled == [tmp_path] * 2
+
+
+@pytest.mark.parametrize("name", [None, "../elsewhere", "1000"])
+def test_a_copy_with_no_proper_name_is_still_listed_after_its_move(tmp_path, name):
+    _keep(tmp_path, "from an older SP")
+    path = draftdelivery._path(tmp_path, SID)
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "copy": name}), encoding="utf-8")
+    draftdelivery.archive(tmp_path, SID, restored=False)
+    assert set(_listed(tmp_path)) == {"from an older SP"} and not path.exists()
+
+
+@pytest.mark.parametrize("ends", ["cleared", "untouched", "partly cleared"])
+@pytest.mark.parametrize("read", ["", "typed now"])
+def test_a_forced_delivery_leaves_the_copy_of_an_earlier_draft(tmp_path, monkeypatch, ends, read):
+    """The forced way may read nothing in the field: then it has no copy of
+    its own, and the one in the tab is an earlier draft's, wherever it ends."""
+    from backend import app_settings
+
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": True})
+    kept = _keep(tmp_path, "an earlier draft")
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, kept)
+    draftdelivery.manual(tmp_path, SID)
+    pane = {"id": "%1", "session": "$1", "pid": "100", "fg": "agy", "clients": "", "cursor_x": "2", "cursor_y": "3",
+            "width": "80", "draft_row": "3:2\n\n"}
+    seen = [pane]
+    monkeypatch.setattr(msgdeliver, "_draft_check", lambda *_a, **_k: seen[0])
+    monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a: None)
+    monkeypatch.setattr(msgdeliver, "_extract_pane_screen_draft", lambda *_a: (read, False) if read else None)
+    monkeypatch.setattr(draftdelivery, "observe_editor", lambda *_a: True)
+
+    def clear(*_a):
+        if ends == "partly cleared":
+            seen[0] = {**pane, "draft_row": "3:2\nthe rest"}
+        return pane if ends == "cleared" else None
+
+    monkeypatch.setattr(msgdeliver, "_clear_composer_force", clear)
+    monkeypatch.setattr(termlib, "operator_editing", lambda *_a: False)
+    moved = msgdeliver._move_draft(tmp_path, SID, "ag-11223344")
+    assert moved == ((pane if ends == "cleared" else None), None)
+    assert set(_listed(tmp_path)) == {"an earlier draft", *([read] if read and ends != "untouched" else [])}
+    if not read:
+        assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "an earlier draft"
+
+
+def test_nothing_more_is_pressed_once_the_editor_took_the_text(tmp_path, monkeypatch):
+    """The editor's copy is made, but the field was not seen empty in time:
+    the time for a forced delivery has come, and still the copy stays."""
+    pane = {"id": "%1", "session": "$1", "pid": "100", "fg": "codex", "clients": "", "cursor_x": "2", "cursor_y": "3",
+            "width": "80", "draft_row": "3:2\n\n"}
+    monkeypatch.setattr(msgdeliver, "_draft_check", lambda *_a, **_k: pane)
+    monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a: (tmp_path, "token"))
+    monkeypatch.setattr(msgdeliver, "_extract_pane_screen_draft", lambda *_a: None)
+    monkeypatch.setattr(msgdeliver, "_transfer_via_editor", lambda *_a: _keep(tmp_path, "all the lines") and None)
+    monkeypatch.setattr(draftdelivery, "observe_editor", lambda *_a: True)
+    monkeypatch.setattr(termlib, "operator_editing", lambda *_a: False)
+    pressed: list[str] = []
+    monkeypatch.setattr(msgdeliver, "_clear_composer_force", lambda *_a: pressed.append("clear"))
+    for _ in range(2):
+        assert msgdeliver._move_draft(tmp_path, SID, "codex-11223344") == (None, None)
+    assert pressed == []
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "all the lines"
+
+
+def test_only_a_draft_seen_to_leave_the_field_makes_room_for_the_next(tmp_path):
+    """A copy of a move that was cut off holds the tab: the field may still
+    hold that draft, or the rest of it. So no round makes one more copy."""
+    kept = _keep(tmp_path, "in doubt")
+    for _ in range(3):
+        with pytest.raises(ValueError, match="already kept"):
+            _keep(tmp_path, "what the screen shows")
+    assert set(_listed(tmp_path)) == {"in doubt"}
+
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, kept)      # the field was empty and the message went in
+    draftdelivery._automatic.clear()                                   # a restart
+    _keep(tmp_path, "the next draft")
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "the next draft"
+    assert set(_listed(tmp_path)) == {"in doubt", "the next draft"}
+
+
+def test_dismiss_deletes_the_copy_the_operator_saw_and_no_other(tmp_path):
+    from backend.file_safety import FileSafetyError
+
+    kept = _keep(tmp_path, "the first draft")
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, kept)
+    draftdelivery.manual(tmp_path, SID)
+    seen = _listed(tmp_path)["the first draft"]["copy"]
+    _keep(tmp_path, "the second draft")
+    for copy in (seen, ""):
+        with pytest.raises(FileSafetyError):
+            draftdelivery.dismiss_recovery(tmp_path, SID, copy)
+    assert set(_listed(tmp_path)) == {"the first draft", "the second draft"}
+
+
+def test_a_copy_is_not_dismissed_while_sp_still_needs_it(tmp_path):
+    from backend.file_safety import FileSafetyError, acquire_flock
+
+    kept = _keep(tmp_path, "moved out")
+    copy = _listed(tmp_path)["moved out"]["copy"]
+    with acquire_flock(termlib.delivery_lock(tmp_path, SID), timeout_s=0):      # a delivery is under way
+        with pytest.raises(FileSafetyError):
+            draftdelivery.dismiss_recovery(tmp_path, SID, copy)
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, kept)               # and then SP brings it back
+    with pytest.raises(FileSafetyError):
+        draftdelivery.dismiss_recovery(tmp_path, SID, copy)
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "moved out"
+    draftdelivery.manual(tmp_path, SID)
+    assert draftdelivery.dismiss_recovery(tmp_path, SID, copy) is True
 
 
 def test_ordinary_editor_uses_delegate_or_falls_back_to_system_editor(tmp_path, monkeypatch):
@@ -2285,6 +2468,53 @@ def test_generative_codex_draft_paragraphs_indents_dots_blanks_cross_footers():
                 else:
                     assert text_out == expected_text, (body_name, footer_name, got, expected_text)
     assert cases_checked == len(draft_bodies) * len(footers)
+
+
+def test_a_codex_field_of_many_rows_is_a_draft_even_when_its_first_row_shows_nothing():
+    """After a resize Codex draws an empty first row as the glyph alone."""
+    rule, glyph, *_, status, below = REAL_CODEX_SPACE
+    for body in (["  second line"], ["", "  third line"], ["  second line", ""]):
+        frame = "\n".join([rule, glyph, *body, rule, status, below])
+        assert termlib._input_state(frame, "codex", cursor_column=2) is False, body
+        got = msgdeliver._screen_draft(frame, "codex", 1, 2, 80)
+        assert got == ("\n".join(["", *(line[2:] for line in body)]).rstrip("\n"), False)
+    for rows in (
+        [rule, glyph, rule, status, below],                                 # one row alone
+        [rule, glyph, rule, status, rule],                                  # and another rule on the screen
+        [rule, glyph, rule, "  a panel", rule, status, below],
+        [rule, glyph, "  second line", "", status, below],                  # nothing closes the field
+        [rule, glyph, "  second line", "  third line", rule],               # nothing is under it
+        [rule, glyph, "  second line", rule, "   "],
+        [rule, glyph, "  second line", rule, "\x1b[0m ", " "],
+        [rule, "›foo", "  bar", rule, status, below],                       # no prompt of Codex
+        [rule, "›\tfoo", "  bar", rule, status, below],
+    ):
+        assert termlib._input_state("\n".join(rows), "codex", cursor_column=2) is None, rows
+    # Only spaces are free to the right of a rule: anything else is not this frame, and never an empty field.
+    hint, keys = "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m", "  \x1b[1m?\x1b[0m for shortcuts"
+    assert termlib._input_state("\n".join([rule + "  ", hint, rule, status, keys]), "codex", cursor_column=2) is True
+    for tail in ("\xa0", "\t"):
+        for upper, lower in ((rule + tail, rule), (rule, rule + tail)):
+            assert termlib._input_state("\n".join([upper, hint, lower, status, keys]), "codex", cursor_column=2) is False
+    # The nearest rule closes the field: what stands below it is not the draft's.
+    panel = "\n".join([rule, glyph, "  second line", rule, "  a panel", rule, status, below])
+    assert msgdeliver._screen_draft(panel, "codex", 1, 2, 80) == ("\nsecond line", False)
+
+
+def test_a_hint_or_a_menu_of_codex_is_not_kept_as_a_draft():
+    rule, _glyph, *_, status, below = REAL_CODEX_SPACE
+    hint = "\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
+    for rows in ([rule, hint, rule, status, below], [rule, hint, rule, status]):
+        assert msgdeliver._screen_draft("\n".join(rows), "codex", 1, 2, 80) is None
+    menu = [rule, "› 1. Update now", "  2. Skip until next version", rule, status, below]
+    for column in (0, 1):
+        assert msgdeliver._screen_draft("\n".join(menu), "codex", 1, column, 80) is None
+    # Dim text is the draft's when the cursor is past it, or when it is not all the field holds.
+    dim = "\x1b[1m›\x1b[0m \x1b[2m[Pasted]\x1b[0m"
+    assert msgdeliver._screen_draft("\n".join([rule, dim, rule, status, below]), "codex", 1, 10, 80) == ("[Pasted]", False)
+    assert msgdeliver._screen_draft("\n".join([rule, dim, "  more", rule, status, below]), "codex", 1, 2, 80) == ("[Pasted]\nmore", False)
+    typed = [rule, "\x1b[1m›\x1b[0m typed \x1b[2mdim\x1b[0m", rule, status, below]
+    assert msgdeliver._screen_draft("\n".join(typed), "codex", 1, 11, 80) == ("typed dim", False)
 
 
 # Codex 0.179 with one space typed: its hint is gone and the row ends at the glyph.

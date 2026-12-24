@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import codexdelivery, mcp, msgdeliver, setup_commands, stall, termlib
+from backend import codexdelivery, drafteditor, mcp, msgdeliver, setup_commands, stall, termlib
 from backend.server import create_app
 from tests.conftest import need
 from tests.test_draft_delivery import _TUI_HARNESS
@@ -515,29 +515,52 @@ def test_a_line_misread_as_the_whole_draft_is_still_in_the_copy(world: World, mo
     tab, session = _draft(world, "first line\nsecond line", "Up", "C-e")
     monkeypatch.setattr(msgdeliver, "_screen_draft", lambda *_a: ("first line", True))
     assert world.reached(session, wait=5) == []
+    pressed: list[str] = []
+    monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *a, **_k: pressed.append(a[3]))
+    for _ in range(3):          # each try after the field stood still long enough, with no pause left over
+        msgdeliver.clear_backoff(world.root, world.agent(session))
+        time.sleep(1.1)
+        msgdeliver.retry_waiting(world.root)
+    assert pressed == []
     assert (draftdelivery.saved(world.root, tab) or {})["text"] == "first line"
+    assert [r["id"] for r in draftdelivery.recoveries(world.root)] == [tab]
 
 
-def test_a_copy_left_from_an_earlier_delivery_keeps_the_new_draft_whole(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    """One copy a tab: while an old one waits for the operator, no key clears what is typed now."""
+def test_a_copy_left_from_an_earlier_delivery_makes_room_for_the_new_draft(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One copy a tab: an old one that SP no longer brings back moves among the
+    saved drafts first. If it cannot, no key clears what is typed now."""
     from backend import draftdelivery
 
     tab, session = _draft(world, "a new draft")
     old = draftdelivery.Candidate("cc-0ld00001", "codex", ("%9", "$9", "9", "codex", ""), 0, "an old draft", 0)
     draftdelivery.save(world.root, tab, old, dict(zip(draftdelivery._PANE_FIELDS, old.pane)))
+    draftdelivery.keep_for_automatic_restore(world.root, tab, old)
+    draftdelivery.manual(world.root, tab)
     pressed: list[str] = []
     act = msgdeliver._guarded_pane_action
     monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *a, **k: pressed.append(a[3]) or act(*a, **k))
-    assert world.reached(session, wait=5) == []
+
+    def full(*_a: Any, **_k: Any) -> None:
+        raise OSError("no space left")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(draftdelivery, "replace_file", full)
+        assert world.reached(session, wait=5) == []
+        # Nor the key that opens an external editor, which comes before the draft is read.
+        msgdeliver.clear_backoff(world.root, world.agent(session))
+        broken.setattr(msgdeliver, "_screen_draft", lambda *_a: None)      # as with a draft of many lines
+        broken.setattr(msgdeliver, "_draft_connection", lambda *_a: (world.base, "token"))
+        broken.setattr(drafteditor, "transfer", lambda *_a, **_k: pressed.append("editor"))
+        assert world.reached(session, wait=5) == []
     assert pressed == []
     assert (draftdelivery.saved(world.root, tab) or {})["text"] == "an old draft"
-    stuck = stall.draft_stuck_for(world.root, tab)
-    assert stuck is not None and stuck["cause"] == "saved_draft_pending"
 
-    # The operator dismisses the old copy: both messages go in, and the new draft is back after them.
-    draftdelivery.dismiss_recovery(world.root, tab)
+    # Nobody dismissed the old copy: the messages go in, the new draft is back after them, the old one is listed in full.
     assert world.reached(session, wait=20) == [tab], world.why
     assert _sent(world, tab)[-1] == "a new draft"
+    [kept] = draftdelivery.recoveries(world.root)
+    assert kept["terminal_id"] == tab and kept["lossy"] is False
+    assert (draftdelivery.read_recovery(world.root, kept["id"]) or {})["text"] == "an old draft"
 
 
 def _force_at_once(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -570,6 +593,8 @@ def test_a_forced_delivery_keeps_the_text_and_pastes_nothing_back(world: World, 
     _force_at_once(world, monkeypatch)
     assert world.reached(session, wait=20) == [tab], world.why
     kept = [draftdelivery.read_recovery(world.root, one["id"]) or {} for one in draftdelivery.recoveries(world.root)]
-    assert [one.get("text", "").strip() for one in kept] == ([text.strip()] if text.strip() else [])
+    # Rows that show nothing at the end are not seen; OpenCode shows none at the top either.
+    seen = text.rstrip().lstrip("\n" if world.tool == "opencode" else "")
+    assert [one.get("text") for one in kept] == ([seen] if seen else [])
     assert draftdelivery.saved(world.root, tab) is None and draftdelivery.awaiting_automatic_restore(world.root) == []
     assert _sent(world, tab, "!")[1:] == ["!"]          # the field is empty: no copy, no frame of the tool in it

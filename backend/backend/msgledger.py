@@ -748,13 +748,18 @@ def finish_codex(data_root: Any, msg_id: str, *, confirmed: bool) -> None:
                 _deliver(row, "codex", now_local())
 
 
-def checked_absent(data_root: Any, msg_id: str) -> None:
+#: ``codex_checked`` of a message whose chat could not be searched for it.
+UNSURE = "unsure"
+
+
+def checked_absent(data_root: Any, msg_id: str, *, sure: bool = True) -> None:
     """A lost send may still land. Permit a pull after checking history,
-    but retain the reservation so no worker repeats the wake."""
+    but retain the reservation so no worker repeats the wake. ``sure=False``:
+    the history could not be read, and the chat is told so with the message."""
     with editing(data_root, "id=?", (msg_id,)) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is not None and row["codex_thread"]:
-            row["codex_checked"] = "1"
+            row["codex_checked"] = "1" if sure else UNSURE
 
 
 def claim_terminal(data_root: Any, msg_id: str, sid: str, state: str = "reserved") -> dict[str, str] | None:
@@ -1264,6 +1269,9 @@ def inbox(data_root: Any, agent_id: str, recent: int = 10) -> dict[str, list[dic
                 row.update(changes)
                 _update(db, row, changes)
                 unread.append(_public_message(row))
+                if row["codex_checked"] == UNSURE:
+                    unread[-1]["note"] = ("SP could not learn whether this chat was told of this message before. "
+                                          "If you have acted on it already, do not do it again.")
     # Read recent/sent history outside BEGIN IMMEDIATE so WAL readers never stall writers.
     limit = max(0, recent)
     seen: list[dict[str, str]] = []

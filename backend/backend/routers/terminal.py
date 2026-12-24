@@ -569,7 +569,9 @@ def _register_terminal_sessions(router: APIRouter, hub: TerminalHub) -> None:
         _private_read(request, response, "saved drafts")
         operator_only(body, "Dismissing a saved draft")
         try:
-            draftdelivery.dismiss_recovery(request.app.state.settings.data_root, sid)
+            draftdelivery.dismiss_recovery(request.app.state.settings.data_root, sid, str(body.get("copy") or ""))
+        except FileSafetyError:
+            raise HTTPException(status_code=409, detail="This saved draft is being moved or has changed. Look at the list again.") from None
         except (OSError, ValueError):
             raise not_found("draft", sid) from None
         return {"dismissed": True}

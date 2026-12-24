@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
 import threading
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import termlib
-from .file_safety import atomic_write
+from .file_safety import FileSafetyError, acquire_flock, atomic_write, replace_file
 
 RESTORE_SETTLE_SECONDS = 10
 _SID = re.compile(r"t[0-9a-f]{8}")
@@ -22,6 +23,7 @@ _FORCE_NOTICE_FILE = "force-notice.json"
 _PANE_FIELDS = ("id", "session", "pid", "fg", "clients")
 _DIRECTORY = "draft-recovery"
 _lock = threading.Lock()
+log = logging.getLogger("backend.draftdelivery")
 
 
 @dataclass(frozen=True)
@@ -111,18 +113,20 @@ def save(root: Path, sid: str, candidate: Candidate, pane: dict[str, str], *,
          frame: str = "", method: str = "", lossy: bool = False) -> None:
     """Keep a draft before the first key that clears it: every way that brings
     a draft back presses such a key only after this. So it refuses, and no key
-    is pressed, when nothing was read, and when a copy is already kept: by
-    then the screen may hold only a part of it."""
+    is pressed, when nothing was read, and when the kept copy is in doubt: by
+    then the screen may hold only a part of it. A copy of an earlier draft
+    that had left the field whole makes room first."""
     if not candidate.text:
         raise ValueError("no draft was read from this terminal")
+    make_room(root, sid)
     path = _path(root, sid)
-    if path.exists():
-        raise ValueError("a copy of this terminal's draft is already kept")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     record: dict[str, Any] = {
         "id": sid, "agent_id": candidate.agent, "tool": candidate.tool, "text": candidate.text,
         "cursor": len(candidate.text) if candidate.tool == "claude-code" else None,
         "pane": list(pane_identity(pane)),
+        # Names this copy among all the tab ever holds: its file has the tab's name.
+        "copy": _copy_name(),
     }
     if frame:
         record["frame"] = frame
@@ -134,33 +138,66 @@ def save(root: Path, sid: str, candidate: Candidate, pane: dict[str, str], *,
     atomic_write(path, json.dumps(record) + "\n", mode=0o600)
 
 
-def archive_lossy(root: Path, sid: str, *, restored: bool) -> str | None:
-    """Move a completed lossy force-delivery copy to a unique archive entry so
-    it stays visible for the operator without blocking future draft moves or
-    overwriting earlier unseen lossy copies."""
+def _copy_name() -> str:
+    return f"{int(time.time() * 1000)}-{secrets.token_hex(2)}"
+
+
+def holds_tab(root: Path, sid: str) -> bool:
+    """Must the tab's copy stay the tab's? Yes while SP brings it back, and
+    when its draft was never seen to leave the field whole: what stands there
+    now may be that draft, or the rest of it."""
+    record = saved(root, sid)
+    return record is not None and (awaits_restore(root, sid) or not record.get("moved"))
+
+
+def make_room(root: Path, sid: str) -> None:
+    """Move the copy of an earlier draft out of the tab's way, or raise."""
+    if _path(root, sid).exists() and (holds_tab(root, sid) or archive(root, sid, restored=False) is None):
+        raise ValueError("a copy of this terminal's draft is already kept")
+
+
+def archive(root: Path, sid: str, *, restored: bool) -> str | None:
+    """Move the tab's copy, complete or not, to a name of its own among the
+    saved drafts: the operator still sees it, the tab is free for the next
+    draft, and earlier copies stay. One rename: the copy is never in two
+    places or in none. The name begins with ``lossy-`` for a complete copy
+    too: an SP one version back lists no other."""
     try:
         record = saved(root, sid)
     except (OSError, ValueError):
         return None
-    if not record or not record.get("lossy"):
+    if not record:
         return None
-    directory = _directory(root)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    archive_id = f"lossy-{sid}-{int(time.time() * 1000)}-{secrets.token_hex(2)}"
-    archived = {**record, "id": archive_id, "terminal_id": sid, "lossy": True, "restored": bool(restored)}
-    atomic_write(directory / f"{archive_id}.json", json.dumps(archived) + "\n", mode=0o600)
-    discard_saved(root, sid)
+    if restored:
+        atomic_write(_path(root, sid), json.dumps({**record, "restored": True}) + "\n", mode=0o600)
+    archive_id = f"lossy-{sid}-{record.get('copy')}"
+    if not _LOSSY_ID.fullmatch(archive_id):
+        archive_id = f"lossy-{sid}-{_copy_name()}"
+    replace_file(_path(root, sid), _recovery_path(root, archive_id))
     manual(root, sid)
     return archive_id
 
 
-def dismiss_recovery(root: Path, draft_id: str) -> bool:
+def dismiss_recovery(root: Path, draft_id: str, copy: str = "") -> bool:
+    """Delete one copy at the operator's word. Raises FileSafetyError while a
+    delivery holds the tab or SP still brings the draft back, and when the tab
+    holds another copy than the one the operator saw (``copy``): it may be the
+    only place where a text is."""
     path = _recovery_path(root, draft_id)
-    existed = path.is_file()
-    path.unlink(missing_ok=True)
-    if _SID.fullmatch(draft_id):
-        manual(root, draft_id)
-    return existed
+    if not _SID.fullmatch(draft_id):
+        existed = path.is_file()
+        path.unlink(missing_ok=True)
+        return existed
+    with acquire_flock(termlib.delivery_lock(root, draft_id), timeout_s=0):
+        if awaits_restore(root, draft_id):
+            raise FileSafetyError("the draft is being brought back")
+        record = saved(root, draft_id)
+        if record is None:
+            return False
+        if str(record.get("copy") or "") != copy:
+            raise FileSafetyError("the terminal holds another draft by now")
+        discard_saved(root, draft_id)
+        return True
 
 
 def _force_notice_path(root: Path) -> Path:
@@ -206,6 +243,13 @@ def keep_for_automatic_restore(root: Path, sid: str, candidate: Candidate) -> No
         _automatic[root, sid] = AutomaticRestore(
             candidate.revision, candidate.pane, time.monotonic() + RESTORE_SETTLE_SECONDS,
         )
+    # On disk, for the next start too: the field was seen empty after this copy.
+    try:
+        record = saved(root, sid)
+        if record is not None:
+            atomic_write(_path(root, sid), json.dumps({**record, "moved": True}) + "\n", mode=0o600)
+    except (OSError, ValueError):
+        log.warning("could not mark the kept draft of %s as moved out", sid)
 
 
 def verify_when_ready(root: Path, sid: str, automatic: AutomaticRestore) -> None:
@@ -217,6 +261,11 @@ def verify_when_ready(root: Path, sid: str, automatic: AutomaticRestore) -> None
 def awaiting_automatic_restore(root: Path) -> list[tuple[str, AutomaticRestore]]:
     with _lock:
         return [(sid, state) for (owner, sid), state in _automatic.items() if owner == root]
+
+
+def awaits_restore(root: Path, sid: str) -> bool:
+    with _lock:
+        return (root, sid) in _automatic
 
 
 def manual(root: Path, sid: str) -> None:
@@ -251,7 +300,8 @@ def recoveries(root: Path) -> list[dict[str, Any]]:
         except (OSError, ValueError):
             continue
         if record:
-            entry: dict[str, Any] = {"id": path.stem, "agent_id": str(record.get("agent_id") or "")}
+            entry: dict[str, Any] = {"id": path.stem, "agent_id": str(record.get("agent_id") or ""),
+                                     "copy": str(record.get("copy") or "")}
             if record.get("lossy"):
                 entry["lossy"] = True
                 entry["restored"] = bool(record.get("restored"))
@@ -270,7 +320,7 @@ def recoveries(root: Path) -> list[dict[str, Any]]:
                 "id": path.stem,
                 "terminal_id": str(record.get("terminal_id") or m.group(1)),
                 "agent_id": str(record.get("agent_id") or ""),
-                "lossy": True,
+                "lossy": bool(record.get("lossy")),
                 "restored": bool(record.get("restored")),
             })
     return records

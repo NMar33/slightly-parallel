@@ -3552,11 +3552,18 @@ def test_saved_draft_is_available_to_the_operator_after_its_tab_closes(env):
     path = f"/api/terminal/drafts/{sid}"
 
     listing = c.get("/api/terminal/drafts")
-    assert listing.json() == {"drafts": [{"id": sid, "agent_id": agent}]}
+    [listed] = listing.json()["drafts"]
+    copy = listed.pop("copy")
+    assert listed == {"id": sid, "agent_id": agent}
     assert text not in listing.text
     saved = c.get(path)
     assert saved.json() == {"text": text}
     assert saved.headers["cache-control"] == "no-store"
+    draftdelivery.keep_for_automatic_restore(root, sid, candidate)
+    assert c.post(f"{path}/dismiss", json={"copy": copy}).status_code == 409      # SP still brings it back
+    draftdelivery.manual(root, sid)
+    assert c.post(f"{path}/dismiss", json={"copy": "another"}).status_code == 409
+    assert c.get(path).json() == {"text": text}
     c.cookies.clear()
     refused = c.get(path)
     assert refused.status_code in (401, 403)
