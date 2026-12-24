@@ -37,7 +37,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterable
@@ -495,27 +495,31 @@ BACKUP_TICK_SECONDS = 300
 
 def _scheduled_backup(root: Path, dest: Path, every: int) -> tuple[Any, str]:
     """One scheduled turn: (the archive taken or None, why)."""
-    # A backup, restore or trial the operator started is running: this
-    # turn is skipped, the next tick asks again.
+    # A backup or restore the operator started is running: this turn is
+    # skipped, the next tick asks again. A trial of theirs does not hold
+    # BUSY: the archive is made, and its own trial waits for that one.
     if not backup_engine.BUSY.acquire(blocking=False):
         log.info("scheduled backup skipped: another backup operation is running")
         return None, "another backup operation is running"
-    try:
-        now = datetime.now()
-        # The clock first; the data root is walked only when it says yes.
-        ready, why, _ = backup_engine.due_now(root, dest, now, every)
-        if not ready:
-            return None, why
-        made = backup_engine.create(root, dest, kind="auto", now=now)
-        backup_engine.prune(dest, now, data_root=root)
+    with ExitStack() as kept:
+        try:
+            now = datetime.now()
+            # The clock first; the data root is walked only when it says yes.
+            ready, why, _ = backup_engine.due_now(root, dest, now, every)
+            if not ready:
+                return None, why
+            made = backup_engine.create(root, dest, kind="auto", now=now)
+            kept.enter_context(backup_engine.on_trial(dest, made.name))
+            backup_engine.prune(dest, now, data_root=root)
+        finally:
+            backup_engine.BUSY.release()
         # Proved, not assumed: the new archive is restored into a
-        # temporary folder and read as the dashboard would.
+        # temporary folder and read as the dashboard would. BUSY is free
+        # again by now: task writes wait for it.
         checked = backup_engine.trial(dest, made.name)
         if not checked["ok"]:
             log.warning("backup %s failed its trial restore: %s", made.name, "; ".join(checked["problems"][:3]))
         return made, why
-    finally:
-        backup_engine.BUSY.release()
 
 
 async def _memory_loop(app: FastAPI) -> None:

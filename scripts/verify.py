@@ -67,9 +67,14 @@ NEED_CPUS, NEED_MIB = 4, 4096
 SCREEN_MIB = 2048
 # The operator's rule (8 Dec): when the screen gets worse — less than 2 GiB
 # available while a slot job runs — back to one heavy job at once. The job
-# that sees it writes this mark; from then on every job takes the lock, until
-# someone removes the mark (python3 scripts/verify.py hub-on).
+# that sees it writes this mark; from then on every job takes the lock. The
+# next job lifts the mark when the hub's samples show more than CALM_MIB
+# available for CALM_S without a break, all after the last low reading; in
+# doubt (no hub, old samples, a gap) it stays. By hand: verify.py hub-on.
 SCREEN_GUARD_S = 1.0
+CALM_MIB, CALM_S = 6144, 10 * 60
+SAMPLE_AGE_S, SAMPLE_GAP_S = 30, 60
+HISTORY_TIMEOUT_S = 1  # the hub itself shows `verify.py status`: a slow hub must not hold it up
 # The only environment names the hub's answer may set or unset for a job
 # (docs/alloc-api.md: HUB_LEASE, HUB_RUN_DIR, VERIFY_HUB_SLOT, SP_JUNIT_DIR,
 # SP_E2E_RUN_ID, SP_E2E_DIST, SP_E2E_PORT …): a wrong answer stays harmless.
@@ -85,7 +90,7 @@ PYTEST_TRACE_TIMEOUT_S = 300
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "backend"))
-from backend.hookshared import AGENT_ID_LOOSE_RE, session_key
+from backend.hookshared import AGENT_ID_LOOSE_RE, lock_file, lock_path, replace_file, session_key
 from backend import testhub
 sys.path.insert(0, str(REPO / "scripts"))
 import queue_admit
@@ -767,12 +772,13 @@ def queue_turn(ticket: Ticket, deadline: float, entry: Path | None = None, lane:
         time.sleep(YIELD_PAUSE_S)  # out of turn: the lock went back to the queue
 
 
-def hub_call(path: str, body: dict, timeout: float = HUB_TIMEOUT_S) -> dict | None:
-    """POST to the machine's test hub; None when it does not answer or
-    refuses (a refusal is no slot: the lock decides)."""
+def hub_call(path: str, body: dict | None, timeout: float = HUB_TIMEOUT_S) -> dict | None:
+    """POST to the machine's test hub (GET without a body); None when it does
+    not answer or refuses (a refusal is no slot: the lock decides)."""
     if path in ("/api/slots/request", "/api/admit"):
-        body = {**body, **hub_identity()}
-    request = urllib.request.Request(hub_url() + path, data=json.dumps(body).encode(), method="POST",
+        body = {**(body or {}), **hub_identity()}
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(hub_url() + path, data=data, method="GET" if body is None else "POST",
                                      headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -841,23 +847,106 @@ def hub_identity(proc: Path = Path("/proc")) -> dict:
     return result
 
 
+def read_mark() -> dict | None:
+    """The screen guard's mark; None when there is none, {} when it cannot be read."""
+    try:
+        row = json.loads(hub_off_mark().read_text(encoding="utf-8"))
+        time.localtime(float(row["at"]))
+        float(row.get("last_low", row["at"]))
+        return row
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return {}
+
+
+@contextmanager
+def mark_lock():
+    """Held while the mark is written or lifted, so a lift never removes a newer low reading."""
+    mark = hub_off_mark()
+    mark.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock_file(lock_path(mark)) as (_, held):
+        if not held:
+            raise TimeoutError("the screen guard's mark is locked")
+        yield
+
+
 def screen_guard(stop: Event, job: dict) -> None:
     """While a slot job runs: when less than SCREEN_MIB is available, mark
-    the bridge off (the operator's rule) and log it."""
+    the bridge off (the operator's rule) and log it; each later low reading
+    renews the mark's time."""
     while not stop.wait(SCREEN_GUARD_S):
         try:
             available = available_mib()
+            if available >= SCREEN_MIB:
+                continue
+            now = time.time()
+            with mark_lock():
+                mark = hub_off_mark()
+                known = read_mark()
+                row = {**(known or {"at": now, "available_mib": available, **job}), "last_low": now}
+                fresh = mark.with_name("hub-off.tmp")
+                fresh.write_text(json.dumps(row), encoding="utf-8")
+                replace_file(fresh, mark)
         except (OSError, RuntimeError):
             continue
-        if available < SCREEN_MIB:
-            mark = hub_off_mark()
-            if not mark.exists():
-                mark.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                mark.write_text(json.dumps({"at": time.time(), "available_mib": available, **job}), encoding="utf-8")
-                testhub.log("screen-guard", **job, available_mib=available)
-                print(f"Only {available} MiB available: the queue goes back to one heavy job at a time "
-                      f"(remove with: python3 scripts/verify.py hub-on)", file=sys.stderr, flush=True)
-            return
+        if not known:
+            testhub.log("screen-guard", **job, available_mib=available)
+            print(f"Only {available} MiB available: the queue goes back to one heavy job at a time until memory "
+                  f"is calm (or: python3 scripts/verify.py hub-on)", file=sys.stderr, flush=True)
+
+
+def calm_seconds(last_low: float) -> float | str:
+    """For how long, up to now and after ``last_low``, the hub's samples have
+    all been above CALM_MIB; or, in words, why they cannot tell. A sample
+    without a memory reading counts as missing."""
+    answer = hub_call("/api/machine?hours=0.25", None, timeout=HISTORY_TIMEOUT_S)
+    if answer is None:
+        return "the hub does not answer, cannot tell if memory is calm"
+    unclear = "the hub's memory samples cannot tell yet"
+    try:
+        total = float(answer["now"]["mem_total_mib"])
+        series = answer["series"]
+        samples = sorted(((float(ts), total * (1 - float(used) / 100))
+                          for ts, used in zip(series["ts"], series["mem_used_pct"], strict=True) if used is not None),
+                         reverse=True)
+    except (KeyError, TypeError, ValueError):
+        return unclear
+    if not samples or not -SAMPLE_GAP_S <= time.time() - samples[0][0] <= SAMPLE_AGE_S:
+        return unclear
+    newest = since = samples[0][0]
+    for ts, available in samples:
+        if ts <= last_low or not available > CALM_MIB:
+            break
+        if since - ts > SAMPLE_GAP_S:
+            return unclear
+        since = ts
+    return newest - since
+
+
+def slots_off(lift: bool = False) -> str:
+    """Why the hub's slots are off, one line; empty when they are on. With
+    ``lift``, a mark the machine has been calm after for CALM_S is removed."""
+    mark = read_mark()
+    if mark is None:
+        return ""
+    if not mark:
+        return "Slots OFF: the screen guard's mark cannot be read (remove with: python3 scripts/verify.py hub-on)"
+    calm = calm_seconds(float(mark.get("last_low", mark["at"])))
+    if lift and not isinstance(calm, str) and calm >= CALM_S:
+        try:
+            with mark_lock():
+                if read_mark() == mark:
+                    hub_off_mark().unlink()
+                    testhub.log("screen-guard-lifted", since=mark["at"], calm_s=round(calm))
+                    print("The test hub's slots are on again: memory has been calm", flush=True)
+                    return ""
+        except OSError:  # the mark stays: the next job looks again
+            pass
+    known = calm if isinstance(calm, str) else (
+        f"above {CALM_MIB // 1024} GiB for {min(calm, CALM_S) // 60:.0f} of {CALM_S // 60} min")
+    since = time.strftime("%H:%M", time.localtime(float(mark["at"])))
+    return f"Slots OFF since {since} ({mark.get('available_mib')} MiB); {known}"
 
 
 def hub_command(command: list[str], timeout: float, priority: str, lane: str, deadline: float) -> int | None:
@@ -1090,8 +1179,8 @@ def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S, priority
     # The light lane is the local machine's: elsewhere its jobs take the
     # heavy lock (one job at a time, as before).
     lane = lane if scoped else "heavy"
-    if scoped and os.environ.get("VERIFY_HUB") != "0" and hub_off_mark().exists():
-        print("The test hub's slots are off (the screen guard): one heavy job at a time", flush=True)
+    if scoped and os.environ.get("VERIFY_HUB") != "0" and (off := slots_off(lift=True)):
+        print(f"{off}: one heavy job at a time", flush=True)
     elif scoped and os.environ.get("VERIFY_HUB") != "0":
         testhub.sweep()
         code = hub_command(command, timeout, priority, lane, deadline)
@@ -1172,6 +1261,9 @@ def main() -> int:
         hub_off_mark().unlink(missing_ok=True)
         testhub.log("hub-on")
         print("The test hub's slots are on again")
+        return 0
+    if sys.argv[1:2] == ["status"]:
+        print(slots_off() or "Slots on")
         return 0
     if sys.argv[1:2] == ["queue"]:
         queue_parser = argparse.ArgumentParser(prog=f"{parser.prog} queue")

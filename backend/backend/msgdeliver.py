@@ -59,8 +59,8 @@ from typing import Any, Callable, Iterator
 
 from . import ultralog
 from .agentops.freeze import replacing, socket_delivery
-from . import app_settings, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, stall, tablink, termlib
-from .file_safety import FileSafetyError, acquire_flock
+from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, stall, tablink, termlib
+from .file_safety import FileSafetyError, acquire_flock, file_stamp
 from .hookshared import agent_tool_of, epoch_of, process_started
 
 log = logging.getLogger("sp.messages")
@@ -266,8 +266,23 @@ def terminal_of(data_root: Path, agent_id: str) -> str:
     gives it to the one active last (a Codex chat only when occupant_why
     proves it there). Who is in the pane now is checked against the
     processes (occupant_why)."""
-    meta = chat_meta(data_root, agent_id) or {}
-    return str(meta.get("terminal") or "")
+    return _tab_of(data_root, agent_id, chat_meta(data_root, agent_id) or {})
+
+
+def _tab_of(data_root: Path, agent_id: str, meta: dict[str, Any]) -> str:
+    """The tab the chat's hook named. When it names none (a hook that could
+    not see its tab), the one live tab SP itself keeps for this chat, if the
+    chat's own program runs in it: a message there runs the hook, and the hook
+    names the tab again. Codex has its own search (_codex_terminal)."""
+    named = str(meta.get("terminal") or "")
+    if named or not meta or meta.get("helper") or meta.get("tool") == "codex":
+        return named
+    kept = [row["id"] for row in termlib.rows(data_root) if row.get("backend") == "tmux" and not row.get("asleep")
+            and termlib.row_agent(row, wake=True) == agent_id]
+    panes = termlib.tmux_panes(data_root) if kept else {}
+    proved = [sid for sid in kept if (pane := panes.get(sid)) and not pane["dead"] and str(pane["pid"]).isdecimal()
+              and not occupant_why(data_root, agent_id, int(pane["pid"]))]
+    return proved[0] if len(proved) == 1 else ""
 
 
 def _client_ids_format(name: str) -> str:
@@ -424,7 +439,7 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         return "", None, WHY_UNREADABLE_INPUT
     if tool not in TOOLS:
         return "", None, f"the chat's tool ({tool or 'unknown'}) has no input line this server can read"
-    sid = terminal_sid or str(meta.get("terminal") or "")
+    sid = terminal_sid or _tab_of(data_root, agent_id, meta)
     row = termlib.get(data_root, sid) if sid else None
     if row is None or row.get("backend") != "tmux":
         return "", None, WHY_NO_TERMINAL
@@ -1709,6 +1724,16 @@ _NO_BACKOFF = ("draft", "copy")
 _GROWING = ("unreadable", "permission", "action", "draft_stuck")
 UNREADABLE_FIRST_PAUSE_S = 3.0
 UNREADABLE_MAX_PAUSE_S = 12.0
+#: There is nobody to type to: the chat has no live tab, and Codex does not
+#: answer. The pause doubles from the first failure: 30 s, 1, 2, 4, 5, 5 …
+#: minutes. The chat's own hook, or any tab that opens, wakes or closes, ends
+#: it at the loop's next round (_reach_stamp).
+_UNREACHABLE = ("codex_offline", "terminal")
+UNREACHABLE_FIRST_PAUSE_S = 30.0
+UNREACHABLE_MAX_PAUSE_S = 300.0
+#: These refusals are the chat's, not one message's: within a round they
+#: answer for its other messages too.
+_WHOLE_CHAT = (*_UNREACHABLE, "draft")
 
 
 @dataclass
@@ -1717,6 +1742,7 @@ class _Backoff:
     fails: int
     next_at: float
     held_since: float = 0.0   # when the run first held the recipient back
+    reach: tuple[Any, ...] = ()     # _reach_stamp before the last try of a chat that could not be reached
 
 
 _backoff: dict[tuple[str, str], _Backoff] = {}
@@ -1732,9 +1758,28 @@ def _end_backoff(key: tuple[str, str], why: str, now: float | None = None) -> No
                       held_s=round(max(0.0, held), 3), why=why)
 
 
+def _reach_stamp(data_root: Path, agent: str) -> tuple[Any, ...]:
+    """What changes when a chat out of reach may be back: its meta.json, which
+    its hook writes, and the list of tabs."""
+    files = [folder / "meta.json" for _project, folder in chatstore.folders_of(data_root, agent, has="meta.json")]
+    stamps: list[Any] = []
+    for path in (*files, termlib.folder(data_root) / termlib.REGISTRY):
+        try:
+            stamps.append(file_stamp(path))
+        except OSError:
+            stamps.append(None)
+    return tuple(stamps)
+
+
 def _held_back(data_root: Path, agent: str, now: float) -> bool:
-    b = _backoff.get((str(data_root), agent))
-    return b is not None and now < b.next_at
+    key = (str(data_root), agent)
+    b = _backoff.get(key)
+    if b is None or now >= b.next_at:
+        return False
+    if b.reason in _UNREACHABLE and b.reach != _reach_stamp(data_root, agent):
+        _end_backoff(key, "the chat or the tabs changed", now)
+        return False
+    return True
 
 
 def _pause(reason: str, fails: int) -> float:
@@ -1742,6 +1787,8 @@ def _pause(reason: str, fails: int) -> float:
     failure in a row for ``reason``; 0 is «try at the next round»."""
     if reason in _GROWING:
         return min(UNREADABLE_MAX_PAUSE_S, UNREADABLE_FIRST_PAUSE_S * 2 ** min(fails - 1, 8))
+    if reason in _UNREACHABLE:
+        return min(UNREACHABLE_MAX_PAUSE_S, UNREACHABLE_FIRST_PAUSE_S * 2 ** min(fails - 1, 8))
     return BACKOFF_SECONDS if fails >= BACKOFF_AFTER else 0.0
 
 
@@ -1751,7 +1798,7 @@ def clear_backoff(data_root: Path, agent: str) -> None:
     _end_backoff((str(data_root), agent), "typed when sent")
 
 
-def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float) -> None:
+def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float, reach: tuple[Any, ...] = ()) -> None:
     key = (str(data_root), agent)
     if sent:
         _end_backoff(key, "sent", now)
@@ -1770,7 +1817,7 @@ def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float
     if pause > UNREADABLE_FIRST_PAUSE_S and not held_since:
         held_since = now
         ultralog.emit("backoff", event="hold", agent=agent, reason=reason, fails=fails, next_in_s=pause)
-    _backoff[key] = _Backoff(reason, fails, now + pause, held_since)
+    _backoff[key] = _Backoff(reason, fails, now + pause, held_since, reach)
 
 
 def delivery_wait_reason(
@@ -1864,11 +1911,20 @@ def retry_waiting(data_root: Path) -> int:
     reasons: dict[str, str] = {}
     now = time.monotonic()
     rounds: dict[str, tuple[bool, str]] = {}
+    refused: dict[str, str] = {}                # recipient → the reason that holds all its messages this round
+    reach: dict[str, tuple[Any, ...]] = {}
     stalls: dict[str, dict[str, Any]] | None = None
     for r in rows:
         agent = r["to_agent"]
         if _held_back(data_root, agent, now):
             continue
+        # One already on its way (typed, or taken by Codex) is asked about by itself.
+        if agent in refused and not (r["codex_thread"] or r["terminal_state"]):
+            if r["wait_reason"] != refused[agent]:
+                reasons[r["id"]] = refused[agent]
+            continue
+        if agent not in reach:
+            reach[agent] = _reach_stamp(data_root, agent)       # before the try: a change during it counts
         try:
             ok, why = try_delivery(data_root, r["id"])
         except Exception:  # noqa: BLE001 — one message must not stop the round
@@ -1889,6 +1945,8 @@ def retry_waiting(data_root: Path) -> int:
             told = code
         if not ok and r["wait_reason"] != told:
             reasons[r["id"]] = told
+        if code in _WHOLE_CHAT:
+            refused[agent] = told
         # One count per recipient and round: a success wins, else the
         # first failure's reason. Backoff uses transport's own code except
         # stuck drafts which reuse _GROWING so retries keep going without spinning.
@@ -1896,7 +1954,7 @@ def retry_waiting(data_root: Path) -> int:
         if ok or agent not in rounds:
             rounds[agent] = (bool(ok), backoff_code)
     for agent, (sent, code) in rounds.items():
-        _note_round(data_root, agent, sent, code, now)
+        _note_round(data_root, agent, sent, code, now, reach.get(agent, ()))
     # A recipient with nothing waiting any more (its messages went another
     # way: a Stop or prompt hook, the inbox) starts from nothing next time.
     waiting_for = {r["to_agent"] for r in rows}

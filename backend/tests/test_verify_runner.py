@@ -1043,9 +1043,162 @@ def test_below_2_gib_available_the_queue_goes_back_to_one_heavy_job(monkeypatch,
     ran, command = _touch(tmp_path)
     with runner.machine_queue(runner.LOCK):
         assert runner.queue_command(command, 60) == 124
-    assert hub.since(before) == [] and not ran.exists()
+    assert {path.partition("?")[0] for path, _ in hub.calls[before:]} <= {"/api/machine"} and not ran.exists()
     monkeypatch.setattr(sys, "argv", ["verify.py", "hub-on"])
     assert runner.main() == 0 and not mark.exists()
+
+
+NOW = 1_800_000_000.0
+
+
+def _guard_events():
+    import json
+    path = runner.testhub.log_path()
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [r["event"] for r in rows if r["event"].startswith("screen-guard")]
+
+
+def _mark(**fields):
+    import json
+    mark = runner.hub_off_mark()
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.write_text(json.dumps({"at": NOW - 3600, "available_mib": 1918, **fields}))
+    return mark
+
+
+def _samples(monkeypatch, *samples):
+    """The clock stands still, and the hub's history holds these (seconds ago, MiB available)."""
+    total = 32768
+    answer = {"now": {"mem_total_mib": total}, "series": {
+        "ts": [NOW - ago for ago, _ in samples], 
+        "mem_used_pct": [None if mib is None else 100 * (1 - mib / total) for _, mib in samples]}}
+    monkeypatch.setattr(runner.time, "time", lambda: NOW)
+    monkeypatch.setattr(runner, "hub_call", lambda path, body, timeout=3: answer)
+
+
+def _calm(seconds=615, mib=12000):
+    return [(ago, mib) for ago in range(seconds, -1, -5)]
+
+
+def test_ten_calm_minutes_lift_the_screen_guard(monkeypatch, capsys):
+    mark = _mark()
+    _samples(monkeypatch, *_calm())
+    assert "above 6 GiB for 10 of 10 min" in runner.slots_off() and mark.exists(), "only a queued job lifts"
+    assert runner.slots_off(lift=True) == "" and not mark.exists()
+    assert _guard_events() == ["screen-guard-lifted"]
+    assert "slots are on again" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("samples", "last_low", "says"), [
+    pytest.param([*_calm()[:80], (217, 6144), *_calm()[80:]], 3600, "for 3 of 10 min", id="one low sample"),
+    pytest.param(_calm(), 300, "for 4 of 10 min", id="samples before the last low reading do not count"),
+    pytest.param(_calm(590), 3600, "for 9 of 10 min", id="the history is too short"),
+    pytest.param([], 3600, "cannot tell", id="an empty history"),
+    pytest.param([(ago + 31, mib) for ago, mib in _calm()], 3600, "cannot tell", id="the newest sample is old"),
+    pytest.param([s for s in _calm() if not 200 < s[0] < 265], 3600, "cannot tell", id="a gap"),
+    pytest.param([(ago, None if 200 < ago < 265 else mib) for ago, mib in _calm()], 3600, "cannot tell",
+                 id="a minute without readings"),
+    pytest.param([(615, 12000), (0, 12000)], 3600, "cannot tell", id="two samples far apart"),
+])
+def test_the_screen_guard_stays_without_ten_calm_minutes(monkeypatch, samples, last_low, says):
+    mark = _mark(last_low=NOW - last_low)
+    _samples(monkeypatch, *samples)
+    assert says in runner.slots_off(lift=True) and mark.exists()
+    assert _guard_events() == []
+
+
+def test_one_sample_without_a_reading_does_not_hold_the_mark(monkeypatch):
+    mark = _mark()
+    _samples(monkeypatch, *[(ago, None if ago == 300 else mib) for ago, mib in _calm()])
+    assert runner.slots_off(lift=True) == "" and not mark.exists()
+
+
+def test_status_answers_soon_while_the_hub_is_silent(monkeypatch, capsys):
+    """The hub shows this line itself: it exits 0 with one line, and asks for the history with a short wait."""
+    mark = _mark()
+    waits = []
+    monkeypatch.setattr(runner, "hub_call", lambda path, body, timeout=3: waits.append(timeout))
+    monkeypatch.setattr(sys, "argv", ["verify.py", "status"])
+    assert runner.main() == 0 and mark.exists() and waits == [1]
+    line, = capsys.readouterr().out.splitlines()
+    assert line.startswith("Slots OFF since") and "the hub does not answer, cannot tell" in line
+
+
+@pytest.mark.parametrize("answer", [None, {}, {"now": {}, "series": {}},
+                                    {"now": {"mem_total_mib": 9}, "series": {"ts": [1], "mem_used_pct": []}}])
+def test_the_screen_guard_stays_when_the_history_cannot_be_read(monkeypatch, answer):
+    mark = _mark()
+    monkeypatch.setattr(runner, "hub_call", lambda path, body, timeout=3: answer)
+    assert "cannot tell" in runner.slots_off(lift=True) and mark.exists()
+
+
+@pytest.mark.parametrize("text", ["{", "[]", '{"at": 1e30}'])
+def test_an_unreadable_mark_stays(monkeypatch, text):
+    mark = _mark()
+    mark.write_text(text)
+    _samples(monkeypatch, *_calm())
+    assert "cannot be read" in runner.slots_off(lift=True) and mark.exists()
+
+
+def test_a_lift_leaves_a_mark_renewed_meanwhile(monkeypatch):
+    mark = _mark()
+    _samples(monkeypatch, *_calm())
+    calm = runner.calm_seconds
+
+    def renewed(last_low):
+        seconds = calm(last_low)
+        _mark(last_low=NOW)
+        return seconds
+
+    monkeypatch.setattr(runner, "calm_seconds", renewed)
+    assert runner.slots_off(lift=True) and mark.exists()
+    assert _guard_events() == []
+
+
+def test_the_screen_guard_renews_its_mark_and_watches_on_after_a_lift(monkeypatch):
+    """One job's guard, one reading a step: low, low again, lifted by another job, calm, low."""
+    clock = [NOW]
+    monkeypatch.setattr(runner.time, "time", lambda: clock[0])
+    readings = iter([1900, 1800, 20000, 1700])
+    monkeypatch.setattr(runner, "available_mib", lambda: next(readings))
+    seen = []
+
+    class Steps:
+        def wait(self, _seconds):
+            seen.append(runner.read_mark())
+            if len(seen) == 3:
+                runner.hub_off_mark().unlink()
+            clock[0] += 10
+            return len(seen) == 5
+
+    runner.screen_guard(Steps(), {"job": "j"})
+    first, renewed, calm, again = seen[1:]
+    assert (first["at"], first["last_low"], first["available_mib"]) == (NOW + 10, NOW + 10, 1900)
+    assert (renewed["at"], renewed["last_low"], renewed["available_mib"]) == (NOW + 10, NOW + 20, 1900)
+    assert calm is None and again["at"] == again["last_low"] == NOW + 40
+    assert _guard_events() == ["screen-guard", "screen-guard"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+def test_the_job_that_lifts_the_mark_takes_a_slot(monkeypatch, tmp_path, stub_hub):
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    hub = stub_hub(GRANTED)
+    mark = _mark()
+    monkeypatch.setattr(runner, "calm_seconds", lambda last_low: 600)
+    ran, command = _touch(tmp_path)
+    assert runner.queue_command(command, 60) == 0 and ran.exists() and not mark.exists()
+    assert hub.paths()[0] == "/api/slots/request"
+
+
+def test_status_says_why_slots_are_off_and_leaves_the_mark(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["verify.py", "status"])
+    assert runner.main() == 0 and capsys.readouterr().out == "Slots on\n"
+    mark = _mark()
+    since = time.strftime("%H:%M", time.localtime(NOW - 3600))
+    _samples(monkeypatch, *_calm(240))
+    assert runner.main() == 0 and mark.exists()
+    assert capsys.readouterr().out == f"Slots OFF since {since} (1918 MiB); above 6 GiB for 4 of 10 min\n"
 
 
 def test_a_slot_scope_is_capped_at_what_the_job_declared(monkeypatch):

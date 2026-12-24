@@ -1428,7 +1428,7 @@ def test_a_recipient_failing_the_same_way_is_retried_at_most_every_backoff(tmp_p
     assert round_at(12 + msgdeliver.BACKOFF_SECONDS) == [stuck, stuck, other]
     assert round_at(12 + msgdeliver.BACKOFF_SECONDS + 3) == []
     # Another reason starts the count again.
-    answer[stuck] = (False, msgdeliver.WHY_NO_TERMINAL)
+    answer[stuck] = (False, msgdeliver.WHY_BUSY)
     assert round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS) == [stuck, stuck, other]
     assert round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS + 3) == [stuck, stuck]
     # A success restores the rhythm at once.

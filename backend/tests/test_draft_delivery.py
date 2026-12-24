@@ -374,6 +374,18 @@ def test_antigravity_busy_task_bar_survey_and_error_classification(tmp_path, mon
     )
     assert msgdeliver._input_state(task_bar_screen, "antigravity", cursor_row=2, cursor_column=2) is True
 
+    # A real screen of Antigravity while an agent of its own runs, names changed.
+    for running in ("  ● Agent(reviewer: Second look)  Reading file · 6m19s",
+                    "  ● Agent(reviewer: Second look)  Reading file · 6m19s\n  ● [11:28:55] pytest running"):
+        footer = "? for shortcuts                 Gemini 4 · medium · 1 subagent · /agents"
+        assert msgdeliver._input_state(f"Done.\n{rule}\n>\n{rule}\n{running}\n{rule}\n{footer}", "antigravity",
+                                       cursor_row=2, cursor_column=2) is True
+        typed = f"Done.\n{rule}\n> fix it\n{rule}\n{running}\n{rule}\n{footer}"
+        assert msgdeliver._screen_draft(typed, "antigravity", 2, 8, 80) == ("fix it", True)
+        # The same rows with no word of running agents below them are what was typed.
+        assert msgdeliver._input_state(f"{rule}\n> \n{rule}\n{running}\n{rule}\n? for shortcuts", "antigravity",
+                                       cursor_row=1, cursor_column=2) is False
+
     draft_with_rule = f"{rule}\n> first line\n{rule}\nstill typing\n{rule}\n? for shortcuts"
     assert msgdeliver._input_state(draft_with_rule, "antigravity", cursor_row=1, cursor_column=12) is False
 
@@ -658,6 +670,7 @@ def test_check_maps_antigravity_busy_survey_and_opencode_delivery_states(tmp_pat
         "ag_busy": f"⢿  2/5 steps · Running... 11s\n{rule}\n> \n{rule}\nesc to cancel · Gemini 4 · high",
         "ag_survey": f"⚠ NOT_FOUND (code 404)\n{rule}\nHow's the CLI experience so far?\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n{rule}",
         "ag_taskbar": f"Done\n{rule}\n> \n{rule}\n  ● [11:28:55] pytest running\n{rule}\n  Press up · 1 task(s) · /tasks",
+        "ag_agents": f"Done\n{rule}\n>\n{rule}\n  ● Agent(reviewer: Second look)  Reading file · 6m19s\n{rule}\n? for shortcuts   Gemini 4 · 1 subagent · /agents",
         "oc_empty": "  ┃                                          \n  ┃                                          \n  ┃  Build · Model-X                         \n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   /tmp/demo ctrl+p commands",
         "oc_busy": "  ┃                                          \n  ┃  Build · Model-X                         \n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   esc again to interrupt",
     }
@@ -699,9 +712,10 @@ def test_check_maps_antigravity_busy_survey_and_opencode_delivery_states(tmp_pat
     assert msgdeliver.waiting_reason("ag-11223344", why) == "action"
 
     # Antigravity: running background task bar with empty composer -> ready to type.
-    active["key"] = "ag_taskbar"
-    _, pane, why = msgdeliver._check(tmp_path, "ag-11223344")
-    assert pane is not None and why == ""
+    for panel in ("ag_taskbar", "ag_agents"):
+        active["key"] = panel
+        _, pane, why = msgdeliver._check(tmp_path, "ag-11223344")
+        assert pane is not None and why == "", panel
 
     # OpenCode: empty composer -> ready to type; esc interrupt -> busy.
     monkeypatch.setattr(msgdeliver, "chat_meta", lambda _r, _a: {"tool": "opencode", "terminal": SID})

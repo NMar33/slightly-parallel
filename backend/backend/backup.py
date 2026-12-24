@@ -79,6 +79,7 @@ from .file_safety import (
     path_touches,
     replace_file,
     store_folder,
+    read_with_windows_retry,
 )
 from .terminal_diagnostic_name import is_snapshot_filename
 
@@ -123,10 +124,18 @@ _ACTIVE_RESTORE = ".active-restore"
 KINDS = ("auto", "manual")
 
 # One backup operation at a time in this process: the schedule, Back up now,
-# a restore, a prune and a trial all read or rewrite the same folders. Re-
+# a restore and a prune all read or rewrite the same folders. Re-
 # entrant, because a restore takes its safety archive inside its own hold.
 # Callers wait; the scheduled run does not wait — it skips a turn (BUSY).
 BUSY = threading.RLock()
+
+# A trial restore lasts minutes and only reads a finished archive, so it runs
+# without BUSY, which task writes need too. Named here are the archives under
+# trial and the folder one unpacks into: a prune leaves them, a delete waits.
+# Replaced as a whole, only while BUSY is held, so it can be read without it.
+_ON_TRIAL: tuple[tuple[Path, str], ...] = ()
+_TRIAL_ENDED = threading.Condition(BUSY)
+_TRIAL_TURN = threading.Lock()      # one trial at a time
 
 # Folders a restore leaves beside the archives. ``sp-restore-`` and
 # ``sp-trial-`` are unpacking space, removed once stale; ``sp-replaced-``
@@ -701,7 +710,8 @@ def source_stats(data_root: Path) -> tuple[int, int, float]:
 
 def _read_sidecar(path: Path) -> tuple[dict[str, Any], SidecarState]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        # A trial reads while a pin may be replacing this file.
+        data = json.loads(read_with_windows_retry(lambda: path.read_text(encoding="utf-8")))
     except FileNotFoundError:
         return {}, "missing"
     except (OSError, ValueError, RecursionError):
@@ -809,6 +819,8 @@ def plan_prune(
     # thing on an automatic archive as on a manual one: this is the state I
     # want to be able to come back to, whatever the rotation thinks.
     for a in ordered:
+        if a.path is not None and _is_on_trial(a.path.parent, a.name):
+            hold(a, "on trial")
         if a.pinned is None:
             hold(a, "backup pin unknown")
         elif a.pinned:
@@ -932,6 +944,8 @@ def _clean_leftovers_locked(backup_root: Path, now: float | None = None) -> list
             elif path.is_dir() and path.name.startswith(SCRATCH_PREFIXES):
                 if (path / _ACTIVE_RESTORE).exists():
                     continue
+                if _is_on_trial(backup_root, path.name):
+                    continue
                 shutil.rmtree(path)
             else:
                 continue
@@ -957,12 +971,13 @@ def clean_leftovers(
     line runs in another process). ``sp-replaced-`` and ``sp-arrived-``
     folders are the operator's data and are left alone (``kept_aside``).
     Returns the names removed."""
-    if data_root is not None:
-        with acquire_flock(_settings_lock_path(data_root)):
-            if not _active_matches(data_root, backup_root):
-                return []
-            return _clean_leftovers_locked(backup_root, now)
-    return _clean_leftovers_locked(backup_root, now)
+    with BUSY:
+        if data_root is not None:
+            with acquire_flock(_settings_lock_path(data_root)):
+                if not _active_matches(data_root, backup_root):
+                    return []
+                return _clean_leftovers_locked(backup_root, now)
+        return _clean_leftovers_locked(backup_root, now)
 
 
 def kept_aside(backup_root: Path) -> list[dict[str, Any]]:
@@ -1267,6 +1282,7 @@ def set_pinned(backup_root: Path, name: str, pinned: bool) -> Archive:
 
 def delete(backup_root: Path, name: str) -> None:
     with BUSY:
+        _TRIAL_ENDED.wait_for(lambda: not _is_on_trial(backup_root, name))
         archive = find(backup_root, name)
         if archive is None or archive.path is None:
             raise BackupError(f"no such backup: {name}")
@@ -1385,6 +1401,27 @@ def _extract(archive_path: Path, dest: Path) -> Path:
 CHECKED = "checked.json"
 
 
+def _is_on_trial(backup_root: Path, name: str) -> bool:
+    return (backup_root.resolve(), name) in _ON_TRIAL
+
+
+@contextmanager
+def on_trial(backup_root: Path, name: str) -> Iterator[None]:
+    """Keep an archive, or the folder it unpacks into, from prune and delete
+    until its trial has ended."""
+    global _ON_TRIAL
+    entry = (backup_root.resolve(), name)
+    with BUSY:
+        _ON_TRIAL += (entry,)
+    try:
+        yield
+    finally:
+        with BUSY:
+            at = _ON_TRIAL.index(entry)     # one of them: a scheduled trial is named twice
+            _ON_TRIAL = _ON_TRIAL[:at] + _ON_TRIAL[at + 1:]
+            _TRIAL_ENDED.notify_all()
+
+
 def trial(backup_root: Path, name: str) -> dict[str, Any]:
     """Restore an archive for real — into a temporary folder, never over the
     data — and read it as the dashboard would.
@@ -1393,9 +1430,9 @@ def trial(backup_root: Path, name: str) -> dict[str, Any]:
     data root: every file loads, the data check finds no error, and each
     ledger holds as many rows in the dashboard as in its file. The result is
     kept in ``checked.json`` beside the archives, for the Health and
-    Backups pages.
+    Backups pages. Writes to the data go on meanwhile: it does not hold BUSY.
     """
-    with BUSY:
+    with on_trial(backup_root, name), _TRIAL_TURN:
         return _trial(backup_root, name)
 
 
@@ -1414,7 +1451,8 @@ def _trial(backup_root: Path, name: str) -> dict[str, Any]:
     if archive is not None and archive.path is not None and not problems:
         # Beside the archives, as a restore unpacks: the same disk, and not
         # the system temp folder, which may be small (a tmpfs) or shared.
-        with tempfile.TemporaryDirectory(prefix="sp-trial-", dir=str(backup_root)) as tmp:
+        with (tempfile.TemporaryDirectory(prefix="sp-trial-", dir=str(backup_root)) as tmp,
+              on_trial(backup_root, Path(tmp).name)):
             try:
                 root = _extract(archive.path, Path(tmp))
             except BackupError as exc:

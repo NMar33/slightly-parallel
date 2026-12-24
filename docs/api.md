@@ -1892,7 +1892,8 @@ Every backup endpoint requires the operator’s authenticated page.
   for default locations that are no longer active and still hold archives).
   Each archive has a `sidecar_state` (`ok`, `missing`, or `unreadable`).
   Archives with an unknown pin state stay listed and are kept by rotation with
-  the reason `backup pin unknown`.
+  the reason `backup pin unknown`; an archive whose trial restore is running
+  is kept with the reason `on trial`.
 - `POST /api/backup/run` — take one now. Body: `kind` (`manual` | `auto`),
   `label`.
 - `POST /api/backup/reveal` — open the backup folder in the file manager.

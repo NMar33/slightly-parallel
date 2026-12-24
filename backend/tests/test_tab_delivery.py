@@ -359,6 +359,51 @@ def test_a_woken_tab_that_went_on_to_another_conversation(world: World) -> None:
     assert world.reached(second) == [tab], world.why
 
 
+def _forget_tab(world: World, session: str) -> Path:
+    """What a hook that could not see its tab left behind."""
+    path = world.root / "projects/alpha/chats" / world.agent(session) / "meta.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "terminal": ""}), encoding="utf-8")
+    return path
+
+
+def test_a_chat_whose_tab_was_forgotten_is_found_in_the_tab_sp_keeps_for_it(world: World) -> None:
+    world.tab()
+    tab, session = world.tab(), _session(world)
+    world.turn(tab, session)
+    world.sleep_and_wake(tab, session)
+    meta = _forget_tab(world, session)
+    assert world.reached(session) == [tab], world.why
+    world.turn(tab, session)                    # the message ran the chat's hook
+    assert json.loads(meta.read_text(encoding="utf-8"))["terminal"] == tab
+
+
+def test_a_forgotten_tab_with_another_conversation_in_it_is_not_typed_into(world: World) -> None:
+    tab, first, second = world.tab(), _session(world), _session(world)
+    world.turn(tab, first)
+    world.sleep_and_wake(tab, first)
+    world.turn(tab, second)
+    _forget_tab(world, first)
+    assert world.reached(first, wait=5) == []
+
+
+def test_two_tabs_kept_for_one_chat_name_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"id": sid, "backend": "tmux", "agent_id": "cc-0000000a"} for sid in ("t0000000a", "t0000000b")]
+    panes = {row["id"]: {"dead": False, "pid": "10"} for row in rows}
+    monkeypatch.setattr(termlib, "rows", lambda _root: rows)
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _root: panes)
+    monkeypatch.setattr(msgdeliver, "occupant_why", lambda *_a: "")
+    chat = {"agent_id": "cc-0000000a", "tool": "claude-code", "terminal": ""}
+
+    assert msgdeliver._tab_of(tmp_path, "cc-0000000a", chat) == ""
+    panes["t0000000b"]["dead"] = True
+    assert msgdeliver._tab_of(tmp_path, "cc-0000000a", chat) == "t0000000a"
+    assert msgdeliver._tab_of(tmp_path, "cc-0000000a", {**chat, "terminal": "t0000000c"}) == "t0000000c"
+    assert msgdeliver._tab_of(tmp_path, "cc-0000000a", {**chat, "helper": True}) == ""
+    assert msgdeliver._tab_of(tmp_path, "cc-0000000f", chat) == ""
+    monkeypatch.setattr(msgdeliver, "occupant_why", lambda *_a: "another program")
+    assert msgdeliver._tab_of(tmp_path, "cc-0000000a", chat) == ""
+
+
 def test_a_late_tmux_does_not_take_the_tab_from_a_waiting_chat(world: World) -> None:
     tab, session = world.tab(), _session(world)
     world.turn(tab, session)

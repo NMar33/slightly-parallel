@@ -206,8 +206,8 @@ def terminal_tabs(request: Request, store: ViewStore = Depends(get_store)) -> JS
         link = links.get(sid, {})
         linked = link.get("agent_id")
         chosen = tablink.tab_current_agent(link, observed.get(sid, ""), live=sid in live_ids)
-        fallback = r.get("agent_id") or (r.get("wake_agent_id") if r.get("asleep") else "")
-        if fallback and owner_of.get(str(fallback)) not in (None, sid):
+        fallback = termlib.row_agent(r, wake=bool(r.get("asleep")))
+        if fallback and owner_of.get(fallback) not in (None, sid):
             fallback = ""
         aid = chosen or fallback
         project = (link.get("project") if aid == linked else "") or r.get("project")

@@ -58,6 +58,7 @@
   "2 weeks": "2 недели",
   "3 months": "3 месяца",
   "the horizon": "до горизонта",
+  "on trial": "идёт проверка",
   "A chat that touched two blocks counts for both, so this total is high": "Чат, затронувший два спринта, считается для обоих, поэтому итог завышен",
   "A disk with less free space than this is recorded.": "Записывается диск, на котором свободно меньше этого.",
   "A hook in your coding tool runs twice a turn: when you send a message, and when the agent finishes its answer.": "Хук в вашем инструменте срабатывает дважды за ход: когда вы отправляете сообщение и когда агент заканчивает ответ.",

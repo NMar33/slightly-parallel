@@ -1363,7 +1363,13 @@ _OPENCODE_INPUT_OFFSET = 3  # ┃ plus two inner padding spaces
 _INPUT_START_COLUMN = 2  # one cell for the glyph and one for its separator
 _CLAUDE_SUGGESTION = re.compile(r'Try (?:".+"|“.+”)')
 _BRAILLE_SPINNER_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+\S")
-_AGY_TASK_LINE_RE = re.compile(r"^\s*●\s+\[\d\d:\d\d:\d\d\]")
+_AGY_TASK_ROW = r"\[\d\d:\d\d:\d\d\]"
+_AGY_TASK_LINE_RE = re.compile(rf"^\s*●\s+{_AGY_TASK_ROW}")
+#: A row of the panel agy draws below its input field, between two rules, while
+#: commands or agents of its own run: «● [11:28:55] pytest running»,
+#: «● Agent(name: task)  Reading file · 6m19s». In the chat «● Agent(» is a turn.
+_AGY_PANEL_LINE_RE = re.compile(rf"^\s*●\s+(?:{_AGY_TASK_ROW}|Agent\()")
+_AGY_PANEL_HINTS = ("/tasks", "task(s)", "/agents")
 _AGY_ERROR_RE = re.compile(r"⚠\s+.*?\(code\s+[45]\d{2}\)", re.IGNORECASE)
 _AGY_ERROR_TAIL_LINES = 5
 _AGY_ERROR_MAX_CHARS = 240
@@ -1632,7 +1638,7 @@ def _agy_status_line_ok(ln: str) -> bool:
         or bool(_AGY_AI_CREDITS_RE.match(ln))
         or low.startswith("mcp:")
         or "(initializing" in low
-        or any(tok in low for tok in ("/tasks", "task(s)", "press up", "subagent(s)", "/agents", "/credits"))
+        or any(tok in low for tok in (*_AGY_PANEL_HINTS, "press up", "subagent(s)", "/credits"))
     )
 
 
@@ -1650,7 +1656,7 @@ def _agy_bracket_tail_ok(tail: list[str]) -> int | None:
                 width = len(ln)
                 continue
             return None
-        if _agy_is_rule(ln) or _AGY_TASK_LINE_RE.match(ln):
+        if _agy_is_rule(ln) or _AGY_PANEL_LINE_RE.match(ln):
             continue
         if _BRAILLE_SPINNER_RE.match(ln) or _AGY_ERROR_RE.search(ln):
             return None
@@ -2016,8 +2022,8 @@ def _antigravity_bottom_rule(rows: list[_Row], at: int, width: int) -> int | Non
     if len(full_rules) >= 2:
         between = [_text(r).strip() for r in rows[full_rules[-2] + 1:full_rules[-1]] if _text(r).strip()]
         footer = "\n".join(_text(r).lower() for r in rows[full_rules[-1] + 1:])
-        if (between and all(_AGY_TASK_LINE_RE.match(line) for line in between)
-                and ("/tasks" in footer or "task(s)" in footer)):
+        if (between and all(_AGY_PANEL_LINE_RE.match(line) for line in between)
+                and any(hint in footer for hint in _AGY_PANEL_HINTS)):
             bottom = full_rules[-2]
     return bottom
 
@@ -3594,6 +3600,12 @@ GROUPS = "groups.json"
 TYPING = "typing.csv"
 
 
+def row_agent(row: dict[str, Any], *, wake: bool) -> str:
+    """The chat a tab is kept for. ``wake``: also the one it fell asleep with,
+    for a tab that sleeps, or whose program proves that chat after it woke."""
+    return str(row.get("agent_id") or (row.get("wake_agent_id") if wake else "") or "")
+
+
 def role_of(row: dict[str, Any], *, live_agent: bool = False) -> str:
     role = str(row.get("role") or "")
     if live_agent and role != "server":
@@ -4405,7 +4417,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 idle = having is not None and int(pid) not in having
             except (TypeError, ValueError):
                 idle = False
-        saved_agent = str(r.get("agent_id") or (r.get("wake_agent_id") if st == "asleep" else "") or "")
+        saved_agent = row_agent(r, wake=st == "asleep")
         moved_agent = ""
         moved_to = ""
         if role_of(r) != "server" and not current_agent:

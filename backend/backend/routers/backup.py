@@ -231,6 +231,7 @@ async def backup_run(
 async def backup_trial(name: str, store: ViewStore = Depends(get_store)) -> dict:
     """Restore the archive into a temporary folder and read it as the
     dashboard would (backup.trial); the result is kept as the last check."""
+    _archive_name(name)
     _, backup_root = _roots(store)
     try:
         return await asyncio.to_thread(backup.trial, backup_root, name)
