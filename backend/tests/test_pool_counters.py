@@ -406,7 +406,10 @@ def test_the_server_s_pools_name_their_jobs_and_a_request_keeps_its_own_counters
     for _ in range(2):
         app.router.routes.insert(0, app.router.routes.pop())        # before the page fallback
     import anyio.to_thread
-    plain_run_sync = anyio.to_thread.run_sync
+    # A test before this one may have measured a request; the first call with the log off would put it back.
+    plain_run_sync = request_profile._plain_run_sync or anyio.to_thread.run_sync
+    monkeypatch.setattr(anyio.to_thread, "run_sync", plain_run_sync)
+    monkeypatch.setattr(request_profile, "_anyio_measured", False)
     with TestClient(app) as client:
         assert client.get("/test/plain").json() == 2
         assert anyio.to_thread.run_sync is plain_run_sync, "nothing is replaced while the ultra-log is off"
