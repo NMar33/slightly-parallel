@@ -29,10 +29,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import operator
 import re
 from bisect import bisect_left
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
@@ -74,7 +73,7 @@ class Turn:
     quote_spans: tuple[tuple[int, int], ...] = ()
 
 
-@dataclass(frozen=True)       # kept from one read of a chat to the next
+@dataclass
 class Session:
     id: str
     project: str
@@ -959,54 +958,22 @@ def _waiting(block: list[Turn], worked: list[int], acts: list[tuple[datetime, da
     return round(max(0.0, total) / 60)
 
 
-#: One chat's sessions by id, each with the digest of all it was built from.
-Built = dict[str, tuple[bytes, Session]]
-_turn_values = operator.attrgetter(*(f.name for f in fields(Turn)))
-
-
-def _made_from(project: str, agent_id: str, block: list[Turn], *rest: Any) -> bytes:
-    """A digest of every argument of ``_close``: every field of every turn,
-    a field added later included."""
-    digest = hashlib.blake2b(repr((project, agent_id, rest)).encode("utf-8", "surrogatepass"))
-    for turn in block:
-        digest.update(repr(_turn_values(turn)).encode("utf-8", "surrogatepass"))
-    return digest.digest()
-
-
 def group_sessions(
     project: str,
     agent_id: str,
     turns: list[Turn],
     gap_minutes: int,
     total_lines: int,
-    built: Built | None = None,
 ) -> list[Session]:
-    """Split one agent's turn list into sessions at gaps > ``gap_minutes``.
-
-    ``built``: the chat's sessions from its last read, replaced by this
-    one's. A session made from the very same turns, bounds and settings is
-    taken from it: each new message made every past session of a long chat
-    again."""
+    """Split one agent's turn list into sessions at gaps > ``gap_minutes``."""
     # A later answer ends the agent's chance to write a #now card.
     answered_from = [False] * (len(turns) + 1)
     for i in range(len(turns) - 1, -1, -1):
         answered_from[i] = answered_from[i + 1] or bool((turns[i].agent_summary or "").strip())
-    out: list[Session] = []
-    kept: Built = {}
-    for block, end_line, before, next_index in _session_blocks(turns, gap_minutes, total_lines):
-        made_from = (project, agent_id, block, end_line, before, gap_minutes, answered_from[next_index])
-        if built is None:
-            out.append(_close(*made_from))
-            continue
-        digest = _made_from(*made_from)
-        was = built.get(_session_id(project, agent_id, block[0].at))
-        session = was[1] if was is not None and was[0] == digest else _close(*made_from)
-        kept[session.id] = (digest, session)
-        out.append(session)
-    if built is not None:
-        built.clear()
-        built.update(kept)
-    return out
+    return [
+        _close(project, agent_id, block, end_line, before, gap_minutes, answered_from[next_index])
+        for block, end_line, before, next_index in _session_blocks(turns, gap_minutes, total_lines)
+    ]
 
 
 def _session_blocks(turns: list[Turn], gap_minutes: int, total_lines: int) -> Iterator[
@@ -1125,16 +1092,15 @@ def _fill_turn_times(path: Path, turns: list[Turn]) -> None:
 
 
 def derive_sessions(
-    chats: list[tuple[str, str, Path]], gap_minutes: int, built: Built | None = None
+    chats: list[tuple[str, str, Path]], gap_minutes: int
 ) -> list[Session]:
-    """Sessions for every (project, agent_id, chat_path) triple. ``built``:
-    for one chat, its sessions from the last read (group_sessions)."""
+    """Sessions for every (project, agent_id, chat_path) triple."""
     out: list[Session] = []
     for project, agent_id, chat_path in chats:
         turns, total = parse_chat(chat_path)
         if turns:
             _fill_turn_times(chat_path, turns)
-            out.extend(group_sessions(project, agent_id, turns, gap_minutes, total, built))
+            out.extend(group_sessions(project, agent_id, turns, gap_minutes, total))
     return out
 
 

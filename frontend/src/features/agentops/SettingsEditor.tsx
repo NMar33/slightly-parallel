@@ -11,6 +11,11 @@ import { ReviewModal } from './GraphReview'
 import { FreeChoice, ModelFields, validChoice } from './ModelFields'
 import type { ProjectView, TeamView } from './view'
 
+/** Offered for the branch. It counts only once someone puts it in and saves. */
+const BRANCH_SAMPLE = 'batch/{team}/{task}'
+/** The same values as VALUES in backend/agentops/naming.py. */
+const NAME_VALUES = '{agent}, {team}, {task}'
+
 export type SettingTarget = 'registry' | 'project' | 'team' | 'tier'
 
 export function SettingsEditor({ view, target, team, close }: {
@@ -26,6 +31,8 @@ export function SettingsEditor({ view, target, team, close }: {
   const [interval, setIntervalMinutes] = useState(initialInterval)
   const [delay, setDelay] = useState(initialDelay)
   const [ref, setRef] = useState(base.base ?? '')
+  const [branchNames, nameBranches] = useState(base.branch_template ?? '')
+  const [folderNames, nameFolders] = useState(base.path_template ?? '')
   const roots = (text: string) => text.split('\n').map(s => s.trim()).filter(Boolean)
   const [tier, setTier] = useState('')
   const tiers = Object.keys(base.tiers ?? {})
@@ -44,6 +51,8 @@ export function SettingsEditor({ view, target, team, close }: {
     const settings = target === 'registry'
       ? { registry: enabled, create_roots: roots(create), scan_roots: roots(scan), base: ref.trim() || null,
         ...(interval !== initialInterval && { scan_interval_minutes: interval ? Number(interval) : null }),
+        ...(branchNames !== (base.branch_template ?? '') && { branch_template: branchNames.trim() || null }),
+        ...(folderNames !== (base.path_template ?? '') && { path_template: folderNames.trim() || null }),
         ...(delay !== initialDelay && { escalation_minutes: delay ? Number(delay) : null }) }
       : target === 'tier' ? { tiers: { ...base.tiers, [tier]: value } } : { model_defaults: value }
     review({ op: 'ops_config', body: { settings, expected_version: base.version } })
@@ -72,6 +81,10 @@ export function SettingsEditor({ view, target, team, close }: {
         <label className={FIELD_LABEL}>{fieldLabel('escalation_minutes')}
           <input className={FIELD} type="number" min={1} value={delay} onChange={e => setDelay(e.target.value)} /></label>
         <label className={FIELD_LABEL}>{t('Base revision')} <input className={FIELD} value={ref} onChange={e => setRef(e.target.value)} /></label>
+        <label className={`${FIELD_LABEL} col-start-1`}>{t('Branch template')} <input className={FIELD} value={branchNames} onChange={e => nameBranches(e.target.value)} /></label>
+        <label className={FIELD_LABEL}>{t('Folder template')} <input className={FIELD} value={folderNames} onChange={e => nameFolders(e.target.value)} /></label>
+        {!branchNames && <Button className="justify-self-start" onClick={() => nameBranches(BRANCH_SAMPLE)}>{t('Insert')} · {BRANCH_SAMPLE}</Button>}
+        <p className="col-span-full">{t('You can use {values}', { values: NAME_VALUES })}</p>
       </div>
     </> : <>
       {target === 'tier' && <>

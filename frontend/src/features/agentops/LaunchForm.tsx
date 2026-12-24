@@ -12,7 +12,7 @@ import { expiresAt } from './Expiry'
 import { GraphEditor } from './GraphEditor'
 import { ReviewModal } from './GraphReview'
 import { ContextFields, creationBlock, LaunchFields, registered, workspace, type Options } from './LaunchFields'
-import { ItemResult, LaunchTerms, WorkspaceUsers } from './LaunchResults'
+import { ItemResult, LaunchTerms, TemplateNames, WorkspaceUsers } from './LaunchResults'
 import { validChoice } from './ModelFields'
 import { linesOf } from './RoleFields'
 import type { ProjectView, TeamView } from './view'
@@ -102,6 +102,7 @@ export function LaunchForm({ view, team, close }: {
       <LaunchTerms view={view} item={item} />
       <p>{tc('ops', 'Start')} · {item.parameters.start === 'go' ? t('Start now') : t('Wait')}</p>
       <Place value={item.parameters.workspace} />
+      <TemplateNames names={item.names} />
       <WorkspaceUsers view={view} item={item} />
     </div>)}
     {save.refusal && <p role="alert">{save.refusal}</p>}

@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.db import ViewStore
 from backend.server import create_app
 from backend.sessions import group_sessions, parse_turns
 
@@ -260,83 +259,3 @@ def test_a_headline_keeps_pasted_text_and_drops_its_tags() -> None:
     from backend import sessions
     got = sessions._clip('<pasted_content id="fb4b">tk_e0001014 · Правка</pasted_content id="fb4b"> и вопрос')
     assert got == "tk_e0001014 · Правка и вопрос"
-
-
-def _long_chat(folder: Path, days: int = 35) -> Path:
-    """Two sessions a day, three turns each, and its turn times."""
-    from datetime import datetime, timedelta
-
-    folder.mkdir(parents=True)
-    lines, times, n = ["# Chat log — cc-long\n"], [], 0
-    for day in range(days):
-        for hour in (9, 15):
-            for step in range(3):
-                n += 1
-                at = datetime(2026, 9, 1, hour, 5 * step) + timedelta(days=day)
-                tag = {4: "#done ", 11: "#prompt ", 20: "#important ", 29: "#now "}.get(n, "")
-                lines.append(f"\n## Turn {n} · {at.isoformat()}\n**User**: {tag}ask {n} about tk_{n:08x}\n**Agent**: said {n}\n")
-                times.append({"turn": n, "start": at.isoformat(), "end": (at + timedelta(minutes=2)).isoformat(), "active_sec": 90,
-                              "helper_sec": 0, "busy": [[at.isoformat(), (at + timedelta(minutes=2)).isoformat()]], "source": "hook"})
-    chat = folder / "chat.md"
-    chat.write_text("".join(lines), encoding="utf-8")
-    (folder / "turns.jsonl").write_text("".join(json.dumps(t) + "\n" for t in times), encoding="utf-8")
-    return chat
-
-
-def _say(chat: Path, at: str, text: str = "one more") -> None:
-    n = chat.read_text(encoding="utf-8").count("\n## Turn ") + 1
-    with open(chat, "a", encoding="utf-8") as f:
-        f.write(f"\n## Turn {n} · {at}\n**User**: {text}\n**Agent**: said it\n")
-
-
-def test_a_new_turn_makes_one_session_and_not_the_chats_past_ones(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from backend import sessions
-
-    chat = _long_chat(tmp_path / "projects" / "alpha" / "chats" / "cc-long")
-    (chat.parent / "meta.json").write_text(json.dumps({"agent_id": "cc-long", "project": "alpha"}), encoding="utf-8")
-    store = ViewStore(tmp_path)
-    made: list[str] = []
-    close = sessions._close
-    monkeypatch.setattr(sessions, "_close", lambda *a: made.append(a[1]) or close(*a))
-    _say(chat, "2026-10-05T15:20:00")                 # the last session goes on
-    store.rebuild()
-    assert len(made) == 1
-    _say(chat, "2026-10-05T21:00:00")                 # a new one begins, and the last one's end line is known
-    store.rebuild()
-    assert len(made) == 3
-    assert store.query("SELECT count(*) AS n FROM sessions")[0]["n"] == 71
-
-
-@pytest.mark.parametrize("change", ["new turn", "new session", "answer rewritten", "answer comes later", "line inserted above",
-                                    "turn removed", "times written", "quotes", "gap", "agent renamed"])
-def test_sessions_kept_from_the_last_read_equal_a_full_one(tmp_path: Path, change: str) -> None:
-    from backend.sessions import derive_sessions
-
-    chat = _long_chat(tmp_path / "cc-long", days=4)
-    text, name, gap = chat.read_text(encoding="utf-8"), "cc-long", 30
-    built: dict = {}
-    derive_sessions([("alpha", name, chat)], gap, built)
-    if change == "new turn":
-        _say(chat, "2026-09-04T15:20:00", "#done tk_0000000a")
-    elif change == "new session":
-        _say(chat, "2026-09-04T22:00:00")
-    elif change == "answer rewritten":
-        chat.write_text(text.replace("said 5\n", "said tk_00000005 again\n"), encoding="utf-8")
-    elif change == "answer comes later":              # a #now is judged by whether a later turn was answered
-        chat.write_text(text.split("\n## Turn 21 ")[0].replace("said 20\n", "\n"), encoding="utf-8")
-        derive_sessions([("alpha", name, chat)], gap, built)
-        chat.write_text(text, encoding="utf-8")
-    elif change == "line inserted above":
-        chat.write_text(text.replace("said 2\n", "said 2\nand more\n"), encoding="utf-8")
-    elif change == "turn removed":
-        chat.write_text(text.replace("## Turn 8 ", "## Tarn 8 "), encoding="utf-8")
-    elif change == "times written":
-        times = chat.parent / "turns.jsonl"
-        times.write_text(times.read_text(encoding="utf-8").replace('"active_sec": 90', '"active_sec": 45', 2), encoding="utf-8")
-    elif change == "quotes":
-        (chat.parent / "quote-spans.jsonl").write_text(json.dumps({"turn": 4, "spans": [[0, 5]]}) + "\n", encoding="utf-8")
-    elif change == "gap":
-        gap = 3
-    else:
-        name = "cc-other"
-    assert derive_sessions([("alpha", name, chat)], gap, built) == derive_sessions([("alpha", name, chat)], gap)

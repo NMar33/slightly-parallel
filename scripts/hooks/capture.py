@@ -4215,18 +4215,14 @@ class TurnCapture:
         edits that were never committed are visible at all. Never raises
         and never delays the turn: no git, no repo, no cwd — no line.
         """
-        # Named from the chat's folder, as every reader takes them, also when
-        # the turn works from another one.
-        home = str(self._load_meta().get("cwd") or "") or cwd
-        files = _relative_to(home, [os.path.join(cwd, p) for p in touched or []] if cwd and home != cwd else touched or [])
         try:
             first = not self._last_stamp_head()
             stamp = work_stamp(cwd, self._last_stamp_head() or str(self._load_meta().get("base_head") or ""),
-                               since=(started or "") if first else "", before=before, touched=touched,
-                               earlier=self._turn_stamps(turn), home=home)
+                               since=(started or "") if first else "", before=before)
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("git stamp failed", exc)
             stamp = None
+        files = _relative_to(cwd, touched or [])
         if stamp is None:
             changed, capped = [], False
             if cwd and os.path.isdir(cwd):
@@ -4242,8 +4238,6 @@ class TurnCapture:
             stamp = {"head": "", "commits": [], "dirty": None, "changed": changed}
             if capped:
                 stamp["changed_capped"] = True
-        if stamp["dirty"]:
-            stamp["dirty"] = self._list_once(stamp["dirty"])
         stamp = {"turn": turn, "at": now_iso(), **stamp, "touched": files}
         if spool_key:
             stamp["spool_key"] = spool_key
@@ -4261,32 +4255,6 @@ class TurnCapture:
             self._lost("work stamp not kept", exc)
         return [str(c) for c in stamp.get("commits") or []]
 
-    def _turn_stamps(self, turn: int) -> list[dict]:
-        """The stamps this turn already has: a turn that goes on gets another,
-        and a late one of another turn may lie between. Read from the end of
-        the log: what a turn touched further back than that is not known."""
-        out: list[dict] = []
-        for raw in shared.tail_lines(self.folder / "work.jsonl"):
-            try:
-                stamp = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(stamp, dict) and stamp.get("turn") == turn:
-                out.append(stamp)
-        return out
-
-    def _list_once(self, dirty: dict) -> dict:
-        """``dirty`` with the id of its list, and the list itself only when
-        the previous stamp had another: most answers change no file, and each
-        repeated them all (backend gitwork finds the list by its id, in an
-        earlier line: work.jsonl must never be cut at its start)."""
-        body = json.dumps(dirty["paths"], ensure_ascii=False).encode("utf-8", "replace")
-        dirty = {**dirty, "paths_id": hashlib.sha256(body).hexdigest()[:16]}
-        last = shared.last_json(self.folder / "work.jsonl", "dirty")
-        if isinstance(last, dict) and last.get("paths_id") == dirty["paths_id"]:
-            del dirty["paths"]
-        return dirty
-
     def _last_stamp_at(self) -> str:
         """The previous stamp's time, from the end of work.jsonl ("" if none)."""
         return str(shared.last_json(self.folder / "work.jsonl", "at") or "")
@@ -4299,16 +4267,8 @@ class TurnCapture:
         self, meta: dict, tool: str, session_id: str, cwd: str,
         helper_kind: str, helper_of: str, helper_of_by: str,
         *, prompt_hook: bool, session_start: bool, keep_alive_prompt: str,
-        terminal: str | None, base_head: str,
+        terminal: str, base_head: str,
     ) -> dict:
-        """``terminal``: "" when the chat runs in no tab, None when tmux did
-        not say (_resolve_terminal). Then the tab on record stays, and a chat
-        that has none takes the one its environment names: the server proves
-        the tab by its processes before it types there (msgdeliver)."""
-        unknown = terminal is None
-        terminal = terminal or ""
-        if unknown and not str(meta.get("terminal") or "").strip():
-            terminal = _claimed_terminal(self.data_root)
         updates: dict = {}
         if prompt_hook and not meta.get("prompt_hook"):
             updates["prompt_hook"] = True
@@ -4353,7 +4313,7 @@ class TurnCapture:
             if meta.get("moved_from") or meta.get("moved_at"):
                 updates["moved_from"] = ""
                 updates["moved_at"] = ""
-        elif tool and not unknown and not is_helper and not (tool == "codex" and shared.codex_daemon_above()):
+        elif tool and not is_helper and not (tool == "codex" and shared.codex_daemon_above()):
             env_tid = os.environ.get("SP_TERMINAL", "").strip()
             is_pending_ping = bool(
                 prev_terminal
@@ -5083,17 +5043,14 @@ def _registry_rows(data_root: Path) -> list[dict] | None:
     return [row for row in raw if isinstance(row, dict)]
 
 
-def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
-    """Map live Slightly Parallel terminal pane/shell PIDs to their tab id,
-    and say whether that is all of them: False when a tmux server is there and
-    did not answer (a busy machine), so a tab may be missing from the map.
+def _live_terminal_pids(data_root: Path) -> dict[int, str]:
+    """Map live Slightly Parallel terminal pane/shell PIDs to their tab id.
 
     Checks the data root's existing tmux server (POSIX, never auto-starts tmux)
     and non-asleep plain/ConPTY rows in ``terminal/sessions.json`` (Windows and
     non-tmux POSIX), verifying ``shell_pid_started`` against PID recycling.
     """
     pid_to_sid: dict[int, str] = {}
-    complete = True
     if os.name != "nt":
         try:
             tail = hashlib.sha1(str(Path(data_root).resolve()).encode()).hexdigest()[:8]
@@ -5104,7 +5061,6 @@ def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
                 import shutil
                 import subprocess
 
-                complete = False
                 tmux = shutil.which("tmux") or next(
                     (p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux")
                      if os.path.isfile(p) and os.access(p, os.X_OK)),
@@ -5115,8 +5071,6 @@ def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
                         [tmux, "-L", sock, "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_dead}"],
                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1.0, check=False,
                     )
-                    # A socket left by a server that ended: no tab lives there.
-                    complete = got.returncode == 0 or "no server running" in got.stderr or "error connecting" in got.stderr
                     if got.returncode == 0:
                         for line in got.stdout.splitlines():
                             parts = line.split("\t")
@@ -5139,51 +5093,32 @@ def _live_terminal_pids(data_root: Path) -> tuple[dict[int, str], bool]:
                 if actual is None or abs(actual - float(recorded)) > 2.0:
                     continue
             pid_to_sid[spid] = sid
-    return pid_to_sid, complete
+    return pid_to_sid
 
 
-def _tab_row(data_root: Path, tid: str) -> dict | None:
-    """SP's row of this tab: {} when it has none, None when there is no list."""
-    rows = _registry_rows(data_root)
-    return None if rows is None else next((r for r in rows if str(r.get("id") or "").strip() == tid), {})
-
-
-def _awake_tmux(row: dict) -> bool:
-    return row.get("backend") == "tmux" and not row.get("asleep")
-
-
-def _claimed_terminal(data_root: Path) -> str:
-    """The tmux tab this process's environment names, when SP has it awake."""
-    env_tid = os.environ.get("SP_TERMINAL", "").strip()
-    return env_tid if env_tid and _awake_tmux(_tab_row(data_root, env_tid) or {}) else ""
-
-
-def _resolve_terminal(data_root: Path, tool: str, *, helper: bool = False) -> str | None:
-    """Resolve the SP tab holding this hook from the hook's process tree:
-    "" when it runs in none, None when tmux did not answer. The two differ:
-    a chat whose tab was taken for "none" lost it until its next prompt, and
-    the messages of a waiting chat, which has no next prompt, stayed unsent."""
+def _resolve_terminal(data_root: Path, tool: str, *, helper: bool = False) -> str:
+    """Resolve the SP tab holding this hook from the hook's process tree."""
     if helper:
         return ""
     if tool == "codex" and shared.codex_daemon_above():
         return ""
-    live, complete = _live_terminal_pids(data_root)
-    nowhere = "" if complete else None
+    live = _live_terminal_pids(data_root)
     for pid in shared.ancestors():
         if pid in live:
             return live[pid]
     env_tid = os.environ.get("SP_TERMINAL", "").strip()
     if env_tid:
         if env_tid in live.values():
-            return nowhere
-        row = _tab_row(data_root, env_tid)
-        if row is not None:
-            if not row or row.get("asleep") or _awake_tmux(row):
-                return nowhere
+            return ""
+        rows = _registry_rows(data_root)
+        if rows is not None:
+            row = next((r for r in rows if str(r.get("id") or "").strip() == env_tid), None)
+            if row is None or row.get("asleep") or row.get("backend") == "tmux":
+                return ""
             if isinstance(row.get("shell_pid"), int) and row["shell_pid"] > 0:
-                return nowhere
+                return ""
         return env_tid
-    return nowhere
+    return ""
 
 
 def _parse_stamp(raw: str | None) -> tuple[str, datetime | None, float | None]:
@@ -5310,76 +5245,25 @@ def _dirty_baseline(cwd: str) -> dict | None:
             "paths": {path: _dirty_file_state(root, path) for path in entries[:_UNTRACKED_MAX_FILES]}}
 
 
-def _dirty_changes(root: str, before: dict | None, paths: list[str]) -> list[str]:
+def _dirty_changes(root: str, before: dict | None, files: list[dict]) -> list[str]:
     if not isinstance(before, dict) or before.get("root") != root or not isinstance(before.get("paths"), dict):
         return []
     earlier = before["paths"]
-    changes: list[str] = []
-    for path in paths:
-        if len(changes) >= _UNTRACKED_MAX_FILES:
-            break
-        if path not in earlier and not before.get("complete"):
-            continue            # it may have been there before: not known
+    changes = []
+    for file in files:
+        path = file["path"]
         current = _dirty_file_state(root, path)
         if current is None:
             continue
         if path in earlier:
             if earlier[path] is not None and current != earlier[path]:
                 changes.append(path)
-        else:
+        elif before.get("complete"):
             changes.append(path)
     return changes
 
 
-def _fold_folders(root: str, files: list[dict], keep: set[str]) -> list[dict]:
-    """``files`` with each folder git has nothing of as one line, ``n`` files,
-    as git's own status shows it. A file in ``keep`` keeps its line."""
-    if not any(f.get("new") and "/" in f["path"] for f in files):
-        return files
-    listed = _git(root, "ls-files", "-z", "--others", "--exclude-standard", "--directory", "--no-empty-directory")
-    folders = tuple(p for p in (listed or "").split("\0") if p.endswith("/"))
-    inside: dict[str, list[dict]] = {}
-    rows: list = []                      # a file's line, or the name of its folder at the first of its files
-    for f in files:
-        folder = next((d for d in folders if f["path"].startswith(d) and f["path"] != d), "") if f.get("new") else ""
-        if not folder or f["path"] in keep:
-            rows.append(f)
-            continue
-        if folder not in inside:
-            rows.append(folder)
-        inside.setdefault(folder, []).append(f)
-    out: list[dict] = []
-    for row in rows:
-        if isinstance(row, dict):
-            out.append(row)
-        elif len(group := inside[row]) == 1:
-            out.append(group[0])
-        else:
-            out.append({"path": row, "add": sum(f["add"] for f in group), "del": 0, "new": True, "n": len(group)})
-    return out
-
-
-def _in_repo(root: str, cwd: str, paths: list[str]) -> set[str]:
-    """Paths a tool named, as git names them: relative to the repository. The
-    folder is followed, the file is not: a link is a file of its own."""
-    def real(path: str) -> str:
-        # Windows keeps this prefix on a long path only: two forms do not compare.
-        found = os.path.realpath(path)
-        unc = "\\\\?\\UNC\\"
-        return "\\\\" + found.removeprefix(unc) if found.startswith(unc) else found.removeprefix("\\\\?\\")
-
-    out = set()
-    for path in paths:
-        try:
-            folder, name = os.path.split(os.path.join(cwd, path))
-            out.add(os.path.relpath(os.path.join(real(folder), name), real(root)).replace(os.sep, "/"))
-        except (OSError, ValueError):
-            continue
-    return out
-
-
-def work_stamp(cwd: str, prev_head: str = "", since: str = "", *, before: dict | None = None,
-               touched: list[str] | None = None, earlier: list[dict] | None = None, home: str = "") -> dict | None:
+def work_stamp(cwd: str, prev_head: str = "", since: str = "", *, before: dict | None = None) -> dict | None:
     """What the working tree at ``cwd`` looks like right now, for one turn.
 
     ``head`` — the commit HEAD points at. ``commits`` — the shas reachable
@@ -5389,11 +5273,7 @@ def work_stamp(cwd: str, prev_head: str = "", since: str = "", *, before: dict |
     untracked files by their line count (text, under a megabyte; the first
     ``_UNTRACKED_MAX_FILES`` of them, the rest are listed and counted as
     files only, and the stamp says ``capped``). ``dirty`` is None when git
-    did not answer: unknown, which is not the same as clean. A folder wholly
-    outside git is one line of ``paths``, but for the files this turn
-    ``touched`` or changed, in its ``earlier`` stamps too: gitwork takes one
-    without a line for deleted. Those name their files from ``home``, the
-    chat's folder. The totals count every file.
+    did not answer: unknown, which is not the same as clean.
     """
     if not cwd or not os.path.isdir(cwd):
         return None
@@ -5442,43 +5322,38 @@ def work_stamp(cwd: str, prev_head: str = "", since: str = "", *, before: dict |
         a, d, path = cols
         files.append({"path": shared.numstat_path(path), "add": int(a) if a.isdigit() else 0,
                       "del": int(d) if d.isdigit() else 0})
+    looked, budget, capped = 0, _UNTRACKED_MAX_TOTAL, False
     setup = _backend_module("setup_work")
-    new = [path for path in others.split("\0") if path and not setup.is_setup_artifact(Path(root), path)]
-    changed = _dirty_changes(root, before, [f["path"] for f in files] + new)
-    # The files with a line of their own: what this turn named or changed.
-    own = _in_repo(root, cwd, touched or []) | set(changed)
-    for one in earlier or []:
-        own |= _in_repo(root, home or cwd, one.get("touched") or []) | set(one.get("dirty_changed") or [])
-    lines: dict[str, int] = {}
-    budget, capped = _UNTRACKED_MAX_TOTAL, False
-    most = _UNTRACKED_MAX_FILES + len(own.intersection(new))
-    for path in sorted(new, key=lambda path: path not in own):      # its own first, and past the limit
-        if len(lines) >= most or budget <= 0:
-            capped = True
-            break
-        lines[path] = 0
-        try:
-            full = os.path.join(root, path)
-            size = os.path.getsize(full)
-            if size <= min(_UNTRACKED_MAX_BYTES, budget):
-                with open(full, "rb") as fh:
-                    lines[path] = fh.read().count(b"\n")
-                budget -= size
-        except OSError:
+    for path in others.split("\0"):
+        if not path or setup.is_setup_artifact(Path(root), path):
             continue
-    files += [{"path": path, "add": lines.get(path, 0), "del": 0, "new": True} for path in new]
+        add = 0
+        if looked >= _UNTRACKED_MAX_FILES or budget <= 0:
+            capped = True
+        else:
+            looked += 1
+            try:
+                full = os.path.join(root, path)
+                size = os.path.getsize(full)
+                if size <= min(_UNTRACKED_MAX_BYTES, budget):
+                    with open(full, "rb") as fh:
+                        add = fh.read().count(b"\n")
+                    budget -= size
+            except OSError:
+                add = 0
+        files.append({"path": path, "add": add, "del": 0, "new": True})
 
-    dirty: dict = {
+    dirty = {
         "files": len(files),
         "add": sum(f["add"] for f in files),
         "del": sum(f["del"] for f in files),
+        "paths": files[:200],
     }
     if capped:
         dirty["capped"] = True
     stamp: dict = {"head": head, "commits": commits, "dirty": dirty}
     if before is not None:
-        stamp["dirty_changed"] = changed
-    dirty["paths"] = _fold_folders(root, files, own)[:200]
+        stamp["dirty_changed"] = _dirty_changes(root, before, dirty["paths"])
     return stamp
 
 

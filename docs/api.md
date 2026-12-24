@@ -350,9 +350,7 @@ together, every refusal in one answer.
   running Git read for the repository, it carries `git_pending: true`.
   The Chats page refreshes while the server sends that signal.
 - `GET /api/sessions/turns?ids=a,b,c` — the turns of many chats in one
-  round trip, up to 500. Answers: `turns`. In a turn's
-  `work.uncommitted.paths` a folder git has nothing of is one row whose
-  `n` is its number of files; the files the turn touched have their own.
+  round trip, up to 500. Answers: `turns`.
 - `GET /api/sessions/{session_id}` — one chat: turn summaries plus a raw
   excerpt.
 - `GET /api/sessions/{session_id}/diff?…` — the change behind a work line:
@@ -3204,6 +3202,15 @@ does not give permission to write. With other users still active, release
 ends only the caller's use. The response includes status and remaining_users.
 Preview first and supply the returned cursor as expected_cursor to detect
 intervening changes. No action removes the physical resource.
+
+ops_config also takes branch_template and path_template, for example
+batch/{team}/{task}. The values are {agent}, {team} and {task}. In a folder
+template only the last folder may hold a value. A launch's
+preview suggests the name. A name typed by hand may differ from the template
+and gets a notice, never a refusal. An empty template suggests nothing.
+ops_spawn takes the suggested name for a branch or path left empty. The row's
+names holds the suggestion or the notice, and expected.names binds the launch
+to the names shown: if they changed, the launch is refused.
 
 The operator sets project tiers and model_defaults in ops_config settings.
 Each tier maps a name to cli, model and optional reasoning. A team graph

@@ -8,6 +8,7 @@ import stat
 from uuid import uuid4
 
 from .. import clocktime, file_safety
+from . import unchanged
 
 _RUNTIME = re.compile(r"agentops\.sqlite(?:-journal|-shm|-wal)?(?:\.damaged-(?:([1-9][0-9]{9})-)?([a-f0-9]{32}))?")
 
@@ -96,13 +97,19 @@ def runtime(folder, cursor):
 def uncertainty(folder, cursor, leases=None):
     """A read never repairs files. A missing or unreadable checkpoint fails closed."""
     path = folder / "agentops.sqlite"
-    try:
+
+    def load():
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            row = db.execute("SELECT cursor,uncertain FROM checkpoint WHERE singleton=1").fetchone()
-            if not row or row[0] != cursor:
-                return cursor
-            if leases is not None:
-                leases.update(db.execute("SELECT id,until_at FROM leases"))
-            return row[1]
-    except sqlite3.DatabaseError:
+            return (db.execute("SELECT cursor,uncertain FROM checkpoint WHERE singleton=1").fetchone(),
+                    db.execute("SELECT id,until_at FROM leases").fetchall())
+
+    try:
+        # Each commit writes the file itself: the database keeps a rollback journal, no WAL.
+        row, held = unchanged.read(path, "checkpoint", load)
+    except (sqlite3.DatabaseError, OSError):
         return cursor
+    if not row or row[0] != cursor:
+        return cursor
+    if leases is not None:
+        leases.update(held)
+    return row[1]

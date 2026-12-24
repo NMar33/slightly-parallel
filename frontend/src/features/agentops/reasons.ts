@@ -151,6 +151,7 @@ export const REASONS: Record<string, (values: Args) => string> = {
   managed_workspace_branch_base: () => t('Managed workspace branch or base revision changed'),
   memory_off_at_source: () => t('Memory is off at the source'),
   mount_boundary_workspace_root: () => t('Mount boundary in workspace root'),
+  name_outside_template: a => t('The name does not follow the project\'s template {template}', a),
   name_required: () => t('Name required'),
   new_cannot_use_context: () => t('New cannot use a context source'),
   new_requires_fresh_session: () => t('New requires a fresh session'),
@@ -265,6 +266,10 @@ export const REASONS: Record<string, (values: Args) => string> = {
   team_paused: () => t('Team is paused'),
   team_unavailable: () => t('Team unavailable'),
   temporary_workspace_lost: () => t('Temporary workspace lost'),
+  template_folders_above: () => t('Only the last folder of a template may hold a value. Slightly Parallel does not create the folders above it.'),
+  template_unusable: () => t('The template gives a name that cannot be used'),
+  template_value_missing: a => t('No name suggested. Missing for the template: {values}', a),
+  template_values: a => t('A template needs at least one of {values} and nothing else in braces', a),
   terminal_changed_during_handover: () => t('Terminal changed during handover'),
   terminal_ended: () => t('Terminal ended'),
   terminal_exit_unconfirmed: () => t('Terminal exit is unconfirmed'),
@@ -324,13 +329,14 @@ export interface Reasoned {
 
 /** The reason in the interface language, or the server's own text when its code or a value in it is unknown here. */
 export function reasonText({ reason, reason_code: code, reason_args: values }: Reasoned) {
-  const known = typeof code === 'string' && Object.hasOwn(REASONS, code) ? REASONS[code] : undefined
+  const say = typeof code === 'string' && Object.hasOwn(REASONS, code) ? REASONS[code] : undefined
   const args = { ...(values as Args | undefined) }
   // Without a value for each place in the text, the server's own words are the complete ones.
-  if (!known || known({}).match(/\{\w+\}/g)?.some(slot => !(slot.slice(1, -1) in args)))
+  if (!say || say({}).match(/\{\w+\}/g)?.some(slot => !(slot.slice(1, -1) in args)))
     return typeof reason === 'string' && reason ? reason : undefined
   for (const key of ['action', 'mode']) if (args[key]) args[key] = label(args[key])
-  return known(args)
+  if (args.fields) args.fields = args.fields.split(', ').map(field => known(field) ?? field).join(', ')
+  return say(args)
 }
 
 export interface Advised {
@@ -339,9 +345,14 @@ export interface Advised {
   next_step_args?: unknown
 }
 
+/** A text the server names in a field of its own, with its code and values beside it: ``reasons.named``. */
+export function namedText<F extends string>(row: { [K in F | `${F}_code` | `${F}_args`]?: unknown }, field: F) {
+  const values = row as Record<string, unknown>
+  return reasonText({ reason: values[field], reason_code: values[field + '_code'], reason_args: values[field + '_args'] })
+}
+
 /** What to do about it, named the same way beside its reason. */
-export const nextStep = (row: Advised) =>
-  reasonText({ reason: row.next_step, reason_code: row.next_step_code, reason_args: row.next_step_args })
+export const nextStep = (row: Advised) => namedText(row, 'next_step')
 
 /** Why a record is as it is: the outcome of a review, an event of an edit, or a reason of the server. */
 export const whyText = (record: Reasoned) =>

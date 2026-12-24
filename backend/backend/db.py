@@ -552,9 +552,6 @@ class ViewStore:
         self._chats_sig: tuple | None = None
         # chat path → (its stat and settings, its sessions); see _derive.
         self._chat_cache: dict[str, tuple[tuple, list]] = {}
-        # chat path → its sessions with what each was made from; a chat that
-        # gains a turn makes only its last one again (sessions.group_sessions).
-        self._built_chats: dict[str, dict[str, tuple[bytes, Any]]] = {}
         # The published per-chat tables as blocks, one per chat in the order
         # _derive reads them: (chat, its parse from _chat_cache, the turn its
         # commands act from, rows per table). A build replaces only the blocks
@@ -1740,8 +1737,7 @@ class ViewStore:
             hit = self._chat_cache.get(key)
             if hit is None or hit[0] != sig:
                 parsed_at = time.perf_counter()
-                hit = (sig, derive_sessions([(project, agent_id, chat_path)], gap_minutes=gap,
-                                            built=self._built_chats.setdefault(key, {})))
+                hit = (sig, derive_sessions([(project, agent_id, chat_path)], gap_minutes=gap))
                 if self._gentle and self._requested == self._building_for:
                     # The warm build gives the interpreter back to the
                     # requests after each chat — only while no build waits
@@ -1751,7 +1747,6 @@ class ViewStore:
             blocks.append((key, hit, muted.get(agent_id, 0)))
             rows.extend(hit[1])
         self._chat_cache = kept
-        self._built_chats = {key: built for key, built in self._built_chats.items() if key in kept}
 
         # Near-duplicate clustering, once, across every project's log. A
         # prompt is re-sent with a line changed far more often than byte
@@ -2200,7 +2195,7 @@ class ViewStore:
         says_whose = "agent_id" in obj
         # Normalise + fill defaults so response models never explode.
         obj.setdefault("agent_id", meta_path.parent.name)
-        obj.setdefault("agent_name", obj["agent_id"])
+        obj.setdefault("agent_name", obj["agent_id"])  # So a nameless chat reads as named by its id.
         obj.setdefault("chat_title", "")
         obj.setdefault("tool", "")
         obj.setdefault("session_ref", "")

@@ -20,6 +20,8 @@ export interface LaunchItem extends Reasoned {
   failed_step?: string
   expected?: Record<string, unknown>
   fields?: string[]
+  /** Of a preview: the name by the project's template, or why there is none or the typed one differs. */
+  names?: Partial<Record<'branch' | 'path', { name?: string; notice?: string; notice_code?: string; notice_args?: unknown }>>
   parameters: Record<string, unknown>
   reason?: string
   error?: string
