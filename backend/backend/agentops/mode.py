@@ -13,11 +13,8 @@ class Flags(NamedTuple):
     registry: bool
 
 
-def team_enabled(root, store=None):
-    def read():
-        return app_settings.load(root)[SETTING]
-
-    return read() if store is None else store.team_mode(read)
+def team_enabled(root):
+    return app_settings.load(root)[SETTING]
 
 
 def pause_before_enabling(root, view, updates):
@@ -44,8 +41,7 @@ def flags(root, project, *, store=None):
             return Flags(team_enabled(root), False)
         with Store.open(root, "operator") as current:
             return flags(root, project, store=current)
-    return Flags(team_enabled(root, store),
-                 any(s.project == project and s.registry for s in store.all(c.ProjectSettings)))
+    return Flags(team_enabled(root), any(s.project == project and s.registry for s in store.all(c.ProjectSettings)))
 
 
 def recover(root, view=None, *, startup=True):

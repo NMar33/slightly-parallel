@@ -1,5 +1,4 @@
 """Operator projection of the selected project. Never expose an unlinked chat."""
-import json
 from typing import get_args
 
 from fastapi import HTTPException
@@ -9,7 +8,6 @@ from .. import agent_roles, memberships, termlib
 from . import session_facts
 from . import roles
 from . import contract as c
-from .journal import journal
 from .overview import Overview
 from .store import Store
 
@@ -17,20 +15,6 @@ from .store import Store
 def with_membership(store, project, agent):
     facts = access.membership_facts(store, agent.agent_id, agent.session_ref, project)
     return agent.model_copy(update=dict(facts))
-
-
-def seated(root) -> frozenset[str]:
-    """Who has a seat by the journal as last read in this process: on purpose ``fold`` and
-    not ``current``, which reads the disk and wants the lock. A hint of whose files to read
-    before the lock; the answer goes by the journal under it."""
-    seats = journal(root / "agentops" / "commands.csv").fold.latest.get("Participation", {}).copy()
-    return frozenset(seat["agent_id"] for seat in map(json.loads, seats.values()) if not seat.get("left_at"))
-
-
-def said_name(meta):
-    """The list in memory gives a nameless chat its id for a name."""
-    name = meta.get("agent_name")
-    return name if name and name != meta["agent_id"] else meta.get("name")
 
 
 def project_agents(view, project):
@@ -42,7 +26,7 @@ def project_agents(view, project):
         meta = access.member(view, key, project)
         if meta:
             agents[key] = c.Agent(agent_id=key, home=current.home(key),
-                                  name=said_name(meta), session_ref=meta["session_ref"])
+                                  name=meta.get("agent_name") or meta.get("name"), session_ref=meta["session_ref"])
     return agents
 
 
@@ -51,19 +35,14 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
     from .commands import review_records
     from . import lifecycle, replacement, registry_read, spawn_reconcile
 
-    disk, view = view, access.OneReading(view)
+    view = access.OneReading(view)
     root = view.data_root
     links = None
     affected = None
     if finish_terminal_id and mode.team_enabled(root):
         links = termlib.agent_links(root, fresh=True)
     config = {"project": c.Actions(allowed=["ops_config"])}
-    team_mode = mode.team_enabled(root)
-    if team_mode:
-        view.ahead(seated(root))
     with Store.open(root, "operator", view) as store:
-        store.team_mode(lambda: team_mode)
-        view.settle(frozenset(p.agent_id for p in store.all(c.Participation) if not p.left_at))
         settings = [cfg for cfg in store.all(c.ProjectSettings) if cfg.project == project]
         enabled, registry = mode.flags(root, project, store=store)
         if not enabled:
@@ -183,13 +162,11 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         facts.complete(view, objects)
     sessions = []
     if links is None:
-        links = termlib.agent_links(root, recent=terminal_id is None) if agents else {}
+        links = termlib.agent_links(root) if agents else {}
     for sid, link in links.items():
         key = link["agent_id"]
         if key in agents and not link.get("helper"):
-            # The terminal asked about is checked again after the look at it: never from this answer's reading.
-            session = session_facts.session_for(disk if sid in (terminal_id, finish_terminal_id) else view,
-                                                project, agents[key], sid,
+            session = session_facts.session_for(view, project, agents[key], sid,
                                                 terminal_hub if sid == terminal_id else None,
                                                 affected if sid == finish_terminal_id else None)
             if session:

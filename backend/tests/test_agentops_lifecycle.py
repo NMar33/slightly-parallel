@@ -24,6 +24,7 @@ def test_pause_resume(world):  # noqa: F811
     from types import SimpleNamespace
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
     ids, seat = setup_team(world)
     job = prepare(world, ids, seat, "Atlas")
     call(world, "ops_work", "checks", ATLAS, action="revise", assignment=job["assignment"],
@@ -207,7 +208,7 @@ def test_vacant_coordinator(world):  # noqa: F811
     ids, _ = setup_team(world)
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
-    world.agents = lambda: world.captured_agents(ATLAS)
+    world.agents = lambda: [{"agent_id": ATLAS, "project": "app"}]
     with Store.open(world.data_root, "operator", world, write=True) as store:
         store.edit(store.get(c.Hub, ids["Vega"]), "lead", purpose="coordinate")
         store.edit(store.get(c.Hub, ids["Sol"]), "lead", purpose="coordinate", manager_id=ids["Vega"])
@@ -470,6 +471,7 @@ def test_shared_directory(world):  # noqa: F811
     prepare(world, ids, seat, "Atlas")
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
     with Store.open(world.data_root, "operator", world, write=True) as store:
         place = store.add(c.Workspace, "shared", project="app", directory="Vega")
         store.edit(store.get(c.Participation, seat), "ready", workspace_id=place.id)
@@ -550,6 +552,7 @@ def test_replacement_snapshot(world, monkeypatch):  # noqa: F811
 
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
     ids, old = setup_team(world)
 
     def atlas():
@@ -677,6 +680,7 @@ def test_a_paused_team_keeps_its_structure_editable(world):  # noqa: F811
 
     world.view_mtime = 1
     world.projects = [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in (ATLAS, NOVA)]
     ids, seat = setup_team(world)
     job = prepare(world, ids, seat, "Atlas")
     with Store.open(world.data_root, "operator", world) as store:

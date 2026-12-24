@@ -11,7 +11,6 @@ from backend.agent_roles import SETTING
 from backend.agentops import access, roles
 from backend.agentops import contract as c
 from backend.agentops.store import Store
-from backend.db import ViewStore
 from backend.server import create_app, operator_cookie
 
 ATLAS = "ag-00000001"
@@ -28,9 +27,12 @@ def world(tmp_path):
         }), encoding="utf-8")
     (tmp_path / "projects/app/goals.csv").write_text("id,goal_text\n", encoding="utf-8")
 
-    # Its chats are read by the real store, so a row here has every field the program relies on.
-    chats = ViewStore(tmp_path, build=False)
-    return SimpleNamespace(data_root=tmp_path, captured_agents=chats.captured_agents, agents=chats.captured_agents)
+    def captured(agent=""):
+        """As the real store: one agent's chats, or everybody's."""
+        chats = (tmp_path / "projects" / "app" / "chats").iterdir()
+        return [{"agent_id": key, "project": "app", "_folder": key, "_says_whose": True} for key in ([agent] if agent else sorted(p.name for p in chats))]
+
+    return SimpleNamespace(data_root=tmp_path, captured_agents=captured)
 
 
 def test_snapshot(world):
@@ -228,6 +230,7 @@ def test_chat_roles_are_read_once(world, monkeypatch):
     for agent in people[2:]:
         make_chat(root, "app", agent, [], session_ref=agent)
     world.view_mtime, world.projects = 1, [SimpleNamespace(code="app")]
+    world.agents = lambda: [{"agent_id": agent, "project": "app"} for agent in people]
     app_settings.save(root, {SETTING: True})
 
     def edit(key, changes, **team):

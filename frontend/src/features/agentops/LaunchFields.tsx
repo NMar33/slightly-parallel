@@ -85,14 +85,9 @@ export function LaunchFields({ view, team, value, change, defaults, shared }: {
   }
   const options = (items: { id: string; name: string }[]) => items.map(r =>
     <option key={r.id} value={r.id}>{withId(r)}</option>)
-  // The server names an empty branch or folder by the project's template. Only its preview shows the name.
-  const templates = ready || shared || !view.permission(team.id, 'preview_spawn').allowed ? [] : [
-    { key: 'branch', label: t('Branch'), template: place?.type === 'worktree' && view.settings.branch_template },
-    { key: 'path', label: t('Relative path'), template: view.settings.path_template },
-  ].filter(row => row.template)
   function field(key: 'path' | 'branch' | 'base' | 'purpose' | 'repository', label: string) {
     return <label className={FIELD_LABEL}>{label}
-      <input className={FIELD} value={place?.[key] ?? ''} required={key !== 'base' && !templates.some(row => row.key === key)}
+      <input className={FIELD} value={place?.[key] ?? ''} required={key !== 'base'}
         onChange={e => update({ [key]: e.target.value })} />
     </label>
   }
@@ -162,9 +157,7 @@ export function LaunchFields({ view, team, value, change, defaults, shared }: {
         {typed && field('repository', t('Full path'))}
         {field('base', t('Base revision'))}
       </>}
-      {!shared && <>{place.type === 'worktree' && field('branch', t('Branch'))}{field('path', t('Relative path'))}{ready && field('purpose', t('Purpose'))}
-        {templates.map(({ key, label, template }) => <p key={key} className="col-span-full text-12 text-secondary [overflow-wrap:anywhere]">
-          {label} · {t('Empty: a name by the template {template}', { template: String(template) })}</p>)}</>}
+      {!shared && <>{place.type === 'worktree' && field('branch', t('Branch'))}{field('path', t('Relative path'))}{ready && field('purpose', t('Purpose'))}</>}
     </div>}
     {place && (place.type === 'directory' || place.type === 'worktree') && <>
       <Switch label={t('Temporary trial')} on={!!place.lifetime} onChange={on => update({ lifetime: on ? NO_TERM : defaults ? null : undefined })} />

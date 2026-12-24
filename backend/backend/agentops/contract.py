@@ -168,8 +168,6 @@ class ProjectSettings(ModelSettings):
     scan_interval_minutes: StrictInt = Field(default=60, ge=0)
     escalation_minutes: StrictInt = Field(default=60, gt=0)
     base: str | None = None
-    branch_template: str | None = None
-    path_template: str | None = None
 
     @property
     def scan_active(self) -> bool:

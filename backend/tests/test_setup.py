@@ -1186,7 +1186,7 @@ def test_hook_command_never_exits_2_when_its_script_is_gone(env, tmp_path: Path)
 
     command = setup_commands.hook_command("my-app", tmp_path)
     assert command.endswith(" || exit 0")
-    gone = command.replace(setup_commands.hook_path(setup_commands._CAPTURE_SCRIPT), setup_commands.hook_path(tmp_path / "moved" / "claude-code-capture.py"))
+    gone = command.replace(setup_commands._arg(setup_commands._CAPTURE_SCRIPT), setup_commands._arg(tmp_path / "moved" / "claude-code-capture.py"))
     bare = gone[: -len(" || exit 0")]
     assert subprocess.run(bare, shell=True, input="{}", capture_output=True, text=True).returncode == 2
     assert subprocess.run(gone, shell=True, input="{}", capture_output=True, text=True).returncode == 0
@@ -1201,8 +1201,8 @@ def test_setup_info_flags_a_hook_whose_script_no_longer_exists(env, tmp_path: Pa
     # The repository moves: the hook still names the old path.
     settings = project_dir / ".claude" / "settings.local.json"
     # Paths as the hook line writes them (forward slashes on Windows).
-    old = setup_commands.hook_path(setup_commands._CAPTURE_SCRIPT)
-    moved = setup_commands.hook_path(tmp_path / "old-place" / "scripts" / "hooks" / "claude-code-capture.py")
+    old = setup_commands._arg(setup_commands._CAPTURE_SCRIPT)
+    moved = setup_commands._arg(tmp_path / "old-place" / "scripts" / "hooks" / "claude-code-capture.py")
     # The file is JSON: the path stands in it escaped.
     settings.write_text(settings.read_text(encoding="utf-8").replace(json.dumps(old)[1:-1], json.dumps(moved)[1:-1]), encoding="utf-8")
     row = client.get("/api/setup/info").json()["integrations"][0]
@@ -1327,9 +1327,9 @@ def test_a_line_names_its_data_root_back_in_either_quotes(tmp_path: Path) -> Non
     from backend.routers import setup as _setup
     plain, odd = tmp_path / "plain dir", tmp_path / "it's $HOME"
     # Unchanged for ordinary names (Windows writes the path with forward slashes).
-    assert setup_commands.hook_command("alpha", plain).count(f'"{setup_commands.hook_path(plain)}"') == 1
+    assert setup_commands.hook_command("alpha", plain).count(f'"{setup_commands._arg(plain)}"') == 1
     for root in (plain, odd):
-        assert _setup._data_root_of(_setup._statusline_base(root)) == setup_commands.hook_path(root)
+        assert _setup._data_root_of(_setup._statusline_base(root)) == setup_commands._arg(root)
 
 
 def test_existing_codex_and_claude_hooks_gain_role_events_without_changing_foreign_matchers(tmp_path):

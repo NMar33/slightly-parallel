@@ -96,17 +96,16 @@ def _read_meta(folder: Path) -> dict[str, Any]:
     return got if isinstance(got, dict) else {}
 
 
-def chats_in(folders: Iterable[Path]) -> list[tuple[str, Path, dict[str, Any]]]:
-    """``(origin, folder, meta)`` for each of these chat folders, read from the disk."""
-    return [(chatstore.project_of(folder, meta), folder, meta) for folder in folders for meta in [_read_meta(folder)]]
-
-
 def chats_on_disk(root: str | Path, agent: str) -> list[tuple[str, Path, dict[str, Any]]]:
     """``(origin, folder, meta)`` for each chat folder of ``agent``, read
     from the disk (under the lock, not from the store's cache)."""
     if not chatstore.names_a_folder(agent):
         return []
-    return chats_in(folder for _proj, folder in chatstore.folders_of(root, agent, has="meta.json"))
+    out = []
+    for _proj, folder in chatstore.folders_of(root, agent, has="meta.json"):
+        meta = _read_meta(folder)
+        out.append((chatstore.project_of(folder, meta), folder, meta))
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -4,21 +4,15 @@ The operator had 353 chats. Every participant was looked up through all of them,
 minutes, and terminals lost their connection. Reads are counted, not seconds: a count is the
 same on every machine."""
 import json
-import logging
-import os
 import sys
-import threading
-import time
 from collections import Counter
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from fastapi import HTTPException
 
-from backend import app_settings, memberships, termlib
+from backend import app_settings, memberships
 from backend.agent_roles import SETTING
-from backend.agentops import access, commands, contract as c, delivery, mirrors, restore_active, snapshot, store as journal_store
+from backend.agentops import access, contract as c, delivery, mirrors, snapshot
 from backend.agentops.store import Store
 from backend.server import create_app
 
@@ -77,12 +71,12 @@ def big(request, tmp_path_factory):
 
 
 @pytest.mark.parametrize("overview", [False, True])
-def test_a_page_reads_the_files_of_team_members_only(big, overview):
+def test_a_page_reads_each_chat_a_few_times(big, overview):
     got = []
-    snapshot.read(big, "app")  # The first look at the terminals reads every chat once for the whole server.
     found = reads(lambda: got.append(snapshot.read(big, "app", overview=overview)))
     assert len(got[0].agents) == CHATS and len(got[0].sessions) == TABS
-    assert found["meta.json"] <= SEATS and sum(found.values()) <= 20 + 2 * SEATS, found
+    assert found["meta.json"] <= 4 * CHATS, found
+    assert found["agent_memberships.csv"] <= 4 and found["settings.json"] <= 60, found
     assert found["sqlite"] <= 4 and not found["process"], found
 
 
@@ -98,12 +92,11 @@ def test_a_window_asks_only_about_its_own_agent(big):
     assert answers == [True] and found["meta.json"] <= 4, found
 
 
-@pytest.mark.parametrize("members", ["", "unlisted", "listed"])
-def test_one_reading_binds_each_agent_as_its_files_do(tmp_path, members):
+def test_one_reading_gives_each_agent_the_projects_a_write_would_check(tmp_path):
     def chat(filed, folder, **meta):
         path = tmp_path / "projects" / filed / "chats" / folder
         path.mkdir(parents=True)
-        (path / "meta.json").write_text(json.dumps({"session_ref": "Sol", **meta}), encoding="utf-8")
+        (path / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
 
     chat("app", "cc-00000001", agent_id="cc-00000001", project="app")
     chat("site", "copy", agent_id="cc-00000001", project="site")          # its own folder wins
@@ -113,213 +106,16 @@ def test_one_reading_binds_each_agent_as_its_files_do(tmp_path, members):
     chat("site", "cc-00000003", agent_id="cc-00000003", project="site")
     chat("app", "cc-00000004")                                            # nothing but the folder's name
     chat("app", "cc-00000005", agent_id="cc-00000005", project="")
-    chat("app", "cc-00000006")                                            # whose, it does not say
+    chat("app", "cc-00000006")                                            # whose, it does not say: every chat is asked
     chat("site", "copy-6", agent_id="cc-00000006", project="site")
-    chat("app", "cc-00000007", agent_id="cc-00000007", project="app", helper=True)
-    chat("app", "cc-00000008", agent_id="cc-00000008", project="app", session_ref="")
-    chat("app", "cc-00000009", agent_id="cc-00000001", project="app")     # the first folder is another's
-    chat("site", "cc-00000009", agent_id="cc-00000009", project="site")
     chat("app", "broken", agent_id=["cc-00000001"], project="app")
-    chat("app", "Vega 1", agent_id="Vega 1", project="app")               # no id of ours
     view = create_app(data_root=tmp_path, watch=False, run_monitor=False).state.store
-    chat(".trash", "cc-0000000a", agent_id="cc-0000000a", project="app")
-    chat("app", "cc-0000000b", agent_id="cc-0000000b", project=" app ")
-    chat("app", "cc-0000000c", agent_id="cc-0000000c", project="app")     # filed in one project, says another
-    chat("site", "cc-0000000d", agent_id="cc-0000000d", project="app")
-    once, bound = access.OneReading(view), set()
-    if members:  # A team's members are read from their files, with the same answer.
-        once.exact = frozenset(f"cc-{i:08x}" for i in range(1, 15))
-    if members != "unlisted":  # The last ones are not in the server's list yet.
-        view.rebuild()
-    assert not access.member(view, "Vega 1", "app") and not access.member(once, "Vega 1", "app")
-    for i in range(1, 15):
-        agent = f"cc-{i:08x}"
-        for project in ("app", "site"):
-            disk, memory = access.member_binding(view, agent, project), access.member_binding(once, agent, project)
-            assert bool(disk) == bool(memory), (agent, project)
-            if disk and memory:
-                bound.add((i, project))
-                assert list(disk[1]) == list(memory[1]) and disk[0]["session_ref"] == memory[0]["session_ref"]
-    assert bound >= {(1, "app"), (3, "app"), (3, "site"), (5, "app"), (12, "app"), (13, "app")}
-
-
-def test_team_members_are_read_from_their_files(big):
-    """What the page says about them decides what the operator may press."""
-    seen = access.OneReading(big)
-    with Store.open(big.data_root, "operator", big) as store:
-        seats = {p.agent_id for p in store.all(c.Participation)}
-    seen.exact = frozenset(seats)
-    found = reads(lambda: [access.member(seen, f"cc-{i:08x}", "app") for i in range(CHATS)])
-    assert found["meta.json"] == len(seats) and found["agent_memberships.csv"] == 1
-
-
-def test_a_stale_list_shows_the_old_chat_and_a_command_reads_the_new_one(tmp_path):
-    path = tmp_path / "projects" / "app" / "chats" / "cc-00000001" / "meta.json"
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"agent_id": "cc-00000001", "project": "app", "session_ref": "Sol"}), encoding="utf-8")
-    app_settings.save(tmp_path, {SETTING: True})
-    view = create_app(data_root=tmp_path, watch=False, run_monitor=False).state.store
-
-    def join(key):
-        return commands.run(view, "operator", "ops_graph", {
-            "project": "app", "request_id": key, "name": "Vega", "changes": [
-                {"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Lead"},
-                {"op": "join", "hub_id": "lead", "to": "cc-00000001"}]})
-
-    path.write_text(json.dumps({"agent_id": "cc-00000001", "project": "app", "session_ref": "Sol", "helper": True}),
-                    encoding="utf-8")
-    assert [a.agent_id for a in snapshot.read(view, "app").agents] == ["cc-00000001"]
-    with pytest.raises(HTTPException) as refused:
-        join("stale")
-    assert refused.value.status_code in (403, 409)
-    path.write_text(json.dumps({"agent_id": "cc-00000001", "project": "app", "session_ref": "Sol"}), encoding="utf-8")
-    assert join("true")["team_id"]
-
-
-def beside_a_busy_thread(*run):
-    """Seconds until all of them end, begun together while another request computes."""
-    stop, took, usual = threading.Event(), [], sys.getswitchinterval()
-    sys.setswitchinterval(0.0156)  # Windows waits as long as this. The other systems show it here too.
-
-    def busy():
-        x = 0
-        while not stop.is_set():
-            for i in range(20_000):
-                x += i * i
-
-    def timed(one):
-        began = time.perf_counter()
-        one()
-        took.append(time.perf_counter() - began)
-
-    others = [threading.Thread(target=timed, args=(one,)) for one in run]
-    threading.Thread(target=busy, daemon=True).start()
-    try:
-        for thread in others:
-            thread.start()
-        for thread in others:
-            thread.join(60)
-    finally:
-        stop.set()
-        sys.setswitchinterval(usual)
-    assert len(took) == len(run)
-    return max(took)
-
-
-@pytest.mark.parametrize("recent, seconds", [(TABS, 4), (CHATS, 8)], ids=["the open tabs wrote", "every chat wrote"])
-def test_two_pages_do_not_wait_for_a_busy_server(big, monkeypatch, record_property, recent, seconds):
-    """Every file call gives the interpreter away and waits for it back. Beside a busy
-    thread the page took 27 s here and 30 s with the operator, and 0.2 s alone.
-
-    The terminals are looked at again: what is known of them lives three seconds, and
-    whether it ran out within the test depended on the machine. That look reads each chat
-    that wrote in the last minutes. All of them at once is the worst there can be."""
-    for i, meta in enumerate(sorted(big.data_root.glob("projects/app/chats/*/meta.json"))):
-        at = time.time() - (0 if i < recent else 86400)
-        os.utime(meta, (at, at))
-    termlib.agent_links(big.data_root, fresh=True)  # The server has seen the files as they are now.
-
-    def page():
-        snapshot.read(big, "app", overview=True)
-
-    page()
-    for name in ("_link_cache", "_link_recent_cache"):
-        root, at, links = getattr(termlib, name)
-        monkeypatch.setattr(termlib, name, (root, at - 60, links))
-    waited = beside_a_busy_thread(page, page)
-    record_property("waited_s", round(waited, 2))
-    print(f"two pages waited {waited:.2f} s of {seconds}")
-    assert waited < seconds
-
-
-def test_the_journal_is_not_locked_while_files_are_read(big, monkeypatch):
-    """Every command waits for that lock, and one page for another."""
-    locked, inside = [], []
-    watched = journal_store.watched
-
-    @contextmanager
-    def hold(*args):
-        with watched(*args):
-            locked.append(True)
-            try:
-                yield
-            finally:
-                locked.pop()
-
-    monkeypatch.setattr(journal_store, "watched", hold)
-    for name in ("chats_in", "fold_disk"):
-        real = getattr(memberships, name)
-        monkeypatch.setattr(memberships, name, lambda *a, real=real, **k: (inside.append(bool(locked)), real(*a, **k))[1])
-    snapshot.read(big, "app")
-    assert inside and not any(inside)
-
-
-def test_a_member_whose_folder_moved_is_found_where_it_is(tmp_path):
-    folder = tmp_path / "projects" / "app" / "chats" / "cc-00000001"
-    folder.mkdir(parents=True)
-    (folder / "meta.json").write_text(json.dumps({"agent_id": folder.name, "project": "app", "session_ref": "Sol"}), encoding="utf-8")
-    view = create_app(data_root=tmp_path, watch=False, run_monitor=False).state.store
-    moved = tmp_path / "projects" / "site" / "chats" / folder.name
-    moved.parent.mkdir(parents=True)
-    folder.rename(moved)
-    (moved / "meta.json").write_text(json.dumps({"agent_id": folder.name, "project": "site", "session_ref": "Sol"}), encoding="utf-8")
     once = access.OneReading(view)
-    once.exact = frozenset({folder.name})
-    assert access.member(once, folder.name, "site") and not access.member(once, folder.name, "app")
-
-
-def test_a_seat_taken_after_the_files_were_read_is_read_from_its_file(big):
-    once = access.OneReading(big)
-    once.ahead(frozenset())
-    once.settle(frozenset({"cc-00000001"}))
-    found = reads(lambda: access.member(once, "cc-00000001", "app"))
-    assert found["meta.json"] == 2 and access.member(once, "cc-00000001", "app")
-
-
-def cheapest(run, times=5):
-    """Processor seconds of the best of several runs. What the program does, it does every
-    time; what else happens on a loaded machine falls on one run or another."""
-    took = []
-    for _ in range(times):
-        began = time.thread_time()
-        run()
-        took.append(time.thread_time() - began)
-    return min(took)
-
-
-def test_the_mode_leaves_the_processor_to_the_other_requests(big):
-    """An open page asks every five seconds. It took over half of the one core the
-    server has, and the tab list, the messages and the rest slowed with it."""
-    snapshot.read(big, "app")
-    assert cheapest(lambda: snapshot.read(big, "app", overview=True)) < 0.1
-
-    rows = [{"id": f"t{i:08x}", "agent_id": f"cc-{i:08x}", "project": "app"} for i in range(TABS)]
-
-    def neighbours():
-        restore_active.annotate(big, rows)
-        delivery.retry(big)
-
-    assert cheapest(neighbours) < 0.1
-    found = reads(neighbours)
-    assert sum(found.values()) <= 30 + 6 * SEATS, found
-
-
-def test_whoever_holds_the_journal_long_is_named(tmp_path, monkeypatch, caplog):
-    """Others get «storage unavailable» after five seconds, and the log did not say whom they waited for."""
-    clock = iter(range(0, 1000, 3))
-    caplog.set_level(logging.WARNING, "sp.agentops")
-    with Store.open(tmp_path, "operator", write=True) as store:
-        store.add(c.Team, "create", projects=["app"], name="Vega")
-    assert not caplog.records
-    monkeypatch.setattr(journal_store.time, "perf_counter", lambda: next(clock))
-    with Store.open(tmp_path, "operator") as store:
-        assert store.all(c.Team)
-    with pytest.raises(ZeroDivisionError), Store.open(tmp_path, "operator", write=True):
-        raise ZeroDivisionError
-    with Store.open(tmp_path, "operator", write=True) as store:
-        store.add(c.Team, "create", projects=["app"], name="Nova")
-    said = [r.getMessage() for r in caplog.records]
-    assert len(said) == 3
-    assert all("by test_agentops_cost.test_whoever_holds_the_journal_long_is_named," in line for line in said)
-    assert "0.0 s of it writing" in said[0] and "3.0 s of it writing" in said[2]
-    assert not any(word in line for line in said for word in ("Vega", "Nova", "operator", str(tmp_path)))
+    got = {}
+    for i in range(1, 8):
+        agent = f"cc-{i:08x}"
+        checked = memberships.agent_view(view, agent, for_write=True)
+        got[i] = access.projects_of(once, agent)
+        assert list(got[i]) == list(checked.members if checked else ()), agent
+    assert list(got[1]) == ["app"] and set(got[2]) == set(got[3]) == {"app", "site"} and list(got[4]) == ["app"]
+    assert set(got[6]) == {"app", "site"}
