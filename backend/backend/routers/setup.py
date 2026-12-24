@@ -316,7 +316,7 @@ def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path = _
     if setup_commands._windows():
         # The desktop client pipes JSON to this command in PowerShell.
         def quoted(path: Path) -> str:
-            escaped = re.sub(r'([`$“”„])', r'`\1', setup_commands._arg(path))
+            escaped = re.sub(r'([`$“”„])', r'`\1', setup_commands.hook_path(path))
             return f'"{escaped}"'
 
         python = setup_commands._venv_python()
@@ -1618,7 +1618,7 @@ def _opencode_folder_pattern() -> str:
     contract (SLIGHTLY-PARALLEL.md) lives there, outside the project: OpenCode
     asks before reading outside the project, and `opencode run` says no
     without asking, so the agent never read the contract."""
-    return setup_commands._arg(_REPO_ROOT) + "/*"
+    return setup_commands.hook_path(_REPO_ROOT) + "/*"
 
 
 def _allow_opencode_folder(text: str) -> tuple[str, str]:

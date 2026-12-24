@@ -21,7 +21,7 @@ from tests.test_agentops_org import ATLAS, NOVA
 from tests.test_agentops_spawn import CLI
 from tests.test_codex_identity import _Api
 
-VEGA, SOL = "ag-00000011", "ag-00000012"
+VEGA, SOL, LYRA = "ag-00000011", "ag-00000012", "ag-00000015"
 REV = {"kind": "code", "repository": "app", "sha": "a" * 40}
 
 
@@ -39,7 +39,7 @@ class Fake(CLI):
 
     def identify(self, sid, project, cli):
         if sid not in self.known:
-            agent, name = [(VEGA, "Vega"), (SOL, "Sol")][len(self.known)]
+            agent, name = [(VEGA, "Vega"), (SOL, "Sol"), (LYRA, "Lyra")][len(self.known)]
             capture(self.root, agent, name, "session-" + name, cli)
             self.known[sid] = c.Agent(agent_id=agent, session_ref="session-" + name, home=project)
         return self.known[sid]

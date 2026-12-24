@@ -39,7 +39,10 @@ def select(store, command, spec, direct, *, source_cli=None) -> Selection:
             "cli": cli, "model": model, "tier": tier, "reasoning": reasoning if reasoning is not None else "",
             "cli_source": cli_source, "model_source": source, "reasoning_source": reasoning_source,
             "role_id": spec.role_id, "role_version": role.version if role else None,
-            "team_id": command.team_id, "project": command.project,
+            # The project is only compared here, never chosen: the request names it, or the agent's identity.
+            # A team may work in two projects with the same settings, and nothing else tells its launches apart.
+            # Not called «project»: an agent gives this back, and inside an argument that name is refused.
+            "team_id": command.team_id, "previewed_project": command.project,
         }
         used = {cli_source, source, reasoning_source}
         if "team" in used:

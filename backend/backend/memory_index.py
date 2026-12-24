@@ -317,6 +317,7 @@ class MemoryIndex:
         self.data_root = Path(data_root)
         self._lock = threading.RLock()
         self._access_epoch: int = 1
+        self._access_changes: int = 0       # bumps asked for, those still waiting for the lock too
         self._initialized: bool = False
         self._membership_sig: tuple[int, int, int] | None = None
         self._chat_layout: dict[str, str] = {}
@@ -339,18 +340,17 @@ class MemoryIndex:
             self.refresh()
             return self._access_epoch
 
-    def known_access_epoch(self, *, blocking: bool = True) -> int | None:
-        """Read without refresh. External ledger edits and moved or deleted chats
-        are not seen until refresh unless the writer explicitly bumped the epoch.
+    def known_access_epoch(self) -> tuple[int, int]:
+        """What moves on when access may have changed, read without the lock or a refresh: a refresh
+        looks at every chat, and a terminal's keys do not wait for it. External ledger edits and moved
+        or deleted chats are not seen until refresh unless the writer explicitly bumped the epoch.
         """
-        if not self._lock.acquire(blocking=blocking):
-            return None
-        try:
-            return self._access_epoch
-        finally:
-            self._lock.release()
+        return self._access_epoch, self._access_changes
 
     def bump_access_epoch(self) -> int:
+        # The writer has saved its change. Readers of known_access_epoch learn of it now, not after a
+        # refresh. Two writers may add one between them: whoever sees it reads what both have saved.
+        self._access_changes += 1
         with self._lock:
             self._access_epoch += 1
             self._dirty_all = True

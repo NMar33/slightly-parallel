@@ -824,6 +824,26 @@ def test_memory_index_p10_incremental_mtime_subtasks_invalidations_pending_and_l
         assert idx.access_epoch == ep1
 
 
+def test_a_bump_that_waits_is_known_and_the_memorys_own_epoch_moves_after_the_refresh(tmp_path: Path) -> None:
+    """Terminals learn of an access change at once. The memory's epoch and content still move together."""
+    from threading import Thread
+
+    index = memory_index.get_memory_index(tmp_path)
+    epoch, known = index.access_epoch, index.known_access_epoch()
+    index.refresh()
+    assert index.known_access_epoch() == known
+    writer = Thread(target=index.bump_access_epoch)
+    with index._lock:
+        writer.start()
+        deadline = time.monotonic() + 5
+        while index.known_access_epoch() == known and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert index.known_access_epoch() != known
+        assert index.access_epoch == epoch
+    writer.join()
+    assert index.access_epoch == epoch + 1
+
+
 def test_local_timestamp_epoch_parity_and_pruned_branch_tiebreak_isolation(tmp_path: Path) -> None:
     """Naive local ISO timestamps convert identically across `memory_index`, `memory_lineage`,
     and `memory_scoring` (P02), and a pruned (`chatmove`d) direct parent never leaks its

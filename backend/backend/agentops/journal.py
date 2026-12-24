@@ -1,6 +1,7 @@
 """Authoritative command log. Access only under the CSV writer lock."""
 import csv
 import json
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -258,6 +259,7 @@ class Journal:
         self.path = path
         self.mark = None
         self.fold = Fold()
+        self.append_s = 0.0
 
     def current(self):
         mark = stamp(self.path)
@@ -272,7 +274,11 @@ class Journal:
                 raise OSError("Journal changed")
             return None
 
-        csvio.append_checked(self.path, COLUMNS, dict(zip(COLUMNS, values)), check, held=True)
+        started = time.perf_counter()
+        try:
+            csvio.append_checked(self.path, COLUMNS, dict(zip(COLUMNS, values)), check, held=True)
+        finally:
+            self.append_s += time.perf_counter() - started
         self.mark = None
         state.apply(values)
         self.mark = stamp(self.path)

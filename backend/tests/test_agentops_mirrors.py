@@ -1,4 +1,9 @@
 """Authenticated terminal views share a fake PTY and one focus generation."""
+import json
+import os
+import time
+from contextlib import contextmanager
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -59,8 +64,14 @@ def receive(ws):
             ws._raise_on_close(message)
             return message
 
-    import json
     return json.loads(ws.portal.call(read)["text"])
+
+
+def soon(true):
+    until = time.monotonic() + 5
+    while not true() and time.monotonic() < until:
+        time.sleep(0.01)
+    return true()
 
 
 def focus(ws, cols):
@@ -317,8 +328,6 @@ def test_previous_agent_screen_is_private(screen):
 
 
 def test_slow_write_does_not_hold_focus(screen):
-    from threading import Event
-
     e = screen
     gate, started = Event(), Event()
 
@@ -344,26 +353,60 @@ def test_slow_write_does_not_hold_focus(screen):
                 gate.set()
 
 
-def test_epoch_read_does_not_wait_for_refresh(screen):
-    from threading import Event, Thread
-
-    index = memory_index.access_index(screen.root)
+@contextmanager
+def refreshing(index):
+    """A refresh of the memory index is under way: it holds the lock while it looks at every chat."""
     release, ready = Event(), Event()
 
     def hold():
         with index._lock:
             ready.set()
-            release.wait(5)
+            release.wait(20)
 
     worker = Thread(target=hold)
     worker.start()
     try:
         assert ready.wait(3)
-        assert index.known_access_epoch(blocking=False) is None
+        yield
     finally:
         release.set()
         worker.join()
-    assert index.known_access_epoch() is not None
+
+
+def test_keys_and_output_do_not_wait_for_a_refresh(screen):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        event = focus(view, 80)
+        peer, = e.session.subscribers
+        with refreshing(memory_index.access_index(e.root)):
+            view.send_json(dict(type="input", data="Sol", generation=event["generation"]))
+            assert soon(lambda: e.writes == [b"Sol"])
+            view.portal.call(peer.send_bytes, b"Vega")
+            assert view.receive_bytes() == b"Vega"
+
+
+def test_a_revocation_is_seen_during_a_refresh_that_the_watcher_did_not_report(screen):
+    """The one who revokes waits for the refresh. The view must not: its first key is refused."""
+    e = screen
+    index = memory_index.access_index(e.root)
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        event = focus(view, 80)
+        asked = index.known_access_epoch()
+        with refreshing(index):
+            e.access.clear()
+            writer = Thread(target=memory_index.bump_access_epoch, args=(e.root,))
+            writer.start()
+            assert soon(lambda: index.known_access_epoch() != asked)
+            assert writer.is_alive()
+            view.send_json(dict(type="input", data="Sol", generation=event["generation"]))
+            with pytest.raises(WebSocketDisconnect) as refused:
+                receive(view)
+            assert refused.value.code == 4403 and not e.writes
+        writer.join()
 
 
 def test_access_revision_changes_in_flight(screen, monkeypatch):
@@ -515,6 +558,175 @@ def test_a_change_that_may_concern_the_terminal_is_checked(screen, monkeypatch, 
         changed(e, mirrors.app_settings.SETTINGS_FILENAME)
         with pytest.raises(WebSocketDisconnect):
             view.portal.call(peer.send_bytes, b"Vega")
+
+
+CHAT = {"agent_id": "ag-00000001", "project": "Atlas", "terminal": "abcd1234", "tool": "claude-code", "turns": []}
+OWN = ("projects", "Atlas", "chats", "ag-00000001", "meta.json")
+#: What the hook was seen to write on a turn, after the first.
+PROMPT = dict(chat_bytes=10, message_count=2, turns=[[2, 1.0, False]], last_active="2030-01-01T00:00:01",
+              pending_turn=2, pending_started="2030-01-01T00:00:01", pending_operator=True,
+              pending_session_ref="Sol", pending_user_text="Nova")
+STOP = dict(chat_bytes=20, message_count=2, turns=[[2, 1.0, False]], last_active="2030-01-01T00:00:02",
+            last_answer_at="2030-01-01T00:00:02", last_stop={"at": "2030-01-01T00:00:02"}, capture_stamps=[])
+
+
+@pytest.fixture
+def chat(screen, monkeypatch):
+    """An open view of an agent whose chat was written a while ago, and a way to write it."""
+    e = screen
+    monkeypatch.setattr(mirrors, "MEMBERSHIP_POLL_S", 60)
+    monkeypatch.setattr(e.state, "origins", lambda _: ())
+    path = e.root.joinpath(*OWN)
+    path.parent.mkdir(parents=True)
+
+    def write(told=True, **fields):
+        if told:
+            changed(e, *OWN, text=json.dumps(CHAT | fields))
+        else:
+            path.write_text(json.dumps(CHAT | fields), encoding="utf-8")
+
+    write()
+    os.utime(path, (9e8, 9e8))
+    return SimpleNamespace(write=write, path=path)
+
+
+def shows(view, peer):
+    view.portal.call(peer.send_bytes, b"Sol")
+    assert view.receive_bytes() == b"Sol"
+
+
+def test_a_turn_of_the_agent_does_not_walk_the_tabs(screen, chat):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        for fields in (PROMPT, STOP) * 3:
+            chat.write(**fields)
+            shows(view, peer)
+        assert e.calls == [True]
+
+
+@pytest.mark.parametrize("fields", [
+    {"terminal": "abcd9999"}, {"helper": True}, {"project": "Nova"}, {"session_ref": "Vega"},
+    {"a_field_nobody_listed": 1}])
+def test_any_other_field_of_the_chat_is_checked(screen, chat, fields):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        chat.write(**PROMPT | fields)
+        shows(view, peer)
+        assert e.calls == [True, True]
+        for turn in (STOP, PROMPT):       # The check has seen the new facts: the next turns are turns again.
+            chat.write(**turn | fields)
+            shows(view, peer)
+        assert e.calls == [True, True]
+        chat.write(**PROMPT)              # Put back is a change too.
+        shows(view, peer)
+        assert e.calls == [True, True, True]
+
+
+@pytest.mark.parametrize("kind", [{"tool": "codex"}, {"terminal_by": "mark"}, {"terminal_by": "turn"},
+                                  {"tool": "a new program"}, {"terminal_by": "a new way"}, {"tool": None}],
+                         ids=["Codex", "found by a mark", "found by a turn", "a new program", "a new way", "no program"])
+def test_a_turn_is_checked_where_the_running_programs_decide_too(screen, chat, kind):
+    """Two chats name one tab, and the programs in it say who holds it: ``listed`` stands for them here.
+    The other takes the tab over while the first one's chat gets nothing but fields of a turn."""
+    e = screen
+    other_chat(e, json.dumps(CHAT | kind | {"agent_id": "ag-00000009"}))
+    chat.write(told=False, **kind)
+    os.utime(chat.path, (9e8, 9e8))
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        event = focus(view, 80)
+        peer, = e.session.subscribers
+        for n, fields in enumerate((PROMPT, STOP), len(e.calls) + 1):
+            chat.write(**kind | fields)
+            shows(view, peer)
+            assert len(e.calls) == n
+        e.row["agent_id"] = "ag-00000009"
+        chat.write(**kind | PROMPT | {"pending_ping": True})
+        view.send_json(dict(type="input", data="Sol", generation=event["generation"]))
+        with pytest.raises(WebSocketDisconnect) as refused:
+            receive(view)
+        assert refused.value.code == 4403 and not e.writes
+
+
+def test_a_chat_that_cannot_be_read_for_a_moment_closes_nothing(screen, chat):
+    """Windows refuses a read while a file is replaced. The terminal's holder is known without it."""
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        changed(e, *OWN, text="{")
+        shows(view, peer)
+        assert e.calls == [True, True]
+        chat.write(**PROMPT)               # What the check saw is not known: this write is looked into.
+        shows(view, peer)
+        assert e.calls == [True, True, True]
+
+
+def test_a_turn_is_known_by_its_folder_however_the_watcher_spells_the_path(screen, chat):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        chat.write(told=False, **PROMPT)
+        service = e.hub.mirrors
+        with service.changes_lock:
+            service.changes.append(str(e.root / "projects" / ".." / "projects" / "Atlas" / "chats" / "ag-00000001" / "meta.json"))
+            service.change += 1
+        shows(view, peer)
+        assert e.calls == [True]
+
+
+def test_a_tab_found_by_its_screen_later_is_checked_from_then_on(screen, chat):
+    e = screen
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        chat.write(**PROMPT)
+        shows(view, peer)
+        assert e.calls == [True]
+        for n, fields in enumerate((STOP, PROMPT, STOP), 2):
+            chat.write(**fields | {"terminal_by": "mark"})
+            shows(view, peer)
+            assert e.calls == [True] * n
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["the first check", "a later check"])
+def test_a_chat_written_during_the_check_is_not_taken_for_seen(screen, chat, monkeypatch, first):
+    """The check read the chat before the write, and the watcher tells of the write after the check."""
+    e, listed, writes = screen, screen.hub.listed, []
+
+    def busy(*args, **kwargs):
+        row = listed(*args, **kwargs)
+        if writes:
+            chat.write(told=False, **writes.pop())
+        return row
+
+    monkeypatch.setattr(e.hub, "listed", busy)
+    moved = {"terminal": "abcd9999"}
+    if first:
+        writes.append(moved)
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        if not first:
+            writes.append(moved)
+            chat.write(session_ref="Vega")
+            shows(view, peer)
+        before = len(e.calls)
+        changed(e, *OWN)
+        shows(view, peer)
+        assert len(e.calls) == before + 1
 
 
 def test_a_row_changed_during_the_check_and_put_back_is_checked_again(screen, monkeypatch):

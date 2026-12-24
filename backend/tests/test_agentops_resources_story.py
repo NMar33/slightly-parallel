@@ -1,4 +1,5 @@
-"""The team story goes on: replacement marks, new folders, Registry checks, expiry and both switches.
+"""The team story goes on: replacement marks, new folders, names from templates, Registry checks,
+expiry and both switches.
 
 HTTP and MCP are the real entry points; the CLI and the lost terminals are synthetic.
 """
@@ -6,10 +7,11 @@ import asyncio
 import json
 from datetime import timedelta
 
-from backend import agent_roles, app_settings, mcp
+from backend import agent_roles, app_settings, mcp, memberships, termlib
 from backend.agentops import contract as c
 from backend.agentops import scan_tick
 from backend.agentops.store import Store
+from backend.agentops.workspace import git
 from backend.routers import terminal
 from tests.test_agentops_org import ATLAS, NOVA
 from tests.test_agentops_team_story import VEGA, capture, passed, story  # noqa: F401
@@ -117,6 +119,84 @@ def test_new_folder(story):  # noqa: F811
         assert sum("directory_identity" in r.parameters for r in store.all(c.Item)) == 3
     assert not [key for key in PRIVATE if key in json.dumps(seen)]
     passed(f"14 a new folder launch succeeded; the internal folder mark is stored and absent from {len(seen)} answers")
+
+
+def test_names(story):  # noqa: F811
+    e = story
+    team, ids = team_of(e, base="trunk", branch_template="batch/{team}/{task}", path_template="ao-{agent}")
+
+    def item(key, name, goal, **other):
+        return {"key": key, "name": name, "goal": goal, "hub_id": ids["work"], "role_id": "worker", "mode": "new",
+                "cli": "codex", "start": "wait", "workspace": {"type": "worktree"}, **other}
+
+    def made():
+        return sorted(p.name for p in e.trees.iterdir()), git(e.repo, "branch", "--format=%(refname:short)").split()
+
+    def ask(via_mcp, row, **other):
+        body = {"team_id": team, "items": [row], **other}
+        answer = e.agent(ATLAS, "Atlas", "ops_spawn", **body) if via_mcp else e.http("ops_spawn", **body)
+        return answer["items"][0]
+
+    rows = {True: item("v", "Vega", "Search index"), False: item("s", "Sol", "Archive page")}
+    want = {True: ("batch/atlas/search-index", "ao-vega"), False: ("batch/atlas/archive-page", "ao-sol")}
+    denied = ask(True, rows[True], preview=True)
+    assert denied["error"] == "forbidden" and "names" not in denied and "names" not in denied["expected"], denied
+    e.http("ops_access", to=ATLAS, grant={"actions": ["graph"], "scope": {"projects": ["app"]}})
+    passed("19 a goal is new work: without the right to it the row was refused and showed no names")
+
+    shown = {}
+    for via_mcp, row in rows.items():
+        shown[via_mcp] = ask(via_mcp, row, preview=True)
+        names = shown[via_mcp]["names"]
+        assert (names["branch"], names["path"]) == tuple({"name": name} for name in want[via_mcp])
+    assert made() == ([], ["trunk"]) and not e.cli.opened
+    e.stop()
+    e.start()
+    folders, branches = [], ["trunk"]
+    for via_mcp, row in rows.items():
+        done = ask(via_mcp, row | {"expected": shown[via_mcp]["expected"]})
+        assert done["stage"] == "ready", done
+        branch, folder = want[via_mcp]
+        folders.append(folder)
+        branches.append(branch)
+        assert made() == (sorted(folders), sorted(branches))
+        assert git(e.trees / folder, "symbolic-ref", "HEAD") == "refs/heads/" + branch
+    passed("20 the templates' names were shown over HTTP and MCP, kept over a restart, and exactly they were made")
+
+    third = item("l", "Lyra", "Notes")
+    seen = ask(True, third, preview=True)
+    settings, = (r for r in e.http("ops_read")["objects"] if r["type"] == "ProjectSettings")
+    e.http("ops_config", expected_version=settings["version"], settings={"path_template": "other-{agent}"})
+    refused = ask(True, third | {"expected": seen["expected"]})
+    assert refused["error"] == "version_conflict" and "names" in refused["fields"], refused
+    assert made() == (sorted(folders), sorted(branches)) and len(e.cli.opened) == 2
+    passed("21 a template changed after the preview: the launch was refused, nothing was made under either name")
+
+    # The team works in a second project with the same settings: only the project tells the two launches apart.
+    site = e.root.parent / "site"
+    site.mkdir()
+    git(site, "init", "-b", "trunk")
+    git(site, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid", "commit", "--allow-empty", "-m", "Atlas")
+    (e.root / "projects/site").mkdir()
+    (e.root / "projects/site/goals.csv").write_text("id,goal_text\n", encoding="utf-8")
+    e.monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": e.repo, "site": site})
+    memberships.write(e.root, ATLAS, "join", "site")
+    e.app.state.store.rebuild()
+    e.http("ops_config", project="site", settings={
+        "registry": True, "create_roots": [str(e.trees)], "base": "trunk",
+        "branch_template": "batch/{team}/{task}", "path_template": "other-{agent}"})
+    e.http("ops_graph", team_id=team, expected_version=e.team(team)["version"], changes=[{"op": "add_project", "project": "site"}])
+    shared = {k: v for k, v in third.items() if k != "goal"} | {"workspace": {"type": "project"}}
+    for row in (shared, third):       # In the project's own folder not even the repository is compared.
+        seen = ask(False, row, preview=True)
+        moved = ask(False, row | {"expected": seen["expected"]}, project="site")
+        assert moved["error"] == "version_conflict" and moved["fields"] == ["previewed_project"], moved
+    assert seen["names"]["path"] == {"name": "other-lyra"}, seen
+    assert made() == (sorted(folders), sorted(branches)) and git(site, "branch", "--format=%(refname:short)") == "trunk"
+    assert len(e.cli.opened) == 2
+    own = ask(True, third | {"expected": seen["expected"]})
+    assert own["stage"] == "ready", (own["failed_step"], own["error"], own["reason"])
+    passed("22 a preview of one project did not confirm a launch in the team's other project, and did in its own")
 
 
 def test_registry_check(story):  # noqa: F811

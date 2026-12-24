@@ -71,7 +71,7 @@ function matches(project: string, edit: Edit, row: NonNullable<Result['changes']
 
 const labels: Record<string, string> = {
   scan_interval_minutes: label('scan_interval_minutes'), escalation_minutes: label('escalation_minutes'),
-  registry: 'Registry', base: t('Base revision'), create_roots: t('Creation roots'), scan_roots: t('Scan roots'),
+  registry: 'Registry', base: t('Base revision'), branch_template: t('Branch template'), path_template: t('Folder template'), create_roots: t('Creation roots'), scan_roots: t('Scan roots'),
   model_defaults: t('Default model'), tiers: t('Tiers'), fields: t('Role fields'),
   actions: t('Actions'), scope: t('Scope'), issuer: t('Granted by'), expires_at: t('Expires'),
   role_id: t('Role'), role_version: t('Version'), overrides: t('Individual values'), parent_id: t('Parent grant'),

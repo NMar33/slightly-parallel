@@ -2,6 +2,7 @@
 import asyncio
 import json
 import threading
+import time
 from collections import deque
 from contextlib import suppress
 from functools import partial
@@ -11,7 +12,7 @@ from pathlib import Path
 from anyio import to_thread
 from fastapi import HTTPException, WebSocketDisconnect
 
-from .. import app_settings, chatstore, memberships, memory_index, termlib
+from .. import app_settings, chatstore, file_safety, hookshared, memberships, memory_index, termlib
 from ..terminal_pty import _size
 from . import contract as c, mode
 from .freeze import freeze as freeze, replacing as active_replacement
@@ -42,6 +43,35 @@ def registry_row(root, sid):
     """The terminal's own row. When it was last looked at says nothing about who holds it."""
     row = termlib.get(root, sid)
     return row and {key: value for key, value in row.items() if key != "last_opened"}
+
+
+def chat_facts(path):
+    """What a chat's meta.json says beside its turns: who it is, whose, and in which tab."""
+    meta = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError("not a chat's meta.json")
+    return {key: value for key, value in meta.items() if key not in hookshared.META_TURN_FIELDS}
+
+
+def tab_is_recorded(agent, meta):
+    """The chat's own words name its tab, and nothing else decides it. For Codex and for a tab found by its
+    screen the programs that run now decide too (``tablink.recorded_tab_holds``), and no file tells of them.
+    Whatever is not known here counts as such: a new program or a new way to find a tab is looked into."""
+    return (meta.get("tool") == "claude-code" and hookshared.agent_tool_of(agent) != "codex"
+            and not meta.get("terminal_by"))
+
+
+def facts_of(root, agent):
+    """``chat_facts`` of each folder of the agent, by project folder, and each file's stamp after it was
+    read. No facts when one cannot be read now: that alone says nothing about who holds the terminal.
+    None either unless the tab is recorded: each write of such a chat is looked into."""
+    folders = dict(chatstore.folders_of(root, agent, has="meta.json")) if agent else {}
+    try:
+        facts = {project: chat_facts(folder / "meta.json") for project, folder in folders.items()}
+        stamps = [file_safety.file_stamp(folder / "meta.json", include_ctime=True) for folder in folders.values()]
+    except (OSError, ValueError):
+        return {}, []
+    return (facts, stamps) if all(tab_is_recorded(agent, meta) for meta in facts.values()) else ({}, [])
 
 
 class StaleInput(Exception):
@@ -103,9 +133,9 @@ class Mirrors:
                 self.changes.append(what)
                 self.change += 1
 
-    def unrelated(self, since, until, root, sid, agent, row):
-        """Whether no change after ``since`` can alter who holds this terminal:
-        its registry row is the same and no other chat names it."""
+    def unrelated(self, since, until, root, sid, agent, row, facts):
+        """Whether no change after ``since`` can alter who holds this terminal: its registry row
+        is the same, its chat says the same beside its turns, and no other chat names it."""
         with self.changes_lock:
             missed = self.change - since
             if missed > len(self.changes):
@@ -116,7 +146,11 @@ class Mirrors:
                 return False
             if what != REGISTRY_ROW:
                 try:
-                    if Path(what).parent.name == agent or sid in Path(what).read_text(encoding="utf-8"):
+                    if Path(what).parent.name == agent:
+                        # By folder: the watcher may spell the path of the data folder in another way.
+                        if chat_facts(what) != facts.get(chatstore.project_folder_of(Path(what).parent)):
+                            return False
+                    elif sid in Path(what).read_text(encoding="utf-8"):
                         return False
                 except (OSError, ValueError):
                     return False
@@ -231,15 +265,16 @@ class Peer:
         self.agent = None
         self.stamp = None
         self.row = None
+        self.facts = {}
         self.store = self.app.state.store
 
-    def revision(self, *, blocking=True):
+    def revision(self):
         service = self.room.service
-        return service.change, service.index.known_access_epoch(blocking=blocking)
+        return service.change, service.index.known_access_epoch()
 
-    def valid(self, *, blocking=False):
+    def valid(self):
         return (not self.closed and not self.room.invalid and self.store is self.app.state.store
-                and self.stamp == self.revision(blocking=blocking))
+                and self.stamp == self.revision())
 
     def allowed(self):
         return not self.closed and member(self.app.state.store, self.agent, self.view.project)
@@ -248,7 +283,7 @@ class Peer:
         """Every change between two revisions was about other terminals."""
         return (since is not None and self.agent is not None and since[1] == now[1]
                 and self.room.service.unrelated(since[0], now[0], self.store.data_root,
-                                                self.view.session_id, self.agent, self.row))
+                                                self.view.session_id, self.agent, self.row, self.facts))
 
     def current(self, *, force=False):
         if self.closed or self.room.invalid or self.app.state.store is not self.store:
@@ -257,12 +292,20 @@ class Peer:
             while True:
                 stamp = self.revision()
                 if force or not self.unrelated(self.stamp, stamp):
-                    row = registry_row(self.store.data_root, self.view.session_id)
+                    root, known, began = self.store.data_root, self.agent, time.time()
+                    row = registry_row(root, self.view.session_id)
+                    _, before = facts_of(root, known)
                     if not self.check():
                         return False
+                    # The check saw these facts when nobody wrote the chat from before it until now.
+                    # Else none are known, and the chat's next write is related.
+                    facts, stamps = facts_of(root, self.agent)
+                    seen = stamps == before if known else all(
+                        stamp[1] / 1e9 + file_safety.STAMP_SETTLED_S < began for stamp in stamps)
+                    self.facts = facts if seen else {}
                     # The check may have read a row that is already put back: no
                     # row is known then, and the next registry write is related.
-                    self.row = row if registry_row(self.store.data_root, self.view.session_id) == row else UNKNOWN_ROW
+                    self.row = row if registry_row(root, self.view.session_id) == row else UNKNOWN_ROW
                 if self.closed or self.room.invalid or self.app.state.store is not self.store:
                     return False
                 now = self.revision()
@@ -285,7 +328,7 @@ class Peer:
         return partial(self._write, write)
 
     def _write(self, write, data):
-        if not self.valid(blocking=True) and not self.current():
+        if not self.valid() and not self.current():
             raise WebSocketDisconnect(4403)
         if self.room.owner is not self or self.room.generation != self.input_generation:
             raise StaleInput

@@ -3117,6 +3117,20 @@ LIMITS_REFRESH_S = 300
 SESSION_FILE_DAYS = 7
 #: The prompts meta.json keeps (``turns``): [turn, started epoch, quiet].
 TURN_HISTORY = 500
+#: What a prompt and a Stop write into a chat's meta.json about the turn itself. None of it says who the
+#: chat is, whose it is or which tab it runs in: a reader of those (agentops/mirrors.py) passes a change of
+#: these over. A field that is not here is looked into, so a new one is safe to leave out, and costs a look.
+META_TURN_FIELDS = frozenset({
+    "architecture_notified", "base_head", "capture_stamps", "capture_warnings", "chat_bytes", "chat_title",
+    "codex_read_t", "codex_stop_pairs", "codex_turn_ids", "continued_fp", "files_notified", "helper_turns",
+    "identity_told", "inflight_prompt", "last_active", "last_answer_at", "last_ping_turn", "last_stop", "last_task",
+    "membership_seen", "message_count", "pending_chat_gap", "pending_claude_pos", "pending_codex_pos",
+    "pending_dirty", "pending_operator", "pending_ping", "pending_quiet", "pending_session_ref", "pending_started",
+    "pending_turn", "pending_user_text", "publish_recent", "spooled_finishing", "spooled_keys", "standup_asked",
+    "synthetic_closes", "tasks_seen", "titles_told", "transcript_pos", "turns", "unanswered_pos",
+    "unsigned_commits", "unsigned_sure", "usage_compacts", "usage_deferred", "usage_from", "usage_from_t",
+    "usage_line_turn", "usage_warned", "where_told", "where_told_complete",
+})
 #: What is written before a chat's first prompt by more than this is earlier
 #: history copied into the transcript (a resumed or branched session).
 HISTORY_SLACK_S = 60

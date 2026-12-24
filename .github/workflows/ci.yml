@@ -256,7 +256,7 @@ jobs:
     # same on every system, and macOS and Windows already run the suite.
     name: Backend (TZ=${{ matrix.tz }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

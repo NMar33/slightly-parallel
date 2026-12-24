@@ -143,6 +143,32 @@ def file_stamp(path: Path, *, include_ctime: bool = False) -> tuple[int, ...]:
     return (*base, st.st_ctime_ns) if include_ctime else base
 
 
+#: Written twice within one tick of the disk's clock, a file may keep its stamp. The coarsest
+#: tick is two seconds (exFAT), so ``read_changed`` reads a file written this lately every time.
+STAMP_SETTLED_S = 2.5
+_kept_reads: dict[tuple[Path, str], tuple[tuple[int, ...], Any]] = {}
+
+
+def read_changed(path: Path, what: str, load: Callable[[], _ReadResult]) -> _ReadResult:
+    """``load()``, or what it gave when ``path`` had the stamp it has now. ``what`` tells apart the
+    things read from one file. A missing file raises, and a failed ``load`` is not kept.
+
+    Beside a busy thread every file call waits for the interpreter: one look at a stamp costs a
+    quarter of opening and reading the file."""
+    stamp = file_stamp(path, include_ctime=True)
+    key = (path, what)
+    kept = _kept_reads.get(key)
+    if kept and kept[0] == stamp:
+        return kept[1]
+    settled = time.time() - stamp[1] / 1e9 > STAMP_SETTLED_S  # Before the read: a slow one makes no file older.
+    value = load()
+    if settled:
+        if len(_kept_reads) >= 2000:
+            _kept_reads.clear()
+        _kept_reads[key] = (stamp, value)
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Atomic writes
 # ---------------------------------------------------------------------------
