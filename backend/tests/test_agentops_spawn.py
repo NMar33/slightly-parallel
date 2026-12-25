@@ -714,12 +714,18 @@ def test_wrapped_codex_trust(setup, monkeypatch, cursor, footer):
     assert question(3) == "login"
 
 
-def test_claude_trust_with_exit_selected(setup, monkeypatch):
-    screen = (
-        " Trust this folder?\n\n /tmp/trees/Astra\n\n Files here can run code without asking. Learn more\n\n"
-        " ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel"
-    )
-    frame = ["6", "1", screen]
+@pytest.mark.parametrize(("asked", "row", "footer"), [
+    (" Trust this folder?\n\n /tmp/trees/Astra\n\n Files here can run code without asking. Learn more\n\n", 6,
+     "enter to confirm · esc to cancel"),
+    # Claude Code 2.1.312, the version CI pins.
+    (" Accessing workspace:\n\n /tmp/trees/Astra\n\n Quick safety check: Is this a project you created or one you trust? "
+     "(Like your own code, a well-known open source project, or work from your team). If not, take a moment to review "
+     "what's in this\n folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n",
+     11, "Enter to confirm · Esc to cancel"),
+], ids=["new", "2.1.312"])
+def test_claude_trust_with_exit_selected(setup, monkeypatch, asked, row, footer):
+    screen = asked + " ❯ No, exit\n   Yes, I trust this folder\n\n " + footer
+    frame = [str(row), "1", screen]
     monkeypatch.setattr(termlib, "_read_startup_screens", lambda *_: {"Vega": frame})
 
     def question(stamp):
@@ -729,9 +735,9 @@ def test_claude_trust_with_exit_selected(setup, monkeypatch):
     with monkeypatch.context() as off:
         off.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: False})
         assert not question(1)
-    frame[:] = ["7", "1", screen.replace("❯ No", "  No").replace("  Yes", "❯ Yes")]
+    frame[:] = [str(row + 1), "1", screen.replace("❯ No", "  No").replace("  Yes", "❯ Yes")]
     assert question(2) == "trust"
-    frame[:] = ["6", "1", screen + "\n❯ Vega"]
+    frame[:] = [str(row), "1", screen + "\n❯ Vega"]
     assert not question(3)
     frame[2] = screen.replace("❯", " ")
     assert not question(4)

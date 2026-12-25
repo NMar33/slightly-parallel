@@ -358,6 +358,97 @@ def test_a_draft_read_whole_is_never_cut_to_the_screen_in_the_same_round(tmp_pat
     assert (stuck or {}).get("cause") == (None if "key" in when else "transfer_failed")
 
 
+class _Rounds:
+    """Rounds of ``_move_draft`` over a draft that stands in the field, with SP's real editor."""
+
+    def __init__(self, root, monkeypatch, field, text):
+        self.root, self.field, self.opened, self.cleared = root, field, 0, []
+        self.starts, self.force_due = True, False
+        field.source.write_bytes(text)
+        monkeypatch.setattr(draftdelivery, "observe_editor", lambda *a: self.force_due or a[4] < 60 * 45)
+        monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a: (field.folder, field.token))
+        monkeypatch.setattr(msgdeliver, "_extract_pane_screen_draft", lambda *_a: ("the last row", False))
+        monkeypatch.setattr(msgdeliver, "_draft_editor_key", self.open)
+        monkeypatch.setattr(msgdeliver, "_clear_composer_force", lambda *_a: self.cleared.append(1) or field.pane)
+
+    def open(self, *a):
+        self.opened += 1
+        return self.field.open(*a) if self.starts else False
+
+    def round(self):
+        return msgdeliver._move_draft(self.root, SID, self.field.agent)
+
+
+_REFUSED_TEXT = b"look at [Image #1]\nand tell\n"
+
+
+@pytest.mark.parametrize("agent", ["ag-01234567", "codex-01234567", "oc-01234567"])
+@pytest.mark.parametrize("text", [_REFUSED_TEXT, b"a\x07b\n", b"x" * (drafteditor.MAX_BYTES + 1)], ids=["marker", "control", "size"])
+def test_an_editor_that_refused_the_text_is_not_opened_on_it_again_and_again(tmp_path, monkeypatch, editor_field, agent, text):
+    """It was opened every 12 seconds for 45 minutes: each one flickers and moves the cursor."""
+    rounds = _Rounds(tmp_path, monkeypatch, editor_field(agent, ""), text)
+    for width in ("80", "80", "120"):
+        rounds.field.pane["width"] = width      # another size of the window is no other draft
+        assert rounds.round() == (None, None)
+    assert rounds.opened == 1 and rounds.field.source.read_bytes() == text
+    assert rounds.cleared == [] and draftdelivery.recoveries(tmp_path) == []
+
+
+@pytest.mark.parametrize("then", ["a key of the operator", "ten minutes", "an empty field", "another launch of the tool"])
+def test_a_refused_draft_is_tried_again_after(tmp_path, monkeypatch, editor_field, then):
+    rounds = _Rounds(tmp_path, monkeypatch, editor_field("codex-01234567", ""), _REFUSED_TEXT)
+    rounds.round()
+    rounds.field.source.write_bytes(b"look\nand tell\n")       # the operator took the picture out
+    if then == "a key of the operator":
+        rounds.field.press()
+        monkeypatch.setattr(termlib, "operator_editing", lambda *_a: False)
+    elif then == "ten minutes":
+        monkeypatch.setattr(draftdelivery, "REFUSED_PAUSE_S", 0)
+    elif then == "another launch of the tool":
+        rounds.field.token = "b" * 32
+    else:
+        # Typed past SP, as in a window of tmux: no revision tells that this is another draft.
+        monkeypatch.setattr(msgdeliver, "_check", lambda *_a, **_k: (SID, rounds.field.pane, ""))
+        monkeypatch.setattr(msgdeliver, "_type", lambda *_a: (True, ""))
+        guard = type("Guard", (), {"bound": False})()
+        assert msgdeliver._send_in_pane(tmp_path, SID, {"to_agent": "codex-01234567"}, guard) == (True, "")
+    rounds.round()
+    assert rounds.opened == 2 and rounds.field.source.read_bytes() == b""
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "look\nand tell\n"
+
+
+def test_a_hard_delivery_waits_for_the_same_editor_too(tmp_path, monkeypatch, editor_field):
+    """One that waits first in the line is tried every 12 seconds: the text is the same, and so is the answer."""
+    rounds = _Rounds(tmp_path, monkeypatch, editor_field("codex-01234567", ""), _REFUSED_TEXT)
+    monkeypatch.setattr(msgdeliver, "_hard_target", type("Hard", (), {"get": lambda _self: "codex-01234567"})())
+    for _ in range(3):
+        assert rounds.round() == (None, None)
+    assert rounds.opened == 1 and rounds.cleared == []
+
+
+def test_the_pause_does_not_hold_the_forced_delivery_and_the_editor_is_asked_first(tmp_path, monkeypatch, editor_field):
+    rounds = _Rounds(tmp_path, monkeypatch, editor_field("codex-01234567", ""), _REFUSED_TEXT)
+    rounds.round()
+    assert draftdelivery.editor_refused(tmp_path, SID, termlib.operator_revision(tmp_path, SID), rounds.field.token)
+    rounds.force_due = True
+    monkeypatch.setattr(msgdeliver, "_check", lambda *_a, **_k: (SID, None, msgdeliver.WHY_INPUT))
+    monkeypatch.setattr(msgdeliver, "_type", lambda *_a: (True, ""))
+    guard = type("Guard", (), {"bound": False, "allowed": lambda *_a: True})()
+    assert msgdeliver._send_in_pane(tmp_path, SID, {"to_agent": "codex-01234567"}, guard) == (True, "")
+    assert rounds.opened == 2 and rounds.cleared == [1]
+    assert not draftdelivery.editor_refused(tmp_path, SID, termlib.operator_revision(tmp_path, SID), rounds.field.token)
+
+
+def test_an_editor_that_did_not_start_refused_nothing(tmp_path, monkeypatch, editor_field):
+    """A draft longer than the screen would else be cut to its last rows by the forced way."""
+    rounds = _Rounds(tmp_path, monkeypatch, editor_field("codex-01234567", ""), b"first\nsecond\n")
+    rounds.starts = False
+    rounds.round()
+    rounds.starts = True
+    rounds.round()
+    assert rounds.opened == 2 and (draftdelivery.saved(tmp_path, SID) or {})["text"] == "first\nsecond\n"
+
+
 def test_a_draft_brought_back_without_an_answer_is_not_put_in_twice(tmp_path, monkeypatch):
     agent, asked = "codex-01234567", []
     pane = {"id": "%1", "session": "$1", "pid": "9", "fg": "codex", "clients": ""}
@@ -443,7 +534,7 @@ def test_codex_editor_does_not_take_attachment_markers(tmp_path):
     drafteditor.store(folder / "request.json", {"id": "request", "launch": "token", "expires": 1e99, "operation": "stash"})
     assert drafteditor.handoff(folder, source, "token") == 1
     assert source.read_bytes() == b"[Image #1]\n"
-    assert not (folder / "prepared.json").exists()
+    assert drafteditor.load(folder / "prepared.json") == {"id": "request", "refused": True}, "the text goes nowhere"
     # A server from before "declined" needs 0 for Antigravity here too.
     drafteditor.store(folder / "request.json", {"id": "request", "launch": "token", "expires": 1e99, "operation": "verify_keep"})
     assert drafteditor.handoff(folder, source, "token") == 0

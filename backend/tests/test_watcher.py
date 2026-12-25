@@ -7,6 +7,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 from backend.watcher import DebouncedHandler, Watcher
 
 
@@ -122,3 +124,85 @@ def test_only_the_top_level_folders_are_ignored(tmp_path):
     assert not h._relevant(str(root / "timer" / "modes.json"), root)
     assert h._relevant(str(root / "projects" / "timer" / "chats" / "cc-1" / "chat.md"), root)
     assert h._relevant(str(root / "projects" / "monitor" / "tasks.csv"), root)
+
+
+@pytest.mark.parametrize("src, dest, told", [
+    (".catalogue/v000015.tmp", ".catalogue/v000015", None),         # both ends under a dot folder
+    ("projects/p1/chats/.incoming-cc-1", "projects/p1/chats/cc-1", "projects/p1/chats/cc-1"),
+    (".ready/alpha", "projects/alpha", "projects/alpha"),           # made ready, then put in place
+    ("monitor/alpha", "projects/alpha", "projects/alpha"),          # the same from an ignored folder
+    ("projects/alpha", ".trash/alpha", "projects/alpha"),           # a live folder taken away
+    ("projects/alpha", "projects/beta", "projects/alpha"),          # once: any moved folder walks every file
+])
+def test_a_moved_folder_is_told_on_its_live_end(tmp_path, src, dest, told):
+    from watchdog.events import DirMovedEvent
+    seen: list[tuple] = []
+    h = DebouncedHandler(lambda: None, root=tmp_path, on_event=lambda path, **kw: seen.append((path, kw)))
+    h._schedule = lambda: seen.append(("build",))  # type: ignore[method-assign]
+    h.on_any_event(DirMovedEvent(str(tmp_path / src), str(tmp_path / dest)))
+    assert seen == ([] if told is None else [(str(tmp_path / told), {"folder": "moved"}), ("build",)])
+
+
+def test_a_new_folder_of_breadcrumbs_still_reaches_the_terminals(tmp_path, monkeypatch):
+    """.sessions is a dot folder: no build, but the terminals' links are told."""
+    from watchdog.events import DirCreatedEvent
+
+    from backend import tablink
+    crumbs: list[str] = []
+    monkeypatch.setattr(tablink, "crumb_file_changed", crumbs.append)
+    seen: list[str] = []
+    h = DebouncedHandler(lambda: None, root=tmp_path, on_event=lambda path, **kw: seen.append(path))
+    h._schedule = lambda: seen.append("build")  # type: ignore[method-assign]
+    folder = tmp_path / ".sessions" / "one"
+    h.on_any_event(DirCreatedEvent(str(folder)))
+    assert crumbs == [str(folder / "new")]
+    assert seen == []
+
+
+def test_folders_under_a_dot_folder_wake_nothing(tmp_path):
+    """The real observer: a version of the catalogue on disk is a folder made
+    and renamed under .catalogue, and each one walked every file."""
+    for name in (".catalogue", ".other", "projects"):
+        (tmp_path / name).mkdir()
+    told: list[str] = []
+    fired = threading.Event()
+
+    def on_event(path, **_kw):
+        told.append(os.path.relpath(path, tmp_path).replace(os.sep, "/"))
+
+    w = Watcher(tmp_path, on_change=fired.set, delay_ms=50, on_event=on_event)
+    w.start()
+    try:
+        # macOS and Windows deliver the folders made above late, after the start.
+        time.sleep(1.0 if sys.platform in ("darwin", "win32") else 0.2)
+        told.clear()
+        fired.clear()
+        for name in (".catalogue", ".other"):
+            (tmp_path / name / "v000001.tmp").mkdir()
+            (tmp_path / name / "v000001.tmp" / "table.parquet").write_text("x", encoding="utf-8")
+            (tmp_path / name / "v000001.tmp").rename(tmp_path / name / "v000001")
+        (tmp_path / ".third").mkdir()
+        (tmp_path / ".third").rmdir()
+        time.sleep(1.0)
+        assert told == []
+        assert not fired.is_set()
+
+        (tmp_path / "projects" / "alpha").mkdir()      # beside them, a new project
+        assert _wait(fired.is_set)
+        assert set(told) == {"projects/alpha"}
+
+        time.sleep(0.3)
+        told.clear()
+        fired.clear()
+        (tmp_path / ".other" / "v000001").rename(tmp_path / "projects" / "beta")   # made ready, then put in place
+        assert _wait(lambda: "projects/beta" in told and fired.is_set()), told
+        assert not [path for path in told if path.startswith(".")]
+
+        time.sleep(0.3)
+        told.clear()
+        fired.clear()
+        (tmp_path / "projects" / "beta").rename(tmp_path / ".other" / "gone")      # a live folder taken away
+        assert _wait(lambda: "projects/beta" in told and fired.is_set()), told
+        assert not [path for path in told if path.startswith(".")]
+    finally:
+        w.stop()

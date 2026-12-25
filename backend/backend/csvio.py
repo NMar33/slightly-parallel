@@ -19,7 +19,7 @@ import tempfile
 from contextlib import contextmanager, nullcontext
 from itertools import zip_longest
 from pathlib import Path
-from typing import IO, Any, Callable, Iterable, Iterator, Sequence, cast
+from typing import IO, Any, Callable, Iterable, Iterator, NamedTuple, Sequence, cast
 
 from . import file_safety
 from .entities import DONE_MOVE_COLUMN, DONE_MOVE_REOPENED, ENTITIES, is_done
@@ -155,20 +155,29 @@ def _read_for_write(csv_path: Path, *, collect: bool = True) -> tuple[list[str],
         except FileNotFoundError:
             return [], rows
         with source as handle:
-            reader = csv.reader(handle, strict=True)
-            try:
-                header = [cell.strip() for cell in next(reader, [])]
-                width = len(header)
-                for cells in reader:
-                    if len(cells) > width:
-                        raise _damaged_csv(csv_path, reader.line_num, "the record is wider than the header")
-                    if cells and collect:
-                        # Like DictReader, missing cells in a short row are None.
-                        rows.append(cast(dict[str, str], dict(zip_longest(header, cells))))
-            except csv.Error as exc:
-                reason = "a quote is left open or the CSV cannot be parsed"
-                raise _damaged_csv(csv_path, max(reader.line_num, 1), reason) from exc
+            records = _checked_records(csv_path, handle)
+            header = [cell.strip() for cell in next(records, [])]
+            for cells in records:
+                if cells and collect:
+                    # Like DictReader, missing cells in a short row are None.
+                    rows.append(cast(dict[str, str], dict(zip_longest(header, cells))))
     return header, rows
+
+
+def _checked_records(csv_path: Path, text: Iterable[str], width: int | None = None) -> Iterator[list[str]]:
+    """Each record of a ledger's text, or DamagedFile: the one rule for what a writer accepts. The first
+    record is the header, unless the ``width`` of the header above the text is given."""
+    reader = csv.reader(text, strict=True)
+    try:
+        for cells in reader:
+            if width is None:
+                width = len(cells)
+            elif len(cells) > width:
+                raise _damaged_csv(csv_path, reader.line_num, "the record is wider than the header")
+            yield cells
+    except csv.Error as exc:
+        reason = "a quote is left open or the CSV cannot be parsed"
+        raise _damaged_csv(csv_path, max(reader.line_num, 1), reason) from exc
 
 
 def append_row(csv_path: Path, columns: Sequence[str], row: dict[str, Any]) -> None:
@@ -176,11 +185,59 @@ def append_row(csv_path: Path, columns: Sequence[str], row: dict[str, Any]) -> N
 
     The header check happens *inside* the lock so two concurrent creators
     cannot both write a header.
+
+    A damaged file is refused wherever the damage is, so the file is read
+    whole; but not again while it is exactly as this function left it.
     """
     with acquire_flock(lock_path(csv_path), mode="a"):
+        left = _left_whole.pop(csv_path, None)   # whatever fails below, the next append reads the file whole
+        found = _file_state(csv_path)
         _set_torn_tail_aside(csv_path)
-        _read_for_write(csv_path, collect=False)
-        _append_locked(csv_path, columns, row)
+        before = _file_state(csv_path)
+        if left is not None and left.state == found == before:
+            width = left.width
+        else:
+            width = len(_read_for_write(csv_path, collect=False)[0])
+        written = _append_locked(csv_path, columns, row)
+        width = _width_if_whole(csv_path, written, width if before and before[0] else None)
+        after = _file_state(csv_path)
+        size, number = (before[0], before[2]) if before else (0, after and after[2])
+        # Whole before, and nothing but our own row since: anybody else's bytes make another size.
+        if width and after and (after[0], after[2]) == (size + len(written.encode("utf-8")), number):
+            if len(_left_whole) >= 2000:
+                _left_whole.clear()
+            _left_whole[csv_path] = _Left(after, width)
+
+
+class _Left(NamedTuple):
+    state: tuple[int, ...]
+    width: int   # of the header
+
+
+#: Each file append_row checked whole and wrote last, in the state it left it in. Kept by this process
+#: only, and used under the file's lock. Another writer of ours takes that lock and appends (another
+#: size) or replaces the file (another inode); so does a restore. What is not seen: an edit in place
+#: that keeps the size, made during our own append or within one tick of the disk's clock after it. On
+#: Windows, which keeps no time of change, also one that sets the old modification time again.
+_left_whole: dict[Path, _Left] = {}
+
+
+def _file_state(path: Path) -> tuple[int, ...] | None:
+    """Size, modification time, file number, time of change, device."""
+    try:
+        return file_safety.file_stamp(path, include_ctime=True, include_device=True)
+    except OSError:
+        return None
+
+
+def _width_if_whole(csv_path: Path, written: str, width: int | None) -> int:
+    """The header's width when a full read would accept what was just written, else 0. ``width``: of the
+    header already in the file; None when ``written`` begins with it."""
+    try:
+        records = list(_checked_records(csv_path, io.StringIO(written, newline=""), width))
+    except DamagedFile:
+        return 0
+    return (len(records[0]) if width is None else width) if records else 0
 
 
 def append_if_absent(
@@ -270,16 +327,22 @@ def prepare_append(csv_path: Path, columns: Sequence[str]) -> Callable[[dict[str
     from preparation through the last append."""
     _set_torn_tail_aside(csv_path)
     _read_for_write(csv_path, collect=False)
-    return _prepare_append(csv_path, columns)
+    append = _prepare_append(csv_path, columns)
+
+    def write(row: dict[str, Any]) -> None:
+        append(row)
+
+    return write
 
 
 def _append_locked(csv_path: Path, columns: Sequence[str], row: dict[str, Any], *,
-                   after_append: Callable[[], None] | None = None) -> None:
-    _prepare_append(csv_path, columns, after_append=after_append)(row)
+                   after_append: Callable[[], None] | None = None) -> str:
+    return _prepare_append(csv_path, columns, after_append=after_append)(row)
 
 
 def _prepare_append(csv_path: Path, columns: Sequence[str], *,
-                    after_append: Callable[[], None] | None = None) -> Callable[[dict[str, Any]], None]:
+                    after_append: Callable[[], None] | None = None) -> Callable[[dict[str, Any]], str]:
+    """The writer of the next rows. It returns what it added to the file; "" when it replaced the file."""
     write_header = not csv_path.exists() or csv_path.stat().st_size == 0
     separator = not write_header and _ends_open(csv_path)
     cols = list(columns)
@@ -289,8 +352,9 @@ def _prepare_append(csv_path: Path, columns: Sequence[str], *,
         if upgrade is not None:
             separator = False  # The replacement ends with a line break.
 
-    def append(row: dict[str, Any]) -> None:
+    def append(row: dict[str, Any]) -> str:
         nonlocal write_header, separator, upgrade
+        payload = ""
         line = ",".join(csv_escape(row.get(c, "")) for c in cols) + "\n"
         if upgrade is not None:
             # Publish the widened schema and its first new row in one rename.
@@ -340,6 +404,7 @@ def _prepare_append(csv_path: Path, columns: Sequence[str], *,
                     pass
                 raise
         write_header = separator = False
+        return payload
 
     return append
 

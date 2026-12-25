@@ -3,7 +3,7 @@ import { useRef, useState } from 'react'
 import { ApiError, newRequestId, postJson } from '../../lib/getJson'
 import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
 
-type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace' | 'ops_resource'
+type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace' | 'ops_resource' | 'ops_stop'
 
 export interface Edit {
   op: Operation
@@ -48,7 +48,13 @@ export interface Result {
   remaining_users?: number
   status?: string
   cursor?: number
+  /** Of stopping an agent: whether its program is known to have ended, or why it is not. */
+  stopped?: boolean
+  reason?: string
+  reason_code?: string
   awaiting_acceptance?: boolean
+  /** Of a replacement: the assignments the new participant got. */
+  assignments?: string[]
   next_step?: string
   next_step_code?: string
   effective?: Record<string, unknown>

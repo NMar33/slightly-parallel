@@ -1,5 +1,4 @@
 """Team transitions preserve the neighboring project, chat and assignment histories."""
-from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
@@ -639,37 +638,18 @@ def test_replace_in_existing_folder(world, writer, repository):  # noqa: F811
     call(world, "ops_work", "start", NOVA, action="start", assignment=new, expected_version=3)
 
 
-def test_enabling_the_mode_pauses_saved_teams(page, world):  # noqa: F811
-    from backend import app_settings
-    from backend.agent_roles import SETTING
+def test_resuming_names_who_has_no_live_session(page, world):  # noqa: F811
     from tests import test_agentops_commands as api
 
-    def switch(value):
-        return page.post("/api/settings", json={"values": {SETTING: value}})
-
-    def team():
-        with Store.open(world.data_root, "operator", world) as store:
-            return store.all(c.Team)[0]
-
-    assert switch(True).is_success and not (world.data_root / "agentops").exists()
     setup_team(world)
-    version = team().version
-    assert switch(True).is_success and team().version == version
-    assert switch(False).is_success and team().status == "active"
-    with patch.object(app_settings, "save", side_effect=OSError("disk")):
-        assert switch(True).status_code == 409
-    # The failed switch left a paused team under a mode that is still off.
-    assert team().status == "paused" and not app_settings.load(world.data_root)[SETTING]
-    assert switch(True).is_success and team().version == version + 1
+    change(world, "pause")
     (world.data_root / "projects/app/chats" / NOVA / "meta.json").unlink()
-    body = dict(team_id=team().id, action="resume", expected_version=team().version)
-    preview = api.post(page, "ops_team", "resume", preview=True, **body).json()
     with Store.open(world.data_root, "operator", world) as store:
+        team, = store.all(c.Team)
         gone = [p.id for p in store.all(c.Participation) if p.agent_id == NOVA]
-    assert preview["missing"] == gone
-    assert api.post(page, "ops_team", "resume", **body).is_success and team().status == "active"
-    call(world, "ops_team", "end", action="archive", team_id=team().id, expected_version=team().version)
-    assert switch(False).is_success and switch(True).is_success and team().status == "archived"
+    body = dict(team_id=team.id, action="resume", expected_version=team.version)
+    assert api.post(page, "ops_team", "resume", preview=True, **body).json()["missing"] == gone
+    assert api.post(page, "ops_team", "resume", **body).is_success
 
 
 def test_a_paused_team_keeps_its_structure_editable(world):  # noqa: F811
@@ -717,9 +697,12 @@ def test_a_paused_team_keeps_its_structure_editable(world):  # noqa: F811
 @pytest.mark.parametrize(("case", "known", "code"), [
     ("live", False, "previous_agent_still_running"), ("live_elsewhere", False, "previous_agent_still_running"),
     ("ended", True, None), ("shell", None, "stop_unconfirmed"), ("other_session", None, "stop_unconfirmed"),
-    ("no_answer", None, "stop_unconfirmed")])
+    ("no_answer", None, "stop_unconfirmed"), ("proven", False, "previous_agent_still_running"),
+    ("a_new_chat", None, "stop_unconfirmed"), ("no_process_table", None, "stop_unconfirmed")])
 def test_the_preview_says_whether_the_previous_agent_still_runs(world, monkeypatch, case, known, code):  # noqa: F811
     from types import SimpleNamespace
+
+    import psutil
 
     from backend import tablink, termlib
     from backend.agentops import replacement
@@ -733,12 +716,23 @@ def test_the_preview_says_whether_the_previous_agent_still_runs(world, monkeypat
     saved = tablink.chat_meta
     for reader in (tablink, replacement.msgdeliver):
         monkeypatch.setattr(reader, "chat_meta", lambda root, agent: meta if agent == ATLAS else saved(root, agent))
-    live = {"live": "t1", "live_elsewhere": "t2", "other_session": "t1"}.get(case)
+    live = {"live": "t1", "live_elsewhere": "t2", "other_session": "t1", "proven": "t1", "a_new_chat": "t1",
+            "no_process_table": "t1"}.get(case)
     monkeypatch.setattr(termlib, "agent_links", lambda *_, **__: {
         sid: {"agent_id": ATLAS, "by": "mark"} for sid in ("t1", live or "t1")} | {"t3": {"agent_id": NOVA, "by": "mark"}})
     rows = [{"id": sid, "agent_id": ATLAS, "state": "working" if sid == live else "ended",
              "program": "claude" if sid == live else "bash"} for sid in ("t1", "t2")]
     rows.append({"id": "t3", "agent_id": NOVA, "state": "working", "program": "claude"})
+    if case in ("proven", "a_new_chat", "no_process_table"):  # The same CLI in the same terminal, by its process the agent's or not.
+        rows[0]["backend"] = "tmux"
+        monkeypatch.setattr(termlib, "tmux_panes", lambda _root: {"t1": {"pid": "42", "dead": False}})
+
+        def occupant(*_):
+            if case == "no_process_table":
+                raise psutil.AccessDenied(42)
+            return "" if case == "proven" else "has quit"
+
+        monkeypatch.setattr(replacement.msgdeliver, "occupant_why", occupant)
 
     def listing(_root):
         if case == "no_answer":

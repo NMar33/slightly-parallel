@@ -124,6 +124,41 @@ class Membership(Model):
         return value
 
 
+def _refuse(self, *_args, **_kwargs):
+    raise TypeError("A record of the journal is shared by its readers. Change a copy, and write it with store.edit")
+
+
+class FrozenList(list):
+    append = extend = insert = remove = pop = clear = sort = reverse = _refuse
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _refuse
+
+    def __reduce_ex__(self, _):
+        return list, (list(self),)      # A deep copy is the caller's own, and may change.
+
+
+class FrozenDict(dict):
+    update = pop = popitem = clear = setdefault = _refuse
+    __setitem__ = __delitem__ = __ior__ = _refuse
+
+    def __reduce_ex__(self, _):
+        return dict, (dict(self),)
+
+
+def frozen(value):
+    """The same value whose lists and mappings refuse a change in place. pydantic's frozen stops at the fields."""
+    if isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            old = getattr(value, name)
+            if (new := frozen(old)) is not old:
+                value.__dict__[name] = new
+        return value
+    if isinstance(value, list):
+        return FrozenList(map(frozen, value))
+    if isinstance(value, dict):
+        return FrozenDict((key, frozen(inner)) for key, inner in value.items())
+    return value
+
+
 class Record(Model):
     id: str
     version: PositiveInt = 1
@@ -577,6 +612,7 @@ class Snapshot(Model):
     actions: dict[str, Actions] = {}
     states: dict[str, State] = {}
     scan: Fields | None = None
+    mode_enabled: Fields | None = None
 
 
 _PRIVATE = {Observation: {"scan_notice"}, Item: {"parameters": {"directory_identity", "terminal_identity"}}}

@@ -82,7 +82,7 @@ it('shows on the card of a failed launch why it failed and what can be done', ()
 
 it('starts a launch again with another CLI when the first one was not available', async () => {
   const calls = show(graph, { failure: 'cli_unavailable', failed_step: 'preflight', reason: 'CLI unavailable', version: 3,
-    parameters: { key: 's', name: 'Sirius', cli: 'claude', cli_source: 'direct' } }, ['retry'])
+    parameters: { key: 's', name: 'Sirius', cli: 'claude', cli_source: 'direct', model: 'Astra', reasoning: 'high' } }, ['retry'])
   click('Retry · Sirius')
   expect(offered(screen.getByLabelText('CLI'))).toEqual(clis)
   fill(screen.getByLabelText('CLI'), '')
@@ -91,12 +91,17 @@ it('starts a launch again with another CLI when the first one was not available'
   click('Retry')
   await waitFor(() => expect(calls).toHaveLength(1))
   expect(calls[0]).toMatchObject({ retry: failed.id, expected_version: 3, items: [{ key: 's', cli: 'claude-code' }] })
+  expect((calls[0]!.items as Values[])[0]).not.toHaveProperty('model')
+  expect((calls[0]!.items as Values[])[0]).not.toHaveProperty('reasoning')
 })
 
 it('keeps the CLI as it was when the launch failed for another reason', () => {
-  show(graph, { version: 3 }, ['retry'])
-  click('Retry · Sirius')
-  expect(screen.queryByLabelText('CLI')).toBeNull()
+  for (const item of [{ version: 3 }, { version: 3, failure: 'cli_unavailable', failed_step: 'session' }]) {
+    show(graph, item, ['retry'])
+    click('Retry · Sirius')
+    expect(screen.queryByLabelText('CLI')).toBeNull()
+    cleanup()
+  }
 })
 
 it('offers a folder template with a button and writes nothing by itself', () => {

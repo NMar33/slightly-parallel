@@ -112,7 +112,8 @@ const settled = (changes: NonNullable<Result['changes']>) => changes.filter((row
 })
 const empty = (value: unknown) => value == null || (typeof value === 'object' && !Object.keys(value).length)
 
-export function Affected({ changes, view }: { changes: NonNullable<Result['changes']>; view: ProjectView }) {
+/** Any value of a record in words: IDs with their names, a scope or a set of rules by its fields. */
+export function wordsOf(view: ProjectView) {
   const names = new Map([...[...view.agents, ...view.teams].map(item => [item.id, item.name] as const), ...hubNames(view)])
   for (const rule of view.graph.types) names.set(rule.id, rule.purpose)
   for (const job of view.graph.assignments) names.set(job.work, job.goal)
@@ -132,6 +133,11 @@ export function Affected({ changes, view }: { changes: NonNullable<Result['chang
     const name = names.get(String(value))
     return name ? withId({ id: String(value), name }) : String(value ?? '—')
   }
+  return { names, display }
+}
+
+export function Affected({ changes, view }: { changes: NonNullable<Result['changes']>; view: ProjectView }) {
+  const { names, display } = wordsOf(view)
   return <ul className="flex flex-col gap-8">
     {settled(changes).map(({ type, id, reason, version, after }) =>
       <li key={JSON.stringify([type, id, version])}>

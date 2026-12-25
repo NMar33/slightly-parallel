@@ -123,10 +123,16 @@ def live_link(root, sid, row, cli, links=None):
 
 
 def live_agent(root, hub, agent_id, cli):
-    """Whether a terminal of Slightly Parallel runs this agent's program now."""
+    """Whether a terminal of Slightly Parallel runs this agent's program now. In tmux its very process: a
+    new chat that has not spoken looks the same by the link and the program's name."""
+    from .terminal_cwd import occupied_pane
+
     links = termlib.agent_links(root, fresh=True)
     mine = {sid for sid, link in links.items() if link.get("agent_id") == agent_id and not link.get("helper")}
-    return bool(mine) and any(live_link(root, row["id"], row, cli, links) for row in hub.listing(root) if row["id"] in mine)
+    return bool(mine) and any(
+        live_link(root, row["id"], row, cli, links)
+        and (row.get("backend") != "tmux" or occupied_pane(root, row["id"], agent_id) is not None)
+        for row in hub.listing(root) if row["id"] in mine)
 
 
 def verify_origin(terminal, agent, sid):

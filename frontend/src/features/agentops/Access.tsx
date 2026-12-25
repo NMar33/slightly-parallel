@@ -4,7 +4,7 @@ import { useReview } from './commands'
 import { RoleFields, roleLabel } from './RoleFields'
 import { validChoice } from './ModelFields'
 import { label, PermissionNames, Stamp } from './Display'
-import { ReviewModal } from './GraphReview'
+import { ReviewModal, wordsOf } from './GraphReview'
 import { t } from '../../i18n/scope/aqua'
 import { useFormValidation } from '../../hooks/useFormValidation'
 import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
@@ -69,7 +69,7 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
       else save.mutate({ op: 'ops_access', body }, { onSuccess: close })
     }}>
       {agent.grants.map(g => <div key={g.id} className="flex flex-col gap-4 break-words">
-        <GrantInfo grant={g} />
+        <GrantInfo grant={g} view={view} />
         {advanced && <Button disabled={!permission.allowed} onClick={() => review({ op: 'ops_access', body: {
           revoke_id: g.id, expected_version: g.version, to: agent.id,
         } })}>{t('Revoke')}</Button>}
@@ -118,7 +118,8 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
       {validation.error}
       {save.refusal && <p role="alert">{save.refusal}</p>}
       <Button className="self-start" type="submit" variant="primary" disabled={!valid || preview.isPending || save.isPending}>
-        {grant ? t('Confirm role and permissions') : t('Save role')}
+        {/* Nothing is saved yet: the changes are shown first. */}
+        {advanced ? t('Review changes') : grant ? t('Confirm role and permissions') : t('Save role')}
       </Button>
     </form>
   </ReviewModal>
@@ -160,12 +161,13 @@ export function GrantActions({ actions, setActions, removed, allowAnswers = true
   </>
 }
 
-export function GrantInfo({ grant: g }: { grant: AgentOption['grants'][number] }) {
+export function GrantInfo({ grant: g, view }: { grant: AgentOption['grants'][number]; view: ProjectView }) {
+  const { display } = wordsOf(view)
   return <>
     <span><PermissionNames actions={g.actions} /> · {g.expires
       ? <Stamp at={g.expires} />
       : t('Until revoked')}</span>
-    <span>{t('Granted by')} · {g.issuer} {g.parent && ' · ' + g.parent}</span>
-    <code>{g.scope}</code>
+    <span>{t('Granted by')} · {display(g.issuer)} {g.parent && ' · ' + g.parent}</span>
+    {g.scope && <span>{display(g.scope)}</span>}
   </>
 }

@@ -86,6 +86,11 @@ def run(view, actor, operation, body, *, hub=None):
             previous = store.get(c.Participation, body["participation_id"])
             seen = last_seen(store, previous)
         result.update(replacement.presence(view.data_root, hub, previous, seen))
+        if actor == "operator":
+            kept = replacement.tab(view.data_root, previous)
+            # Elsewhere nothing says what a live terminal runs, so a press could only be refused.
+            offered = not result["session_stopped"] and kept and kept.get("backend") == "tmux"
+            result["stop_agent"] = {"participation_id": previous.id, "version": previous.version} if offered else None
         if result.get("workspace"):
             replacement.drop_copy_advice(result)
             from .workspace_recovery import preview as check_workspace

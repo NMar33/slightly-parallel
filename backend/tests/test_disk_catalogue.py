@@ -825,3 +825,101 @@ def test_a_command_typed_while_the_server_was_away_applies_at_the_start(store, w
             release.set()
     finally:
         release.set()
+
+
+# -- a write of the catalogue and the watcher -------------------------------
+
+
+class Watched:
+    """The server's own parts on an invented folder: the store, the watcher with the server's callback, the writer.
+    ``builds`` holds the builds begun, ``at_write`` how many there were when each version began."""
+
+    def __init__(self, root: Path, monkeypatch) -> None:
+        from backend import server
+
+        monkeypatch.setattr(dc, "QUIET_S", 1.0)         # longer than the watcher's own quiet
+        monkeypatch.setattr(dc, "MIN_INTERVAL_S", 0.0)
+        self.app = server.create_app(data_root=root, watch=False, run_monitor=False)
+        self.store = self.app.state.store
+        self.builds: list[bool] = []
+        self.at_write: list[int] = []
+        build, write = self.store._build_once, dc.DiskCatalogue._write
+
+        def built() -> None:
+            self.builds.append(self.store._next_build_full)
+            build()
+
+        def wrote(writer) -> int | None:
+            self.at_write.append(len(self.builds))
+            return write(writer)
+
+        monkeypatch.setattr(self.store, "_build_once", built)
+        monkeypatch.setattr(dc.DiskCatalogue, "_write", wrote)
+        self.watchers = server._start_app_watchers(root, self.store, None)
+        server._start_disk_catalogue(self.store)
+        self.writer = self.store.disk_catalogue
+        assert self.writer is not None
+
+    def wait(self, done) -> bool:
+        deadline = time.monotonic() + 30
+        while not done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return done()
+
+    def stop(self) -> None:
+        from backend import server
+
+        for w in self.watchers:
+            w.stop()
+        server._stop_disk_catalogue(self.store)
+
+
+@pytest.fixture
+def watched(data_root: Path, monkeypatch):
+    make_chat(data_root, "ALPHA", "cc-00000001", _turns(2))
+    parts = Watched(data_root, monkeypatch)
+    yield parts
+    parts.stop()
+
+
+def test_a_write_of_the_catalogue_builds_nothing(watched, data_root: Path, monkeypatch) -> None:
+    """Each version walked every file: its folder's events passed the watcher."""
+    import asyncio
+    import threading
+
+    from backend import server
+
+    assert watched.wait(lambda: watched.writer.written == 1), "the start's version"
+    make_chat(data_root, "ALPHA", "cc-00000001", _turns(3))
+    assert watched.wait(lambda: watched.writer.written == 2), "the watcher built the turn, the build was published"
+    assert watched.at_write[1] > watched.at_write[0], "the watcher is alive"
+    time.sleep(1.5)                                     # the watcher's quiet and a build, several times over
+    assert len(watched.builds) == watched.at_write[1], "a build after the write began"
+
+    # The planned walk keeps its own time: not before it is due, and then once, of every file.
+    monkeypatch.setattr(server, "FULL_WALK_TICK_SECONDS", 0.01)
+    before = len(watched.builds)
+
+    async def planned() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(server._full_walk_loop(watched.app, stop, threading.Event()))
+        await asyncio.sleep(0.3)
+        assert len(watched.builds) == before, "not due yet"
+        watched.store._last_full_walk -= ViewStore.FULL_WALK_EVERY_S
+        for _ in range(3000):
+            if len(watched.builds) > before:
+                break
+            await asyncio.sleep(0.01)
+        stop.set()
+        await task
+
+    asyncio.run(planned())
+    assert watched.builds[before:] == [True]
+
+
+def test_a_quiet_server_writes_no_second_version(watched) -> None:
+    """A version is written for a change of the data, never for the version before it."""
+    assert watched.wait(lambda: watched.writer.written == 1)
+    time.sleep(4.0)                                     # the watcher's quiet, a build and the writer's quiet, twice over
+    assert watched.writer.written == 1
+    assert not watched.writer._dirty

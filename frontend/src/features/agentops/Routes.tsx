@@ -4,7 +4,7 @@ import { useRef } from 'react'
 import { Button } from '../../components/primitives/Button'
 import { Readiness, requestStatus, routeStatus } from './Activity'
 import type { Selection } from './GraphEditor'
-import { hubNames } from './graphData'
+import { hubNames, agentName } from './graphData'
 import { RequestButtons } from './RequestAction'
 import { t } from '../../i18n/scope/aqua'
 import type { ProjectView, TeamView } from './view'
@@ -65,7 +65,7 @@ export function Routes({ view, team, edit, activity, graph }: { graph?: boolean;
             <Button size="sm" className="self-start" onClick={() => edit({ from, to, disconnect: id })}>{t('Disconnect route')}</Button>}
           {requests.map(r => <article key={r.id} tabIndex={-1} className="flex flex-col gap-4 break-words mt-8"
             ref={element => { if (element) anchors.current.set(r.id, element); else anchors.current.delete(r.id) }}>
-            <strong>{r.author === 'operator' ? label('operator') : r.author} · {requestStatus(r)}{r.round && ' · R' + r.round}</strong>
+            <strong>{r.author === 'operator' ? label('operator') : agentName(view, r.author)} · {requestStatus(r)}{r.round && ' · R' + r.round}</strong>
             <code className="text-11 text-tertiary">{r.id} · {r.work}</code><Revision value={r.revision} />
             {r.why && <p>{r.why}</p>}
             {r.rules && (!rules || r.rules.version !== rules.version) && <>
@@ -75,7 +75,7 @@ export function Routes({ view, team, edit, activity, graph }: { graph?: boolean;
             {r.replacement && lines.some(line => line.requests.some(next => next.id === r.replacement)) &&
               <Button variant="link" className="self-start" onClick={() => reveal(r.replacement)}>{t('Replacement')} · {r.replacement}</Button>}
             {r.attempts.map(a => <div key={a.id} className="border-l border-border-default pl-8">
-              <p>R{a.round} · {a.executor} · {label(a.status)}{a.outcome && ' · ' + label(a.outcome)}</p>
+              <p>R{a.round} · {agentName(view, a.executor)} · {label(a.status)}{a.outcome && ' · ' + label(a.outcome)}</p>
               <code className="text-11 text-tertiary">{a.id}</code>
               <Revision value={a.revision} />
               <p>{a.evidence}</p>

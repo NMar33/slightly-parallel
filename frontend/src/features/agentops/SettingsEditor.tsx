@@ -72,6 +72,7 @@ export function SettingsEditor({ view, target, team, close }: {
       <div className={`${FIELD_GRID} items-end`}>
         <label className={`${FIELD_LABEL} col-span-full`}>{t('Creation roots')}<textarea className={FIELD} value={create}
           onChange={e => setCreate(e.target.value)} /></label>
+        <p className="col-span-full text-12 text-secondary">{t('The folder where copies of the project appear. For example, /home/user/copies')}</p>
         <label className={`${FIELD_LABEL} col-span-full`}>{t('Scan roots')}<textarea className={FIELD} value={scan}
           onChange={e => setScan(e.target.value)} /></label>
         <p className="col-span-full">{t('One path per line')}</p>
@@ -82,6 +83,7 @@ export function SettingsEditor({ view, target, team, close }: {
         <label className={FIELD_LABEL}>{fieldLabel('escalation_minutes')}
           <input className={FIELD} type="number" min={1} value={delay} onChange={e => setDelay(e.target.value)} /></label>
         <label className={FIELD_LABEL}>{t('Base revision')} <input className={FIELD} value={ref} onChange={e => setRef(e.target.value)} /></label>
+        <p className="col-span-full text-12 text-secondary">{t('The branch or commit copies are made from. For example, main')}</p>
         <div className="col-start-1 col-span-2 flex items-end gap-8">
           <label className={`${FIELD_LABEL} flex-1`}>{t('Branch template')} <input className={FIELD} value={branchNames} onChange={e => nameBranches(e.target.value)} /></label>
           {!branchNames && <Button onClick={() => nameBranches(BRANCH_SAMPLE)}>{t('Insert')} · {BRANCH_SAMPLE}</Button>}

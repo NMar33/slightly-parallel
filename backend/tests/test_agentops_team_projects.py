@@ -160,7 +160,7 @@ def test_the_end_of_a_seat_is_told_once_where_its_agent_is(shared):
     with Store.open(shared.view.data_root, "operator", shared.view, write=True) as store:
         store.edit(old, "replaced", left_at=c.timestamp())
     with Store.open(shared.view.data_root, "operator", shared.view) as store:
-        told = [(scope, agent) for _, scope, agent, text in lifecycle.notices(store, None) if "participation ended" in text]
+        told = [(scope, agent) for _, scope, agent, text, _ in lifecycle.notices(store, None) if "participation ended" in text]
         assert told == [("site", NOVA)]
         assert not [row for row in lifecycle.notices(store, "app") if "participation ended" in row[3]]
 

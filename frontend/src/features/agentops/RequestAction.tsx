@@ -71,10 +71,11 @@ function RequestEditor({ view, request, action, close }: {
 
 export function RequestButtons({ view, request }: { view: ProjectView; request: ReviewRequest }) {
   const [editing, edit] = useState<{ action: RequestAction; base: ReviewRequest }>()
+  const over = ['completed', 'cancelled', 'replaced'].includes(request.status)
   return <div className="flex gap-8 flex-wrap">
     {(Object.keys(actions) as RequestAction[]).map(action => {
       const permission = view.permission(request.id, action)
-      if (!permission.allowed && !permission.reason) return null
+      if (!permission.allowed && (!permission.reason || over)) return null
       return <div key={action}>
         <Button size="sm" disabled={!permission.allowed}
           onClick={() => edit({ action, base: request })}>{actions[action]}</Button>

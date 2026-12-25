@@ -14,6 +14,8 @@ except ImportError:  # The capture hook reads pinned roles with the standard lib
 from .. import csvio, file_safety
 from ..msgledger import REQUEST_PREFIX
 
+ENABLED = "mode enabled"     # why a team's record of the operator's switch was written (mode.py)
+
 COLUMNS = ("actor", "at", "operation", "request_id", "digest", "result", "changes", "reason")
 PROJECTIONS = {"Team": "teams.json", "Role": "roles.json", "ProjectSettings": "settings.json", "AgentRole": "agents.json"}
 
@@ -61,6 +63,10 @@ def expiry_notice(key):
 class Fold:
     def __init__(self):
         self.latest = {}
+        # Each current record as decoded, with the text it was made from. It serves while that very text is the
+        # latest one: a changed record has another text, so there is nothing to forget to clear.
+        # Ten months of a team of six are some 48 000 records; a process that had read them peaked at 402 MB.
+        self.records = {}
         self.history = {}
         self.versions = {}
         self.events = []
@@ -75,6 +81,9 @@ class Fold:
         self.pending_briefs = {}
         self.work_jobs = {}
         self.notified = set()
+        self.enabled = {}       # the last time team mode was turned on: each team and its record
+        self.subscribed = {}    # each subscription's place among the events, and each request's last result
+        self.finished = {}
         self.returns = {}
         self.owners = {}
         self.replacements = {}
@@ -91,6 +100,7 @@ class Fold:
             self.receipts[key] = digest, result
         successors = {}
         briefs = {}
+        enabled = {}
         for event_id, kind, record, why in decode(changes):
             key, version = record["id"], record["version"]
             records = self.latest.setdefault(kind, {})
@@ -105,6 +115,10 @@ class Fold:
             records[key] = pydantic_core.to_json(record) if pydantic_core else encode(record).encode()
             self.events.append((event_id, key, version, actor, at, why))
             self.times.setdefault(key, []).append((at, actor))
+            if kind == "Subscription" and version == 1:
+                self.subscribed[key] = len(self.events) - 1
+            if why == "result":
+                self.finished[key] = len(self.events) - 1
             if kind == "Resource":
                 revision = record.get("notification_key")
                 if (record["status"] != "review" or not revision or not record.get("expires_at")
@@ -171,9 +185,13 @@ class Fold:
                 elif (not self.expiry_notices.pop(notice, None) and not self.scan_notices.pop(notice, None)
                       and not self.seat_notices.pop(notice, None)):
                     self.notified.add(notice)
+            elif kind == "Observation" and why == ENABLED:
+                enabled[record["external_id"]] = key
             elif kind == "Observation" and record["fact"] == "coordinator_returned":
                 prefix = record["external_id"]
                 self.returns[prefix] = self.returns.get(prefix, 0) + 1
+        if enabled:
+            self.enabled = enabled      # One command is one turn of the switch.
         # Resolve against the entire command, regardless of Item / Effect order.
         for item, effect in briefs.items():
             launch = decode(self.latest.get("Item", {}).get(item, b"{}"))

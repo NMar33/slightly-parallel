@@ -57,6 +57,7 @@ const labels = new Map([
   ['change_granted', tc('change', 'permissions granted')],
   ['change_revoked', tc('change', 'permissions revoked')],
   ['change_role_assigned', tc('change', 'role assigned')],
+  ['change_imported', tc('change', 'role assigned')],
   ['change_role_changed', tc('change', 'role changed')],
   ['change_catalog', tc('change', 'catalog changed')],
   ['change_assigned', tc('change', 'assigned')],

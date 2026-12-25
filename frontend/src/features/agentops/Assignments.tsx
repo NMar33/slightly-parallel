@@ -56,7 +56,7 @@ function Assign({ member, seat, team, view, close }: Context & { seat: Seat; clo
   </ReviewModal>
 }
 
-function AllowStart({ job, member, team, view }: Context & { job: Job }) {
+export function AllowStart({ job, member, team, view }: Context & { job: Job }) {
   const state = useReview(view.project, close)
   function close() {
     state.back()
@@ -100,13 +100,13 @@ export function Jobs(context: Context) {
     {member.jobs?.map(job => {
       const begun = job.status === 'started' || !!job.startedAt
       return <div key={job.id} className="flex flex-col gap-4">
-        <span>{[job.goal, label(job.status), job.goAt && !begun && label('go_at')].filter(Boolean).join(' · ')}</span>
-        <div className="flex flex-wrap gap-4 empty:hidden">
+        <span>{[job.goal, context.team.status !== 'archived' && label(job.status), job.goAt && !begun && label('go_at')].filter(Boolean).join(' · ')}</span>
+        {context.team.status !== 'archived' && <div className="flex flex-wrap gap-4 empty:hidden">
           {!begun && !job.goAt && offers(view, job, 'go') && <AllowStart {...context} job={job} />}
           {!begun && <Button size="sm" onClick={() => ask(job)}>{t('Ask for status')}</Button>}
           {offers(view, job, 'cancel') &&
             <JobAction {...{ view, job }} action="cancel" title={t('Cancel assignment')} start={() => drop(job)} />}
-        </div>
+        </div>}
       </div>
     })}
     {dropped && <CancelJob {...context} job={dropped} close={() => drop(undefined)} />}

@@ -3,10 +3,11 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import psutil
 import pytest
 from fastapi import HTTPException
 
-from backend import clocktime, tablink, termlib
+from backend import clocktime, msgdeliver, tablink, termlib
 from backend.agentops import contract as c, registry_transfer as handoff, spawn_reconcile
 from backend.agentops.store import Store
 from backend.terminal_hub import TerminalHub
@@ -161,3 +162,132 @@ def test_the_folder_goes_over_only_after_a_confirmed_close(seat, monkeypatch):
     replace("move")
     with Store.open(seat.view.data_root, "operator", seat.view) as store:
         assert store.get(c.Workspace, place.id).writer_id == NOVA
+
+
+@pytest.fixture
+def shell(seat, monkeypatch):
+    """The agent left its CLI with /exit, and the terminal's shell stays open."""
+    kept = {"id": "t1", "backend": "tmux", "server": "42"}
+    # The terminal keeps the agent's id after the agent left.
+    row = kept | {"state": "shell", "program": "bash", "agent_id": ATLAS, "idle_shell": True, "project": "app"}
+    tabs = {"t1": kept}
+    monkeypatch.setattr(termlib, "get", lambda _root, sid, **_: tabs.get(sid))
+    monkeypatch.setattr(termlib, "close", lambda _root, sid: tabs.pop(sid))
+    monkeypatch.setattr(seat.hub, "listing", lambda *_, **__: [row] if tabs else [])
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _root: {"t1": {"pid": "42", "dead": False}})
+    here = {"why": "the program the chat ran in has quit"}
+
+    def occupant(_root, agent, pid):
+        assert (agent, pid) == (ATLAS, 42)
+        if here["why"] is None:
+            raise OSError("no process table")
+        return here["why"]
+
+    monkeypatch.setattr(msgdeliver, "occupant_why", occupant)
+    here["jobs"] = 1
+
+    class Shell:
+        def __init__(self, pid):
+            assert pid == 42
+
+        def name(self):
+            return "bash"
+
+        def children(self):
+            return list(range(here["jobs"]))
+
+    monkeypatch.setattr(psutil, "Process", Shell)
+    return SimpleNamespace(row=row, tabs=tabs, here=here)
+
+
+def stop(seat, version=1):
+    from backend.agentops import replacement
+
+    return replacement.stop(seat.view, {"project": "app", "participation_id": seat.id, "expected_version": version}, seat.hub)
+
+
+def offered(seat):
+    from backend.agentops import commands
+
+    return commands.run(seat.view, "operator", "ops_replace", {
+        "project": "app", "request_id": "look", "participation_id": seat.id, "expected_version": 1, "to": NOVA,
+        "transfer": False, "preview": True}, hub=seat.hub)["stop_agent"]
+
+
+def test_an_agent_that_left_its_open_shell_is_stopped_only_at_the_operators_word(seat, shell):
+    assert not seat.known() and offered(seat) == {"participation_id": seat.id, "version": 1}
+    assert stop(seat) == {"stopped": True}
+    assert not shell.tabs and seat.known() and offered(seat) is None
+    assert stop(seat) == {"stopped": True}  # A second press finds nothing to close.
+
+
+def test_a_close_without_a_proven_exit_is_not_a_stop(seat, shell):
+    seat.proof["exit"] = False
+    assert stop(seat) == {"stopped": False, "reason": "Stop unconfirmed", "reason_code": "stop_unconfirmed"}
+    assert not shell.tabs and not seat.known()
+
+
+def test_the_working_agent_is_stopped_at_the_operators_word(seat, shell):
+    shell.row.update(program="claude", state="working", idle_shell=False)
+    shell.here["why"] = ""
+    assert stop(seat) == {"stopped": True} and not shell.tabs
+
+
+@pytest.mark.parametrize("change", [
+    "another agent", "the operator's build", "a new chat that has not spoken", "a build beside a suspended agent",
+    "a build in the background", "no process table", "unknown program", "outside tmux", "seat changed", "changed before the close"])
+def test_nothing_is_closed_when_the_terminal_is_not_what_was_seen(seat, shell, monkeypatch, change):
+    if change == "another agent":
+        shell.row["agent_id"] = NOVA
+    if change == "the operator's build":
+        shell.row.update(program="make", state="working", idle_shell=False)
+    if change == "a new chat that has not spoken":  # The same CLI, but not the process the agent ran in.
+        shell.row.update(program="claude", state="waiting", idle_shell=False)
+    if change == "a build beside a suspended agent":
+        shell.row.update(program="make", state="working", idle_shell=False)
+        shell.here["why"] = ""
+    if change == "a build in the background":  # The same count shows a new chat over a suspended agent.
+        shell.row.update(program="claude", state="working", idle_shell=False)
+        shell.here.update(why="", jobs=2)
+    if change == "no process table":
+        shell.row.update(program="claude", state="working", idle_shell=False)
+        shell.here["why"] = None
+    if change == "unknown program":
+        shell.row.update(program="", state="unknown", idle_shell=False)
+        shell.here["why"] = ""
+    if change == "outside tmux":
+        shell.row.update(backend="plain", idle_shell=False)
+    if change == "changed before the close":
+        states = iter(["bash", "claude"])
+        monkeypatch.setattr(seat.hub, "listing", lambda *_, **__: [shell.row | {"program": next(states)}])
+    with pytest.raises(HTTPException) as refused:
+        stop(seat, 9 if change == "seat changed" else 1)
+    assert refused.value.status_code == 409 and shell.tabs and not seat.known()
+
+
+def test_a_chat_recorded_in_another_session_offers_no_stop(seat, shell):
+    seat.meta["session_ref"] = "Later"
+    assert offered(seat) is None and stop(seat)["stopped"] is False
+    assert shell.tabs
+
+
+def test_a_failed_launch_names_the_later_one_that_took_its_place(world):  # noqa: F811
+    from backend.agentops import snapshot
+
+    world.view_mtime = 1
+    world.projects = [SimpleNamespace(code="app")]
+    ids, _ = setup_team(world)
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        launch = store.add(c.Launch, "spawn", request_id="L7", project="app", team_id=store.get(c.Hub, ids["Vega"]).team_id,
+                           initiator="operator", defaults={})
+
+        def item(name, stage, **more):
+            return store.add(c.Item, "planned", launch_id=launch.id, coordinator_id="operator", parameters={}, key=name,
+                             name=name, mode="new", start="wait", hub_id=ids["Vega"], stage=stage, **more).id
+
+        failed, open_tab = item("Sirius", "failed"), item("Sirius", "failed", session_id="t7")
+        ready = item("Sirius", "ready")
+        newer, other = item("Sirius", "failed"), item("Polaris", "failed")
+    rows = {row["id"]: row for row in snapshot.read(world, "app").objects if row["type"] == "Item"}
+    assert rows[failed]["later_ready"] == ready
+    assert not [key for key in (open_tab, ready, newer, other) if "later_ready" in rows[key]]

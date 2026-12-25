@@ -27,19 +27,47 @@ def shown(root):
         return team_enabled(root)
 
 
-def pause_before_enabling(root, view, updates):
-    """Teams saved while the mode was off come back paused, so nothing starts before
-    a person looks. Runs before the setting is written: a failure in between leaves
-    paused teams under a mode that is still off."""
-    from . import contract as c
+def before_enabling(root, view, updates):
+    """What waits for each active team when the operator is about to turn the mode on, or None when they are not.
+    Counted before the setting is written: from then on the timer sends it."""
+    from collections import Counter
+
+    from . import contract as c, delivery
     from .store import Store
 
     if not updates.get(SETTING) or team_enabled(root) or not Store.exists(root):
+        return None
+    with Store.open(root, "operator", view) as store:
+        counts = Counter(team for _, team in delivery.waiting(store, None))
+        return {team.id: counts[team.id] for team in store.all(c.Team) if team.status == "active"}
+
+
+def record_enabled(root, view, waited):
+    """A team keeps the state it had. So the journal says what the switch let go, zero too."""
+    from . import contract as c
+    from .journal import ENABLED
+    from .store import Store
+
+    if waited is None:
         return
+    at = c.timestamp()
     with Store.open(root, "operator", view, write=True) as store:
-        for team in store.all(c.Team):
-            if team.status == "active":
-                store.edit(team, "mode enabled", status="paused")
+        for team, count in waited.items():
+            store.add(c.Observation, ENABLED, source="cli", at=at, external_id=team, fact=f"{ENABLED}:{count}")
+
+
+def last_enabled(store, teams):
+    """The last time the mode was turned on, for the teams on the page: what waited then and what waits now."""
+    from collections import Counter
+
+    from . import contract as c, delivery
+
+    shown = {team: store.get(c.Observation, key) for team, key in store._state.enabled.items() if team in teams}
+    if not shown:
+        return None
+    now = Counter(team for _, team in delivery.waiting(store, None))
+    return {"at": next(iter(shown.values())).at.isoformat(), "teams": [
+        {"team_id": team, "waited": int(row.fact.rpartition(":")[2]), "waiting": now[team]} for team, row in shown.items()]}
 
 
 def flags(root, project, *, store=None):

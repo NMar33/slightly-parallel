@@ -1,9 +1,12 @@
+import type { LaunchDraft } from './LaunchForm'
+import { label } from './Display'
 import { Catalog } from './Catalog'
 import { PillGroup } from '../../components/PillGroup'
 import { useEffect, useState } from 'react'
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Confirm } from '../../components/Confirm'
 import { PageHeader } from '../../components/PageHeader'
+import { Button } from '../../components/primitives/Button'
 import { Switch } from '../../components/Switch'
 import { FIELD } from '../../components/ui'
 import { EmptyState } from '../../components/states/EmptyState'
@@ -11,22 +14,30 @@ import { PageGuide } from '../visions/parts'
 import { api, qk } from '../../lib/api'
 import { SETTINGS_QUERY_KEY, saveSettings } from '../../lib/settings'
 import { showTerminal } from '../../lib/terminal'
-import { t } from '../../i18n/scope/aqua'
+import { t, tc } from '../../i18n/scope/aqua'
 import { MODE, projectQuery, useProjectView } from './snapshot'
+import { ModeTurnedOn } from './Activity'
 import { Search, type Found } from './Search'
 import { TeamGraph } from './TeamGraph'
 import { TeamActions } from './TeamActions'
+import type { TeamView } from './view'
+
+const archived = (team: TeamView) => team.status === 'archived'
 
 export default function AgentOpsPage() {
   const client = useQueryClient()
   const projects = useQuery({ queryKey: qk.snapshot(), queryFn: ({ signal }) => api.snapshot(signal) })
   const [selected, select] = useState('')
   const [teamId, pick] = useState('')
+  // An archived team opens only when it is asked for, so the one just archived folds away too.
+  const [reopened, reopen] = useState('')
   const codes = projects.data?.projects.map(p => p.code) ?? []
   const project = codes.includes(selected) ? selected : codes[0] ?? ''
   const [section, navigate] = useState('teams')
   const [overview, watch] = useState(false)
   const [target, aim] = useState<Found>()
+  const [left, keep] = useState<LaunchDraft>()
+  const [adding, add] = useState(0)
   const standalone = section === 'settings' || section === 'registry'
   const { mode, view, error } = useProjectView(project, standalone, overview)
   const active = mode === true || standalone ? section : ''
@@ -41,7 +52,7 @@ export default function AgentOpsPage() {
   })) : [] })
   const unchecked = previews.findIndex(q => Math.max(q.dataUpdatedAt, q.errorUpdatedAt) < review)
   if (unchecked > turn) take(unchecked)
-  const pending = new Map(previews.flatMap(q => q.data?.pending.map(row => [row.id, row.label] as const) ?? []))
+  const pending = new Map(previews.flatMap(q => q.data?.pending.map(row => [row.id, row.name + ' · ' + label(row.status)] as const) ?? []))
   const change = useMutation({
     mutationFn: async (enabled: boolean) => {
       // Turning off waits for no read, and a slow one must not hold the browser's connections.
@@ -54,7 +65,7 @@ export default function AgentOpsPage() {
       if (enabled) void client.invalidateQueries({ queryKey: ['agentops'] })
     },
   })
-  const team = view?.teams.find(team => team.id === teamId) ?? view?.teams[0]
+  const team = view?.teams.find(team => team.id === teamId && (!archived(team) || team.id === reopened)) ?? view?.teams.find(item => !archived(item))
   const shown = team?.id
   useEffect(() => {
     if (!target?.hub || shown !== target.team.id) return
@@ -97,14 +108,21 @@ export default function AgentOpsPage() {
       {view && (standalone || (mode === true && view.enabled)) && <>
         {(active === 'teams' || (team && ['models', 'types'].includes(active))) && (
           team ? <select className={FIELD} aria-label={t('Team')} value={team.id} onChange={e => pick(e.target.value)}>
-            {view.teams.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            {view.teams.filter(item => !archived(item) || item.id === team.id).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select> : <EmptyState title={t('No teams yet')} subtitle={t('Start with an existing agent or create a team.')} />)}
         {active !== 'teams'
           ? <Catalog key={JSON.stringify([project, team?.id, active])} section={active} view={view} team={team} />
           : <>
-              <Search key={project} view={view} open={row => { pick(row.team.id); aim(row) }} />
-              <TeamActions key={JSON.stringify(['actions', project, team?.id])} view={view} team={team} pick={pick} />
-              {team && <TeamGraph key={JSON.stringify(['graph', project, team.id])} view={view} team={team} open={showTerminal} watch={watch} />}
+              <Search key={project} view={view} open={row => { pick(row.team.id); reopen(row.team.id); aim(row) }} />
+              <TeamActions key={JSON.stringify(['actions', project, team?.id])} view={view} team={team} pick={pick} adding={adding} left={left} keep={keep} />
+              <ModeTurnedOn view={view} />
+              {view.teams.some(archived) && <details className="text-13">
+                <summary className="cursor-pointer">{tc('section', 'Archive')} · {view.teams.filter(archived).length}</summary>
+                {view.teams.filter(archived).map(item => <div key={item.id}>
+                  <Button variant="link" size="bare" onClick={() => { pick(item.id); reopen(item.id) }}>{item.name}</Button></div>)}
+              </details>}
+              {team && <TeamGraph key={JSON.stringify(['graph', project, team.id])} view={view} team={team} open={showTerminal} watch={watch}
+                add={view.permission('project', 'add_current').allowed ? () => add(n => n + 1) : undefined} />}
           </>}
       </>}
     </div>

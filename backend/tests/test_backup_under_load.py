@@ -25,7 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -46,13 +46,13 @@ SESSION = "10ad0000-0000-4000-8000-00000000b4c0"
 
 
 class Server:
-    def __init__(self, root: Path, tmp: Path) -> None:
+    def __init__(self, root: Path, tmp: Path, argv: Sequence[str] = ("-m", "backend.server")) -> None:
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         env = {**os.environ, "SP_DATA_ROOT": str(root), "SP_PORT": str(self.port), "SP_SANDBOX": "1",
                "SP_EXAMPLES": "0", "SP_LOG_DIR": str(tmp / "logs"), "SP_BACKUP_ROOT": str(tmp / "backups")}
         with open(tmp / "server.log", "w", encoding="utf-8") as log:
-            self.proc = subprocess.Popen([sys.executable, "-m", "backend.server"], cwd=BACKEND, env=env,
+            self.proc = subprocess.Popen([sys.executable, *argv], cwd=BACKEND, env=env,
                                          stdout=log, stderr=subprocess.STDOUT)
         for _ in range(240):
             if self.proc.poll() is not None:

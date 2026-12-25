@@ -1,9 +1,12 @@
 """A team's finished work stays in the journal. What a reader pays must grow with it evenly, never with its square.
 
 One piece of work reviewed in two rounds leaves 28 events. A team of six does some 500 in a month: read with the
-square of that, a page would have taken seconds. Records decoded are counted: the number is the same on every machine."""
+square of that, a page would have taken seconds. Records are counted: the number is the same on every machine."""
 import json
 import sys
+
+import pytest
+from pydantic import ValidationError
 
 from backend.agentops import commands, contract as c, delivery, snapshot
 from backend.agentops.store import Store
@@ -45,19 +48,20 @@ def finish(view, first, last):
                 store.edit(job, "completed", status="completed", result="Done")
 
 
-def decoded(run):
-    count = 0
+def cost(run):
+    """Records decoded, and records handed out. The second tells of a walk through all of them for each request."""
+    count = {"model_validate_json": 0, "_decoded": 0}
 
     def seen(frame, event, _):
-        nonlocal count
-        count += event == "call" and frame.f_code.co_name == "model_validate_json"
+        if event == "call" and frame.f_code.co_name in count:
+            count[frame.f_code.co_name] += 1
 
     sys.setprofile(seen)
     try:
         run()
     finally:
         sys.setprofile(None)
-    return count
+    return tuple(count.values())
 
 
 def replacement(view):
@@ -93,8 +97,54 @@ def test_the_next_works_cost_what_the_last_ones_did(world):  # noqa: F811
             delivery.retry(view)
         for name, read in READERS.items():
             read(view)
-            prices[name].append(decoded(lambda read=read: read(view)))
-    for name, (few, more, most) in prices.items():
-        print(f"PRICE {name}: {few} {more} {most}, {(most - more) / 90:.1f} records for each work")
+            prices[name].append(cost(lambda read=read: read(view)))
+    for name, costs in prices.items():
+        (few, more, most), again = [handed for _, handed in costs], [decoded for decoded, _ in costs]
+        print(f"PRICE {name}: {few} {more} {most}, {(most - more) / 90:.1f} records for each work, decoded {again}")
         assert most - more == more - few, (name, few, more, most)
-        assert most - more <= 90 * 40, f"{name} decodes {(most - more) / 90:.0f} records for each work"
+        assert most - more <= 90 * 40, f"{name} goes through {(most - more) / 90:.0f} records for each work"
+        assert not any(again), f"{name} decodes again what has not changed"
+    with Store.open(view.data_root, "operator", view) as store:
+        kept, latest = store._state.records, store._state.latest
+        assert len(kept) > 1000
+        for key, (text, record) in kept.items():
+            assert latest[type(record).__name__][key] is text
+            assert type(record).model_validate_json(text) == record, "a reader changed a shared record"
+
+
+def test_a_changed_record_is_decoded_anew_and_an_unwritten_one_is_seen_by_its_writer_alone(world):  # noqa: F811
+    setup_team(world)
+
+    def name():
+        with Store.open(world.data_root, "operator", world) as store:
+            return store.all(c.Team)[0].name
+
+    assert [name(), name()] == ["Atlas", "Atlas"]
+    with pytest.raises(RuntimeError, match="stop"), Store.open(world.data_root, "operator", world, write=True) as store:
+        store.edit(store.all(c.Team)[0], "renamed", name="Lost")
+        assert store.all(c.Team)[0].name == store.get(c.Team, store.all(c.Team)[0].id).name == "Lost"
+        raise RuntimeError("stop")
+    assert name() == "Atlas"
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        old = store.edit(store.all(c.Team)[0], "renamed", name="Sol")
+    assert name() == "Sol"
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Team, old.id).name == "Sol"
+        assert store.get(c.Team, old.id, old.version - 1).name == "Atlas"
+
+
+def test_a_shared_record_refuses_a_change_in_place(world):  # noqa: F811
+    """One reader's change would reach every other reader, and no journal would know of it."""
+    setup_team(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        store.all(c.Team)
+        team, = store.all(c.Team)
+        rule, = store.all(c.ConnectionType)
+    for change in (lambda: team.projects.append("site"), lambda: team.projects.__setitem__(0, "site"),
+                   lambda: team.model_defaults.update(model="x"), lambda: setattr(team, "name", "Sol"),
+                   lambda: setattr(rule, "purpose", "x")):
+        with pytest.raises((TypeError, ValidationError)):
+            change()
+    mine = team.model_copy(deep=True)
+    mine.projects.append("site")
+    assert team.projects == ["app"] and mine.projects == ["app", "site"]

@@ -102,6 +102,7 @@ def disconnect(store, key, hubs, pending):
 
 
 def notices(store, project):
+    """``(key, project, agent, text, team)``. Without an agent it is a fact for the journal, not a message."""
     state = store._state
     for notice, (key, version) in state.seat_notices.items():
         seat = store.get(c.Participation, key, version)
@@ -112,9 +113,9 @@ def notices(store, project):
         if not scope or project and project != scope or team.status == "archived":
             continue
         if seat.left_at:
-            yield notice, scope, seat.agent_id, f"{hub.id}: participation ended. Stop work at this seat."
+            yield notice, scope, seat.agent_id, f"{hub.id}: participation ended. Stop work at this seat.", team.id
         elif pool.valid(store, scope, store.get(c.Participation, key)):
-            yield notice, scope, seat.agent_id, f"{hub.id}: participation transferred to you. Wait for instructions."
+            yield notice, scope, seat.agent_id, f"{hub.id}: participation transferred to you. Wait for instructions.", team.id
     for request in store.all(c.Request):
         if request.status != "cancelled" or request.reason != "Team archived":
             continue
@@ -130,7 +131,7 @@ def notices(store, project):
                 continue
             target, _ = pool.recipient(store, work.project, hub, request)
             if target:
-                yield key, work.project, target.agent_id, f"{request.id} cancelled. Team archived."
+                yield key, work.project, target.agent_id, f"{request.id} cancelled. Team archived.", hub.team_id
     for hub, team in pool.coordinating_hubs(store):
         if not hub.manager_id:
             continue
@@ -149,19 +150,19 @@ def notices(store, project):
                 key += f":{count}"
                 if key in state.notified:
                     if occupied:
-                        yield prefix, scope, None, "coordinator_returned"
+                        yield prefix, scope, None, "coordinator_returned", team.id
                     continue
                 if occupied:
                     continue
                 recipients = pool.eligible(store, scope, manager)
                 if recipients:
-                    yield key, scope, recipients[0].agent_id, f"{hub.id}: coordinator unavailable. Choose a replacement."
+                    yield key, scope, recipients[0].agent_id, f"{hub.id}: coordinator unavailable. Choose a replacement.", team.id
 
 
 def notify(store, project):
     from itertools import islice
 
-    for key, scope, target, text in islice(notices(store, project), 100):
+    for key, scope, target, text, _ in islice(notices(store, project), 100):
         if target is None:
             store.add(c.Observation, text, source="timer", at=c.timestamp(), external_id=key, fact=text)
             continue

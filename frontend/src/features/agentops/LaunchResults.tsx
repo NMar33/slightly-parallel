@@ -43,7 +43,8 @@ export function RetryItem({ item, view, team }: Context & { item: LaunchItem }) 
   const path = String(workspace?.path ?? '')
   const editable = !checking && ['worktree', 'directory'].includes(String(workspace?.type)) &&
     ['workspace', 'worktree', 'directory'].includes(item.failed_step ?? '')
-  const otherCli = item.failure === 'cli_unavailable' || item.reason_code === 'cli_unavailable'
+  // Later than the first check the server takes the launch only as it was.
+  const otherCli = item.failed_step === 'preflight' && (item.failure === 'cli_unavailable' || item.reason_code === 'cli_unavailable')
   const cli = String(item.parameters?.cli ?? '')
   const changed = draft && draft.version !== item.version
   function submit() {
@@ -53,7 +54,12 @@ export function RetryItem({ item, view, team }: Context & { item: LaunchItem }) 
     delete spec.model_source
     delete spec.context_reason
     if (spec.tier) delete spec.model
-    if (otherCli) spec.cli = draft.cli.trim()
+    if (otherCli && draft.cli.trim() !== cli) {
+      spec.cli = draft.cli.trim()
+      // They were chosen for the other CLI, which would refuse them.
+      delete spec.model
+      delete spec.reasoning
+    }
     if (editable) spec.workspace = { ...workspace, path: draft.path.trim() }
     command.mutate({ op: 'ops_spawn', body: {
       team_id: team.id, retry: item.id, expected_version: draft.version, items: [spec],

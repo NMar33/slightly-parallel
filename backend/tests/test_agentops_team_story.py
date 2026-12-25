@@ -9,9 +9,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import agent_roles, app_settings, mcp, termlib
+from backend import agent_roles, app_settings, mcp, msgledger, termlib
 from backend.agentops import contract as c
-from backend.agentops import spawn
+from backend.agentops import delivery, lifecycle, mode, spawn
 from backend.agentops.store import Store
 from backend.agentops.workspace import git
 from backend.server import create_app, operator_cookie
@@ -252,6 +252,76 @@ def test_story(story):
     e.start()
     assert e.objects() == archived
     passed("7 archive is readable and cannot be resumed; the state was rebuilt from the journal alone")
+
+
+def test_the_switch_keeps_every_team_as_it_was(story):
+    """The operator turns the mode off and on. A team works on or stays paused, what waited leaves, and the page
+    says what the switch let go. Nobody is launched without the right to it."""
+    e = story
+
+    def switch(on):
+        answer = e.client.post("/api/settings", json={"values": {agent_roles.SETTING: on}})
+        assert answer.status_code == 200, answer.text
+
+    def create(name):
+        graph = e.http("ops_graph", name=name, changes=[
+            {"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Lead"},
+            {"op": "join", "hub_id": "lead", "to": ATLAS},
+            {"op": "hub", "key": "work", "purpose": "work", "name": "Work", "manager_id": "lead"},
+            {"op": "join", "hub_id": "work", "to": NOVA}])
+        return graph["team_id"], graph["ids"]
+
+    def enabled():
+        found = e.http("ops_read")["mode_enabled"]
+        assert e.http("ops_read", overview=True)["mode_enabled"] == found
+        assert e.agent(ATLAS, "Atlas", "ops_read")["mode_enabled"] is None
+        return found and {row["team_id"]: (row["waited"], row["waiting"]) for row in found["teams"]}
+
+    def told():
+        return [row["text"] for row in msgledger.read_rows(e.root) if row["to_agent"] == NOVA]
+
+    switch(True)
+    assert enabled() is None
+    works, ids = create("Atlas")
+    assert e.team(works)["status"] == "active"
+    with pytest.raises(mcp.ApiError, match="^403: An active spawn grant is required$"):
+        e.agent(ATLAS, "Atlas", "ops_spawn", team_id=works, items=[
+            {"key": "v", "name": "Vega", "hub_id": ids["work"], "role_id": "worker", "mode": "new", "cli": "codex",
+             "start": "go", "workspace": {"type": "project"}}])
+    paused, _ = create("Paused")
+    e.http("ops_team", action="pause", team_id=paused, expected_version=e.team(paused)["version"])
+    switch(False)
+    switch(True)
+    assert (e.team(works)["status"], e.team(paused)["status"]) == ("active", "paused")
+    assert enabled() == {works: (0, 0)}, "nothing waited, and that is said"
+    e.monkeypatch.setattr(c, "timestamp", lambda at=c.timestamp(): at)     # Every later switch within one second.
+    passed("10 a new team works at once, launches nobody without the right, and the switch keeps both teams")
+
+    seat, = (r for r in e.objects().values() if r["type"] == "Participation" and r["agent_id"] == NOVA and r["hub_id"] == ids["work"])
+    before = told()
+    with e.monkeypatch.context() as patch:
+        # The server stops between the command and its message.
+        patch.setattr(lifecycle, "record", lambda *a, **k: (_ for _ in ()).throw(OSError("lost")))
+        e.client.post("/api/agentops/ops_work", json={"project": "app", "request_id": "lost", "action": "create",
+                                                      "participation_id": seat["id"], "goal": "Search", "start": "go"})
+    switch(False)
+    delivery.retry(e.app.state.store)
+    assert told() == before, "nothing leaves while the mode is off"
+    switch(True)
+    assert enabled() == {works: (1, 1)}
+    delivery.retry(e.app.state.store)
+    assert len(told()) == len(before) + 1 and "Search" in told()[-1]
+    assert enabled() == {works: (1, 0)}
+    e.stop()
+    e.start()
+    assert enabled() == {works: (1, 0)}
+    passed("11 one assignment waited, left after the switch, and the page still says so after a restart")
+
+    switch(False)
+    e.monkeypatch.setattr(mode, "record_enabled", lambda *_: (_ for _ in ()).throw(OSError("disk")))
+    switch(True)
+    assert e.team(works)["status"] == "active" and enabled() == {works: (1, 0)}
+    passed("12 a trace that cannot be written does not hold the switch")
 
 
 def test_mirror(story):

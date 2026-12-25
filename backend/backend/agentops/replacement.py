@@ -6,10 +6,14 @@ from fastapi import HTTPException
 from .. import msgdeliver, termlib
 from . import access, mode, permissions, pool, reasons, requests, roles
 from . import contract as c
+from .registry_transfer import chat_of
+from .terminal_cwd import occupied_pane
 from .store import refuse
 
 
 def terminal_id(store, seat):
+    """The terminal whose input a replacement freezes. A helper's counts here too: without it nothing would
+    be frozen. ``tab`` leaves helpers out, for theirs is never closed."""
     meta = msgdeliver.chat_meta(store.view_store.data_root, seat.agent_id)
     if (meta and meta.get("agent_id") == seat.agent_id and meta.get("session_ref") == seat.session_ref):
         return meta.get("terminal")
@@ -33,6 +37,75 @@ def presence(root, hub, seat, seen=None):
         except (HTTPException, OSError, RuntimeError, ValueError):
             pass
     return {"session_stopped": ended, "stop_reason": why, **reasons.named("stop_reason", why)}
+
+
+def tab(root, seat):
+    """The terminal this participant's chat is recorded in, while Slightly Parallel still keeps it."""
+    meta = chat_of(root, seat) or {}
+    return termlib.get(root, str(meta.get("terminal") or ""))
+
+
+def nothing_beside(pane_pid):
+    """A pane's shell runs one job only: no build in the background, no second chat over a suspended one.
+    A pane without a shell is the agent's program itself."""
+    import psutil
+
+    shell = psutil.Process(pane_pid)
+    return shell.name().lstrip("-") not in termlib.SHELLS or len(shell.children()) == 1
+
+
+def closable(root, row, seat):
+    """Whether closing this terminal is proven to end nothing but the participant.
+
+    True for a terminal where nothing runs, for an idle shell, and for the very program the participant's
+    hooks ran in when the shell runs nothing beside it. A terminal keeps the agent's id after the agent left, so the id proves nothing: the
+    operator may have started a build there, or a new chat that has not spoken yet. What cannot be read
+    is not proven. A typed but unsent line does not count, as it does in «Close unneeded» (closeList.ts):
+    there the program picks the tabs, here the operator names one and is warned."""
+    if row["state"] in ("ended", "asleep"):
+        return True
+    if row.get("backend") != "tmux":
+        return False
+    if row.get("idle_shell") is True:
+        return True
+    try:
+        cli = (chat_of(root, seat) or {}).get("tool") or ""
+        if not termlib.live_agent_program(row.get("program"), row["state"], seat.agent_id, cli=cli):
+            return False
+        pid = occupied_pane(root, row["id"], seat.agent_id)
+        return pid is not None and nothing_beside(pid)
+    except Exception:  # noqa: BLE001 — a process table that cannot be read proves nothing
+        return False
+
+
+def stop(view, data, hub):
+    """Close the participant's terminal at the operator's word, then say whether the exit is proven.
+
+    The terminal is found here, never named by the page. A program the agent detached from its terminal
+    is not seen by this check, nor by any other."""
+    from .registry_transfer import last_seen, stopped
+    from .store import Store
+
+    root, project = view.data_root, data["project"]
+    with Store.open(root, "operator", view) as store:
+        seat = store.get(c.Participation, data["participation_id"])
+        authorize(store, project, seat)
+        store.expect(seat, data.get("expected_version"))
+    if kept := tab(root, seat):
+        sid = kept["id"]
+        row = hub.listed(root, sid, fresh_links=True)
+        if row.get("agent_id") not in (None, "", seat.agent_id):
+            refuse(c.ErrorCode.OCCUPIED, "Another agent works in this terminal", 409)
+        if not closable(root, row, seat):
+            refuse(c.ErrorCode.OCCUPIED, "Another program runs in this terminal", 409)
+        # The hub compares these again under the terminal's lock and records a confirmed exit.
+        hub.close(root, sid, expected={key: row[key] for key in ("state", "program", "agent_id", "idle_shell")})
+    with Store.open(root, "operator", view) as store:
+        seen = last_seen(store, seat)
+    if stopped(root, hub, seat, (chat_of(root, seat) or {}).get("project"), seen):
+        return {"stopped": True}
+    why = reasons.text("stop_unconfirmed")
+    return {"stopped": False, "reason": why, **reasons.of(why)}
 
 
 def drop_copy_advice(preview):

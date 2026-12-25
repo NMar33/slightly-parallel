@@ -1,15 +1,17 @@
 import { known, label, placeLabel, replacementLabel, Revision, localTime, Stamp } from './Display'
 import { useState, type ReactNode } from 'react'
-import { t } from '../../i18n/scope/aqua'
+import { t, tn } from '../../i18n/scope/aqua'
 import { Button } from '../../components/primitives/Button'
 import { TH } from '../../components/ui'
 import { waitAge, waitingCount, waitingReason, type WaitingMessage } from '../../lib/waitingMessages'
+import { DAY_MS } from '../../utils/dateUtils'
 import { duration } from '../../utils/format'
 import { STALL_WORD, stallFor, stallLine } from '../terminal/stall'
 import { Jobs } from './Assignments'
+import { Intake } from './Availability'
 import { MessageAgent } from './MessageAgent'
-import { memberGroups } from './graphData'
-import type { Member, Overview, ProjectView, TeamView, Wait } from './view'
+import { memberGroups, agentName } from './graphData'
+import type { HubView, Member, Overview, ProjectView, TeamView, Wait } from './view'
 import type { ReviewRequest } from './graphData'
 
 export function requestStatus(r: ReviewRequest) {
@@ -19,16 +21,39 @@ export function requestStatus(r: ReviewRequest) {
   return label(r.status)
 }
 
-export function Queue({ view, hub }: { view: ProjectView; hub: string }) {
-  const open = view.graph.requests.filter(r => r.to === hub && ['queued', 'assigned', 'handover'].includes(r.status))
+/** What turning team mode on let go. A day later it is said only while something waits. Left is not the same as read. */
+export function ModeTurnedOn({ view }: { view: ProjectView }) {
+  const { at, teams } = view.modeEnabled ?? {}
+  if (!at || !teams) return null
+  const waited = teams.reduce((sum, row) => sum + row.waited, 0)
+  const waiting = teams.reduce((sum, row) => sum + row.waiting, 0)
+  if (!waiting && Date.now() - Date.parse(at) > DAY_MS) return null
+  const share = teams.filter(row => row.waited)
+    .map(row => `${view.teams.find(team => team.id === row.team_id)?.name ?? row.team_id} ${row.waited}`).join(', ')
+  return <p className="m-0 text-12 text-secondary break-words">
+    {t('Team mode turned on')} <Stamp at={at} /> · {waited ? tn(waited, '{n} was waiting', '{n} were waiting') + ': ' + share : t('nothing was waiting')}
+    {!!waiting && ' · ' + tn(waiting, '{n} waiting now', '{n} waiting now')}
+  </p>
+}
+
+export function Queue({ view, team, hub }: { view: ProjectView; team: TeamView; hub: HubView }) {
+  const open = view.graph.requests.filter(r => r.to === hub.id && ['queued', 'assigned', 'handover'].includes(r.status))
   if (!open.length) return null
-  return <details className="text-12 break-words">
+  // A full critic frees up by itself. A hub where nobody takes requests waits for the operator.
+  const stuck = open.some(r => r.status === 'queued' && r.code === 'no_available_participant')
+    && !hub.members.some(m => m.availability === 'available')
+  return <details className="text-12 break-words" open={stuck}>
     <summary className="cursor-pointer">{t('Queue')} · {open.length}</summary>
-    {open.map(r => <p key={r.id}>{r.author === 'operator' ? label('operator') : r.author} · {requestStatus(r)}
+    {open.map(r => <p key={r.id}>{r.author === 'operator' ? label('operator') : agentName(view, r.author)} · {requestStatus(r)}
       {r.round && ' · R' + r.round}{r.why && ' · ' + r.why}
-      {r.attempts.filter(a => a.status !== 'closed').map(a => <span key={a.id}> · {a.executor} · {label(a.status)}</span>)}
+      {r.attempts.filter(a => a.status !== 'closed').map(a => <span key={a.id}> · {agentName(view, a.executor)} · {label(a.status)}</span>)}
       <code className="block text-11 text-tertiary">{r.id}</code>
     </p>)}
+    {stuck && <div className="flex flex-col gap-4 mt-4">
+      <p role="status">{t('Nobody in this hub takes requests.')}</p>
+      {view.permission(team.id, 'ops_graph').allowed && hub.members.map(member => member.seat &&
+        <Intake key={member.id} {...{ member, team, view }} seat={member.seat} named />)}
+    </div>}
   </details>
 }
 

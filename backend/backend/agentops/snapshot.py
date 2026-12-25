@@ -173,12 +173,17 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
                 states[agent] = c.State(status=job.status, source="agent", at=when)
 
         objects = summarize(store, operator_objects(store, records), actions)
+        later = later_ready(store, items)
+        for obj in objects:
+            if obj["id"] in later:
+                obj["later_ready"] = later[obj["id"]]
         scan = registry_read.project_records(store, project, objects, actions) if registry else None
         for obj in objects:
             if obj.get("type") == "Hub" and obj["id"] in vacant:
                 obj["vacant_seats"] = vacant[obj["id"]]
         cursor = store.cursor
         facts = Overview(store, project, seats, hubs) if overview else None
+        enabled = mode.last_enabled(store, teams)       # The operator's page: an agent is answered by commands.read_own.
     spawn_reconcile.terminals(root, terminal_hub, project, items, objects, actions)
     if facts:
         facts.complete(view, objects)
@@ -201,12 +206,25 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
                       version=teams[team_id].version if team_id else max(1, cursor), cursor=cursor,
                       agents=list(agents.values()), sessions=sessions, actions=actions, states=states,
 
-                      objects=objects, scan=scan)
+                      objects=objects, scan=scan, mode_enabled=enabled)
 
 
 def wire(record) -> c.Fields:
     untaken = {"untaken": record.status in c.UNTAKEN} if isinstance(record, c.Assignment) else {}
     return {"type": type(record).__name__, **c.public(record), **saved_reason(record), **untaken}
+
+
+def later_ready(store, items):
+    """For a failed launch, the later one of the same hub and name that became ready. One that still has
+    its terminal or waits to be reconciled may hide a live agent, so it never gets this."""
+    ready = [item for item in items if item.stage == "ready"]
+    failed = [item for item in items if item.stage == "failed" and not item.session_id and not item.reconciliation
+              and any((item.hub_id, item.name) == (r.hub_id, r.name) for r in ready)]
+    if not failed:
+        return {}
+    order = pool.creation_order(store)
+    return {item.id: r.id for item in failed for r in ready
+            if (item.hub_id, item.name) == (r.hub_id, r.name) and order[r.id] > order[item.id]}
 
 
 def saved_reason(record):

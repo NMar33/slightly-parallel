@@ -8,7 +8,7 @@ import type { Member, ProjectView, Seat, TeamView } from './view'
 type Context = { member: Member; team: TeamView; view: ProjectView }
 
 /** The server hands the queue out only to participants marked available. */
-function Intake({ member, seat, team, view }: Context & { seat: Seat }) {
+export function Intake({ member, seat, team, view, named }: Context & { seat: Seat; named?: boolean }) {
   const state = useReview(view.project, close)
   function close() {
     state.back()
@@ -21,7 +21,7 @@ function Intake({ member, seat, team, view }: Context & { seat: Seat }) {
       onClick={() => state.review({ op: 'ops_graph', body: { team_id: team.id, expected_version: team.version, changes: [{
         op: 'availability', participation_id: seat.id, expected_version: seat.version,
         availability: stop ? 'busy' : 'available',
-      }] } })}>{title}</Button>
+      }] } })}>{title}{named && ' · ' + member.name}</Button>
     {state.edit && <ReviewModal {...{ view, team, state, close }} label={title}
       heading={<h2>{title} · {member.name} · {team.name}</h2>}>{null}</ReviewModal>}
   </>

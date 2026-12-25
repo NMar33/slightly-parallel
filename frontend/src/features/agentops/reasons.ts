@@ -18,6 +18,8 @@ export const REASONS: Record<string, (values: Args) => string> = {
   already_participating: () => t('Already participating'),
   already_registered_use_existing: () => t('Already registered. Use the existing environment.'),
   antigravity_outside_project: () => t('Antigravity cannot connect to Slightly Parallel outside the project folder'),
+  another_agent_terminal: () => t('Another agent works in this terminal'),
+  another_program_terminal: () => t('Another program runs in this terminal'),
   another_writer: () => t('Another writer'),
   assign_responsible_coordinator: () => t('Assign a responsible coordinator first'),
   assign_suitable_workspace_go: () => t('Assign a suitable workspace before go'),

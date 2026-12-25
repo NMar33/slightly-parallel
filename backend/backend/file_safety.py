@@ -137,11 +137,13 @@ def file_number(found: os.stat_result) -> tuple[int, int]:
     return (0 if os.name == "nt" else found.st_dev, found.st_ino)
 
 
-def file_stamp(path: Path, *, include_ctime: bool = False) -> tuple[int, ...]:
+def file_stamp(path: Path, *, include_ctime: bool = False, include_device: bool = False) -> tuple[int, ...]:
     """One stat per cache check. Callers decide which errors mean missing."""
     st = path.stat()
-    base = (st.st_size, st.st_mtime_ns, st.st_ino)
-    return (*base, st.st_ctime_ns) if include_ctime else base
+    stamp = (st.st_size, st.st_mtime_ns, st.st_ino)
+    if include_ctime:
+        stamp = (*stamp, st.st_ctime_ns)
+    return (*stamp, st.st_dev) if include_device else stamp   # both sides are from stat: no file_number
 
 
 #: Written twice within one tick of the disk's clock, a file may keep its stamp. The coarsest

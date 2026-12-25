@@ -40,6 +40,8 @@ interface Impact extends Result {
   workspace?: { id: string; writer?: string; owned: string[]; shared: string[] } | null
   workspace_check?: WorkspaceCheck
   awaiting_acceptance?: boolean
+  /** The seat whose terminal can be closed from here, while its agent is not proven to have stopped. */
+  stop_agent?: { participation_id: string; version: number } | null
 }
 
 const statuses = { pause: 'paused', resume: 'active', archive: 'archived' }

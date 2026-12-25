@@ -9,6 +9,8 @@
   "Already allowed to start": "Старт уже разрешён",
   "Already participating": "Агент уже участвует",
   "Already registered. Use the existing environment.": "Среда уже записана. Используйте её.",
+  "Another agent works in this terminal": "В этой вкладке работает другой агент",
+  "Another program runs in this terminal": "В этой вкладке работает другая программа",
   "Another writer": "Здесь уже пишет другой агент",
   "Antigravity cannot connect to Slightly Parallel outside the project folder": "Antigravity не может подключиться к Slightly Parallel вне каталога проекта",
   "Assign a responsible coordinator first": "Сначала назначьте ответственного координатора",

@@ -541,6 +541,17 @@ jobs:
         run: |
           python -m pytest -q -rs -o addopts="" --junitxml=real-codex.xml tests/test_real_codex.py
           python ../scripts/ci/check_skips.py real-codex.xml --one-passed
+      # A coordinator launches both CLIs in tmux, in each kind of workspace, and
+      # answers what they ask. A skipped case fails the count, never passes.
+      - name: "AgentOps: real Claude Code and Codex are launched and take their assignments (Linux, tmux; no tokens)"
+        if: ${{ !inputs.expect_failure && runner.os == 'Linux' }}
+        timeout-minutes: 10
+        env:
+          SP_REAL_CODEX: "1"
+        run: |
+          sudo apt-get install -y -qq tmux
+          python -m pytest -q -rs -s -o addopts="" --durations=0 --junitxml=real-agentops.xml tests/test_real_agentops.py
+          python ../scripts/ci/check_skips.py real-agentops.xml --minimum 9
 
   interactive-cli:
     name: Interactive agent (${{ matrix.cli }}, ${{ matrix.os }}${{ matrix.drive_trust && ', trust dialog' || '' }})

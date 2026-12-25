@@ -55,7 +55,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, route_table, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
 from . import chatstore
@@ -1969,11 +1969,15 @@ def _register_routers(app: FastAPI) -> None:
     # The terminal is always routed and answers only while it is switched on
     # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
     # made here and handed to Slightly Parallel's own pages (routers/terminal.py).
-    app.include_router(terminal.build_router(app))
+    terminal_router = terminal.build_router(app)
+    app.include_router(terminal_router)
     # The terminal's own log (termlog.py): answers whether the terminal is on or not.
     app.include_router(termlog_routes.router)
     # The window's tab strip (termwin.py): titles, chat facts, the "+" menu's reads.
     app.include_router(termwin_routes.router)
+    # Every router above but the terminal's is a module object, the same for every app:
+    # from the second app of a process on, their built routes are shared.
+    route_table.build_module_routes_once(app, own_routers=(terminal_router,))
 
 
 @request_profile.start_job

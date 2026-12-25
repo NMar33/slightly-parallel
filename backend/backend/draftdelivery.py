@@ -46,6 +46,9 @@ class AutomaticRestore:
 
 _automatic: dict[tuple[Path, str], AutomaticRestore] = {}
 _editors: dict[tuple[Path, str], tuple[int, tuple[str, ...], float]] = {}
+_refused: dict[tuple[Path, str], tuple[int, str, float]] = {}
+#: An editor that refused a draft for its text is not opened on it again for this long.
+REFUSED_PAUSE_S = 600.0
 
 
 def pane_identity(pane: dict[str, str]) -> tuple[str, ...]:
@@ -71,6 +74,29 @@ def editor_idle_seconds(root: Path, sid: str, revision: int, pane: dict[str, str
 
 def observe_editor(root: Path, sid: str, revision: int, pane: dict[str, str], wait: int) -> bool:
     return editor_idle_seconds(root, sid, revision, pane) >= wait
+
+
+def refuse_editor(root: Path, sid: str, revision: int, launch: str) -> None:
+    """The editor may not take the text of this draft: see ``editor_refused``."""
+    with _lock:
+        _refused[root, sid] = revision, launch, time.monotonic()
+
+
+def editor_refused(root: Path, sid: str, revision: int, launch: str) -> bool:
+    """Did an editor of this ``launch`` of the tool refuse this draft a short
+    while ago? Not told by the frame, as ``editor_idle_seconds`` is: a window's
+    size changes it, and Antigravity draws the draft anew after each editor."""
+    with _lock:
+        refused = _refused.get((root, sid))
+    return refused is not None and refused[:2] == (revision, launch) and time.monotonic() - refused[2] < REFUSED_PAUSE_S
+
+
+def forget_refused_editor(root: Path, sid: str) -> None:
+    """The field was seen empty, or SP emptied it: what stands in it next is
+    another draft. Not told by ``_clear_draft_stuck``: each new frame calls
+    that, and Antigravity draws the draft anew after each editor."""
+    with _lock:
+        _refused.pop((root, sid), None)
 
 
 def _directory(root: Path) -> Path:
@@ -287,6 +313,7 @@ def forget(root: Path, sid: str) -> None:
 def forget_input(root: Path, sid: str) -> None:
     with _lock:
         _editors.pop((root, sid), None)
+        _refused.pop((root, sid), None)
         _automatic.pop((root, sid), None)
 
 

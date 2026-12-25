@@ -33,7 +33,7 @@ export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
   }))
   const requests = rows('Request').map(r => ({
     id: text(r.id), version: Number(r.version), author: text(r.author), status: text(r.status),
-    from: text(r.from_hub), to: text(r.to_hub), reason: text(r.reason), why: whyText(r),
+    from: text(r.from_hub), to: text(r.to_hub), reason: text(r.reason), code: text(r.reason_code), why: whyText(r),
     work: text(r.work_id), assignment: text(r.assignment_id), revision: r.revision,
     connection: text(r.connection_id), round: Number(r.round) || undefined, replacement: text(r.replacement_id),
     rules: r.rules && typeof r.rules === 'object' ? rule(r.rules as Row) : undefined,

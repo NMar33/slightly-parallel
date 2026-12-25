@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .. import app_settings, example, request_profile, termlib, ultralog
@@ -11,6 +13,16 @@ from .deps import get_store, operator_only
 from .terminal import enabled as terminal_on
 
 router = APIRouter()
+log = logging.getLogger("sp.settings")
+
+
+def _trace(step, *args):
+    """What the team mode's switch let go, for the journal. A trace that fails never holds the switch."""
+    try:
+        return step(*args)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("turning team mode on left no trace: %s", exc)
+        return None
 
 
 @router.get("/api/settings")
@@ -63,8 +75,9 @@ def update_settings(
     if "agents.mcp_only" in updates:
         operator_only(body, "Changing agents.mcp_only")
     try:
-        mode.pause_before_enabling(store.data_root, store, updates)
+        waited = _trace(mode.before_enabling, store.data_root, store, updates)
         values = app_settings.save(store.data_root, updates)
+        _trace(mode.record_enabled, store.data_root, store, waited)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except (OSError, TimeoutError) as exc:

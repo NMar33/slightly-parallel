@@ -3084,8 +3084,11 @@ for each command. Use preview to check changes without reserving a place.
   and request intake can be changed. Its queued requests say Team is paused.
   Preview includes the issuer, grant ID, pending requests and assignments.
   A resume also lists under missing the participants without a live session.
-  Turning team mode on through POST /api/settings pauses every active team.
-  Resume each team to let it issue work again.
+  Turning team mode off or on through POST /api/settings leaves each team in
+  its state. What an active team could not send while the mode was off leaves
+  as soon as it is on. For the operator, ops_read then has
+  mode_enabled: `{at, teams: [{team_id, waited, waiting}]}`, the last time the
+  mode was turned on, what waited then and what waits now, or null.
 - `POST /api/agentops/ops_intent` takes work, purpose, role, round and
   optional model and count. Link a known launch by work, intent_id and
   external_id. A declaration alone does not confirm a launch.
@@ -3142,7 +3145,14 @@ A preview's session_stopped is true when Slightly Parallel confirmed that the
 previous session ended, false when its program runs in one of the terminals,
 and null when neither is known. Closing its terminal in Slightly Parallel
 counts as the end when the exit was confirmed, until the chat takes another
-turn or is continued in any terminal. false and null come with stop_reason and
+turn or is continued in any terminal. An agent that left its CLI while its
+terminal stays open is not confirmed. For the operator stop_agent then names
+the participation and version for `POST /api/agentops/ops_stop`, which closes
+that participant's terminal and answers stopped true or false. It closes only
+an idle shell, a terminal where nothing runs, or the process the agent's hooks
+ran in when the shell has no other job. Anything else, and what cannot be read, is refused with
+another_program_terminal. Outside tmux stop_agent is null. A program the agent
+detached from its terminal is not checked. false and null come with stop_reason and
 stop_reason_code. next_step comes with next_step_code. The answer changes no rule of the transfer. resource_notice
 comes with resource_notice_code.
 Only the operator or a member of the managing hub with independent graph

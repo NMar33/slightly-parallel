@@ -504,6 +504,18 @@
   "Team": "Команда",
   "Team changed. Select the action again.": "Команда изменилась. Выберите действие заново.",
   "Team graph: {name}": "Граф команды «{name}»",
+  "Team mode turned on": "Командный режим включён",
+  "nothing was waiting": "ничего не ждало",
+  "{n} was waiting": {
+    "one": "ждало {n}",
+    "few": "ждало {n}",
+    "many": "ждало {n}"
+  },
+  "{n} waiting now": {
+    "one": "сейчас ждёт {n}",
+    "few": "сейчас ждут {n}",
+    "many": "сейчас ждут {n}"
+  },
   "Team mode": "Командный режим",
   "Team mode adds a team view to Terminal. Manual groups keep their order.": "В командном режиме вкладки терминала можно сгруппировать по командам. Порядок ручных групп сохранится.",
   "Team name": "Название команды",
@@ -1566,5 +1578,15 @@
   "As in project": "Как в проекте",
   "memory|On": "Вкл",
   "memory|Off": "Выкл",
-  "Could not update chat memory": "Не удалось обновить память чата"
+  "Could not update chat memory": "Не удалось обновить память чата",
+  "Create a connection type first.": "Сначала создайте тип связи.",
+  "Set up a route between these hubs first.": "Сначала настройте маршрут между этими хабами.",
+  "The one who does the work sets its revision when handing it in.": "Ревизию ставит исполнитель, когда сдаёт работу.",
+  "Nobody in this hub takes requests.": "Никто в хабе не принимает запросы.",
+  "What it is doing is unknown": "Чем занят, неизвестно",
+  "section|Archive": "Архив",
+  "The folder where copies of the project appear. For example, /home/user/copies": "Папка, в которой появятся копии проекта. Например, /home/user/copies",
+  "The branch or commit copies are made from. For example, main": "Ветка или коммит, от которого делать копии. Например, main",
+  "Stop the agent": "Остановить агента",
+  "The tab of the agent closes. The chat and its records stay. Unsaved work in the terminal is lost.": "Вкладка агента закроется. Чат и его записи останутся. Несохранённая работа в терминале пропадёт."
 }

@@ -317,14 +317,20 @@ class DebouncedHandler(FileSystemEventHandler):
         )
 
     @classmethod
-    def _relevant(cls, path: str | bytes, root: Path | None = None) -> bool:
-        target = Path(os.fsdecode(path))
+    def _live_place(cls, path: str | bytes, root: Path | None) -> bool:
+        """May the views read this place? Not an ignored folder, and not a
+        dot name or anything under one, for a file and a folder alike: the
+        catalogue's own versions (disk_catalogue.py), the hook's .sessions."""
         parts = cls._inside(path, root)
         if cls._ignored(parts, root):
             return False
-        if any(part.startswith(".") for part in parts if part not in (".", "..")):
+        return not any(part.startswith(".") for part in parts if part not in (".", ".."))
+
+    @classmethod
+    def _relevant(cls, path: str | bytes, root: Path | None = None) -> bool:
+        if not cls._live_place(path, root):
             return False
-        p = target.name
+        p = Path(os.fsdecode(path)).name
         if not p:
             return False
         if p.endswith(("~", ".swp", ".swo", ".tmp", ".lock")):
@@ -420,6 +426,7 @@ class DebouncedHandler(FileSystemEventHandler):
             return
         if listener := getattr(self, "terminal_views", None):
             listener(event)
+        dest = (getattr(event, "dest_path", "") or "") if event.event_type == "moved" else ""
         if event.is_directory:
             self._chat_folder_changed(event)
             # A folder's own "modified" says nothing a child's event does not
@@ -429,16 +436,19 @@ class DebouncedHandler(FileSystemEventHandler):
             if event.event_type == "modified":
                 return
             # Directory events are useful (new project folder) — pass them,
-            # unless they are inside a folder we deliberately ignore.
-            parts = self._inside(event.src_path, self._root)
-            if not self._ignored(parts, self._root):
-                self._tell(os.fsdecode(event.src_path), folder=event.event_type)
-                self._schedule()
+            # unless they are inside a folder we deliberately ignore or under
+            # a dot folder. A move is told once, on its first live end: a
+            # folder made ready under a dot name and renamed into place
+            # counts by where it lands.
+            for end in (event.src_path, dest):
+                if end and self._live_place(end, self._root):
+                    self._tell(os.fsdecode(end), folder=event.event_type)
+                    self._schedule()
+                    break
             return
         self._chat_meta_changed(event)
         # An atomic write renames a dot-prefixed temp file into place: the
         # move's source is noise, where it lands is the write.
-        dest = (getattr(event, "dest_path", "") or "") if event.event_type == "moved" else ""
         if self._relevant(event.src_path, self._root):
             self._tell(os.fsdecode(event.src_path))
             if dest and self._relevant(dest, self._root):

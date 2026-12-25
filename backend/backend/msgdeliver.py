@@ -952,7 +952,15 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
 
             # Path C: Secondary lossless external editor (multi-line / wrapped). Claude Code's
             # own stash, path A, has used it already.
+            force_on = _hard_target.get() != agent and bool(cfg.get("agent.draft_force_delivery", True))
+            force_minutes = int(cfg.get("agent.draft_force_minutes", app_settings.DRAFT_FORCE_DEFAULT_MINUTES))
+            force_wait = max(idle_wait, force_minutes * _SECONDS_PER_MINUTE)
             if connection is not None and tool != "claude-code":
+                if (draftdelivery.editor_refused(root, sid, revision, connection[1])
+                        and not (force_on and draftdelivery.observe_editor(root, sid, revision, pane, force_wait))):
+                    # Each editor flickers and moves the cursor. The round of the forced way asks it once more.
+                    _note_draft_stuck(root, sid, agent, "transfer_failed")
+                    return None, None
                 moved_editor = _transfer_via_editor(root, sid, agent, pane, identity, revision, tool, connection)
                 if moved_editor is False:
                     # The editor read all of the draft and it stays in the field: the forced way below
@@ -969,9 +977,6 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                     return None, None       # the editor took the text: its copy stays, and nothing more is pressed
 
             # Lossless move was impossible: check hard delivery threshold (same observe_editor clock).
-            force_on = _hard_target.get() != agent and bool(cfg.get("agent.draft_force_delivery", True))
-            force_minutes = int(cfg.get("agent.draft_force_minutes", app_settings.DRAFT_FORCE_DEFAULT_MINUTES))
-            force_wait = max(idle_wait, force_minutes * _SECONDS_PER_MINUTE)
             if not force_on or not draftdelivery.observe_editor(root, sid, revision, pane, force_wait):
                 _note_draft_stuck(root, sid, agent, stuck_cause)
                 return None, None
@@ -1135,7 +1140,8 @@ def _transfer_via_editor(
     taken = drafteditor.transfer(*connection, mode, "",
                                  lambda: _draft_editor_key(root, sid, agent, pane), accept,
                                  publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
-                                 declined=_editor_declined(agent))
+                                 declined=_editor_declined(agent),
+                                 refused=lambda: draftdelivery.refuse_editor(root, sid, revision, connection[1]))
     if taken is False and candidate is not None:
         draftdelivery.discard_saved(root, sid)      # the copy of this very try: the draft is still in the field
         return False
@@ -1518,6 +1524,7 @@ def _send_in_pane(data_root, sid, row, guard):
         return False, why
     if current != sid:
         return False, "the chat's terminal changed"
+    draftdelivery.forget_refused_editor(data_root, sid)
     ok: bool | None = False
     try:
         if guard.bound:
@@ -2042,6 +2049,7 @@ def _ping_one(root: Path, path: Path, clock: Callable[[], datetime], seconds: in
                     current_state.pop("draft_wait", None)
         if current != sid or pinned is None:
             return False
+        draftdelivery.forget_refused_editor(root, sid)
         if termlib.tmux(root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
             if moved is not None:
                 draftdelivery.keep_for_automatic_restore(root, sid, moved)

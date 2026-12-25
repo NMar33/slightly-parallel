@@ -80,6 +80,8 @@ export interface HubView {
   id: string
   name: string
   purpose: string
+  /** Connection types it takes one-time requests of. */
+  inbound: string[]
   manager?: string
   members: Member[]
   blocked?: string
@@ -116,17 +118,24 @@ export interface TeamView {
   hubs: HubView[]
 }
 
+/** The last time the operator turned team mode on: what waited for each team then, and what waits for it now. */
+export interface ModeEnabled {
+  at: string
+  teams: { team_id: string; waited: number; waiting: number }[]
+}
+
 export interface ProjectView {
   cursor?: number
   enabled: boolean
   project: string
   graph: GraphData
-  pending: { id: string; label: string }[]
+  pending: { id: string; name: string; status: string }[]
   teams: TeamView[]
   settings: ProjectSettings
   /** The CLIs the server can launch. */
   clis: string[]
   registry?: RegistryData
+  modeEnabled?: ModeEnabled | null
   roles: RoleOption[]
   agents: AgentOption[]
   permission: (id: string, action: string) => Permission
@@ -138,7 +147,7 @@ export interface Option {
 }
 
 export interface AgentOption extends Option {
-  grants: { id: string; version: number; parent?: string; actions: string[]; issuer?: string; scope?: string; expires?: string }[]
+  grants: { id: string; version: number; parent?: string; actions: string[]; issuer?: string; scope?: Values; expires?: string }[]
   sessionRef: string
   role?: string
   roleName?: string

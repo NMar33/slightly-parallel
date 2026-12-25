@@ -6,12 +6,13 @@ import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { ApiError } from '../../lib/getJson'
 import { GrantActions, GrantInfo, grantScope } from './Access'
-import { useReview } from './commands'
+import { AllowStart } from './Assignments'
+import { useCommand, useReview } from './commands'
 import { AgentOptions, label, PermissionNames, placeLabel, withId } from './Display'
 import { Affected, ReviewModal } from './GraphReview'
 import { roleName } from './graphData'
 import { impact, permission, targets, type Target, type Transition } from './lifecyclePreview'
-import { namedText, nextStep } from './reasons'
+import { namedText, nextStep, reasonText } from './reasons'
 import { WorkspaceState } from './WorkspaceState'
 import type { ProjectView, TeamView } from './view'
 
@@ -26,11 +27,12 @@ type Context = { view: ProjectView; team: TeamView }
 
 export function Lifecycle({ view, team }: Context) {
   const [action, select] = useState<Action>()
+  if (team.status === 'archived') return <strong>{permission(view, team, 'archive').reason ?? label(team.status)}</strong>
   return <div className="flex flex-wrap items-center gap-8">
     {team.status && <strong>{label(team.status)}</strong>}
     {(Object.keys(titles) as Action[]).map(key => {
       const access = permission(view, team, key)
-      if (!access.allowed && !access.reason) return null
+      if (!access.allowed && (!access.reason || key === (team.status === 'paused' ? 'pause' : 'resume'))) return null
       return <div key={key}>
         <Button disabled={!access.allowed} onClick={() => select(key)}>{titles[key]}</Button>
         {access.reason && <p>{access.reason}</p>}
@@ -38,6 +40,22 @@ export function Lifecycle({ view, team }: Context) {
     })}
     {action && <Change {...{ view, team, action }} close={() => select(undefined)} />}
   </div>
+}
+
+/** Closes the terminal of the agent that is being replaced, then looks at the replacement again. */
+function StopAgent({ project, seat, again }: { project: string; seat: { participation_id: string; version: number }; again: () => void }) {
+  const command = useCommand(project)
+  const [asked, ask] = useState(false)
+  const title = t('Stop the agent')
+  return <>
+    {asked ? <Confirm cancelLabel={t('Cancel')} action={title} busy={command.isPending} onNo={() => ask(false)}
+      text={t('The tab of the agent closes. The chat and its records stay. Unsaved work in the terminal is lost.')}
+      onYes={() => command.mutate({ op: 'ops_stop', body: { participation_id: seat.participation_id, expected_version: seat.version } }, {
+        onSuccess: result => { ask(false); if (result.stopped) again() },
+      })} /> : <Button className="self-start" onClick={() => { command.reset(); ask(true) }}>{title}</Button>}
+    {command.data?.stopped === false && <p role="alert">{reasonText(command.data)}</p>}
+    {command.refusal && <p role="alert">{command.refusal}</p>}
+  </>
 }
 
 function seatName(target: Target) {
@@ -70,8 +88,8 @@ function Change({ view, team, action, close }: Context & { action: Action; close
       edit?.body.workspace_version !== target?.seat.workspaceVersion || edit?.body.transfer !== transfer ||
       (role && edit?.body.role_version !== agent?.roleVersion)))))
   const incompatible = shown?.separate_copy && transfer
-  // Without a workspace to hand over, a replacement does not wait for the previous agent. An unknown state is left to the server.
-  const writing = replacing && !!shown?.stop_required && shown.session_stopped === false
+  // Without a workspace to hand over, a replacement does not wait for the previous agent.
+  const writing = replacing && !!shown?.stop_required && !shown.session_stopped
   const blocked = !access.allowed || !valid || changed || incompatible || writing
   const committed = save.data
   const workName = (id: string) => {
@@ -104,6 +122,9 @@ function Change({ view, team, action, close }: Context & { action: Action; close
   const confirmation = committed ? <div role="status">
     {t('Saved')} · {team.name}
     {committed.awaiting_acceptance && <p>{t('Handover awaiting acceptance')}</p>}
+    {team.hubs.flatMap(hub => hub.members).filter(member => member.id === edit?.body.to).flatMap(member =>
+      (member.jobs ?? []).filter(job => committed.assignments?.includes(job.id) && view.permission(job.id, 'go').allowed)
+        .map(job => <AllowStart key={job.id} {...{ job, member, team, view }} />))}
     {committed.next_step && <p>{nextStep(committed)}</p>}
   </div> : <>
     {warning}
@@ -117,7 +138,7 @@ function Change({ view, team, action, close }: Context & { action: Action; close
         <p>{t('Role')} · {roleName(view, role) ?? currentRole ?? t('No role assigned')}</p>
         {!!agent.grants.length && <details>
           <summary>{t('Existing grants may have expired or apply to another team.')}</summary>
-          {agent.grants.map(g => <div className="flex flex-col gap-4 break-words" key={g.id}><GrantInfo grant={g} /></div>)}
+          {agent.grants.map(g => <div className="flex flex-col gap-4 break-words" key={g.id}><GrantInfo grant={g} view={view} /></div>)}
         </details>}
         <p>{t('New permissions')} · <PermissionNames actions={actions} /></p>
         <p>{t('Grants ending')} · {shown.ended?.join(', ') || '—'}</p>
@@ -132,7 +153,8 @@ function Change({ view, team, action, close }: Context & { action: Action; close
         <p>{t('Previous session stopped')} · {shown.session_stopped == null ? t('Unknown')
           : shown.session_stopped ? t('Yes') : t('No')}{shown.stop_reason && ' · ' + namedText(shown, 'stop_reason')}</p>
         {shown.stop_required && !shown.session_stopped && <p role="alert">{t('Writer must stop before transfer')}{writing && ' · ' + t('Stop the agent or turn off workspace transfer, then review again.')}</p>}
-        {shown.stop_required && shown.session_stopped == null && <p>{t('If you closed the terminal, open the chat again and put the agent to sleep.')}</p>}
+        {writing && shown.stop_agent && <StopAgent project={view.project} seat={shown.stop_agent} again={submit} />}
+        {shown.stop_required && shown.session_stopped == null && !shown.stop_agent && <p>{t('If you closed the terminal, open the chat again and put the agent to sleep.')}</p>}
         {shown.resource_notice && <p>{namedText(shown, 'resource_notice')}</p>}
         {shown.next_step && <p>{nextStep(shown)}</p>}
         {incompatible && <p role="alert">{t('Turn off workspace transfer and review again.')}</p>}

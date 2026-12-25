@@ -86,6 +86,7 @@ def handoff(folder: Path, path: Path, launch_token: str) -> int:
     try:
         before = path.read_bytes()
         if len(before) > MAX_BYTES or _CONTROL.search(before) or _MARKER.search(before):
+            store(prepared, {"id": request_id, "refused": True})
             return declined
         before_text = before.decode("utf-8")
         if mode == "stash" and before:
@@ -209,11 +210,13 @@ def connection(root: Path, sid: str, pid: int) -> tuple[Path, str] | None:
 
 def transfer(folder: Path, token: str, operation: str, text: str,
              trigger: Callable[[], bool | None], accept: Callable[[str], bool], *,
-             publish: Callable[[Callable[[], None]], bool] | None = None, declined: int = 1) -> bool | None:
+             publish: Callable[[Callable[[], None]], bool] | None = None, declined: int = 1,
+             refused: Callable[[], None] | None = None) -> bool | None:
     """Commit only a matching editor's request after the caller has saved the draft.
     True: the editor did it. False: it had no leave, so the file is as it was.
     None: it had leave and did not answer in time.
-    ``declined``: the editor's exit code when it changes nothing."""
+    ``declined``: the editor's exit code when it changes nothing.
+    ``refused`` is called when the editor may not take this text, whoever asks."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     request, prepared, grant = _paths(folder)
     pending_grant = grant.with_suffix(".pending")
@@ -242,6 +245,9 @@ def transfer(folder: Path, token: str, operation: str, text: str,
                         return True
                     time.sleep(HANDOFF_POLL_SECONDS)
                 return None
+            if refused is not None and result.get("id") == request_id and result.get("refused") is True:
+                refused()       # and the wait goes on: the tool still draws its screen after the editor
+                refused = None
             time.sleep(HANDOFF_POLL_SECONDS)
         return False
     finally:

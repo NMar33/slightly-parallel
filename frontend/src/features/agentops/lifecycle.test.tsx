@@ -75,7 +75,7 @@ it.each([
   ['still writes in the workspace that changes hands', { stop_required: true, ...running }, false],
   ['runs, but hands nothing over', { stop_required: false, ...running }, true],
   ['has stopped', { stop_required: true, session_stopped: true }, true],
-  ['cannot be checked, which is for the server to judge', { stop_required: true, session_stopped: null, stop_reason: 'x', stop_reason_code: 'stop_unconfirmed' }, true],
+  ['is not known to have stopped, which the server would refuse', { stop_required: true, session_stopped: null, stop_reason: 'x', stop_reason_code: 'stop_unconfirmed' }, false],
 ])('closes the replacement only for an agent that %s', async (_, place, open) => {
   mount({ place })
   selectReplacement()

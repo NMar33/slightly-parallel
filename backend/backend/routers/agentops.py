@@ -99,6 +99,21 @@ def command(request: Request, body: dict = Body(...), store: ViewStore = Depends
     return commands.run(store, actor, operation, body | {"project": project}, hub=request.app.state.terminal_hub)
 
 
+@router.post("/api/agentops/ops_stop")
+def stop_agent(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+    from ..agentops import replacement
+
+    if caller(request, body) != "operator":
+        raise HTTPException(403, "Operator access required")
+    if body.keys() - {"project", "participation_id", "expected_version", "request_id"}:
+        raise HTTPException(422, "Unknown command parameter")
+    if not isinstance(body.get("participation_id"), str):
+        raise HTTPException(422, "Choose a participant")
+    project = known_project(store, body.get("project"))
+    commands.admit(store.data_root, "ops_stop", body)
+    return replacement.stop(store, body | {"project": project}, request.app.state.terminal_hub)
+
+
 @router.post("/api/agentops/ops_spawn")
 def launch(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
     from ..agentops import spawn

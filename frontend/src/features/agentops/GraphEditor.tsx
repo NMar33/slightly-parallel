@@ -64,12 +64,17 @@ export function GraphEditor({ view, team, initial, close }: {
   const projects = action === 'add_project' || action === 'remove_project'
   const connect = action === 'connect'
   const request = connect && intent === 'now'
+  /** Moves the open window to the step a refusal asks for, with the chosen hubs kept. */
+  const go = (key: string) => { choose(key); setIntent('') }
   const access = view.permission(team.id, request ? 'ops_request' : 'ops_graph')
   const replace = view.permission(from || team.id, 'replace')
   const sameRoute = request && initial.route && initial.from === from && initial.to === target && initial.requestType === type
   const line = graph.connections.find(c => c.enabled && c.from === from && c.to === target &&
     c.rules?.id === type && (!sameRoute || c.id === initial.route))
-  const ready = (!sameRoute || !!line) && access.allowed && (initial.disconnect ? true : newType ? validRule(rule) : projects ? !!target : (action === 'hub' || from) && (
+  // A request goes by a route, or to a hub that takes this type once.
+  const direct = !!line || !!view.teams.flatMap(group => group.hubs).find(h => h.id === target)?.inbound.includes(type)
+  const unrouted = request && !!target && !!type && !sameRoute && !direct
+  const ready = !unrouted && (!sameRoute || !!line) && access.allowed && (initial.disconnect ? true : newType ? validRule(rule) : projects ? !!target : (action === 'hub' || from) && (
     action === 'inbound' ? !!type && !!allow :
     action === 'rename' || action === 'hub' ? !!name.trim()
       : action === 'join' ? !!member
@@ -141,17 +146,24 @@ export function GraphEditor({ view, team, initial, close }: {
         {connect && <PillGroup label={t('Destination')} wrap value={target} onChange={destination} options={targets} />}
         {(connect || action === 'inbound') && <>
           <PillGroup label={t('Purpose')} wrap value={type} onChange={setType} options={graph.types.map(r => [r.id, r.purpose])} />
-          {!graph.types.length && <p>{t('No connection types available')}</p>}
+          {!graph.types.length && <>
+            <p>{t('No connection types available')} · {t('Create a connection type first.')}</p>
+            {canEdit && <Button className="self-start" onClick={() => go('connection_type')}>{actions.connection_type}</Button>}
+          </>}
         </>}
         {action === 'inbound' && <PillGroup label={t('One-time requests')} value={allow} onChange={setAllow}
           options={[[ 'yes', t('Allow') ], [ 'no', t('Block') ]]} />}
         {connect && <>
           <PillGroup label={t('Connection')} disabled={!canEdit} value={intent} onChange={setIntent}
             options={[[ 'route', t('Configure route') ], [ 'now', t('Request now') ]]} />
+          {unrouted && <>
+            <p role="alert">{t('Set up a route between these hubs first.')}</p>
+            {canEdit && <Button className="self-start" onClick={() => setIntent('route')}>{t('Configure route')}</Button>}
+          </>}
           {sameRoute && !line && <p role="alert">{t('Unavailable')}</p>}
           {request && <>
             <PillGroup label={t('Work')} wrap value={assignment} onChange={select} options={jobs.map(a => [a.id, a.goal + ' · ' + a.id])} />
-            {job?.revision ? <Revision value={job.revision} /> : <p>{t('Select an assignment with a revision')}</p>}
+            {job?.revision ? <Revision value={job.revision} /> : <p>{!job && jobs.some(a => a.revision) ? t('Select an assignment with a revision') : t('The one who does the work sets its revision when handing it in.')}</p>}
           </>}
         </>}
         {!access.allowed && <span role="alert">{access.reason || t('Unavailable')}</span>}

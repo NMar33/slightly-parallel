@@ -14,7 +14,7 @@ const rule = { type: 'ConnectionType', id: 'review', version: 1, purpose: 'Revie
 
 function mount(allowed = ['ops_graph', 'ops_request'], conflict = false, saving?: Promise<void>) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = []
-  const objects = [...fixture.objects, rule]
+  const objects = [...fixture.objects.map(o => o.id === atlas!.id ? { ...o, inbound: ['review'] } : o), rule]
   const view = projectView({ ...fixture, objects, actions: { [team.id]: { allowed, blocked: {} } } })
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))

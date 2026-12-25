@@ -9,6 +9,8 @@
   "already_allowed_start": "Already allowed to start",
   "already_participating": "Already participating",
   "already_registered_use_existing": "Already registered. Use the existing environment.",
+  "another_agent_terminal": "Another agent works in this terminal",
+  "another_program_terminal": "Another program runs in this terminal",
   "another_writer": "Another writer",
   "antigravity_outside_project": "Antigravity cannot connect to Slightly Parallel outside the project folder",
   "assign_responsible_coordinator": "Assign a responsible coordinator first",

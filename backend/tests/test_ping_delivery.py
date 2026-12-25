@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend import msgdeliver, pingstate, termlib
+from backend import draftdelivery, msgdeliver, pingstate, termlib
 
 AGENT = "cc-p1ng0001"
 CODEX = "codex-aabbcc01"
@@ -354,10 +354,13 @@ def test_a_due_ping_reports_the_same_draft_wait_across_retries(tmp_path, monkeyp
     assert not calls
     assert "sent_at" not in pingstate.read(pingstate.state_path(tmp_path, agent))
 
+    refusal = termlib.operator_revision(tmp_path, PANE), "launch"
+    draftdelivery.refuse_editor(tmp_path, PANE, *refusal)
     calls = _terminal(monkeypatch, tmp_path, agent, screen=empty)
     now += timedelta(seconds=60)
     assert msgdeliver.ping_due(tmp_path, now=now) == 1
     assert calls == ["load-buffer", "if-shell"]
+    assert not draftdelivery.editor_refused(tmp_path, PANE, *refusal), "the refused draft is gone from the field"
     assert pingstatus.statuses(tmp_path, now=now)[agent]["state"] == "scheduled"
 
 

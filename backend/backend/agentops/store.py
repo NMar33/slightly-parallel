@@ -304,7 +304,7 @@ class Store:
         if key not in self._state.latest.get(model.__name__, {}):
             return None
         if version in (None, self._state.versions[key]):
-            return model.model_validate_json(self._state.latest[model.__name__][key])
+            return self._decoded(model, key, self._state.latest[model.__name__][key])
         if version is None or not 1 <= version < self._state.versions[key]:
             return None
         return model.model_validate_json(self._state.history[key][version - 1])
@@ -320,7 +320,18 @@ class Store:
         for _, kind, row, _ in self._pending:
             if kind == model.__name__:
                 rows[row["id"]] = encode(row)
-        return [model.model_validate_json(rows[key]) for key in sorted(rows)]
+        return [self._decoded(model, key, rows[key]) for key in sorted(rows)]
+
+    def _decoded(self, model: type[R], key: str, text) -> R:
+        """One record for all its readers, until its text changes. What this transaction has not written yet is
+        decoded for it alone."""
+        kept = self._state.records.get(key)
+        if kept and kept[0] is text:
+            return kept[1]
+        record = model.model_validate_json(text)
+        if self._state.latest.get(model.__name__, {}).get(key) is text:
+            self._state.records[key] = text, c.frozen(record)
+        return record
 
     def _id(self, model):
         while True:

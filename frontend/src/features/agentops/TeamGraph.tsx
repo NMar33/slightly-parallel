@@ -1,5 +1,6 @@
-import { label, PermissionNames, placeLabel, replacementLabel, Stamp } from './Display'
+import { label, placeLabel, replacementLabel, Stamp } from './Display'
 import { Assignments } from './Assignments'
+import { GrantInfo } from './Access'
 import { Availability } from './Availability'
 import { Observations } from './Observations'
 import { Queue, WorkTable } from './Activity'
@@ -18,8 +19,10 @@ import type { HubView, Member, ProjectView, TeamView } from './view'
 
 type Open = (session: string) => void
 
-function AgentCard({ member, open, named }: { member: Member; open: Open; named: boolean }) {
-  const { name, id, role, cli, model, workspace, branch, work, state, terminal, reason } = member
+function AgentCard({ member, open, named, over }: { member: Member; open: Open; named: boolean; over: boolean }) {
+  const { name, id, role, cli, model, workspace, branch, work, terminal, reason } = member
+  // Nothing goes on in an archived team, whatever its agents said last.
+  const state = over ? undefined : member.state
   return (
     <div className="flex flex-col gap-4 text-12 break-words">
       {!named && (terminal
@@ -28,9 +31,9 @@ function AgentCard({ member, open, named }: { member: Member; open: Open; named:
       {member.replacement && <span>{replacementLabel(member.replacement)}</span>}
       <code className="text-11 text-tertiary">{id}</code>
       <span>{[role, cli, model].filter(Boolean).join(' · ')}</span>
-      {!state && !member.wait && <span>{t('Unknown')}</span>}
+      {!over && !state && !member.wait && !(terminal && !member.jobs?.length) && <span>{t('What it is doing is unknown')}</span>}
       {state && <span className="font-medium">{label(state.status)} · {label(state.source)}</span>}
-      {member.wait && <span>{member.wait}</span>}
+      {!over && member.wait && <span>{member.wait}</span>}
       <details>
         <summary className="cursor-pointer text-secondary">{t('Current work')}</summary>
         <div className="flex flex-col gap-4 mt-4">
@@ -45,6 +48,12 @@ function AgentCard({ member, open, named }: { member: Member; open: Open; named:
       {reason && <span className="text-secondary">{reason}</span>}
     </div>
   )
+}
+
+function Grants({ view, agent }: { view: ProjectView; agent: string }) {
+  const grants = view.agents.find(a => a.id === agent)?.grants ?? []
+  if (!grants.length) return <p className="text-12 mt-4">{t('Permissions')} · —</p>
+  return grants.map(grant => <div key={grant.id} className="flex flex-col gap-4 text-12 break-words mt-4"><GrantInfo grant={grant} view={view} /></div>)
 }
 
 interface Controls {
@@ -74,19 +83,13 @@ function Direction({ hub, team, view, open, edit, permissions, resources, activi
           event.dataTransfer.effectAllowed = 'link'
         }} onClick={() => edit({ from: hub.id, to: '' })}>{t('Connect')}</Button>
       </div>}
-      {activity && <Queue view={activity} hub={hub.id} />}
+      {activity && <Queue view={activity} team={team} hub={hub} />}
       {hub.members.map(member => <div key={member.id}>
-        <AgentCard named={hub.members.length === 1 && member.name === hub.name} member={member} open={open} />
+        <AgentCard over={team.status === 'archived'} named={hub.members.length === 1 && member.name === hub.name} member={member} open={open} />
         {resources && <MemberResources member={member} view={resources} />}
         {work && <Assignments member={member} team={team} view={work} />}
         {activity && <Availability member={member} team={team} view={activity} />}
-        {permissions?.agents.find(a => a.id === member.id)?.grants.map(grant =>
-          <div key={grant.id} className="text-12 break-words mt-4">
-            <strong><PermissionNames actions={grant.actions} /></strong>
-            <p>{t('Granted by')} · {grant.issuer}</p>
-            {grant.scope && <code>{grant.scope}</code>}
-            <p>{grant.expires ? <Stamp at={grant.expires} /> : t('Until revoked')}</p>
-          </div>)}
+        {permissions && <Grants view={permissions} agent={member.id} />}
       </div>)}
       {hub.blocked && <span className="text-12">{hub.blocked}</span>}
       {!hub.members.length && !hub.blocked && !hub.failures.length && <span>{t('Vacant')}</span>}
@@ -103,8 +106,10 @@ function Direction({ hub, team, view, open, edit, permissions, resources, activi
 }
 
 /** The hierarchy alone determines placement. Work routes may form cycles. */
-export function TeamGraph({ team, open, view, watch }: {
+export function TeamGraph({ team, open, view, watch, add }: {
   team: TeamView; open: Open; view: ProjectView
+  /** Opens the form that adds a working agent, when that is allowed. */
+  add?: () => void
   /** Told while the activity layer is open, so its facts are read only then. */
   watch?: (activity: boolean) => void
 }) {
@@ -174,7 +179,8 @@ export function TeamGraph({ team, open, view, watch }: {
           : <ul className="flex flex-col gap-8 p-0">{team.hubs.map(hub => <li key={hub.id}>
             <Direction hub={hub} {...controls} />
           </li>)}</ul>
-        : <EmptyState title={t('Empty team')} subtitle={t('No agents assigned yet.')} />}
+        : <EmptyState title={t('Empty team')} subtitle={t('No agents assigned yet.')}
+          cta={add && { label: t('Add current agent'), onClick: add }} />}
       <Routes graph={!!controls.activity && layout === 'graph'} activity={!!controls.activity} view={view} team={team} edit={canOpen ? edit : undefined} />
       {layer === 'structure' && <Subscriptions view={view} team={team} />}
       {controls.resources && <OtherResources team={team} view={view} />}

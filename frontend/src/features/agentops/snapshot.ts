@@ -6,7 +6,7 @@ import { postJson } from '../../lib/getJson'
 import { useSettingsValues } from '../../lib/settings'
 import { helperRecords } from './helperRecords'
 import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
-import type { HubView, Job, Member, Overview, TeamFacts, ProjectView, ProjectSettings, ModelChoice, Values } from './view'
+import type { HubView, Job, Member, Overview, TeamFacts, ProjectView, ProjectSettings, ModelChoice, ModeEnabled, Values } from './view'
 import { WORKSPACE_KINDS } from './view'
 
 interface Block extends Reasoned, Advised { reason: string }
@@ -31,6 +31,7 @@ interface Snapshot {
   registry?: boolean
   clis?: string[]
   scan?: Scan
+  mode_enabled?: ModeEnabled | null
   objects: Record<string, unknown>[]
   agents: (TeamFacts & { agent_id: string; name?: string | null; session_ref: string })[]
   sessions: TerminalSession[]
@@ -111,11 +112,11 @@ export function projectView(data: Snapshot): ProjectView {
   function hubs(team: string): HubView[] {
     return rows('Hub').filter(h => h.team_id === team).map(h => {
       const id = String(h.id)
-      const failures = rows('Item').filter(i => i.hub_id === id && i.stage === 'failed').map(i => ({
+      const failures = rows('Item').filter(i => i.hub_id === id && i.stage === 'failed' && !i.later_ready).map(i => ({
         id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || reasonText(i) || word(i.error) || word(i.failure) || '—',
       }))
       return {
-        id, name: String(h.name), purpose: String(h.purpose), manager: word(h.manager_id),
+        id, name: String(h.name), purpose: String(h.purpose), inbound: Array.isArray(h.inbound) ? h.inbound.map(String) : [], manager: word(h.manager_id),
         vacant: Array.isArray(h.vacant_seats) ? h.vacant_seats : [],
         members: members(id), blocked: blocked(id), failures,
       }
@@ -135,7 +136,7 @@ export function projectView(data: Snapshot): ProjectView {
     return {
       id: a.agent_id, name: a.name || a.agent_id, sessionRef: a.session_ref,
       grants: rows('Grant').filter(g => g.agent_id === a.agent_id && g.session_ref === a.session_ref && !g.revoked_at)
-        .map(g => ({ id: String(g.id), version: Number(g.version), parent: word(g.parent_id), issuer: word(g.issuer), scope: g.scope ? JSON.stringify(g.scope) : undefined,
+        .map(g => ({ id: String(g.id), version: Number(g.version), parent: word(g.parent_id), issuer: word(g.issuer), scope: (g.scope ?? undefined) as Values | undefined,
           actions: Array.isArray(g.actions) ? g.actions.map(String) : [], expires: word(g.expires_at) })),
       effective: (role?.effective ?? {}) as Values, sources: (role?.sources ?? {}) as Values,
       overrides: (role?.overrides ?? {}) as Values, templateVersion: role ? Number(role.role_version) : undefined,
@@ -145,8 +146,9 @@ export function projectView(data: Snapshot): ProjectView {
   })
   const pending = objects.filter(o => (o.type === 'Item' && !['ready', 'failed'].includes(String(o.stage)))
     || (o.type === 'Request' && !['completed', 'cancelled', 'replaced'].includes(String(o.status))))
-    .map(o => ({ id: String(o.id), label: [o.name ?? o.id, o.stage ?? o.status].join(' · ') }))
-  return { project, cursor: data.cursor, enabled: true, settings, clis, registry, permission, graph: graphData(objects, active), pending, teams, roles, agents }
+    .map(o => ({ id: String(o.id), status: String(o.stage ?? o.status),
+      name: String(o.name ?? rows('Work').find(w => w.id === o.work_id)?.goal ?? o.id) }))
+  return { project, cursor: data.cursor, enabled: true, settings, clis, registry, modeEnabled: data.mode_enabled, permission, graph: graphData(objects, active), pending, teams, roles, agents }
 }
 
 export const MODE = 'agents.multi_agent_development'

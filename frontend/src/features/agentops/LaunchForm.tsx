@@ -66,16 +66,22 @@ function fieldName(field: HTMLInputElement | HTMLSelectElement | HTMLTextAreaEle
   return [agent, field.labels?.[0]?.firstChild?.textContent?.trim()].filter(Boolean).join(' · ')
 }
 
-export function LaunchForm({ view, team, close }: {
-  view: ProjectView; team: TeamView; close: () => void
+/** A launch that was filled in and closed before it was sent. */
+export interface LaunchDraft { team: string; defaults: Options; drafts: Draft[] }
+
+export function LaunchForm({ view, team, kept, close }: {
+  view: ProjectView; team: TeamView; kept?: LaunchDraft
+  /** Told what was filled in, unless it was launched. */
+  close: (left?: LaunchDraft) => void
 }) {
   const validation = useFormValidation()
-  const state = useReview(view.project, close)
+  const [defaults, setDefaults] = useState<Options>(kept?.defaults ?? { model: {}, workspace: { type: 'project' } })
+  const [drafts, setDrafts] = useState<Draft[]>(kept?.drafts ?? [{ key: 'new', name: '', model: {} }])
+  const state = useReview(view.project, () => leave())
   const { preview, save, edit, review, back } = state
   const [hub, create] = useState(false)
-  const sequence = useRef(1)
-  const [defaults, setDefaults] = useState<Options>({ model: {}, workspace: { type: 'project' } })
-  const [drafts, setDrafts] = useState<Draft[]>([{ key: 'new', name: '', model: {} }])
+  const sequence = useRef(1 + Math.max(0, ...drafts.map(d => Number(d.key.split('-')[1]) || 0)))
+  const leave = () => close(save.data ? undefined : { team: team.id, defaults, drafts })
   const supported = view.permission(team.id, 'preview_spawn')
   const [withPreview] = useState(supported.allowed)
   const changed = withPreview !== supported.allowed
@@ -89,6 +95,8 @@ export function LaunchForm({ view, team, close }: {
   const matching = result && result.length === drafts.length &&
     drafts.every(d => result.some(r => r.key === d.key && r.parameters?.name === d.name.trim() &&
       r.expected && typeof r.expected === 'object' && !Array.isArray(r.expected)))
+  // With every agent refused a launch would only leave failed records. With some, the rest still start.
+  const refused = !!matching && result.every(row => row.error)
   const shared = drafts.length > 1
   const hasDefaults = !!(defaults.hub_id || defaults.role_id || defaults.start ||
     Object.keys(defaults.model).length || (defaults.workspace && defaults.workspace.type !== 'project'))
@@ -115,18 +123,18 @@ export function LaunchForm({ view, team, close }: {
     {save.isPending && <p role="status">{t('Saving')}</p>}
     {changed && <p role="alert">{supported.reason ?? t('Unavailable')}</p>}
     {stale && <p role="alert">{t('Settings changed after preview. Review again.')}</p>}
-    {matching && edit && supported.allowed && !save.isPending && !stale
+    {matching && !refused && edit && supported.allowed && !save.isPending && !stale
       ? <Confirm cancelLabel={t('Cancel')} text={t('Confirm the changes shown above')} action={title} busy={save.isPending}
         onYes={() => {
           const items = (edit.body.items as { key: string }[]).map(row => ({
             ...row, expected: result.find(r => r.key === row.key)?.expected,
           }))
           save.mutate({ ...edit, body: { ...edit.body, items } })
-        }} onNo={save.isError ? close : back} />
+        }} onNo={save.isError ? leave : back} />
       : !save.isError && <Button onClick={back} disabled={preview.isPending || save.isPending}>{t('Back')}</Button>}
   </>
   if (hub) return <GraphEditor view={view} team={team} initial={{}} close={() => create(false)} />
-  return <ReviewModal {...{ view, team, label: title, state, close, heading, confirmation }}>
+  return <ReviewModal {...{ view, team, label: title, state, close: leave, heading, confirmation }}>
     {confirmed ? confirmation : <form noValidate className="flex flex-col gap-12" onChange={validation.clear}
       onSubmit={event => {
         event.preventDefault()

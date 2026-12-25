@@ -113,10 +113,33 @@ def cancelled(root, return_key, to):
         return False
 
 
+def waiting(store, project):
+    """``(key, team)`` of each assignment, request, answer and notice that has not left for its agent yet.
+    A request whose agent has it is under way, not waiting."""
+    from . import contract as c, lifecycle, pool, work
+
+    def team(hub):
+        return store.get(c.Hub, hub).team_id
+
+    for key, _, _, _, seat in work.pending(store, project):
+        yield key, team(seat.hub_id)
+    for key, _, agent, _, owner in lifecycle.notices(store, project):
+        if agent is not None:
+            yield key, owner
+    for key, request, *_ in responses(store, project):
+        yield key, team(request.from_hub)
+    tried = pool.attempts_by_request(store)
+    for request in store.all(c.Request):
+        attempt = pool.active(store, request, tried) if request.status == "assigned" else None
+        if (request.status == "queued" or attempt and attempt.status == "reserved") and (
+                project is None or store.get(c.Work, request.work_id).project == project):
+            yield request.id, team(request.to_hub)
+
+
 def retry(view):
     """Use the existing SP message tick after a restart or a change in membership."""
     from . import contract as c
-    from . import brief_delivery, lifecycle, work
+    from . import brief_delivery, lifecycle
     from .mode import team_enabled
     from .store import Store
 
@@ -124,8 +147,8 @@ def retry(view):
     if not Store.exists(root) or not team_enabled(root):
         return
     with Store.open(root, "operator", view) as store:
-        due = (any(r.status in ("assigned", "queued") for r in store.all(c.Request))
-               or any(responses(store, None)) or any(work.pending(store, None))
+        # Beside what waits: an agent with a request may be gone, and a coordinator may be back.
+        due = (any(waiting(store, None)) or any(r.status == "assigned" for r in store.all(c.Request))
                or any(lifecycle.notices(store, None)))
         confirmed = brief_delivery.confirmations(store)
     brief_delivery.record(view, confirmed)
@@ -206,13 +229,7 @@ def responses(store, project):
     root = store.view_store.data_root
     done = {e.operation for e in store.all(c.Effect) if e.status == "done"}
     attempts_by_request = pool.attempts_by_request(store)
-    created = {}
-    finished = {}
-    for idx, (_, key, version, _, _, reason) in enumerate(store._state.events):
-        if version == 1:
-            created[key] = idx
-        if reason == "result":
-            finished[key] = idx
+    created, finished = store._state.subscribed, store._state.finished
     passed = last_checks(store, finished)
     for request in store.all(c.Request):
         if request.status not in ("completed", "escalated", "cancelled", "replaced"):
