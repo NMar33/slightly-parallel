@@ -245,6 +245,7 @@ def test_the_codes_are_sqlites_own():
 def _sqlite_of_macos(monkeypatch, words: str) -> list[str]:
     """The system's own SQLite there, and a base in WAL mode that no other
     program has open. Answers how the base is opened from now on."""
+    import urllib.request       # noqa: F401  Path.as_uri imports it, and on a Mac it wants a module that only a Mac has
     modes, connect = [], sqlite3.connect
 
     class Refused(sqlite3.Connection):
@@ -326,7 +327,9 @@ def test_each_python_reads_the_base_whatever_its_last_writer_left(tmp_path: Path
                         "db.execute('CREATE TABLE left_behind (a)'); db.commit(); os._exit(0)", str(tmp_path / messagedb.NAME)],
                        check=True, timeout=60)
         assert (tmp_path / f"{messagedb.NAME}-wal").stat().st_size
-    as_macos = ("connect = sqlite3.connect\n"
+    # Path.as_uri imports it from Python 3.13 on, and on a Mac it wants a module that only a Mac has.
+    as_macos = ("import urllib.request\n"
+                "connect = sqlite3.connect\n"
                 "class Refused(sqlite3.Connection):\n"
                 "    def execute(self, *a): raise sqlite3.OperationalError('attempt to write a readonly database')\n"
                 "sqlite3.connect = lambda name, **k: connect(name, **k, factory=Refused) if name.endswith('ro') else connect(name, **k)\n"

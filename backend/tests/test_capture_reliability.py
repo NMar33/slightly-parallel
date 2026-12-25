@@ -45,14 +45,14 @@ def _chat_folder(root: Path, project: str, session_id: str, prefix: str = "cc") 
 def test_restore_lock_allows_parallel_hooks_and_blocks_new_hooks_for_restore(tmp_path: Path):
     messagedb.initialize(tmp_path)
 
-    entered = threading.Barrier(4)
+    entered = threading.Barrier(5)      # the four hooks, and this test
     release_hooks = threading.Event()
     hook_errors: list[BaseException] = []
 
     def reader() -> None:
         try:
             with msgledger.hook_restore_lock(tmp_path, timeout=2.0):
-                entered.wait(timeout=2.0)
+                entered.wait(timeout=10.0)
                 release_hooks.wait(timeout=3.0)
         except BaseException as exc:  # noqa: BLE001
             hook_errors.append(exc)
@@ -62,11 +62,7 @@ def test_restore_lock_allows_parallel_hooks_and_blocks_new_hooks_for_restore(tmp
         t.start()
 
     # Wait until all 4 hooks simultaneously hold LOCK_SH (proves no mutual blocking).
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and not hook_errors:
-        if entered.n_waiting == 0:
-            break
-        time.sleep(0.01)
+    entered.wait(timeout=10.0)
     assert not hook_errors
 
     # Start backup restore (exclusive=True): it must acquire gate immediately and block new hooks.
