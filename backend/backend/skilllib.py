@@ -30,14 +30,14 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
 
-from . import chatstore, frontmatter, keeplib, limits
+from . import chatstore, contract_parts, frontmatter, keeplib, limits
 from .csvio import append_row, read_rows, rewrite_rows
 from .db import ViewStore
 from .docs_md import build_detail, read_detail, resolve_under, safe_ref_part
@@ -204,7 +204,8 @@ def read_version(store: ViewStore, kid: str, n: int | None = None) -> dict[str, 
             "files": files, "hash": content_hash(v.text, files)}
 
 
-def _validate(store: ViewStore, kid: str, skill_md: str, files: Any) -> tuple[str, dict[str, str], str, str]:
+def _read_skill(skill_md: str, files: Any) -> tuple[str, dict[str, str], str, str]:
+    """The text, the files, the name and the description, or ValueError when it cannot be a skill."""
     text = (skill_md or "").strip()
     if not text:
         raise ValueError("SKILL.md cannot be empty")
@@ -215,13 +216,22 @@ def _validate(store: ViewStore, kid: str, skill_md: str, files: Any) -> tuple[st
     name = str((meta or {}).get("name") or "").strip()
     if meta is None or not name or len(name) > MAX_NAME or not NAME_RE.match(name):
         raise ValueError("SKILL.md needs a --- block with a name of lowercase letters, digits and single hyphens")
+    return text, clean, name, " ".join(str(meta.get("description") or "").split())
+
+
+def _validate(
+    store: ViewStore, kid: str, skill_md: str, files: Any, template: _Template | None = None,
+) -> tuple[str, dict[str, str], str, str]:
+    if template is not None and template.valid:
+        text, clean, name, description = skill_md, files, template.name, template.description
+    else:
+        text, clean, name, description = _read_skill(skill_md, files)
     # The name is the folder agents load, so it is unique whatever the status:
     # an archived skill may still be installed under it.
     clash = store.query_one(f"SELECT id, status FROM {_view()} WHERE name = ? AND id <> ?", (name, kid))
     if clash is not None:
         what = "an archived skill" if str(clash.get("status") or "") == "archived" else "another skill"
         raise ValueError(f"{what} is already named {name}: {clash['id']}")
-    description = " ".join(str(meta.get("description") or "").split())
     return text, clean, name, description
 
 
@@ -240,6 +250,17 @@ def write_version(
     rewriting SKILL.md must not silently drop the scripts beside it. An
     empty object is the way to remove them all.
     """
+    return _write_version(store, row, skill_md, files, how=how, note=note, now=now,
+                          rebuild=rebuild, draft_agent=draft_agent)
+
+
+def _write_version(
+    store: ViewStore, row: dict[str, Any], skill_md: str, files: Any,
+    *, how: str, note: str, now: datetime | None = None, rebuild: bool, draft_agent: str = "",
+    template: _Template | None = None,
+) -> dict[str, Any]:
+    """write_version's work. Only the seeding passes ``template``, with that
+    template's own text and files: its name and description are known then."""
     kid = str(row["id"])
     history = store.data_root / keeplib.versions_ref(kid)
     history.parent.mkdir(parents=True, exist_ok=True)
@@ -247,7 +268,7 @@ def write_version(
         versions = keeplib.read_versions(store, kid)
         last = read_version(store, kid) if versions else None
         companions = (last["files"] if last else {}) if files is None else files
-        text, clean, name, description = _validate(store, kid, skill_md, companions)
+        text, clean, name, description = _validate(store, kid, skill_md, companions, template)
 
         def publish(current: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             if last is not None and last["hash"] == content_hash(text, clean):
@@ -786,21 +807,42 @@ def _scan_roots(store: ViewStore) -> list[tuple[str, Path]]:
     return [(ALL_PROJECTS, Path.home()), *((p, Path(raw)) for p, raw in _targets(store).items())]
 
 
-def _text_files(dest: Path) -> tuple[dict[str, str], list[str]]:
-    """The folder's files besides SKILL.md; what could not be taken in is named."""
-    files: dict[str, str] = {}
-    skipped: list[str] = []
+def _folder_bytes(dest: Path) -> Iterator[tuple[str, bytes | None, str]]:
+    """The folder's files besides SKILL.md: path, bytes, and why there are none when they are not taken in."""
     for p in sorted(dest.rglob("*")):
         rel = p.relative_to(dest).as_posix()
         if not p.is_file() or rel in ("SKILL.md", MARKER, OLD_MARKER):
             continue
         try:
-            if p.stat().st_size > MAX_FILE_BYTES:
-                raise ValueError("too large")
-            files[rel] = p.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError, ValueError):
+            size = p.stat().st_size
+            # One too large is never read: it can be of any size.
+            data, why = (None, f"oversize {size}") if size > MAX_FILE_BYTES else (p.read_bytes(), "")
+        except OSError:
+            data, why = None, "unreadable"
+        yield rel, data, why
+
+
+def _text(data: bytes) -> str:
+    """The bytes as ``Path.read_text(encoding="utf-8")`` gives them."""
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _texts(found: Iterable[tuple[str, bytes | None, str]]) -> tuple[dict[str, str], list[str]]:
+    files: dict[str, str] = {}
+    skipped: list[str] = []
+    for rel, data, why in found:
+        try:
+            if data is None:
+                raise ValueError(why)
+            files[rel] = _text(data)
+        except ValueError:
             skipped.append(rel)
     return files, skipped
+
+
+def _text_files(dest: Path) -> tuple[dict[str, str], list[str]]:
+    """The folder's files besides SKILL.md; what could not be taken in is named."""
+    return _texts(_folder_bytes(dest))
 
 
 def found_skills(store: ViewStore) -> list[dict[str, Any]]:
@@ -889,30 +931,105 @@ WRITING_RULES_MARK = "{{writing-rules}}"
 _PART_MARK_RE = re.compile(r"\{\{part:([a-z0-9-]+)\}\}")
 
 
-def _part_body(templates: Path, key: str) -> str:
-    """The body of the contract part with this key (prompts/contract/NN-<key>.md)."""
-    folder = templates.resolve().parents[1] / "prompts" / "contract"
-    for path in sorted(folder.glob("*.md")):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        pairs, body = frontmatter.pairs(text)
+def _contract_parts(templates: Path) -> list[tuple[str, bytes]]:
+    """The contract's parts beside these templates."""
+    return contract_parts.read_parts(templates.resolve().parent.parent, every_md=True)
+
+
+def _part_body(parts: list[tuple[str, bytes]], key: str) -> str:
+    """The body of the contract part with this key. A part is decoded only when one is asked for."""
+    for _name, data in parts:
+        pairs, body = frontmatter.pairs(_text(data))
         if any(k == "key" and v == key for k, v in pairs):
             return body.strip()
     return ""
 
 
-def _with_writing_rules(skill_md: str, templates: Path) -> str:
+def _with_writing_rules(skill_md: str, templates: Path, parts: list[tuple[str, bytes]] | None = None) -> str:
     """A built-in skill takes its text from the contract's own parts.
 
     ``{{part:<key>}}`` in a template becomes that part's body when the skill
     is seeded (``{{writing-rules}}`` is the writing part). The contract keeps
     a brief of such a part and the skill carries the whole of it, so the two
-    can never say different things.
+    can never say different things. ``parts`` are the parts already read.
     """
+    known = _contract_parts(templates) if parts is None else parts
     out = skill_md.replace(WRITING_RULES_MARK, "{{part:writing}}")
-    return _PART_MARK_RE.sub(lambda m: _part_body(templates, m.group(1)), out)
+    return _PART_MARK_RE.sub(lambda m: _part_body(known, m.group(1)), out)
+
+
+class _Template(NamedTuple):
+    """A built-in skill as its template reads. It is kept between calls, so nothing in it can be changed."""
+    kid: str
+    name: str
+    description: str
+    skill_md: str
+    files: tuple[tuple[str, str], ...]
+    valid: bool     # False: _read_skill refuses it, and says why again when the skill is saved
+
+
+# The templates read last, with the digest of the bytes they were parsed from.
+# Replaced whole, so another thread sees the old pair or the new one.
+_templates_read: tuple[bytes, tuple[_Template, ...]] = (b"", ())
+
+
+def _parse_template(folder: str, skill_md: str, files: dict[str, str]) -> _Template:
+    try:
+        text, clean, name, description = _read_skill(skill_md, files)
+    except ValueError:
+        name = str((parse(skill_md)[0] or {}).get("name") or "").strip()
+        if not NAME_RE.match(name):
+            raise ValueError(f"{folder}/SKILL.md has no valid name") from None
+        return _Template(builtin_id(name), name, "", skill_md, tuple(files.items()), False)
+    return _Template(builtin_id(name), name, description, text, tuple(clean.items()), True)
+
+
+def _read_templates(base: Path) -> tuple[tuple[_Template, ...], Exception | None]:
+    """The skills under ``base``, and what stops the seeding at the one after them.
+
+    Every start and every test asks. Each file is read once into memory: the
+    digest is of those bytes, and the skills are parsed from the same bytes,
+    only when the digest is new.
+    """
+    global _templates_read
+    folders = sorted(p for p in base.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
+    parts = _contract_parts(base)
+    stop: Exception | None = None
+    found: list[tuple[str, bytes, list[tuple[str, bytes | None, str]]]] = []
+    for d in folders:
+        try:
+            found.append((d.name, (d / "SKILL.md").read_bytes(), list(_folder_bytes(d))))
+        except OSError as exc:
+            stop = exc
+            break
+    h = hashlib.blake2b()
+
+    def add(*where: str, data: bytes | None) -> None:
+        h.update(repr((where, None if data is None else len(data))).encode())
+        h.update(data or b"")
+
+    for name, data in parts:
+        add("contract", name, data=data)
+    for folder, skill, files in found:
+        add("skill", folder, data=skill)
+        for rel, content, why in files:
+            add("file", folder, rel, why, data=content)
+    digest = h.digest()
+    # Read once: another thread may put its own templates there at any moment.
+    kept = _templates_read
+    if stop is None and digest == kept[0]:
+        return kept[1], None
+    templates: list[_Template] = []
+    for folder, skill, files in found:
+        try:
+            skill_md = _with_writing_rules(_text(skill), base, parts)
+            templates.append(_parse_template(folder, skill_md, _texts(files)[0]))
+        except ValueError as exc:       # broken UTF-8 is one too
+            stop = exc
+            break
+    if stop is None:
+        _templates_read = (digest, tuple(templates))
+    return tuple(templates), stop
 
 
 def seed_builtin_skills(store: ViewStore, templates: Path | None = None) -> list[str]:
@@ -925,14 +1042,9 @@ def seed_builtin_skills(store: ViewStore, templates: Path | None = None) -> list
     ent = ENTITIES["skill"]
     touched: list[str] = []
     created = False
-    for d in sorted(p for p in base.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()):
-        skill_md = _with_writing_rules((d / "SKILL.md").read_text(encoding="utf-8"), base)
-        files, _skipped = _text_files(d)
-        meta, _body = parse(skill_md)
-        name = str((meta or {}).get("name") or "").strip()
-        if not NAME_RE.match(name):
-            raise ValueError(f"{d.name}/SKILL.md has no valid name")
-        kid = builtin_id(name)
+    skills, stop = _read_templates(base)
+    for template in skills:
+        kid, name = template.kid, template.name
         rows = read_rows(store.data_root / ent.csv)
         row = next((r for r in rows if r.get("id") == kid), None)
         if row is None:
@@ -950,24 +1062,23 @@ def seed_builtin_skills(store: ViewStore, templates: Path | None = None) -> list
             append_row(store.data_root / ent.csv, ent.columns, {"id": kid, **row})
             created = True          # one rebuild for all of them, below: seven skills
             row = {"id": kid, **row}  # were seven rebuilds on every start and every test
-        version = write_version(store, row, skill_md, files, how="edited", note="Built into Slightly Parallel", rebuild=False)
+        version = _write_version(store, row, template.skill_md, dict(template.files), how="edited",
+                                 note="Built into Slightly Parallel", rebuild=False, template=template)
         if str(row.get("versions_n") or "") != str(version.get("n")):
             touched.append(kid)
-    retired = _retire_builtins(store, base)
+    if stop is not None:
+        raise stop      # the skills before it are written
+    retired = _retire_builtins(store, {t.kid for t in skills})
     if created or touched or retired:
         store.rebuild()
     return touched
 
 
-def _retire_builtins(store: ViewStore, base: Path) -> list[str]:
+def _retire_builtins(store: ViewStore, present: set[str]) -> list[str]:
     """A built-in skill whose template folder is gone (one renamed, say
     help → sp-help) is archived, and the copies Slightly Parallel
     installed are taken out. Returns the ids retired."""
     ent = ENTITIES["skill"]
-    present = {
-        builtin_id(str((parse(_with_writing_rules((d / "SKILL.md").read_text(encoding="utf-8"), base))[0] or {}).get("name") or "").strip())
-        for d in base.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()
-    }
     rows = read_rows(store.data_root / ent.csv)
     gone = [r for r in rows if r.get("source") == BUILTIN_SOURCE and r.get("status") == "active" and r.get("id") not in present]
     if not gone:

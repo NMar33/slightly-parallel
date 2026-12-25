@@ -56,7 +56,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Literal
 
 from . import ultralog
 from .agentops.freeze import replacing, socket_delivery
@@ -954,6 +954,12 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
             # own stash, path A, has used it already.
             if connection is not None and tool != "claude-code":
                 moved_editor = _transfer_via_editor(root, sid, agent, pane, identity, revision, tool, connection)
+                if moved_editor is False:
+                    # The editor read all of the draft and it stays in the field: the forced way below
+                    # would keep only the rows on the screen. Another round may take it whole.
+                    if termlib.operator_revision(root, sid) == revision:
+                        _note_draft_stuck(root, sid, agent, "transfer_failed")
+                    return None, None
                 if moved_editor is not None:
                     _clear_draft_stuck(root, sid)
                     return moved_editor
@@ -1104,7 +1110,8 @@ def _transfer_via_editor(
     revision: int,
     tool: str,
     connection: tuple[Path, str],
-) -> tuple[dict[str, str], draftdelivery.Candidate] | None:
+) -> tuple[dict[str, str], draftdelivery.Candidate] | Literal[False] | None:
+    """False: the whole draft was read and is still in the field, with no copy."""
     opencode = tool == "opencode"
     candidate = None
 
@@ -1125,10 +1132,14 @@ def _transfer_via_editor(
         return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
 
     mode = "verify" if opencode else "stash"
-    if not drafteditor.transfer(*connection, mode, "",
-                                lambda: _draft_editor_key(root, sid, agent, pane), accept,
-                                publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
-                                declined=_editor_declined(agent)):
+    taken = drafteditor.transfer(*connection, mode, "",
+                                 lambda: _draft_editor_key(root, sid, agent, pane), accept,
+                                 publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
+                                 declined=_editor_declined(agent))
+    if taken is False and candidate is not None:
+        draftdelivery.discard_saved(root, sid)      # the copy of this very try: the draft is still in the field
+        return False
+    if taken is not True:
         return None
     if opencode:
         cleared = _clear_exported_opencode(root, sid, agent, pane, revision)
@@ -1457,7 +1468,7 @@ def _verify_codex_draft(root: Path, sid: str, agent: str, identity: tuple[str, .
                 lambda before: before == text and unchanged(),
                 publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
                 declined=_editor_declined(agent),
-            )
+            ) is True
         if attempt + 1 < attempts:
             time.sleep(_DRAFT_REDRAW_WAIT_S)
     return False

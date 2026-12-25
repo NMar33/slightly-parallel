@@ -109,7 +109,7 @@ export function LaunchFields({ view, team, value, change, defaults, shared }: {
         {options(view.roles)}
       </select></label>
     </div>
-    {value.mode !== 'fork' && <ModelFields value={value.model} change={model => change({ ...value, model })} tiers={Object.keys(view.settings.tiers ?? {})} />}
+    {value.mode !== 'fork' && <ModelFields value={value.model} change={model => change({ ...value, model })} clis={view.clis} tiers={Object.keys(view.settings.tiers ?? {})} />}
     <div className="flex items-center gap-16 flex-wrap">
       <StartChoice title={inheritedStart ? tc('ops', 'Start') + ' · ' + t('Launch defaults') : tc('ops', 'Start')}
         value={value.start ?? defaults?.start ?? ''} clearable={!!value.start}

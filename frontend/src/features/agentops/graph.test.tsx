@@ -117,7 +117,8 @@ it('shows route instructions and uses a solid line only after a request', () => 
     const view = projectView({ ...fixture, objects: [...fixture.objects, rule, connection, ...rows] })
     return <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
   }
-  const { rerender } = render(show([]))
+  const client = new QueryClient()
+  const { rerender } = render(show([]), { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> })
   expect(screen.getByText('Review')).toHaveClass('border-dashed')
   rerender(show([request]))
   expect(screen.getByText('Review')).toHaveClass('border-solid')

@@ -81,7 +81,7 @@ export function Access({ view, agent, close }: { view: ProjectView; agent: Agent
       {template && advanced && <>
         <Button onClick={() => expand(!individual)} aria-expanded={individual}>{t('Individual values')}</Button>
         {individual && <RoleFields agent={agent} template={newer && !upgrade ? {} : template.fields} values={overrides}
-          change={change} tiers={Object.keys(view.settings.tiers ?? {})} />}
+          change={change} clis={view.clis} tiers={Object.keys(view.settings.tiers ?? {})} />}
         {newer && !upgrade && Object.values(overrides).includes(null) &&
           <p>{t('Preview shows defaults from the pinned version.')}</p>}
         {!!remaining.length && <p>{t('Keep individual values')} · {remaining.map(roleLabel).join(', ')}</p>}

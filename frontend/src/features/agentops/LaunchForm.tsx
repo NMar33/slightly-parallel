@@ -60,6 +60,12 @@ function packet(view: ProjectView, team: TeamView, defaults: Options, drafts: Dr
   }
 }
 
+/** Which of the many fields a message means: the agent's name and the label over the field. */
+function fieldName(field: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement) {
+  const agent = field.closest('[data-launch]')?.querySelector('legend')?.textContent
+  return [agent, field.labels?.[0]?.firstChild?.textContent?.trim()].filter(Boolean).join(' · ')
+}
+
 export function LaunchForm({ view, team, close }: {
   view: ProjectView; team: TeamView; close: () => void
 }) {
@@ -124,7 +130,7 @@ export function LaunchForm({ view, team, close }: {
     {confirmed ? confirmation : <form noValidate className="flex flex-col gap-12" onChange={validation.clear}
       onSubmit={event => {
         event.preventDefault()
-        if (!valid || save.isPending || !validation.validate(event.currentTarget)) return
+        if (!valid || save.isPending || !validation.validate(event.currentTarget, fieldName)) return
         const missing = drafts.find(d => !d.start && !defaults.start)
         if (missing) {
           const group = event.currentTarget.querySelector(`[data-launch="${missing.key}"]`)

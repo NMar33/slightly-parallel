@@ -83,6 +83,7 @@
   "choose_work_project": "Choose work in this project",
   "choose_worktree_base": "Choose a base for the new worktree",
   "choose_worktree_linked_copy": "Choose worktree for a linked copy",
+  "cli_asks_trust": "{cli} asks whether to trust this folder or its hooks. Open the terminal, answer, then reconcile the launch",
   "cli_stopped_failed": "CLI stopped or failed",
   "cli_unavailable": "CLI unavailable",
   "close_open_work": "Close {count} open assignments and requests in {project} first",

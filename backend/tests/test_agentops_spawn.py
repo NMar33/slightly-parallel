@@ -316,6 +316,35 @@ def test_executable_returns_after_update(setup, monkeypatch):
     assert retry(missing, "Nova") == ready and len(e.cli.opened) == 1
 
 
+def test_a_launch_without_its_cli_can_take_another(setup, monkeypatch):
+    from backend.agentops import spawn_terminal
+
+    e = setup
+    monkeypatch.setattr(e.cli, "check", spawn_terminal.Terminal(e.view, None).check)
+    monkeypatch.setenv("PATH", str(e.repo))
+    program = e.repo / ("codex.exe" if os.name == "nt" else "codex")
+    program.write_bytes(b"Vega")
+    program.chmod(0o700)
+    assert spawn_terminal.clis() == ["codex"]
+    e.spec["cli"] = "cursor"
+    failed = e.run()
+    assert failed["reason_code"] == "cli_unavailable" and failed["retry"]
+
+    def retry(key, **changed):
+        with monkeypatch.context() as now:
+            for field, value in changed.items():
+                now.setitem(e.spec, field, value)
+            return e.run(request_id=key, expected_version=failed["version"], retry=failed["id"])
+
+    with pytest.raises(HTTPException) as other:
+        retry("Sol", cli="codex", name="Sirius")
+    assert other.value.status_code == 409 and not e.cli.opened
+    ready = retry("Nova", cli="codex", model="gpt-vega")
+    assert ready["id"] == failed["id"] and ready["stage"] == "ready"
+    saved = e.records(c.Item)[0].parameters
+    assert (saved["cli"], saved["model"]) == ("codex", "gpt-vega") and len(e.cli.opened) == 1
+
+
 @pytest.mark.parametrize("kind", ["directory", "worktree", "existing"])
 def test_antigravity_requires_project_before_preparation(setup, kind):
     e = setup
@@ -674,7 +703,7 @@ def test_wrapped_codex_trust(setup, monkeypatch, cursor, footer):
     monkeypatch.setattr(e.cli, "identify", Terminal(e.view, hub).identify)
     e.spec["cli"] = "codex"
     result = e.run()
-    assert result["reason_code"] == "open_terminal_answer_cli" and result["session_id"]
+    assert (result["reason_code"], result["reason_args"]) == ("cli_asks_trust", {"cli": "Codex"}) and result["session_id"]
     assert not e.cli.briefs and len(e.cli.opened) == 1
     with monkeypatch.context() as off:
         off.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: False})

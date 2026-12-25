@@ -98,8 +98,6 @@ class Preview(Store):
             if rule:
                 objects.append({"type": "ConnectionType", **rule.model_dump(mode="json")})
         for change in changes:
-            if change["type"] in ("Request", "Assignment"):
-                change["after"] = change["after"] | reasons.of(change["after"].get("reason"))
             if change["type"] == "Resource":
                 row = change["after"].copy()
                 for field in ("owner", "creator"):
@@ -113,10 +111,13 @@ class Preview(Store):
             if change["type"] == "Request":
                 req = c.Request.model_validate(change["after"])
                 shown = visible_rule(self, project, req.rules, route=req)
-                change["after"]["rules"] = shown.model_dump(mode="json") if shown else {}
+                change["after"] = change["after"] | {"rules": shown.model_dump(mode="json") if shown else {}}
             if change["type"] == "ConnectionType":
                 shown = visible_rule(self, project, c.ConnectionType.model_validate(change["after"]))
                 change["after"] = shown.model_dump(mode="json") if shown else {}
+            if change["type"] in ("Request", "Assignment"):
+                # Last: a record with these codes beside it is no longer the record its model takes.
+                change["after"] = change["after"] | reasons.of(change["after"].get("reason"))
         return {**result, "preview": True, "changes": changes, "objects": objects}
 
 

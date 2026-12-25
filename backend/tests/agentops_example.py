@@ -49,6 +49,7 @@ class Example:
 
         objects = [projection.wire(r) for r in self.records.values() if not isinstance(r, c.Effect)]
         snapshot = c.Snapshot(
+            clis=["claude-code", "codex", "opencode", "antigravity"],
             project="app", team_id=self.team, team_mode=True, registry=True,
             version=self.records[self.team].version, cursor=len(self.events),
             objects=projection.annotate(objects, pool.load(self), self.all(c.Request), self.all(c.Attempt), self.actions),

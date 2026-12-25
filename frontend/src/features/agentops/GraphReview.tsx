@@ -95,17 +95,21 @@ const words: Record<string, Record<string, string>> = {
 /** The event in words. The last change of a graph edit starts with its name and goes on with the IDs it touched. */
 function eventName(type: string, reason: string) {
   const [first] = reason.split(' ')
-  return (type === 'Team' && ['pause', 'resume', 'archive', 'add_project', 'remove_project'].includes(first) ? known(first) : undefined)
-    ?? known('change_' + reason) ?? known('change_' + first) ?? reason
+  return known('change_' + type + '_' + first) ?? known('change_' + reason) ?? known('change_' + first) ?? reason
 }
 /** What a version conflict names: a field, or «event Type id» for each record of a graph edit. */
 const changedText = (what: string) => what.split(', ').map(part => {
   const [, reason, type, id] = /^(.+) ([A-Z]\w+) (\S+)$/.exec(part) ?? []
   return type ? [known('kind_' + type) ?? type, eventName(type, reason!), id].join(' · ') : known('change_' + part) ?? nameOf(part)
 }).join(' · ')
-/** One edit can touch a record twice. Its last version already holds both steps. */
+/** One edit can touch a record twice. Its last version already holds both steps.
+ *  A request is handed out in the same edit: it stays once, named by what the operator did to it. */
 const settled = (changes: NonNullable<Result['changes']>) => changes.filter((row, i) => !changes.slice(i + 1).some(next =>
-  next.type === row.type && next.id === row.id && eventName(next.type, next.reason) === eventName(row.type, row.reason)))
+  next.type === row.type && next.id === row.id &&
+  (row.type === 'Request' || eventName(next.type, next.reason) === eventName(row.type, row.reason)))).map(row => {
+  const first = row.type === 'Request' && changes.find(other => other.type === row.type && other.id === row.id)
+  return first && first.reason !== 'submitted' ? { ...row, reason: first.reason } : row
+})
 const empty = (value: unknown) => value == null || (typeof value === 'object' && !Object.keys(value).length)
 
 export function Affected({ changes, view }: { changes: NonNullable<Result['changes']>; view: ProjectView }) {

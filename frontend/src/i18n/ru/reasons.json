@@ -113,6 +113,7 @@
   "Fork needs the original CLI and a valid source session": "Для Fork нужны исходный CLI и действующая сессия источника",
   "Hand over the managed workspace first": "Сначала передайте рабочее место",
   "Handover": "Передано",
+  "{cli} asks whether to trust this folder or its hooks. Open the terminal, answer, then reconcile the launch": "{cli} ждёт ответа: доверять ли этой папке или её хукам. Откройте терминал, ответьте и сверьте запуск",
   "Slightly Parallel cannot safely add capture hooks to the {cli} hooks in this folder": "Slightly Parallel не может безопасно добавить свои хуки к хукам {cli} в этой папке",
   "Hub outside project": "Хаб из другого проекта",
   "Identify the agreed result by ID": "Укажите ID согласованного результата",

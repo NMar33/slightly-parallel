@@ -467,6 +467,9 @@ class Runner:
         if old.failed_step in ("workspace", "worktree", "directory") and previous.workspace.type != "existing":
             allowed = previous.model_copy(update={"workspace": previous.workspace.model_copy(
                 update={"path": spec.workspace.path})})
+        if old.failed_step == "preflight" and old.error == c.ErrorCode.CLI_UNAVAILABLE:
+            # Nothing was started: another CLI may take the launch, with the model it runs.
+            allowed = allowed.model_copy(update={key: getattr(spec, key) for key in ("cli", "tier", "model", "reasoning")})
         if allowed != self.spec:
             refuse(c.ErrorCode.REQUEST_CONFLICT, "Cannot retry this item", 409)
 

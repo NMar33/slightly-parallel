@@ -30,7 +30,7 @@ export function RoleEditor({ view, role, close }: {
     <p>{t('Saving a template leaves current assignments and permissions unchanged.')}</p>
   </>}>
     <label className={FIELD_LABEL}>{t('Name')} <input className={FIELD} value={name} onChange={e => rename(e.target.value)} /></label>
-    <RoleFields values={fields} template={fields} change={change} tiers={Object.keys(view.settings.tiers ?? {})} />
+    <RoleFields values={fields} template={fields} change={change} clis={view.clis} tiers={Object.keys(view.settings.tiers ?? {})} />
     <div className="flex flex-wrap gap-8">
       <Button variant="primary" disabled={!access.allowed || !name.trim() || !validChoice(fields)}
         onClick={() => prepare(false)}>{t('Review changes')}</Button>

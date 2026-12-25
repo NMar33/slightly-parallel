@@ -8,7 +8,7 @@ import { t, tc } from '../../i18n/scope/aqua'
 import { showTerminal } from '../../lib/terminal'
 import { useCommand, type LaunchItem } from './commands'
 import { agentName } from './graphData'
-import { ModelResult } from './ModelFields'
+import { FreeChoice, ModelResult } from './ModelFields'
 import { namedText, reasonText } from './reasons'
 import { plain } from './RoleFields'
 import { counts } from './projection'
@@ -25,9 +25,10 @@ export function TemplateNames({ names = {} }: Pick<LaunchItem, 'names'>) {
   })
 }
 
-function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
+/** What can be done about a failed launch: check its terminal, open it, or start it again. */
+export function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
   const command = useCommand(view.project)
-  const [draft, setDraft] = useState<{ version?: number; path: string }>()
+  const [draft, setDraft] = useState<{ version?: number; path: string; cli: string }>()
   if (!item.id) return null
   // The server checks the first terminal of an unsettled launch before anything starts again.
   const checking = view.permission(item.id, 'reconcile').allowed
@@ -42,6 +43,8 @@ function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
   const path = String(workspace?.path ?? '')
   const editable = !checking && ['worktree', 'directory'].includes(String(workspace?.type)) &&
     ['workspace', 'worktree', 'directory'].includes(item.failed_step ?? '')
+  const otherCli = item.failure === 'cli_unavailable' || item.reason_code === 'cli_unavailable'
+  const cli = String(item.parameters?.cli ?? '')
   const changed = draft && draft.version !== item.version
   function submit() {
     if (!permission.allowed || changed || !draft || command.isPending) return
@@ -50,6 +53,7 @@ function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
     delete spec.model_source
     delete spec.context_reason
     if (spec.tier) delete spec.model
+    if (otherCli) spec.cli = draft.cli.trim()
     if (editable) spec.workspace = { ...workspace, path: draft.path.trim() }
     command.mutate({ op: 'ops_spawn', body: {
       team_id: team.id, retry: item.id, expected_version: draft.version, items: [spec],
@@ -58,15 +62,16 @@ function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
   return <>
     {!draft ? <Button disabled={!permission.allowed} onClick={() => {
       command.reset()
-      setDraft({ version: item.version, path })
+      setDraft({ version: item.version, path, cli })
     }}>{title} · {item.name}</Button> : <>
+      {otherCli && <FreeChoice label="CLI" options={view.clis} value={draft.cli} change={next => setDraft({ ...draft, cli: next })} />}
       {editable && <label className={FIELD_LABEL}>{t('Relative path')}
         <input className={FIELD} value={draft.path} disabled={command.isPending || command.isError}
           onChange={e => setDraft({ ...draft, path: e.target.value })} />
       </label>}
       {changed && <p role="alert">{t('Launch changed. Reopen to retry.')}</p>}
       <Confirm cancelLabel={t('Cancel')} text={(checking ? t('Check the terminal of this launch') : t('Retry only this item')) + ' · ' + item.name}
-        action={title} busy={!permission.allowed || changed || command.isPending || (editable && !draft.path.trim())}
+        action={title} busy={!permission.allowed || changed || command.isPending || (editable && !draft.path.trim()) || (otherCli && !draft.cli.trim())}
         onYes={submit} onNo={() => { if (!command.isPending) setDraft(undefined) }} />
       {command.refusal && <p role="alert">{command.refusal}</p>}
     </>}

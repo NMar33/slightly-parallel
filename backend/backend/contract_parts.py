@@ -136,14 +136,31 @@ def has_parts(prompt_root: Path) -> bool:
     return d.is_dir() and any(_FILE_RE.match(p.name) for p in d.iterdir())
 
 
-def load_parts(prompt_root: Path) -> list[Part]:
+def part_files(prompt_root: Path, *, every_md: bool = False) -> list[Path]:
+    """The parts' files in order. ``every_md`` takes in any ``*.md`` of the
+    folder: a built-in skill may name a part whose file is not NN-key.md."""
     d = parts_dir(prompt_root)
     if not d.is_dir():
         return []
+    if every_md:
+        return sorted(d.glob("*.md"))
+    return sorted((p for p in d.iterdir() if _FILE_RE.match(p.name)), key=lambda p: p.name)
+
+
+def read_parts(prompt_root: Path, *, every_md: bool = False) -> list[tuple[str, bytes]]:
+    """Each part that can be read, as (file name, bytes)."""
     out = []
-    for p in sorted(d.iterdir(), key=lambda p: p.name):
-        if not _FILE_RE.match(p.name):
+    for p in part_files(prompt_root, every_md=every_md):
+        try:
+            out.append((p.name, p.read_bytes()))
+        except OSError:
             continue
+    return out
+
+
+def load_parts(prompt_root: Path) -> list[Part]:
+    out = []
+    for p in part_files(prompt_root):
         try:
             text = p.read_text(encoding="utf-8")
         except OSError:

@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
@@ -9,7 +10,7 @@ afterEach(cleanup)
 
 function show(extra: Values[] = [], cwd: string | null = null) {
   const view = projectView({ ...fixture, sessions: fixture.sessions.map(s => ({ ...s, cwd })), objects: [...fixture.objects, ...extra] })
-  render(<TeamGraph view={view} team={view.teams[0]!} open={() => {}} />)
+  render(<QueryClientProvider client={new QueryClient()}><TeamGraph view={view} team={view.teams[0]!} open={() => {}} /></QueryClientProvider>)
   expect(screen.queryByRole('table')).toBeNull()
   fireEvent.click(screen.getByRole('radio', { name: 'Activity' }))
 }

@@ -56,7 +56,9 @@ def test_a_launched_agent_has_its_tools_and_takes_the_assignment(stand, cli, pla
 
     item = stand.until(launched, name + " is launched or refused", 60)
     asked = item["stage"] == "failed" and item.get("session_id")
-    if asked and stand.trust(asked):  # A person answers once for a new folder, then reconciles.
+    if asked:  # A person answers once for a new folder, then reconciles, and only the card can tell them to.
+        assert item["reason_code"] == "cli_asks_trust", (item.get("reason"), stand.screen(asked))
+        assert stand.trust(asked), stand.screen(asked)
         stand.until(lambda: stand.terminal(asked).get("agent_id"), name + " is known after the answer", 25)
         item = stand.ops("ops_spawn", "again-" + name, team_id=lead["team_id"], retry=item["id"],
                          expected_version=stand.item(item["id"])["version"], items=[spec])["items"][0]

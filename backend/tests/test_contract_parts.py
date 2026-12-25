@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.contract_parts import compose, load_parts, parse_part, render_part
+from backend.contract_parts import compose, load_parts, parse_part, part_files, read_parts, render_part
 from backend.server import create_app
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -177,3 +177,24 @@ def test_the_committed_contract_is_the_composition_of_its_parts() -> None:
     parts = load_parts(_REPO)
     assert len(parts) >= 15
     assert (_REPO / "SLIGHTLY-PARALLEL.md").read_text(encoding="utf-8") == compose(parts)
+
+
+def test_every_md_takes_in_files_not_named_as_parts(tmp_path: Path) -> None:
+    """The contract is made of NN-key.md only; the built-in skills' seeding looks in every .md."""
+    _write_parts(tmp_path)
+    folder = tmp_path / "prompts" / "contract"
+    named = [p.name for p in part_files(tmp_path)]
+    assert [p.name for p in part_files(tmp_path, every_md=True)] == named
+    for name in ("notes.md", "30_low.md", "40-Big.md", "x-1.md", "50-other.txt"):
+        (folder / name).write_text("---\nkey: odd\n---\n\nOdd.\n", encoding="utf-8")
+    (folder / "60-folder.md").mkdir()       # named as a part, and not a file
+    assert [p.name for p in part_files(tmp_path)] == [*named, "60-folder.md"]
+    assert {p.name for p in part_files(tmp_path, every_md=True)} - set(named) == {
+        "notes.md", "30_low.md", "40-Big.md", "x-1.md", "60-folder.md"}
+    assert [part.filename for part in load_parts(tmp_path)] == named
+    assert read_parts(tmp_path) == [(name, (folder / name).read_bytes()) for name in named]
+    assert part_files(tmp_path / "nowhere") == read_parts(tmp_path / "nowhere", every_md=True) == []
+
+
+def test_the_shipped_parts_are_the_same_either_way() -> None:
+    assert part_files(_REPO) == part_files(_REPO, every_md=True) != []

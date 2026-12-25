@@ -57,6 +57,37 @@ it('shows a record once when one edit touched it twice, with its role and reason
   expect(rows[5]).toHaveTextContent('Нет свободного участника')
 })
 
+const queued = { status: 'queued', reason: 'No available participant', reason_code: 'no_available_participant' }
+const row = (version: number, reason: string, after: object) => ({ type: 'Request', id: 'q', version, reason, after })
+it.each([
+  ['a new one waits for a reviewer', [row(1, 'submitted', { status: 'queued', reason: null }), row(2, 'queued', queued)],
+    ['Поставлено в очередь', 'Версия 2', 'В очереди', 'Нет свободного участника']],
+  ['a new one is taken at once', [row(1, 'submitted', { status: 'queued' }), row(2, 'assigned', { status: 'assigned' })], ['Запрос · Назначено', 'Версия 2']],
+  ['a new one is not handed out yet', [row(1, 'submitted', { status: 'queued' })], ['Запрос · Создано', 'В очереди']],
+  ['one is transferred', [row(4, 'transfer', { status: 'queued' }), row(5, 'assigned', { status: 'assigned' })], ['Запрос · Передано', 'Версия 5', 'Назначено']],
+  ['one replaces another', [row(1, 'replacement', { status: 'queued' }), row(2, 'queued', queued)],
+    ['Запрос · Заменено', 'Версия 2', 'Нет свободного участника']],
+] as [string, object[], string[]][])('shows a request once, by what happens to it: %s', async (_, changes, texts) => {
+  await russian()
+  const { Affected } = await import('./GraphReview')
+  const { projectView } = await import('./snapshot')
+  render(<Affected view={projectView(fixture)} changes={changes as never} />)
+  const only = screen.getByRole('listitem')
+  for (const text of texts) expect(only).toHaveTextContent(text)
+  expect(only).not.toHaveTextContent(/submitted|transfer|replacement/)
+})
+
+it('says in words what else an edit does along the way', async () => {
+  await russian()
+  const { Affected } = await import('./GraphReview')
+  const { projectView } = await import('./snapshot')
+  const changes = [['Work', 'work'], ['Attempt', 'reserved'], ['Assignment', 'stopped'], ['Work', 'cancel'], ['Request', 'archive'],
+    ['Connection', 'archive'], ['Subscription', 'archive'], ['Team', 'pause'], ['Team', 'archive']]
+  render(<Affected view={projectView(fixture)} changes={changes.map(([type, reason], i) => ({ type, id: 'x' + i, version: 1, reason, after: {} })) as never} />)
+  expect(screen.getAllByRole('listitem').map(item => item.textContent!.replace(/^.*? · | x\d.*$/g, ''))).toEqual([
+    'Создано', 'Зарезервировано', 'Отменено', 'Отменено', 'Отменено', 'Связь отключена', 'Отписан', 'Приостановить', 'Архивировать команду'])
+})
+
 it('names on the graph the outcome of a finished review', async () => {
   await russian()
   const { routeStatus } = await import('./Activity')

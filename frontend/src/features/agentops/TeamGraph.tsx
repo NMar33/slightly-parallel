@@ -7,6 +7,7 @@ import { Subscriptions } from './Subscriptions'
 import { useEffect, useState } from 'react'
 import { PillGroup } from '../../components/PillGroup'
 import { GraphEditor, type Selection } from './GraphEditor'
+import { RetryItem } from './LaunchResults'
 import { MemberResources, OtherResources } from './Resources'
 import { Routes } from './Routes'
 import { Button } from '../../components/primitives/Button'
@@ -48,6 +49,7 @@ function AgentCard({ member, open, named }: { member: Member; open: Open; named:
 
 interface Controls {
   team: TeamView
+  view: ProjectView
   hub: HubView
   open: Open
   edit?: (selection: Selection) => void
@@ -58,7 +60,7 @@ interface Controls {
   work?: ProjectView
 }
 
-function Direction({ hub, team, open, edit, permissions, resources, activity, work }: Controls) {
+function Direction({ hub, team, view, open, edit, permissions, resources, activity, work }: Controls) {
   return (
     <Card data-direction={hub.id} tabIndex={-1} className="mx-8 w-[224px] flex flex-col gap-8 focus:outline-none focus:border-brand" padding="sm">
       {hub.members.length === 1 && hub.members[0].name === hub.name && hub.members[0].terminal
@@ -89,10 +91,12 @@ function Direction({ hub, team, open, edit, permissions, resources, activity, wo
       {hub.blocked && <span className="text-12">{hub.blocked}</span>}
       {!hub.members.length && !hub.blocked && !hub.failures.length && <span>{t('Vacant')}</span>}
       {hub.failures.map(failure => (
-        <details key={failure.id} className="text-12">
-          <summary className="cursor-pointer">{failure.name !== hub.name && failure.name + ' · '}{t('Launch failed')}</summary>
+        <div key={failure.id} className="flex flex-col items-start gap-4 text-12 break-words">
+          <strong>{failure.name !== hub.name && failure.name + ' · '}{t('Launch failed')}</strong>
           {failure.reason}
-        </details>
+          {team.launches.flatMap(l => l.items).filter(item => item.id === failure.id).map(item =>
+            <RetryItem key={item.id} view={view} team={team} item={item} />)}
+        </div>
       ))}
     </Card>
   )
@@ -114,7 +118,7 @@ export function TeamGraph({ team, open, view, watch }: {
   const [selection, edit] = useState<Selection>()
   const access = view.permission(team.id, 'ops_graph')
   const canOpen = access.allowed || view.permission(team.id, 'ops_request').allowed
-  const controls = { team, open, work: layer === 'access' || layer === 'resources' ? undefined : view, resources: layer === 'resources' ? view : undefined, activity: layer === 'activity' ? view : undefined, edit: canOpen ? edit : undefined, permissions: layer === 'access' ? view : undefined }
+  const controls = { team, view, open, work: layer === 'access' || layer === 'resources' ? undefined : view, resources: layer === 'resources' ? view : undefined, activity: layer === 'activity' ? view : undefined, edit: canOpen ? edit : undefined, permissions: layer === 'access' ? view : undefined }
   const ids = new Set(team.hubs.map(h => h.id))
   const children = new Map<string, HubView[]>()
   for (const h of team.hubs) {

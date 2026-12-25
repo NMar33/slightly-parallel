@@ -209,8 +209,10 @@ def connection(root: Path, sid: str, pid: int) -> tuple[Path, str] | None:
 
 def transfer(folder: Path, token: str, operation: str, text: str,
              trigger: Callable[[], bool | None], accept: Callable[[str], bool], *,
-             publish: Callable[[Callable[[], None]], bool] | None = None, declined: int = 1) -> bool:
+             publish: Callable[[Callable[[], None]], bool] | None = None, declined: int = 1) -> bool | None:
     """Commit only a matching editor's request after the caller has saved the draft.
+    True: the editor did it. False: it had no leave, so the file is as it was.
+    None: it had leave and did not answer in time.
     ``declined``: the editor's exit code when it changes nothing."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     request, prepared, grant = _paths(folder)
@@ -239,7 +241,7 @@ def transfer(folder: Path, token: str, operation: str, text: str,
                     if result.get("id") == request_id and result.get("completed") is True:
                         return True
                     time.sleep(HANDOFF_POLL_SECONDS)
-                return False
+                return None
             time.sleep(HANDOFF_POLL_SECONDS)
         return False
     finally:

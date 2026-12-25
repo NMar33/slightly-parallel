@@ -11,6 +11,7 @@ from . import roles
 from . import contract as c
 from .journal import journal
 from .overview import Overview
+from . import spawn_terminal
 from .store import Store
 
 
@@ -196,6 +197,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
                 sessions.append(session)
                 actions[key] = c.Actions(allowed=["ops_access", "open_terminal"])
     return c.Snapshot(project=project, team_mode=True, registry=registry, team_id=team_id,
+                      clis=spawn_terminal.clis(),
                       version=teams[team_id].version if team_id else max(1, cursor), cursor=cursor,
                       agents=list(agents.values()), sessions=sessions, actions=actions, states=states,
 

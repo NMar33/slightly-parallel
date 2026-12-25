@@ -2,7 +2,7 @@ import { Button } from '../../components/primitives/Button'
 import { PillGroup } from '../../components/PillGroup'
 import { FIELD, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
-import { cliOptions, FreeChoice } from './ModelFields'
+import { FreeChoice } from './ModelFields'
 import type { AgentOption, Values } from './view'
 
 export const ROLE_LABELS: Record<string, string> = {
@@ -24,8 +24,8 @@ export function plain(value: unknown): string {
   return value && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '—')
 }
 
-export function RoleFields({ template, values, change, agent, tiers }: {
-  template: Values; values: Values; change: (next: Values) => void; agent?: AgentOption; tiers: string[]
+export function RoleFields({ template, values, change, agent, clis, tiers }: {
+  template: Values; values: Values; change: (next: Values) => void; agent?: AgentOption; clis: string[]; tiers: string[]
 }) {
   const keys = [...new Set([...Object.keys(ROLE_LABELS), ...Object.keys(template), ...Object.keys(agent?.effective ?? {}), ...Object.keys(values)])]
   function field(key: string) {
@@ -43,7 +43,7 @@ export function RoleFields({ template, values, change, agent, tiers }: {
           onChange={e => set(e.target.value === '' ? null : e.target.valueAsNumber)} />
       </label>
       if (['cli', 'model', 'tier'].includes(key)) return <FreeChoice label={label}
-        options={key === 'cli' ? cliOptions : key === 'tier' ? tiers : undefined} value={text} change={next => set(next || null)} />
+        options={key === 'cli' ? clis : key === 'tier' ? tiers : undefined} value={text} change={next => set(next || null)} />
       if (Array.isArray(value) || ['actions', 'duties', 'added_duties', 'boundaries'].includes(key)) {
         const lines = key !== 'actions'
         const contents = Array.isArray(value) ? value.join(lines ? '\n' : ', ') : text

@@ -1,6 +1,12 @@
 {
   "project": "app",
   "team_mode": true,
+  "clis": [
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity"
+  ],
   "registry": true,
   "team_id": "aot_00000001",
   "version": 1,

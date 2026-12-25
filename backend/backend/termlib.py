@@ -63,7 +63,8 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, Typ
 from . import hookshared, request_profile, ultralog
 from .csvio import read_rows
 from .docs_md import resolve_under
-from .file_safety import FILE_LOCK_TIMEOUT_S, FileSafetyError, acquire_flock, atomic_write, edit_json, lock_path, safe_read_json
+from .file_safety import (FILE_LOCK_TIMEOUT_S, STAMP_SETTLED_S, FileSafetyError, acquire_flock, atomic_write, edit_json,
+                          lock_path, safe_read_json)
 from . import chatstore, termlog
 from .tablink import WatchedReads
 
@@ -2761,6 +2762,8 @@ _STARTUP_ANSWERS: dict[tuple[Path, str, str, str, float], str] = {}
 _PANE_ERRORS: dict[tuple[Path, str, str, str, float], str] = {}
 _PANE_PERMISSIONS: dict[tuple[Path, str, str, str, float], tuple[str, str] | None] = {}
 _PANE_PROMPT_IDLE: dict[tuple[Path, str, str, str, float], bool | None] = {}
+#: Screens read so soon after a redraw that they may have changed since under the same time. Read again.
+_PANES_UNSETTLED: set[tuple[Path, str, str, str, float]] = set()
 _STARTUP_ANSWERS_LOCK = threading.Lock()
 _STARTUP_ANSWERS_MAX_ENTRIES = 256
 #: Panes read by one tmux process. The argument list stays short.
@@ -2803,17 +2806,21 @@ def _read_startup_screens(data_root: Path, sids: list[str]) -> dict[str, tuple[s
 
 def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]) -> dict[str, str]:
     """The startup question of each (sid, tool, pid, activity) pane.
-    The foreground process and its last redraw invalidate this read-only probe."""
+    The foreground process and its last redraw invalidate this read-only probe. tmux tells the
+    redraw in whole seconds, so an answer is kept only from a screen that had been quiet for the
+    margin files get (file_safety.read_changed)."""
     out: dict[str, str] = {}
     missing: list[tuple[str, str, str, float]] = []
     with _STARTUP_ANSWERS_LOCK:
         for pane in panes:
-            if (answer := _STARTUP_ANSWERS.get((data_root, *pane))) is None:
+            key = (data_root, *pane)
+            if (answer := _STARTUP_ANSWERS.get(key)) is None or key in _PANES_UNSETTLED:
                 missing.append(pane)
             else:
                 out[pane[0]] = answer
     for start in range(0, len(missing), _STARTUP_BATCH_MAX_PANES):
         batch = missing[start:start + _STARTUP_BATCH_MAX_PANES]
+        began = time.time()  # Before the read: a slow one makes no screen quieter.
         read = _read_startup_screens(data_root, [pane[0] for pane in batch])
         for pane in batch:
             # A pane that closed during the batch fails every read after it:
@@ -2841,12 +2848,17 @@ def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]
                 _PANE_ERRORS[key] = pane_error
                 _PANE_PERMISSIONS[key] = pane_permission
                 _PANE_PROMPT_IDLE[key] = pane_prompt_idle
+                if began - pane[3] > STAMP_SETTLED_S:
+                    _PANES_UNSETTLED.discard(key)
+                else:
+                    _PANES_UNSETTLED.add(key)
                 while len(_STARTUP_ANSWERS) > _STARTUP_ANSWERS_MAX_ENTRIES:
                     evicted = next(iter(_STARTUP_ANSWERS))
                     del _STARTUP_ANSWERS[evicted]
                     _PANE_ERRORS.pop(evicted, None)
                     _PANE_PERMISSIONS.pop(evicted, None)
                     _PANE_PROMPT_IDLE.pop(evicted, None)
+                    _PANES_UNSETTLED.discard(evicted)
     wrapped = [sid for sid, kind in out.items() if kind == "wrapped_trust"]
     if wrapped:
         from .agentops.mode import team_enabled

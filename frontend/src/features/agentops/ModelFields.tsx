@@ -4,7 +4,6 @@ import { Input } from '../../components/primitives/Input'
 import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { fetchSettings, SETTINGS_QUERY_KEY } from '../../lib/settings'
-import { AGENT_TOOLS } from '../../utils/agentLabel'
 import { FREE_CHOICE_RE } from '../settings/autosave'
 import type { ModelChoice, Values } from './view'
 
@@ -24,14 +23,12 @@ export function FreeChoice({ label, value, options, change }: {
   </label>
 }
 
-export const cliOptions = AGENT_TOOLS.map(tool => tool.terminalKind)
-
 export function validChoice(choice: ModelChoice) {
   return !(choice.model && choice.tier) && [choice.model, choice.tier, choice.cli].every(v => !v || FREE_CHOICE_RE.test(v))
 }
 
-export function ModelFields({ value, change, tiers }: {
-  value: ModelChoice; change: (choice: ModelChoice) => void; tiers?: string[]
+export function ModelFields({ value, change, clis, tiers }: {
+  value: ModelChoice; change: (choice: ModelChoice) => void; clis: string[]; tiers?: string[]
 }) {
   function set(key: keyof ModelChoice, next: string) {
     const copy = { ...value }
@@ -44,7 +41,7 @@ export function ModelFields({ value, change, tiers }: {
     change(copy)
   }
   return <div className={`${FIELD_GRID} items-end`}>
-    <FreeChoice label="CLI" options={cliOptions} value={value.cli ?? ''} change={v => set('cli', v)} />
+    <FreeChoice label="CLI" options={clis} value={value.cli ?? ''} change={v => set('cli', v)} />
     <FreeChoice label={t('Model')} value={value.model ?? ''} change={v => set('model', v)} />
     {tiers && <FreeChoice label={t('Tier')} options={tiers} value={value.tier ?? ''} change={v => set('tier', v)} />}
     <label className={FIELD_LABEL}>{t('Reasoning')}

@@ -224,16 +224,155 @@ def test_a_refused_editor_leaves_the_file_and_exits_as_the_tool_needs(tmp_path, 
                 time.sleep(0.6)
             return why != "a key of the operator"
 
-        assert not drafteditor.transfer(
+        assert drafteditor.transfer(
             folder, token, "stash", "", lambda: ran.append(executor.submit(drafteditor.handoff, folder, source, token)) or True,
             accept, publish=(lambda _grant: False) if why == "the publish is refused" else None,
-            declined=msgdeliver._editor_declined(agent))
+            declined=msgdeliver._editor_declined(agent)) is False
         assert ran[0].result(timeout=5) == code
     assert asked == ([] if why == "a marker in the text" else [text.decode()])
     assert source.read_bytes() == text and source.stat().st_mtime_ns == before.st_mtime_ns
     # Another launch's editor, or one no longer asked for by this SP, gets no such leave.
     drafteditor.store(folder / "request.json", {"id": "r", "launch": "b" * 32, "expires": 1e99, "operation": "stash", "declined": 0})
     assert drafteditor.handoff(folder, source, token) == 1
+
+
+class _Field:
+    """One tab whose draft SP's real editor may take, and what the operator does meanwhile."""
+
+    PATIENCE_S = 3      # a loaded machine writes the files of the exchange well within it
+
+    def __init__(self, root, monkeypatch, agent, when):
+        self.root, self.agent, self.when = root, agent, when
+        self.folder, self.source, self.token = root / "bridge", root / "composer", "a" * 32
+        self.source.write_bytes(b"first\nsecond\n")
+        self.pane = {"id": "%1", "session": "$1", "pid": "9", "fg": "agy", "clients": "", "cursor_x": "2", "cursor_y": "3", "width": "80",
+                     "draft_row": "3:2\nfirst"}
+        self.ran, self.executor = [], ThreadPoolExecutor()
+        monkeypatch.setattr(drafteditor, "HANDOFF_TIMEOUT_SECONDS", self.PATIENCE_S)
+        monkeypatch.setattr(msgdeliver, "_draft_editor_key", self.open)
+        monkeypatch.setattr(msgdeliver, "_pane", lambda *_a: self.pane)
+        monkeypatch.setattr(msgdeliver, "_draft_check", lambda *_a, **_k: dict(self.pane))
+        monkeypatch.setattr(msgdeliver, "_wait_for_empty_composer", lambda *_a, **_k: None)
+        save, commit = draftdelivery.save, termlib.commit_operator_action
+
+        def saved(*a, **k):
+            save(*a, **k)
+            if when == "a key right after the copy":
+                self.press()
+            if when == "the time ran out before the leave":
+                time.sleep(self.PATIENCE_S + 0.1)
+
+        def leave(root, sid, revision, publish):
+            if when == "a key right before the leave":
+                self.press()
+            return commit(root, sid, revision, publish)
+
+        monkeypatch.setattr(draftdelivery, "save", saved)
+        monkeypatch.setattr(termlib, "commit_operator_action", leave)
+
+    def press(self):
+        with termlib.operator_intent(self.root, SID):
+            pass
+
+    def open(self, *_a):
+        if self.when == "the leave was given and no answer came":
+            # An editor that names the text, takes the leave and is never heard of again.
+            request = drafteditor.load(self.folder / "request.json")
+            drafteditor.store(self.folder / "prepared.json", {"id": request["id"], "text": "first\nsecond\n"})
+            return True
+        self.ran.append(self.executor.submit(drafteditor.handoff, self.folder, self.source, self.token))
+        return True
+
+    def move(self):
+        return msgdeliver._transfer_via_editor(
+            self.root, SID, self.agent, self.pane, draftdelivery.pane_identity(self.pane),
+            termlib.operator_revision(self.root, SID), msgdeliver._tool_of_agent(self.agent), (self.folder, self.token))
+
+    def codes(self):
+        """How each editor ended; none is left running."""
+        self.executor.shutdown()
+        return [run.result() for run in self.ran]
+
+
+@pytest.fixture
+def editor_field(tmp_path, monkeypatch):
+    fields = []
+
+    def make(agent, when):
+        fields.append(_Field(tmp_path, monkeypatch, agent, when))
+        return fields[-1]
+
+    yield make
+    for field in fields:
+        field.executor.shutdown()       # none is left running into the next test
+
+
+@pytest.mark.parametrize("agent", ["ag-01234567", "codex-01234567", "oc-01234567"])
+@pytest.mark.parametrize("when", ["a key right after the copy", "a key right before the leave", "the time ran out before the leave"])
+def test_an_editor_without_leave_leaves_no_copy_in_the_tabs_way(tmp_path, editor_field, agent, when):
+    """The draft is in the field, untouched: its copy held the tab until the operator dismissed it."""
+    earlier = _keep(tmp_path, "an earlier draft")
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, earlier)
+    draftdelivery.manual(tmp_path, SID)
+    field = editor_field(agent, when)
+    before = field.source.stat().st_mtime_ns
+    assert field.move() is False
+    assert field.codes() == [0 if agent.startswith("ag-") else 1]
+    assert field.source.read_bytes() == b"first\nsecond\n" and field.source.stat().st_mtime_ns == before
+    assert draftdelivery.saved(tmp_path, SID) is None and not draftdelivery.holds_tab(tmp_path, SID)
+    assert set(_listed(tmp_path)) == {"an earlier draft"}, "only the copy of this very try goes"
+
+
+@pytest.mark.parametrize("agent", ["ag-01234567", "codex-01234567", "oc-01234567"])
+def test_an_editor_with_leave_and_no_answer_keeps_the_copy(tmp_path, editor_field, agent):
+    """It may have taken the draft: the copy may be the only one."""
+    field = editor_field(agent, "the leave was given and no answer came")
+    assert field.move() is None
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "first\nsecond\n"
+    assert draftdelivery.holds_tab(tmp_path, SID)
+
+
+@pytest.mark.parametrize("agent", ["ag-01234567", "codex-01234567", "oc-01234567"])
+@pytest.mark.parametrize("when", ["a key right after the copy", "a key right before the leave", "the time ran out before the leave"])
+def test_a_draft_read_whole_is_never_cut_to_the_screen_in_the_same_round(tmp_path, monkeypatch, editor_field, agent, when):
+    """The time of the forced delivery has come. The editor read every row and may not take them: the
+    forced way would keep the two on the screen and clear the rest."""
+    from backend import app_settings, stall
+
+    stall.forget()
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": True, "agent.draft_force_minutes": 1})
+    field = editor_field(agent, when)
+    whole = "\n".join(f"row {n}" for n in range(200)) + "\n"
+    field.source.write_text(whole, encoding="utf-8")
+    cleared = []
+    monkeypatch.setattr(draftdelivery, "observe_editor", lambda *_a: True)
+    monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a: (field.folder, field.token))
+    monkeypatch.setattr(msgdeliver, "_extract_pane_screen_draft", lambda *_a: ("row 198\nrow 199", False))
+    monkeypatch.setattr(msgdeliver, "_clear_composer_force", lambda *_a: cleared.append(1) or field.pane)
+    monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *a, **_k: cleared.append(a[3]) or False)
+    assert msgdeliver._move_draft(tmp_path, SID, agent) == (None, None)
+    assert field.codes() and field.source.read_text(encoding="utf-8") == whole
+    assert cleared == [] and draftdelivery.recoveries(tmp_path) == []
+    # A draft that stands still is told to be stuck, one the operator goes on with is not.
+    stuck = stall.draft_stuck_for(tmp_path, SID)
+    assert (stuck or {}).get("cause") == (None if "key" in when else "transfer_failed")
+
+
+def test_a_draft_brought_back_without_an_answer_is_not_put_in_twice(tmp_path, monkeypatch):
+    agent, asked = "codex-01234567", []
+    pane = {"id": "%1", "session": "$1", "pid": "9", "fg": "codex", "clients": ""}
+    kept = draftdelivery.Candidate(agent, "codex", draftdelivery.pane_identity(pane), 0, "first\nsecond", 0)
+    draftdelivery.save(tmp_path, SID, kept, pane, method="editor")
+    draftdelivery.keep_for_automatic_restore(tmp_path, SID, kept)
+    monkeypatch.setattr(drafteditor, "transfer", lambda *a, **_k: asked.append(a[2]))       # None: it did not answer
+    monkeypatch.setattr(msgdeliver, "_check", lambda *_a, **_k: (SID, pane, ""))
+    monkeypatch.setattr(msgdeliver, "_draft_check", lambda *_a, **_k: pane)
+    monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a: (tmp_path, "token"))
+    for _ in range(3):
+        for _sid, automatic in draftdelivery.awaiting_automatic_restore(tmp_path):
+            assert not msgdeliver.restore_draft(tmp_path, SID, automatic=automatic)
+    assert asked == ["restore"]
+    assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "first\nsecond"
 
 
 def test_antigravitys_editor_error_is_no_draft_and_no_key_goes_into_it():

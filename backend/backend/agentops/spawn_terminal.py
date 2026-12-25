@@ -1,8 +1,10 @@
 """Terminal and message adapters for Spawn. The prompt contains no assignment."""
 from __future__ import annotations
 
+import os
 import shutil
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -20,7 +22,7 @@ class Unavailable(Exception):
 
 
 class MissingExecutable(Unavailable):
-    """The selected CLI can become available again after an update."""
+    """The selected CLI is not here now. It can come back after an update, and a retry can take another."""
 
 
 class Unconfirmed(Exception):
@@ -32,6 +34,22 @@ def check_options(model: str, reasoning: str | int | bool) -> None:
         raise Unavailable("Unsupported model or reasoning option")
 
 
+def launchable(cli: str) -> bool:
+    """The one rule for what this computer can launch."""
+    return cli in termlib.TOOL_EXECUTABLE and bool(shutil.which(termlib.TOOL_EXECUTABLE[cli]))
+
+
+def clis() -> list[str]:
+    """What a launch accepts here, for the page's choice. The page reads often, so PATH is searched once a
+    minute; a launch looks again for itself."""
+    return list(_clis(os.environ.get("PATH"), int(time.monotonic() // 60)))
+
+
+@lru_cache(maxsize=1)
+def _clis(_path: str | None, _minute: int) -> tuple[str, ...]:
+    return tuple(filter(launchable, termlib.TOOL_EXECUTABLE))
+
+
 class Terminal:
     def __init__(self, view_store, hub, api_url=None):
         self.api_url = api_url
@@ -40,10 +58,9 @@ class Terminal:
         self.hub = hub
 
     def check(self, cli: str, model: str, reasoning: str | int | bool) -> None:
-        if cli not in termlib.TOOL_EXECUTABLE:
-            raise Unavailable(reasons.text("cli_unavailable"))
-        check_options(model, reasoning)
-        if not shutil.which(termlib.TOOL_EXECUTABLE[cli]):
+        if cli in termlib.TOOL_EXECUTABLE:
+            check_options(model, reasoning)
+        if not launchable(cli):
             raise MissingExecutable(reasons.text("cli_unavailable"))
 
     def open(self, sid: str, project: str, name: str, directory: Path, cli: str, model: str) -> None:
@@ -73,6 +90,8 @@ class Terminal:
         until = time.monotonic() + IDENTITY_TIMEOUT_S
         while True:
             row = self.hub.listed(self.root, sid, fresh_links=True)
+            if row.get("startup_question") == "trust":
+                raise Unconfirmed(reasons.text("cli_asks_trust", cli=hookshared.TOOL_LABELS[cli]))
             if row.get("startup_question") or row.get("agent_permission"):
                 raise Unconfirmed("Open this terminal to answer the CLI prompt, then reconcile the existing session")
             if row.get("state") in ("ended", "asleep") or row.get("agent_error"):

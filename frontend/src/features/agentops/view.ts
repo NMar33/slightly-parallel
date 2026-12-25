@@ -124,6 +124,8 @@ export interface ProjectView {
   pending: { id: string; label: string }[]
   teams: TeamView[]
   settings: ProjectSettings
+  /** The CLIs the server can launch. */
+  clis: string[]
   registry?: RegistryData
   roles: RoleOption[]
   agents: AgentOption[]

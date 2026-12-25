@@ -21,16 +21,16 @@ export function useFormValidation() {
   const id = useId()
   const [issue, setIssue] = useState<{ name: string; message: string } | null>(null)
   const clear = () => setIssue(null)
-  function reject(form: HTMLFormElement, name: string, message: string): false {
+  function reject(form: HTMLFormElement, name: string, message: string, field = form.elements.namedItem(name)): false {
     setIssue({ name, message })
-    const field = form.elements.namedItem(name)
     if (field instanceof HTMLElement) field.focus()
     return false
   }
-  function validate(form: HTMLFormElement) {
+  /** A long form with one message for all its fields says with `describe` which field it means. */
+  function validate(form: HTMLFormElement, describe?: (field: Control) => string) {
     for (const field of Array.from(form.elements)) {
       if ((field instanceof HTMLInputElement || field instanceof HTMLSelectElement || field instanceof HTMLTextAreaElement)
-        && field.willValidate && !field.validity.valid) return reject(form, field.name, problem(field))
+        && field.willValidate && !field.validity.valid) return reject(form, field.name, [describe?.(field), problem(field)].filter(Boolean).join(' · '), field)
     }
     clear()
     return true

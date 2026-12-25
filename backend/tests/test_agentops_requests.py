@@ -471,3 +471,21 @@ def test_request_actions(world):  # noqa: F811
         assert denied.value.detail["reason"] == block["reason"]
     call(world, "ops_request", "stop", ATLAS, request=key, expected_version=version, action="cancel")
     assert not controls(ATLAS, "Atlas")["allowed"]
+
+
+def test_a_review_nobody_can_take_yet_is_previewed_and_queued(world):  # noqa: F811
+    """The preview said «Invalid command parameters» and the operator could not send it."""
+    ids, seat = setup_team(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        team, = store.all(c.Team)
+        critic, = (p for p in store.all(c.Participation) if p.agent_id == NOVA)
+    call(world, "ops_graph", "busy", team_id=team.id, expected_version=team.version, changes=[
+        {"op": "availability", "participation_id": critic.id, "expected_version": critic.version, "availability": "exhausted"}])
+    body = prepare(world, ids, seat, "Vega")
+    seen = call(world, "ops_request", "look", **body, preview=True)
+    *_, after = (change["after"] for change in seen["changes"] if change["type"] == "Request")
+    assert after["status"] == "queued" and after["reason"] == "No available participant"
+    assert after["reason_code"] == "no_available_participant" and after["rules"]["purpose"] == "review"
+    sent = call(world, "ops_request", "send", **body)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Request, sent["request"]).status == "queued"

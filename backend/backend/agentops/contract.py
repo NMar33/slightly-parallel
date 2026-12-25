@@ -566,6 +566,7 @@ class Snapshot(Model):
     """
     project: str
     team_mode: bool = False
+    clis: list[str] = Field(default=[], description="CLIs a launch accepts on this computer")
     registry: bool = False
     team_id: str | None = None
     version: PositiveInt

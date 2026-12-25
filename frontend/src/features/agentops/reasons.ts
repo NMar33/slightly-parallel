@@ -91,6 +91,7 @@ export const REASONS: Record<string, (values: Args) => string> = {
   choose_work_project: () => t('Choose work in this project'),
   choose_worktree_base: () => t('Choose a base for the new worktree'),
   choose_worktree_linked_copy: () => t('Choose worktree for a linked copy'),
+  cli_asks_trust: a => t('{cli} asks whether to trust this folder or its hooks. Open the terminal, answer, then reconcile the launch', a),
   cli_stopped_failed: () => t('CLI stopped or failed'),
   cli_unavailable: () => t('CLI unavailable'),
   close_open_work: a => t('Close {count} open assignments and requests in {project} first', a),

@@ -13,6 +13,7 @@ import type { ProjectView, TeamView } from './view'
 
 /** Offered for the branch. It counts only once someone puts it in and saves. */
 const BRANCH_SAMPLE = 'batch/{team}/{task}'
+const FOLDER_SAMPLE = '{team}-{task}'
 /** The same values as VALUES in backend/agentops/naming.py. */
 const NAME_VALUES = '{agent}, {team}, {task}'
 
@@ -85,7 +86,10 @@ export function SettingsEditor({ view, target, team, close }: {
           <label className={`${FIELD_LABEL} flex-1`}>{t('Branch template')} <input className={FIELD} value={branchNames} onChange={e => nameBranches(e.target.value)} /></label>
           {!branchNames && <Button onClick={() => nameBranches(BRANCH_SAMPLE)}>{t('Insert')} · {BRANCH_SAMPLE}</Button>}
         </div>
-        <label className={FIELD_LABEL}>{t('Folder template')} <input className={FIELD} value={folderNames} onChange={e => nameFolders(e.target.value)} /></label>
+        <div className="col-start-1 col-span-2 flex items-end gap-8">
+          <label className={`${FIELD_LABEL} flex-1`}>{t('Folder template')} <input className={FIELD} value={folderNames} onChange={e => nameFolders(e.target.value)} /></label>
+          {!folderNames && <Button onClick={() => nameFolders(FOLDER_SAMPLE)}>{t('Insert')} · {FOLDER_SAMPLE}</Button>}
+        </div>
         <p className="col-span-full">{t('You can use {values}', { values: NAME_VALUES })}</p>
       </div>
     </> : <>
@@ -96,7 +100,7 @@ export function SettingsEditor({ view, target, team, close }: {
           else setTier(name)
         }} />
       </>}
-      <ModelFields value={value} change={change} tiers={target === 'tier' ? undefined : tiers} />
+      <ModelFields value={value} change={change} clis={view.clis} tiers={target === 'tier' ? undefined : tiers} />
     </>}
     <Button className="self-start" variant="primary" onClick={prepare} disabled={!permission.allowed || !valid}>{t('Review changes')}</Button>
     {!permission.allowed && <p>{permission.reason ?? t('Unavailable')}</p>}

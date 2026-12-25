@@ -8,6 +8,8 @@ import pytest
 from backend import termlib
 
 TRUST = "Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit\n"
+PERMISSION = ("Requesting permission for: write_file notes.txt\n> 1. Yes, allow\n  2. No, cancel\n"
+              "  ↑/↓ Navigate · tab Amend\nesc to cancel\n")
 
 
 class FakeTmux:
@@ -70,6 +72,31 @@ def test_an_unchanged_pane_is_not_read_again_and_a_redraw_is(tmp_path, monkeypat
 
     assert again == {"a": "", "b": ""}
     assert len(fake.calls) == 2 and "=b" not in " ".join(fake.calls[1]) and termlib.PREFIX + "b" not in fake.calls[1]
+
+
+@pytest.mark.parametrize("drawn", [
+    ("trust", "claude-code", "❯ \n", ("1:0", TRUST)),
+    ("permission", "antigravity", "Antigravity CLI\n", ("1:0", PERMISSION)),
+], ids=lambda case: case[0])
+def test_a_question_drawn_in_the_second_of_a_read_is_seen(tmp_path, monkeypatch, drawn):
+    """tmux tells the last redraw in whole seconds: a screen read in that second may still change under the same time."""
+    kind, tool, before, after = drawn
+    fake = FakeTmux({"a": ("0:2", before)})
+    monkeypatch.setattr(termlib, "tmux_read", fake.read)
+    now = 1000.2
+    monkeypatch.setattr(termlib.time, "time", lambda: now)
+    pane = ("a", tool, "10", 1000.0)
+
+    def seen():
+        answer = termlib._startup_questions(tmp_path, [pane])["a"]
+        return answer or (termlib._cached_pane_permission(tmp_path, pane) or ("",))[0]
+
+    assert seen() == ""
+    fake.screens["a"] = after  # In the same second, and nothing is drawn after it.
+    assert seen() == kind
+    now = 1003.0
+    assert seen() == kind and len(fake.calls) == 3
+    assert seen() == kind and len(fake.calls) == 3  # Quiet long enough: the answer is kept.
 
 
 def test_a_pane_that_closed_does_not_hide_the_question_of_another(tmp_path, monkeypatch):

@@ -8,13 +8,17 @@ import subprocess
 import sqlite3
 import errno
 import json
+import os
 import re
 import shlex
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 from fastapi.testclient import TestClient
@@ -234,6 +238,38 @@ def test_a_ledger_that_cannot_be_read_is_not_written_over(root: Path) -> None:
     assert path.read_bytes() == damaged
 
 
+@contextmanager
+def _unreadable_ledger(root: Path, monkeypatch: pytest.MonkeyPatch):
+    """Fail the opening of this root's ledger only. Every other database keeps
+    working: coverage.py saves its data through sqlite3.connect in the same process."""
+    ledger, real_connect = msgledger.ledger_path(root).resolve(), sqlite3.connect
+
+    def read_fault(database, *args, **kwargs):
+        name = os.fsdecode(database)
+        if Path(url2pathname(urlsplit(name).path) if name.startswith("file:") else name).resolve() != ledger:
+            return real_connect(database, *args, **kwargs)
+        exc = sqlite3.OperationalError("injected disk failure")
+        exc.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        raise exc
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", read_fault)
+        yield
+
+
+def test_the_ledger_fault_leaves_other_databases_alone(root, tmp_path, monkeypatch):
+    msgledger.add(root, project="alpha", from_agent=WORKER, to_agent=COORD, text="earlier")
+    path, real_connect = msgledger.ledger_path(root), sqlite3.connect
+    with _unreadable_ledger(root, monkeypatch):
+        for database in (path, str(path), path.as_uri() + "?mode=ro"):
+            with pytest.raises(sqlite3.OperationalError, match="injected"):
+                sqlite3.connect(database, uri=True)
+        other = tmp_path / "other.sqlite"
+        for database in (other, str(other), other.as_uri() + "?mode=ro", ":memory:"):
+            sqlite3.connect(database, uri=True).close()
+    assert sqlite3.connect is real_connect
+
+
 @pytest.mark.parametrize("fault", ["corrupt", "io"])
 @pytest.mark.parametrize("reply", [False, True])
 def test_send_classifies_message_ledger_read_failures(client, root, monkeypatch, fault, reply):
@@ -241,14 +277,9 @@ def test_send_classifies_message_ledger_read_failures(client, root, monkeypatch,
     path = msgledger.ledger_path(root)
     if fault == "corrupt":
         path.write_bytes(b"invalid database header" * 10)
-    else:
-        def read_fault(*args, **kwargs):
-            exc = sqlite3.OperationalError("injected disk failure")
-            exc.sqlite_errorcode = sqlite3.SQLITE_IOERR
-            raise exc
-        monkeypatch.setattr(sqlite3, "connect", read_fault)
     before = path.read_bytes()
-    response = _send(client, COORD, WORKER, "new message", **({"reply_to": row["id"]} if reply else {}))
+    with _unreadable_ledger(root, monkeypatch) if fault == "io" else nullcontext():
+        response = _send(client, COORD, WORKER, "new message", **({"reply_to": row["id"]} if reply else {}))
     assert response.status_code == (503 if fault == "io" else 409), response.text
     detail = response.json()["detail"]
     assert path.name in detail and "injected" not in detail

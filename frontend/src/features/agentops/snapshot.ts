@@ -29,6 +29,7 @@ interface Snapshot {
   project: string
   team_mode: boolean
   registry?: boolean
+  clis?: string[]
   scan?: Scan
   objects: Record<string, unknown>[]
   agents: (TeamFacts & { agent_id: string; name?: string | null; session_ref: string })[]
@@ -41,14 +42,14 @@ const word = (value: unknown) => typeof value === 'string' ? value : undefined
 
 /** Read the authorized snapshot only. Never fill missing identities from the global roster. */
 export function projectView(data: Snapshot): ProjectView {
-  const { project, objects, actions } = data
+  const { project, objects, actions, clis = [] } = data
   const rows = rowsByType(objects)
   const settings: ProjectSettings = rows('ProjectSettings').find(o => o.project === project) ?? {}
   const registry = data.registry === true ? registryData(rows, project, data.agents, data.scan) : undefined
   const permission = (id: string, action: string) => ({
     allowed: !!actions[id]?.allowed.includes(action) && !actions[id]?.blocked[action], reason: blocked(id, action),
   })
-  if (data.team_mode !== true) return { project, enabled: false, settings, registry, permission, graph: graphData([]),
+  if (data.team_mode !== true) return { project, enabled: false, settings, clis, registry, permission, graph: graphData([]),
     teams: [], pending: [], agents: [], roles: [] }
   const helpers = helperRecords(rows, project)
   const byId = new Map(objects.map(row => [row.id, row]))
@@ -145,7 +146,7 @@ export function projectView(data: Snapshot): ProjectView {
   const pending = objects.filter(o => (o.type === 'Item' && !['ready', 'failed'].includes(String(o.stage)))
     || (o.type === 'Request' && !['completed', 'cancelled', 'replaced'].includes(String(o.status))))
     .map(o => ({ id: String(o.id), label: [o.name ?? o.id, o.stage ?? o.status].join(' · ') }))
-  return { project, cursor: data.cursor, enabled: true, settings, registry, permission, graph: graphData(objects, active), pending, teams, roles, agents }
+  return { project, cursor: data.cursor, enabled: true, settings, clis, registry, permission, graph: graphData(objects, active), pending, teams, roles, agents }
 }
 
 export const MODE = 'agents.multi_agent_development'
