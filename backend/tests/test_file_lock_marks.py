@@ -499,6 +499,25 @@ def test_a_mark_that_fails_leaves_the_lock_alone(server, lock, monkeypatch):
     assert len(os.listdir("/proc/self/fd")) == descriptors
 
 
+@linux
+@pytest.mark.parametrize("without, holders", [(1, [77]), (2, [77, None])], ids=["for a moment", "for longer"])
+def test_a_lock_whose_mark_goes_first_is_still_its_holder_s(slow, rows, lock, monkeypatch, without, holders):
+    """The mark is cleared before the lock is let go, and the holder can lose its turn between the two."""
+    marked = hookshared.lock_holder(None)
+    looks = iter([marked, marked, *[None] * without])
+    monkeypatch.setattr(hookshared, "lock_holder", lambda _lock: next(looks))
+    slow.refusals, slow.tries = 2 + without, 5      # with it a round is longer than the sleep it asked for
+
+    def body(_job):
+        with file_safety.acquire_flock(lock):
+            pass
+    Job("waiter", body).end()
+    row = of(rows, "waiter")
+    assert next(looks, "none left") == "none left"
+    assert [wait.get("holder_pid") for wait in row["waits"]] == holders
+    assert round(sum(wait["wait_ms"] for wait in row["waits"]), 3) == row["file_wait_ms"], "all of the wait is told"
+
+
 def test_a_wait_is_divided_among_the_processes_that_held_the_file(monkeypatch):
     clock = Clock()
     fake = SimpleNamespace(perf_counter=lambda: clock.now, monotonic=lambda: clock.now - 500)       # two clocks

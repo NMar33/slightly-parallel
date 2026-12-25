@@ -23,6 +23,7 @@ from watchdog.events import DirCreatedEvent, FileCreatedEvent, FileModifiedEvent
 
 from backend import backup, ultraindex, ultralog
 from backend import ultraindex_schema as schema
+from backend.db import ViewStore
 from backend.hookshared import lock_file
 from backend.watcher import DebouncedHandler
 
@@ -398,12 +399,27 @@ def test_todays_records_fill_the_tables(tmp_path):
     assert rows(path, "SELECT work_id, wait_kind, resource, wait_ms FROM wait_edges") == [(a, "lock", "view", 3.5)]
     assert rows(path, "SELECT work_id, operation, round(spawn_ms, 3), ms FROM child_runs") == [(a, "list-panes", 2.0, 10.0)]
     # One stage, although two requests in two segments name it.
-    assert rows(path, "SELECT owner_key, ms, cpu_ms FROM work_events WHERE record_kind='rebuild_stages'") == [("rebuild:derive", 39.123, 12.5)]
+    assert rows(path, "SELECT owner_key, ms, cpu_ms FROM work_events WHERE record_kind='rebuild_stages'") == [("backend.db:ViewStore._derive", 39.123, 12.5)]
     assert rows(path, "SELECT parent_work_id, reason, attempt, is_delivered FROM work_events WHERE record_kind='delivery'") == [(b, "busy", 2, False)]
     assert rows(path, "SELECT owner_key, ms FROM work_events WHERE record_kind='log'") == [("catalogue:write", None)]
     assert rows(path, "SELECT source, rss_bytes, threads_count FROM server_snapshots ORDER BY at_us") == [("monitor", 10**9, None), ("server_minute", 900 * 2**20, 41)]
     changes = dict(rows(path, "SELECT name, is_record_change FROM fs_events"))
     assert changes == {"monitor.sqlite-wal": False, "tasks.csv": True, "chat.md": True, "other*.md": True, "sessions.parquet": False}
+
+
+def test_a_rebuild_s_stage_has_one_name_in_old_records_and_in_new_ones(tmp_path):
+    """An old request carries a copy of the stage; now it is a work, named by the function that the build calls."""
+    root, path = tmp_path / "ultralog", tmp_path / "index/index.duckdb"
+    now = {"derive": ultralog.function_name(ViewStore._derive), "materialize": ultralog.function_name(ViewStore._materialize_sessions)}
+    assert schema.REBUILD_STAGES == now
+    old = [{"stage": name, "started_ms": 1.0, "finished_ms": 41.0, "wall_ms": 40.0, "thread_cpu_ms": 25.0} for name in now]
+    write(root, 1, 11, [request(START, A, 400, rebuild_stages=old)])
+    write(root, 2, 12, [{"kind": "work", "schema": 1, "ts": START + i, "work": f"{i + 1:016x}", "parent_work": B, "work_kind": "stage", "owner": owner,
+                         "thread_kind": "own", "result": "ok", "partial": False, "slice": 0, "ms": 40.0, "cpu_ms": 25.0} for i, owner in enumerate(now.values())])
+    ultraindex.update(root, path)
+    for pid in (11, 12):
+        assert rows(path, f"SELECT owner_key, work_kind, ms, cpu_ms, cpu_scope FROM work_events WHERE server_pid={pid} AND work_kind='stage' ORDER BY owner_key") == [
+            (owner, "stage", 40.0, 25.0, "work") for owner in sorted(now.values())], pid
 
 
 def test_a_torn_line_is_left_out_and_counted(tmp_path):

@@ -31,7 +31,7 @@ from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER
 from .watcher import DebouncedHandler
 
 #: Raised when a table or a step changes: an index of another version is built anew.
-VERSION = 2
+VERSION = 4
 
 DDL = """
 -- One record of a unit of work. An ordinary work has one row. A long one has a slice a minute with is_partial, then a closing
@@ -47,10 +47,10 @@ CREATE TABLE work_events (
   root_work_id          UBIGINT,            -- the top of the chain of parents
   -- `kind`: request | loop | work | delivery | backoff | hook | process_table; log and rebuild_stages: rows made of those
   record_kind           VARCHAR  NOT NULL,
-  work_kind             VARCHAR,            -- request | loop | pool | task | rebuild | start
+  work_kind             VARCHAR,            -- request | loop | pool | task | rebuild | start | stage: a named part of the work it is in
   owner                 VARCHAR,            -- module:function; NULL in old records
   owner_key             VARCHAR  NOT NULL,  -- the name old and new records share: 'GET /api/x', 'loop:pings', else the owner
-  thread_kind           VARCHAR,            -- loop | pool | own
+  thread_kind           VARCHAR,            -- loop | pool | own | process: a phase of the start, counted for all threads
   result                VARCHAR,            -- ok | error | cancelled
   is_after_parent       BOOLEAN,
   children_open_count   INTEGER,
@@ -66,7 +66,7 @@ CREATE TABLE work_events (
   cpu_tree_ms           DOUBLE,             -- with the child works it waited for
   steps_count           INTEGER,            -- steps on the event loop
   runq_ms               DOUBLE,
-  pool_queue_ms         DOUBLE,
+  pool_queue_ms         DOUBLE,             -- of a pool job; of a request only in old records: now its jobs have it
   lock_wait_ms          DOUBLE,             -- edges of kind lock
   file_wait_ms          DOUBLE,             -- edges of kind file: a lock on a file
   notify_wait_ms        DOUBLE,             -- inside the wait() of a condition
@@ -111,7 +111,8 @@ CREATE TABLE work_events (
   chat_tables_written   VARCHAR,            -- changed_chats: the other chats' rows were copied; all_chats
   segment_id            INTEGER  NOT NULL); -- index_segments: the rows of one segment come and go together
 
--- Named parts of a work from today's records: pid_walk, agent_links, view_hold, the steps of a delivery. Parts may overlap.
+-- Named parts of a work that have no record of their own: view_hold, the steps of a delivery, and in old records pid_walk
+-- and agent_links, which are works of the kind `stage` now. Parts may overlap.
 CREATE TABLE work_stages (
   work_id               UBIGINT  NOT NULL,
   stage                 VARCHAR  NOT NULL,
@@ -242,7 +243,29 @@ CREATE TABLE server_snapshots (
   psi_memory_some_pct   DOUBLE,
   segment_id            INTEGER  NOT NULL);
 
+-- `census`: how many objects of each type the server held when its memory grew (census.py), and its `types`.
+CREATE TABLE censuses (
+  at_us                 BIGINT   NOT NULL,
+  server_pid            INTEGER  NOT NULL,
+  rule                  VARCHAR,            -- slope | ceiling
+  rss_bytes             BIGINT,
+  slope_mb_per_h        DOUBLE,             -- NULL: under the ceiling's rule there may be too few minutes for a slope
+  slope_r2              DOUBLE,
+  slope_minutes_count   INTEGER,
+  listing_ms            DOUBLE,             -- all other threads of the server stood still so long
+  ms                    DOUBLE,
+  objects_count         BIGINT,             -- only what the garbage collector follows: no str, bytes or numbers
+  types_cut_count       INTEGER,            -- types that have no row in census_types
+  segment_id            INTEGER  NOT NULL);
+CREATE TABLE census_types (
+  at_us                 BIGINT   NOT NULL,
+  server_pid            INTEGER  NOT NULL,
+  type                  VARCHAR  NOT NULL,  -- module:class
+  objects_count         BIGINT   NOT NULL,
+  segment_id            INTEGER  NOT NULL);
+
 -- A start of the server: its `start` record, and the line «Application startup complete». starts_sql() takes one of them.
+-- started_at_us of a record is the start of the process, so the phases are in the life they began; of a line, its moment.
 CREATE TABLE server_starts (
   server_pid            INTEGER  NOT NULL,
   started_at_us         BIGINT   NOT NULL,
@@ -256,6 +279,10 @@ CREATE TABLE server_starts (
   clock_tick_ms         DOUBLE,
   page_bytes            INTEGER,
   is_linux_counters     BOOLEAN,
+  ms                    DOUBLE,             -- from the start of the process until it was ready
+  phase_work_ids        UBIGINT[],          -- the works that add up to ms, in order
+  supervisor_wait_ms    DOUBLE,             -- before the process: until the old server was gone; NULL: there was none
+  launcher_ms           DOUBLE,             -- from then, or from `sp.py up`, to the start of the process
   segment_id            INTEGER  NOT NULL,
   PRIMARY KEY (server_pid, started_at_us, record_kind));
 
@@ -434,6 +461,8 @@ def versions_sql(works: str = "work_events") -> str:
 
 #: The name rebuilds of the views share: the records of them, and the log line that is all an old segment has.
 REBUILD_KEY = "rebuild:views"
+#: The stages of a rebuild that old requests carried a copy of, by the name such a stage has as a work of its own now.
+REBUILD_STAGES = {"derive": "backend.db:ViewStore._derive", "materialize": "backend.db:ViewStore._materialize_sessions"}
 #: The clock of a record's moment and the one of its length differ by less.
 SAME_REBUILD_US = 1000
 
@@ -486,7 +515,7 @@ FIELDS = {
     "event": "VARCHAR", "fails": "INTEGER", "held_s": "DOUBLE",
     "sources": "MAP(VARCHAR, INTEGER)", "tables_count": "INTEGER", "chat_tables_reason": "VARCHAR", "chat_tables_written": "VARCHAR",
     # child programs
-    "executable": "VARCHAR", "phase": "VARCHAR", "git_subcommand": "VARCHAR", "git_repo": "VARCHAR",
+    "spawned_ts": "DOUBLE", "executable": "VARCHAR", "phase": "VARCHAR", "git_subcommand": "VARCHAR", "git_repo": "VARCHAR",
     "exit_code": "INTEGER", "cpu_user_ms": "DOUBLE",
     "cpu_system_ms": "DOUBLE", "io_missed": "BOOLEAN",
     # open_works, ws
@@ -511,6 +540,9 @@ FIELDS = {
     "open_files": "INTEGER", "child_processes": "INTEGER",
     "asyncio_tasks": "INTEGER", "python_threads": "MAP(VARCHAR, INTEGER)", "cpu_user_s": "DOUBLE",
     "cpu_system_s": "DOUBLE",
+    # census
+    "rule": "VARCHAR", "slope_mb_per_h": "DOUBLE", "slope_r2": "DOUBLE", "slope_minutes_count": "INTEGER", "listing_ms": "DOUBLE",
+    "objects_count": "BIGINT", "types": "STRUCT(type VARCHAR, objects_count BIGINT)[]", "types_cut_count": "INTEGER",
     # cpu, reread, start
     "samples_count": "INTEGER", "mode": "VARCHAR", "switch_interval_ms": "DOUBLE",
     "lag_ms": "STRUCT(p50 DOUBLE, p95 DOUBLE, max DOUBLE)",
@@ -521,6 +553,7 @@ FIELDS = {
             "unchanged_opens_count BIGINT, files_count BIGINT, unchanged_bytes BIGINT)[]",
     "python": "VARCHAR", "platform": "VARCHAR", "loop": "VARCHAR", "cpu_count": "INTEGER",
     "clock_tick_ms": "DOUBLE", "page_bytes": "INTEGER", "linux_counters": "BOOLEAN",
+    "phases": "VARCHAR[]", "supervisor_wait_ms": "DOUBLE", "launcher_ms": "DOUBLE",
     # the server's own log
     "level": "VARCHAR", "logger": "VARCHAR", "message": "VARCHAR",
 }
@@ -609,7 +642,7 @@ def _watcher_sql() -> str:
     FROM raw JOIN judged j USING (message) WHERE logger='watchdog.observers.inotify_buffer' ORDER BY ts"""
 
 
-# Two lines of one child give the same start to a few microseconds; a tmux line follows its child's exit at once.
+# Two old lines of one child give the same start to a few microseconds; a tmux line follows its child's exit at once.
 SAME_START_S = 0.001
 TMUX_LINE_AFTER_S = 0.05
 
@@ -645,7 +678,7 @@ STEPS = [
     # A new record of a rebuild and the line are one rebuild. Either can be in the segment that came first.
     f"DELETE FROM work_events WHERE work_id IN ({recorded_rebuilds_sql('work_events', 'work_events', 'l.segment_id=$seg OR r.segment_id=$seg')})",
     # Old records copy a rebuild stage into every slow request beside it. One row a stage, from the first segment by
-    # name that has it, whatever order the segments came in.
+    # name that has it, whatever order the segments came in, under the name and kind that new records give it.
     f"""CREATE OR REPLACE TEMP TABLE stage AS
     SELECT {_made('s.stage', 's.wall_ms', 's.thread_cpu_ms')} AS id, any_value(s.stage) AS stage, any_value(s.wall_ms) AS ms,
       any_value(s.thread_cpu_ms) AS cpu_ms, min(CAST(round((ts-ms/1000+s.finished_ms/1000)*1e6) AS BIGINT)) AS done
@@ -653,9 +686,9 @@ STEPS = [
     WHERE s.finished_ms IS NOT NULL AND s.wall_ms IS NOT NULL GROUP BY id""",
     """DELETE FROM work_events WHERE record_kind='rebuild_stages' AND work_id IN (SELECT id FROM stage)
       AND segment_id IN (SELECT segment_id FROM index_segments WHERE name>$name)""",
-    """INSERT INTO work_events BY NAME
-    SELECT id AS work_id, 0 AS slice, false AS is_partial, 'rebuild_stages' AS record_kind, 'rebuild' AS work_kind,
-      'rebuild:' || stage AS owner_key, $pid AS server_pid, done AS ended_at_us, ms, cpu_ms,
+    f"""INSERT INTO work_events BY NAME
+    SELECT id AS work_id, 0 AS slice, false AS is_partial, 'rebuild_stages' AS record_kind, 'stage' AS work_kind,
+      coalesce(map_extract(MAP {{{", ".join(f"'{k}': '{v}'" for k, v in REBUILD_STAGES.items())}}}, stage)[1], 'rebuild:' || stage) AS owner_key, $pid AS server_pid, done AS ended_at_us, ms, cpu_ms,
       CASE WHEN cpu_ms IS NOT NULL THEN 'work' END AS cpu_scope, $seg AS segment_id
     FROM stage WHERE id NOT IN (SELECT work_id FROM work_events WHERE record_kind='rebuild_stages')""",
     # The edges of a work; an old request has two sums instead, and no `waits`.
@@ -676,10 +709,10 @@ STEPS = [
     UNION ALL SELECT id, stage, part_ms, $seg FROM (
       SELECT {_ID} AS id, unnest(map_keys(stages)) AS stage, unnest(map_values(stages)) AS part_ms FROM raw WHERE kind='delivery')
       WHERE part_ms IS NOT NULL""",
-    # A child has two lines, when it is spawned and when it ends. Both carry their moment and the time since the same
-    # start, so moment - ms is the start in both, to a few microseconds: that joins them.
+    # A child has two lines, when it is spawned and when it ends, and its start in both joins them. Older lines have only
+    # their moment and the time since the start: moment - ms, the same to a few microseconds unless the machine was busy.
     f"""CREATE OR REPLACE TEMP TABLE child AS
-    SELECT row_number() OVER () AS n, coalesce(work, trace) AS w, ts, ts-ms/1000 AS began, tool, executable, operation, git_subcommand,
+    SELECT row_number() OVER () AS n, coalesce(work, trace) AS w, ts, coalesce(spawned_ts, ts-ms/1000) AS began, tool, executable, operation, git_subcommand,
       CASE WHEN git_repo IS NOT NULL THEN md5_number_lower(git_repo) END AS target_key, ms, coalesce(exit_code, status) AS exit_code, phase,
       cpu_user_ms, cpu_system_ms, {_COUNTERS}, io_missed
     FROM raw WHERE kind='subprocess' AND executable IS NOT NULL AND phase IN ('spawn', 'exit')""",
@@ -711,9 +744,16 @@ STEPS = [
     f"""INSERT INTO thread_cpu
     SELECT {_AT}, $pid, kind, t.name, t.thread_kind, t.cpu_ms, t.in_work_cpu_ms, $seg FROM (
       SELECT ts, kind, unnest(from_json(threads, {_THREADS})) AS t FROM raw WHERE kind IN ('snapshot', 'cpu') AND json_type(threads)='ARRAY')""",
+    f"""INSERT INTO censuses BY NAME
+    SELECT {_AT} AS at_us, $pid AS server_pid, rule, CAST(rss_bytes AS BIGINT) AS rss_bytes, slope_mb_per_h, slope_r2, slope_minutes_count,
+      listing_ms, ms, objects_count, types_cut_count, $seg AS segment_id FROM raw WHERE kind='census'""",
+    f"""INSERT INTO census_types BY NAME
+    SELECT {_AT} AS at_us, $pid AS server_pid, t.type AS type, t.objects_count AS objects_count, $seg AS segment_id
+    FROM (SELECT ts, unnest(types) AS t FROM raw WHERE kind='census') WHERE t.type IS NOT NULL AND t.objects_count IS NOT NULL""",
     f"""INSERT OR IGNORE INTO server_starts BY NAME
-    SELECT $pid AS server_pid, {_AT} AS started_at_us, 'start' AS record_kind, version AS code_version, python, platform, loop, switch_interval_ms,
-      cpu_count, clock_tick_ms, page_bytes, linux_counters AS is_linux_counters, $seg AS segment_id FROM raw WHERE kind='start'
+    SELECT $pid AS server_pid, CAST(round(coalesce(started_ts, ts)*1e6) AS BIGINT) AS started_at_us, 'start' AS record_kind, version AS code_version, python, platform, loop, switch_interval_ms,
+      cpu_count, clock_tick_ms, page_bytes, linux_counters AS is_linux_counters, ms,
+      list_transform(phases, p -> {_ref('p')}) AS phase_work_ids, supervisor_wait_ms, launcher_ms, $seg AS segment_id FROM raw WHERE kind='start'
     UNION ALL BY NAME SELECT $pid AS server_pid, {_AT} AS started_at_us, 'log' AS record_kind, $seg AS segment_id
     FROM raw WHERE kind='log' AND logger='uvicorn.error' AND contains(message, 'Application startup complete')""",
     f"""INSERT INTO log_marks

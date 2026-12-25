@@ -12,7 +12,6 @@ from typing import BinaryIO
 import httpx
 from compare import request
 
-SEGMENT = re.compile(r"segment-\d{8}T\d{6}\.\d{6}Z-\d+-[0-9a-f]{32}\.jsonl(?:\.gz)?")
 REBUILD_TABLES = re.compile(r"\btables=(\d+)\b")
 MAX_LINE = 1_048_576
 
@@ -122,16 +121,6 @@ def response_body(response: httpx.Response) -> dict:
 
 def is_finite_number(value):
     return type(value) in (int, float) and math.isfinite(value)
-
-
-def segment_paths(directory):
-    files = {}
-    for path in directory.glob("segment-*.jsonl*"):
-        if SEGMENT.fullmatch(path.name):
-            key = path.name.removesuffix(".gz")
-            if key not in files or path.suffix == ".gz":
-                files[key] = path
-    return sorted(files.values())
 
 
 def _open_binary(segment: Path) -> BinaryIO | gzip.GzipFile:

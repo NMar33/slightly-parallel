@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
-from backend import logbook, request_profile, termlib, ultralog
+from backend import request_profile, termlib, ultralog
 from backend.routers import terminal
 
 
@@ -156,60 +156,36 @@ def test_display_reads_one_process_map(client, monkeypatch, route, platform):
 
 
 @pytest.mark.parametrize("route", ["tabs", "sessions"])
-def test_display_timings_are_only_in_slow_archive_rows(client, monkeypatch, tmp_path, caplog, route):
+def test_a_display_names_its_walks_as_stages(client, monkeypatch, tmp_path, caplog, route):
     real_links = termlib.agent_links
     fixture = ProcessFixture(monkeypatch, "macos", count=3)
     monkeypatch.setattr(termlib, "agent_links", real_links)
     monkeypatch.setattr(termlib, "_scan_agent_links", lambda *_: ({}, {}))
     monkeypatch.setattr(terminal, "PLAIN_POLL_CACHE_S", 0)
+    monkeypatch.setattr(request_profile, "FOLD_BELOW_MS", 0)
     client.post("/api/settings", json={"values": {request_profile.KEY: True}}).raise_for_status()
     caplog.set_level("INFO", logger="sp.profile")
-    timings = []
-
-    def read_map():
-        timings.append(request_profile.terminal_timings())
-        return fixture.parents()
-
-    monkeypatch.setattr(psutil, "_ppid_map", read_map)
     path = f"/api/terminal/{route}"
     unarchived = client.get(path)
     unarchived.raise_for_status()
-    assert timings == [None]
-
-    directory = tmp_path / "terminal-archive"
-    with ultralog.Recorder(directory) as recorder, ultralog.configured(recorder):
-        monkeypatch.setattr(logbook, "SLOW_REQUEST_MS", 0)
-        slow = client.get(path)
-        slow.raise_for_status()
-        monkeypatch.setattr(logbook, "SLOW_REQUEST_MS", float("inf"))
-        fast = client.get(path)
-        fast.raise_for_status()
-
-    assert slow.json() == fast.json() == unarchived.json()
-    assert len(timings) == 3 and timings[1] is not timings[2]
-    assert timings[1] is not None and timings[2] is not None
-    slow_row, fast_row = [r for r in ultralog.read(directory) if r["kind"] == "request" and r["route"] == path]
-    assert 0 < slow_row["agent_links_ms"] <= slow_row["ms"]
-    assert 0 < slow_row["pid_walk"]["ms"] <= slow_row["ms"]
-    assert slow_row["pid_walk"]["full_map_attempts"] == 1
-    assert "agent_links_ms" not in fast_row and "pid_walk" not in fast_row
-    assert "worker" not in fast_row and "rebuild_stages" not in fast_row
-    if route == "sessions":
-        worker = slow_row["worker"]
-        assert 0 <= worker["queued_ms"] <= worker["entered_ms"] <= worker["returned_ms"]
-        assert worker["returned_ms"] <= worker["resumed_ms"] <= slow_row["headers_ms"]
-        resolution = slow_row["thread_cpu_resolution_ms"]
-        assert resolution > 0
-        if worker["thread_cpu_ms"] is None:
-            assert worker["wall_ms"] <= resolution
-        else:
-            assert worker["wall_ms"] + 0.001 >= resolution
-            assert 0 <= worker["thread_cpu_ms"] <= worker["wall_ms"] + resolution + 0.01
-        assert worker["loop_ready_delay_ms"] >= 0
-    detailed_rows = [r.profile for r in caplog.records if r.name == "sp.profile" and r.profile["route"] == path]
-    assert len(detailed_rows) == 3
-    assert all(not {"agent_links_ms", "pid_walk", "worker", "rebuild_stages"} & row.keys()
-               for row in detailed_rows)
+    for name in ("_link_cache", "_link_recent_cache"):
+        monkeypatch.setattr(termlib, name, (None, 0.0, {}))
+    with ultralog.Recorder(tmp_path / "archive") as recorder, ultralog.configured(recorder):
+        answers = [client.get(path)]
+        kept_root, _, kept = termlib._link_cache
+        monkeypatch.setattr(termlib, "_link_cache", (kept_root, float("inf"), kept))    # however long the first one took
+        answers.append(client.get(path))
+    assert [answer.json() for answer in answers] == [unarchived.json()] * 2
+    found = list(ultralog.read(tmp_path / "archive"))
+    asked = [row for row in found if row["kind"] == "request" and row["route"] == path]
+    named = [[row["owner"].partition(":")[2] for row in found if row.get("work_kind") == "stage" and row["root_work"] == one["work"]] for one in asked]
+    walks = ["_codex_writer"] * 3 + ["_process_parents"]        # a pane that may run Codex each, and one read of the table for all
+    assert [sorted(names) for names in named] == [sorted([*walks, "agent_links"]), sorted(walks)]
+    assert fixture.count == 3
+    assert not any({"worker", "pid_walk", "agent_links_ms", "rebuild_stages"} & row.keys() for row in asked)
+    # What the operator's own line says does not depend on the archive.
+    lines = [r.profile for r in caplog.records if r.name == "sp.profile" and r.profile["route"] == path]
+    assert len(lines) == 3 and lines[0].keys() == lines[1].keys() == lines[2].keys()
 
 
 @pytest.mark.parametrize("route", ["tabs", "sessions"])

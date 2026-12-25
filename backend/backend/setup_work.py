@@ -424,7 +424,7 @@ def _installed_plugin(content: str) -> bool:
     if len(lines) != 5 or lines[0] != _PLUGIN_COMMENT:
         return False
     values = []
-    for name, line in zip(("python", "captureCli", "project", "dataRoot"), lines[1:], strict=True):
+    for name, line in zip(("python", "captureCli", "project", "dataRoot"), lines[1:]):      # four each; the hook's Python may not know strict=
         prefix = f"  {name}: "
         if not line.startswith(prefix) or not line.endswith(","):
             return False

@@ -13,7 +13,7 @@ import pytest
 
 from backend import chatstore
 from backend.db import ViewStore
-from tests.conftest import make_chat
+from tests.conftest import closed_folder, make_chat, needs_closed_folders
 
 PROMPTS = ["#now write the notes", "#done tk_00000002 works", "please check the deploy script tk_00000001",
            "#important the slow list", "a plain question"]
@@ -313,3 +313,72 @@ def test_the_watcher_passes_a_folder_with_what_happened_to_it(tmp_path: Path) ->
     assert told == [(str(tmp_path / "note_details"), {"folder": "created"}),
                     (str(tmp_path / "a"), {"folder": "moved"}),
                     (str(tmp_path / "tasks.csv"), {})]
+
+
+@needs_closed_folders
+def test_a_project_closed_after_a_change_was_told_does_not_stop_the_build(data_root: Path) -> None:
+    for project, agent in (("ALPHA", "cc-00000001"), ("BETA", "cc-00000002")):
+        make_chat(data_root, project, agent, _turns(random.Random(1), 2))
+    store = ViewStore(data_root)
+    store.rebuild()
+    make_chat(data_root, "ALPHA", "cc-00000001", _turns(random.Random(1), 3))
+    for project, agent in (("ALPHA", "cc-00000001"), ("BETA", "cc-00000002")):
+        store.note_chat_changed(chatstore.folder(data_root, project, agent))
+    with closed_folder(data_root / "projects" / "BETA"):
+        store.rebuild(partial_ok=True)
+        assert not store.load_errors and _state(store) == _full(data_root)
+    store.rebuild()
+    assert _state(store) == _full(data_root)
+
+
+@needs_closed_folders
+def test_a_build_after_another_chats_change_sees_a_project_close_and_open(data_root: Path) -> None:
+    alpha = chatstore.folder(data_root, "ALPHA", "cc-00000001")
+    make_chat(data_root, "ALPHA", alpha.name, _turns(random.Random(1), 2))
+    make_chat(data_root, "BETA", "cc-00000002", _turns(random.Random(1), 2))
+    store = ViewStore(data_root)
+    store.rebuild()
+
+    def after_a_change(turns: int) -> set[str]:
+        make_chat(data_root, "ALPHA", alpha.name, _turns(random.Random(1), turns))
+        store.note_chat_changed(alpha)
+        store.rebuild(partial_ok=True)
+        assert not store.load_errors and _state(store) == _full(data_root)
+        return {a["agent_id"] for a in store.agents()} & {alpha.name, "cc-00000002"}
+
+    with closed_folder(data_root / "projects" / "BETA"):
+        assert after_a_change(3) == {alpha.name}
+        assert after_a_change(4) == {alpha.name}
+    assert after_a_change(5) == {alpha.name, "cc-00000002"}
+
+
+@needs_closed_folders
+@pytest.mark.parametrize("mode", [0, 0o400, 0o600])
+@pytest.mark.parametrize("closed", ["BETA", "BETA/chats", "BETA/chats/cc-00000002", "BETA/architecture"])
+def test_no_closed_folder_of_a_project_stops_a_build(data_root: Path, closed: str, mode: int) -> None:
+    for project, agent in (("ALPHA", "cc-00000001"), ("BETA", "cc-00000002")):
+        make_chat(data_root, project, agent, _turns(random.Random(1), 2))
+    page = data_root / "projects" / "BETA" / "architecture" / "v1.md"
+    page.parent.mkdir()
+    page.write_text("# Synthetic", encoding="utf-8")
+    store = ViewStore(data_root)
+    store.rebuild()
+    whole = _state(store)
+    with closed_folder(data_root / "projects" / closed, mode):
+        store.rebuild()
+        assert not store.load_errors and "cc-00000001" in {a["agent_id"] for a in store.agents()}
+    store.rebuild()
+    assert _state(store) == whole
+
+
+@needs_closed_folders
+def test_asked_for_one_chat_the_store_says_when_it_cannot_look(data_root: Path) -> None:
+    for project, agent in (("ALPHA", "cc-00000001"), ("BETA", "cc-00000002")):
+        make_chat(data_root, project, agent, _turns(random.Random(1), 2))
+    store = ViewStore(data_root)
+    assert store.captured_agents("cc-00000009") == []
+    with closed_folder(data_root / "projects" / "BETA"):
+        assert {a["project"] for a in store.captured_agents()} == {"ALPHA"}
+        assert [a["agent_id"] for a in store.captured_agents("cc-00000001")] == ["cc-00000001"]
+        with pytest.raises(PermissionError):
+            store.captured_agents("cc-00000002")

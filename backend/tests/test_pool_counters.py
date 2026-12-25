@@ -260,6 +260,41 @@ def test_a_boundary_puts_back_what_it_found(rows):
     assert seen[2] == (None, None, (None, None))
 
 
+def test_the_job_of_a_cancelled_request_has_its_record_when_it_ends(rows):
+    from starlette.concurrency import run_in_threadpool
+    from tests.test_work_records import request
+
+    entered, release = threading.Event(), threading.Event()
+
+    def worker() -> None:
+        entered.set()
+        assert release.wait(30)
+
+    async def body() -> None:
+        await run_in_threadpool(worker)
+
+    async def cancel_it() -> list[dict]:
+        pending = asyncio.create_task(request(body))
+        try:
+            assert await asyncio.to_thread(entered.wait, 30)
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            return list(rows)
+        finally:
+            release.set()
+
+    asked, = asyncio.run(cancel_it())
+    assert (asked["kind"], asked["result"], asked["complete"], asked["children_open_count"]) == ("request", "cancelled", False, 1)
+    for _ in range(3000):
+        if len(rows) > 1:
+            break
+        time.sleep(0.01)
+    job = owned(rows, "worker")
+    assert (job["root_work"], job["work_kind"], job["result"], job["after_parent"]) == (asked["work"], "pool", "ok", True)
+    assert 0 <= job["pool_queue_ms"] <= job["ms"]
+
+
 def test_a_dropped_job_is_a_cancelled_work(rows):
     busy, free = threading.Event(), threading.Event()
 

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from backend import ultralog
 
@@ -657,3 +658,13 @@ def test_registered_git_folder_labels_only_the_exact_directory(tmp_path, monkeyp
     registered, unregistered = (entry["git_repo"] for entry in events)
     assert registered == "ALPHA"
     assert unregistered.startswith("repo-")
+
+
+def test_a_stop_waits_for_the_writer_as_long_as_it_was_told(tmp_path, monkeypatch):
+    recorder, waited = ultralog.Recorder(tmp_path), []
+    writer = recorder._worker
+    monkeypatch.setattr(recorder, "_worker", SimpleNamespace(join=lambda timeout: waited.append(timeout)))
+    with ultralog.configured(recorder):
+        ultralog.shutdown(1.5)
+    writer.join(30)
+    assert waited == [1.5] and not writer.is_alive()

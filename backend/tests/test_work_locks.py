@@ -29,6 +29,8 @@ def clock(monkeypatch):
         thread_time=lambda: 0.0, get_clock_info=lambda _name: SimpleNamespace(implementation="", resolution=1e-9))
     for module in (request_profile, worklocks, file_safety, server):
         monkeypatch.setattr(module, "time", fake)
+    # What a thread learnt from this clock goes with it: the next test in this process has the real one.
+    monkeypatch.setattr(request_profile, "_threads", threading.local())
     return held
 
 
@@ -220,12 +222,17 @@ def test_a_wait_for_a_condition_names_who_notified_and_then_who_held_the_lock(ro
 def test_a_condition_nobody_notified_in_time_has_a_wait_without_a_name(rows, clock):
     condition = WorkCondition("build")
     condition_lock = condition._own
-    asleep = threading.Event()
+    time_is_up = threading.Event()
+
+    class UntilTold(float):
+        """Seconds that are over when the test says so: Condition.wait() asks if any are left, and then does not wait."""
+        def __gt__(self, _none):
+            assert time_is_up.wait(10)
+            return False
 
     def waits(job):
         with condition, condition:      # twice: a wait lets go of both
-            asleep.set()
-            assert condition.wait(0.02) is False
+            assert condition.wait(UntilTold(1)) is False
             assert condition_lock._depth == 2 and condition_lock._holder is not None
 
     def late(job):
@@ -234,10 +241,10 @@ def test_a_condition_nobody_notified_in_time_has_a_wait_without_a_name(rows, clo
             clock.pass_ms(5)
             condition.notify()          # its time is up already, and it waits for the lock
     waiter = Job("waiter", waits)
-    assert asleep.wait(10)
     until(lambda: condition._waiters)
     other = Job("late", late)
     assert other.there.wait(10)
+    time_is_up.set()
     until(lambda: condition_lock._waiting)
     other.end()
     waiter.end()
@@ -737,7 +744,7 @@ def test_the_label_of_a_lock_file_is_a_name_of_the_server_s_own():
     label = file_safety._lock_label
     chats = {label(f"{prefix}-0a1b2c3d.lock") for prefix in hookshared.AGENT_PREFIXES}
     assert chats == {"chat"}
-    for name in ("chat.md", "turns.jsonl", "usage.jsonl", "limits.jsonl", "log.csv", "sp.sqlite", "meta.json", "settings.json",
+    for name in ("chat.md", "turns.jsonl", "usage.jsonl", "limits.jsonl", "log.csv", "programs.csv", "sp.sqlite", "meta.json", "settings.json",
                  "task_domain", "delivery", ".message-restore", "tasks.csv", "decisions.csv", "problems.csv", "scans.csv",
                  "files.csv", "standups.csv", "notes.csv", "entrypoints.csv", "artifacts.csv", "task_events.csv", "cores.csv"):
         assert label(name + ".lock") == name

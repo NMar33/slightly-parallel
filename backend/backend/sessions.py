@@ -39,7 +39,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Iterable, Iterator, NamedTuple, Sequence
 
-from . import msgledger, spquotes
+from . import chatstore, msgledger, spquotes
 from .hookshared import pasted_content_patterns
 from .file_safety import file_stamp, given_path
 from .hookshared import (
@@ -1270,22 +1270,11 @@ def command_tags_of_chats(store: Any, hold: Callable[[], ContextManager[Any]] = 
             found = stored_command_tags(store, meta)
         if found is not None:
             out.append((meta, found))
-        elif maybe_there(Path(meta["_chat_path"])):
+        elif chatstore.maybe_there(Path(meta["_chat_path"])):
             unread.add(str(meta["agent_id"]))
     forget_absent_chats(store, kept, captured)
     store.command_tags_known = True
     return ReadChats(out, unread, {str(a["agent_id"]) for a in captured})
-
-
-def maybe_there(path: Path) -> bool:
-    """Whether a file is there. One that cannot be looked at now (no right, too many open files) is."""
-    try:
-        path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        pass
-    return True
 
 
 def kept_chats(store: Any) -> set[Path]:

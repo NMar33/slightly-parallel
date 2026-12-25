@@ -42,6 +42,7 @@ from typing import Any
 import duckdb
 
 from . import request_profile, ultralog
+from .config import STOP_TIMEOUT_S
 from .file_safety import atomic_write_json
 from .hookshared import replace_file, try_lock
 
@@ -159,11 +160,12 @@ def warm_in_background(store: Any) -> threading.Thread:
 
 
 #: At a clean stop, the longest the build of what moved may take before the
-#: last version is written. sp.py's stop (cmd_down) waits 10 s after SIGTERM,
-#: then kills the group: this wait and the last write must end before that.
+#: last version is written. sp.py waits STOP_TIMEOUT_S (config.py) after
+#: SIGTERM, then kills the group: this wait and the last write must end
+#: before that, so 4 s are left for the write and the rest of the stop.
 #: (Windows: sp.py stops with taskkill /F, so no stop work runs there; the
 #: next start builds when files moved.)
-STOP_BUILD_S = 6.0
+STOP_BUILD_S = min(6.0, max(0.5, STOP_TIMEOUT_S - 4.0))
 
 
 def catch_up(store: Any) -> bool:

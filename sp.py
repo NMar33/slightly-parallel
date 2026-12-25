@@ -80,6 +80,15 @@ APP_LOG = STATE / "sp.log"
 ENV_FILE = ROOT / ".env"
 CHILDREN = STATE / "children"      # the servers of the current run, one pid a line
 WINDOWS = os.name == "nt"
+# In the environment of a started server, in seconds of the epoch: when the old one was asked to stop, and when it was
+# gone or `up` began. backend/startphases.py takes them for the record of the start.
+STOP_AT, LAUNCH_AT = "SP_SUPERVISOR_STOP_AT", "SP_SUPERVISOR_LAUNCH_AT"
+# How long a server has to stop by itself once it was asked, before it is killed. This is the one place for the number:
+# the server gets it in its environment under this name (backend/config.py) and plans its stop below it.
+STOP_TIMEOUT_S = 10.0
+STOP_TIMEOUT = "SP_STOP_TIMEOUT_S"
+STOP_POLL_S = 0.1
+RUN_END_S = 1.0         # for `sp.py run` to end after the last of its servers has
 
 
 def say(msg: str) -> None:
@@ -217,7 +226,9 @@ def alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # A process that has ended answers the signal until its parent has waited for it: Z, or X. The rule of
+    # hookshared._started_ticks; sp.py does not load hookshared for it.
+    return not system_says(pid, 0, "state=").startswith(("Z", "X"))
 
 
 def stop_tree(pid: int, force: bool = False) -> None:
@@ -252,6 +263,25 @@ def spawn(args: list[str], **kw) -> subprocess.Popen:
     return subprocess.Popen(args, **kw)
 
 
+def system_says(pid: int, field: int, column: str) -> str:
+    """One fact about a process: a field of /proc/<pid>/stat, counted after the name, or a column of ps where there
+    is no /proc (macOS). "" where it cannot be read."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            # "pid (name) state ppid …"
+            return f.read().rsplit(")", 1)[1].split()[field]
+    except (OSError, IndexError):
+        pass
+    try:
+        # In the C locale: a start time is compared with one written by a
+        # LaunchAgent (no locale), and ps spells the date by the locale.
+        got = subprocess.run(["ps", "-o", column, "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5, env={**os.environ, "LC_ALL": "C"})
+        return " ".join(got.stdout.split())
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def proc_start(pid: int) -> str:
     """When a process started, as the system counts it. A pid alone is not a
     process: after a restart of the computer the number belongs to someone
@@ -269,20 +299,7 @@ def proc_start(pid: int) -> str:
         ok = k.GetProcessTimes(h, ctypes.byref(made), ctypes.byref(a), ctypes.byref(b), ctypes.byref(c))
         k.CloseHandle(h)
         return f"{made.dwHighDateTime}:{made.dwLowDateTime}" if ok else ""
-    try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-            # "pid (name) state ppid …": the start is the 22nd field, in clock ticks since boot.
-            return f.read().rsplit(")", 1)[1].split()[19]
-    except (OSError, IndexError):
-        pass
-    try:
-        # In the C locale: the stamp is compared with one written by a
-        # LaunchAgent (no locale), and ps spells the date by the locale.
-        got = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                             timeout=5, env={**os.environ, "LC_ALL": "C"})
-        return " ".join(got.stdout.split())
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    return system_says(pid, 19, "lstart=")      # /proc: in clock ticks since boot
 
 
 def command_of(pid: int) -> str:
@@ -343,16 +360,56 @@ def ours(pid: int, started: str) -> bool:
     return any(mark in command for mark in OUR_COMMANDS)
 
 
-def stop_children() -> None:
-    """The servers a run left behind — after a forced stop, or a crash of the run itself."""
-    pids = [pid for pid, started in read_pids(CHILDREN) if ours(pid, started)]
-    for pid in pids:
-        stop_tree(pid)
-    if pids:
-        time.sleep(0.5)
-    for pid in pids:
-        if alive(pid):
-            stop_tree(pid, force=True)
+def run_of(server: int) -> int:
+    """The `sp.py run` that started this server and is still there to stop it; 0 for a server left behind.
+    Windows: 0, a stop there is forced and nobody's to wait for."""
+    parent = "" if WINDOWS else system_says(server, 1, "ppid=")
+    return int(parent) if parent.isdigit() and "sp.py run" in command_of(int(parent)) else 0
+
+
+def signal_run(run: int, what: int) -> None:
+    """To this one process: its group is the supervisor's, or the terminal's."""
+    try:
+        os.kill(run, what)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def wait_gone(pids: list[int], deadline: float) -> list[int]:
+    """Wait for these processes to end, no longer than they take; those still there at the deadline."""
+    while (left := [pid for pid in pids if alive(pid)]) and time.monotonic() < deadline:
+        time.sleep(STOP_POLL_S)
+    return left
+
+
+def stop_children(deadline: float | None = None, *, runs_asked: bool = False) -> None:
+    """Stop the servers a run recorded: each stops by itself until the deadline, and is killed only after it.
+
+    A server whose `sp.py run` is there is stopped by that one: the run is asked, not the server, or the server would
+    get a second SIGTERM in the middle of its stop. `runs_asked`: the runs have had their signal already. A server
+    whose run is gone (killed, crashed, or ended meanwhile) is asked here.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + STOP_TIMEOUT_S
+    servers = [pid for pid, started in read_pids(CHILDREN) if ours(pid, started)]
+    owner = {pid: run_of(pid) for pid in servers}
+    runs = sorted({run for run in owner.values() if run})
+    if not runs_asked:
+        for run in runs:
+            signal_run(run, signal.SIGTERM)
+    asked: set[int] = set()
+    while servers and time.monotonic() < deadline:
+        for pid in servers:
+            if pid not in asked and not alive(owner[pid]):
+                asked.add(pid)
+                stop_tree(pid)
+        time.sleep(STOP_POLL_S)
+        servers = [pid for pid in servers if alive(pid)]
+    for pid in servers:
+        stop_tree(pid, force=True)
+    # The run ends by itself when its servers have, and takes with it what they left in their groups (vite under npm).
+    for run in wait_gone(runs, time.monotonic() + RUN_END_S):
+        signal_run(run, signal.SIGKILL)
     CHILDREN.unlink(missing_ok=True)
 
 
@@ -619,6 +676,7 @@ def prepare(ui: bool = True) -> dict[str, str]:
     env.setdefault("MALLOC_ARENA_MAX", "2")
     env["HOST"] = env.get("HOST") or DEFAULT_HOST
     env["PORT"] = server_port(env, prefer_port=True)
+    env[STOP_TIMEOUT] = str(STOP_TIMEOUT_S)
     return env
 
 
@@ -654,16 +712,16 @@ def cmd_run(args: list[str]) -> None:
         print(f"\n  Backend:  {backend_url}      (docs: /docs, health: /api/health)")
         print(f"  App:      {app_url()}   (dev server with hot reload)\n", flush=True)
 
-    CHILDREN.write_text("\n".join(stamp(p.pid) for p in procs), encoding="utf-8")
-
     def shutdown(*_: object) -> None:
+        # Asked again meanwhile (a second `down`): the stop under way goes on, and no server is asked twice.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         print("\n[run] shutting down...", flush=True)
         for p in procs:
             stop_tree(p.pid)
-        deadline = time.time() + 10
+        deadline = time.monotonic() + STOP_TIMEOUT_S
         for p in procs:
             try:
-                p.wait(timeout=max(0.1, deadline - time.time()))
+                p.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 stop_tree(p.pid, force=True)
         # A group outlives its head (vite under npm): make sure it is gone.
@@ -672,7 +730,9 @@ def cmd_run(args: list[str]) -> None:
         CHILDREN.unlink(missing_ok=True)
         sys.exit(0)
 
+    # Before the servers are recorded: a recorded server's run, when asked, stops it.
     signal.signal(signal.SIGTERM, shutdown)
+    CHILDREN.write_text("\n".join(stamp(p.pid) for p in procs), encoding="utf-8")
     try:
         # One of the pair ending ends the run, so the supervisor restarts both.
         while all(p.poll() is None for p in procs):
@@ -759,13 +819,15 @@ def cmd_supervise(args: list[str]) -> None:
 def _supervise(mode: str) -> None:
     stop_children()
     delay = RESTART_MIN
+    # Of this start only: a server that crashes hours later is started with moments of its own.
+    moments = {name: os.environ.pop(name) for name in (STOP_AT, LAUNCH_AT) if name in os.environ}
     while True:
         trim_log()
         print(f"[sp] {time.strftime('%F %T')} starting server (mode: {mode})", flush=True)
         run = [sys.executable, str(Path(__file__).resolve()), "run", *(["--prod"] if mode == "prod" else [])]
         began = time.time()
         with open(LOG_FILE, "ab") as log:
-            proc = subprocess.Popen(run, **run_options(log))
+            proc = subprocess.Popen(run, env={**os.environ, **moments}, **run_options(log))
         try:
             while True:
                 try:
@@ -775,7 +837,9 @@ def _supervise(mode: str) -> None:
                     trim_log()
         except KeyboardInterrupt:
             return
+        ended = time.time()
         stop_children()
+        moments = {STOP_AT: str(ended), LAUNCH_AT: str(time.time())}
         ran_for = time.time() - began
         delay = RESTART_MIN if ran_for >= RESTART_STABLE else delay
         print(f"[sp] {time.strftime('%F %T')} server exited — restarting in {delay}s", flush=True)
@@ -796,6 +860,7 @@ def check_supervised_start() -> None:
 
 def cmd_up(args: list[str]) -> None:
     mode = "dev" if args and args[0] in ("--dev", "dev") else "prod"
+    os.environ.setdefault(LAUNCH_AT, str(time.time()))      # after a stop: the end of it
     first_start = not STATE.exists()
     if first_start:
         check_supervised_start()
@@ -812,6 +877,8 @@ def cmd_up(args: list[str]) -> None:
         LOG_FILE.write_text("")
         pid = detached([sys.executable, str(Path(__file__).resolve()), "__supervise", mode], LOG_FILE)
         PID_FILE.write_text(stamp(pid), encoding="utf-8")
+    for name in (STOP_AT, LAUNCH_AT):       # not for what this command starts next, the window among it
+        os.environ.pop(name, None)
     say(f"supervised start (mode: {mode}, supervisor pid {pid})")
     say(f"log: {LOG_FILE.relative_to(ROOT)}")
     # A first start installs the backend's packages and the UI's, and a prod
@@ -834,16 +901,16 @@ def cmd_down(_: list[str] | None = None) -> None:
         stop_children()
         PID_FILE.unlink(missing_ok=True)
         return
-    # The supervisor leads its own group: stopping the group stops it, the
-    # run, and both servers.
+    asked = time.time()
+    # The supervisor leads its own group, and `sp.py run` is in it: the
+    # supervisor ends at once, the run stops its servers and waits for them.
+    # One deadline for all of it.
+    deadline = time.monotonic() + STOP_TIMEOUT_S
     stop_tree(pid)
-    for _wait in range(10):
-        if not alive(pid):
-            break
-        time.sleep(1)
-    if alive(pid):
+    if wait_gone([pid], deadline):
         stop_tree(pid, force=True)
-    stop_children()
+    stop_children(deadline, runs_asked=True)
+    os.environ.update({STOP_AT: str(asked), LAUNCH_AT: str(time.time())})      # for the `up` of a restart
     PID_FILE.unlink(missing_ok=True)
     say("stopped")
 

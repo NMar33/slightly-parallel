@@ -32,7 +32,6 @@ import csv
 import hashlib
 import json
 import logging
-import os
 import threading
 from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
 
@@ -268,19 +267,9 @@ def _not_listed(store: "ViewStore", ledger: list[dict[str, str]], listed: set[st
     list of chats just read: its description could not be read, and the chat is not gone. The description is
     not read again here: that it can be read now does not say what the list was made from."""
     from . import chatstore
-    from .sessions import maybe_there
 
     missing = {tag_key(r)[0] for r in ledger if str(r.get("at") or "") in moments} - listed
-    if not missing:
-        return set()
-    try:
-        projects = os.listdir(store.data_root / chatstore.PROJECTS)
-    except OSError:
-        return missing   # nothing can be said of any chat now
-    return {agent for agent in missing if any(
-        maybe_there(chat / "chat.md") and maybe_there(chat / "meta.json")
-        for chat in (chatstore.folder(store.data_root, project, agent) for project in projects)
-    )}
+    return {agent for agent in missing if chatstore.may_have_chat(store.data_root, agent)}
 
 
 def _published_tags(store: "ViewStore", start: str) -> list[dict[str, Any]]:

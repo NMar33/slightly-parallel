@@ -220,13 +220,15 @@ ONLY_TEXT = {"fspath", "getpid", "_path_normpath", "_path_splitroot", "_path_spl
 
 def calls(run):
     """How often ``run`` gives the interpreter away, as Python sees it: ``stat`` too, which no audit event names.
-    What a library does inside one call (SQLite, a buffered read) is one call. Threads begun by ``run`` count too.
+    What a library does inside one call (SQLite, a buffered read) is one call. Threads begun by ``run`` count too,
+    but for the search for the CLIs: nobody waits for it, and how far it gets in the meantime is chance.
     ``reads`` above counts files by name instead. One counter for both comes with tests/work_count.py."""
     found = Counter()
 
     def seen(_frame, event, function):
         # At its end, answered or failed: DuckDB does not tell of a call's beginning.
-        if event in ("c_return", "c_exception") and function.__name__ not in ONLY_TEXT:
+        if (event in ("c_return", "c_exception") and function.__name__ not in ONLY_TEXT
+                and threading.current_thread().name != "sp-agentops-clis"):
             module = getattr(function, "__module__", None) or type(function.__self__).__module__
             if module in AWAY or "_psutil_" in module or function is time.sleep:
                 found[function.__name__] += 1
@@ -411,13 +413,21 @@ def test_the_mode_leaves_the_processor_to_the_other_requests(big):
 
 
 def test_whoever_holds_the_journal_long_is_named(tmp_path, monkeypatch, caplog):
-    """Others get «storage unavailable» after five seconds, and the log did not say whom they waited for."""
-    clock = iter(range(0, 1000, 3))
+    """Others get «storage unavailable» after five seconds, and the log did not say whom they waited for.
+
+    The test's own clock from the first write on: a busy machine held a real one for 2.1 s."""
+    now, step = [0.0], [0.01]
+
+    def clock():
+        now[0] += step[0]
+        return now[0]
+
+    monkeypatch.setattr(journal_store.time, "perf_counter", clock)
     caplog.set_level(logging.WARNING, "sp.agentops")
     with Store.open(tmp_path, "operator", write=True) as store:
         store.add(c.Team, "create", projects=["app"], name="Vega")
     assert not caplog.records
-    monkeypatch.setattr(journal_store.time, "perf_counter", lambda: next(clock))
+    step[0] = 3.0
     with Store.open(tmp_path, "operator") as store:
         assert store.all(c.Team)
     with pytest.raises(ZeroDivisionError), Store.open(tmp_path, "operator", write=True):

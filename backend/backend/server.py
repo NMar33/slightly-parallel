@@ -25,6 +25,9 @@ Missing data degrades to empty payloads. Requests log as JSON lines.
 
 from __future__ import annotations
 
+# The first import: it notes the moment before those that take long.
+from . import startphases
+
 import asyncio
 import dataclasses
 import errno
@@ -55,12 +58,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, route_table, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, route_table, snapshots, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
 from . import chatstore
 from .refusals import Reasons, Refused, refusal_response, refused_response
-from .config import Settings, lan_refusal
+from .config import STOP_TIMEOUT_S, Settings, lan_refusal
 from .db import FIXTURES, ViewStore
 from .easychat import after_watch
 from .routers import (
@@ -403,6 +406,7 @@ def _open_store(root: Path) -> ViewStore:
     from . import disk_catalogue
     from .storage_sync import StorageSync
 
+    startphases.step(_open_store)
     storage = StorageSync(root)
     store = ViewStore(data_root=root, build=False)
     store.storage_sync = storage
@@ -416,12 +420,16 @@ def _open_store(root: Path) -> ViewStore:
         recovered_story = resume_story_writes(store)
         recovered_task_ops = taskreview.resume_task_ops_root(root)
         recovered = recovered_evidence or recovered_story or recovered_task_ops
+    startphases.step(disk_catalogue.load)
     if not recovered and root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
+        startphases.step(disk_catalogue.warm_in_background)     # another thread from here on
         disk_catalogue.warm_in_background(store)
     else:
+        startphases.step(ViewStore.rebuild)
         store.rebuild()
     if root.resolve() != FIXTURES.resolve():
         from .project_admin import resume_published_deletes
+        startphases.step(resume_published_deletes)
         resume_published_deletes(store)
     return store
 
@@ -540,9 +548,10 @@ async def _memory_loop(app: FastAPI) -> None:
 
     history: deque = deque(maxlen=3)
     next_memory = 0.0
+    began, snapshot = time.time(), None
 
     @ultralog.measured("loop", "memory")
-    def record(asyncio_tasks: int) -> None:
+    def record(asyncio_tasks: int) -> dict[str, Any]:
         nonlocal next_memory
         # The monitor's page shows the sample also when the log does not take it.
         app.state.server_resources = sample = logbook.resource_sample(asyncio_tasks)
@@ -550,13 +559,25 @@ async def _memory_loop(app: FastAPI) -> None:
         if time.monotonic() >= next_memory:
             logbook.note_memory()
             next_memory = time.monotonic() + logbook.MEMORY_EVERY_S
+        return sample
 
-    while True:
-        try:
-            await asyncio.to_thread(record, len(asyncio.all_tasks()))
-        except Exception:
-            log.exception("server resources not recorded")
-        await asyncio.sleep(logbook.RESOURCE_EVERY_S)
+    try:
+        while True:
+            sample = None
+            try:
+                sample = await asyncio.to_thread(record, len(asyncio.all_tasks()))
+            except Exception:
+                log.exception("server resources not recorded")
+            if ultralog.enabled():
+                try:
+                    snapshot = snapshot or snapshots.Snapshots(began)
+                    await asyncio.to_thread(snapshot.take, app.state.store, sample)
+                except Exception:  # noqa: BLE001 — one failed round must not end the loop
+                    log.exception("server snapshot not recorded")
+            await asyncio.sleep(logbook.RESOURCE_EVERY_S)
+    finally:        # a cancel ends the waiting for a thread, not the thread: a census in it is cut short
+        if snapshot is not None:
+            snapshot.stopping.set()
 
 
 #: How often the trimmer looks whether the store is quiet after rebuilds.
@@ -587,8 +608,11 @@ async def _trim_loop(app: FastAPI) -> None:
 #: chats they were told about, and this walk catches a change nobody told.
 FULL_WALK_TICK_SECONDS = 15.0
 #: How long a stop of the server gives a full walk under way, in all, from its first moment. sp.py kills a
-#: server 10 s after it asked it to stop (``shutdown`` there): the rest is for the folder's lock and the log.
-WALK_STOP_S = 7.5
+#: server STOP_TIMEOUT_S (config.py) after it asked it to stop: the rest is for the folder's lock and the log.
+WALK_STOP_S = max(0.5, STOP_TIMEOUT_S - 2.5)
+#: The same for the log's writer, the stop's last wait, from the same first moment: 1.5 s after a walk that took all its
+#: time. The last second is for the message database, which is closed after it, and the end of the process.
+LOG_STOP_S = max(0.5, STOP_TIMEOUT_S - 1.0)
 
 
 FULL_WALK_FAILED = "full walk of the data root failed"
@@ -1999,6 +2023,7 @@ async def _running_app(
 ) -> AsyncIterator[None]:
     # An embedded Uvicorn may configure its handlers after app import.
     logbook.protect_uvicorn_logs()
+    startphases.step(ultralog.configure)
     data_root = app.state.store.data_root
     app.state.message_storage_stopped = False
     start_settings = app_settings.load(data_root)
@@ -2006,11 +2031,13 @@ async def _running_app(
         app.state.retention_active = True
         logbook.configure_retention(app_settings.server_log_limit_source(app.state.store.data_root))
     ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
+    from . import termlib
+    startphases.hand_over()
+    startphases.step(termlib.apply_scheme_at_start)
     loop = asyncio.get_running_loop()
     request_profile.install_loop_pool(loop)
     request_profile.follow_ultra_log(loop)
     # Terminals kept by tmux from before this start wear the scheme in force now.
-    from . import termlib
     termlib.apply_scheme_at_start(data_root, start_settings)
     background_stop = asyncio.Event()
     walk_stop = threading.Event()
@@ -2019,9 +2046,12 @@ async def _running_app(
     git_warm_done = threading.Event()
     resurface_task = None
     usage_units_task = None
+    startphases.step(install_builtin_skills)
     install_builtin_skills()
+    startphases.step(offer_example)
     offer_example()
     if watch:
+        startphases.step(hold_data_root)
         held = hold_data_root(app.state.settings.data_root)
         if held is None:
             log.error(ROOT_TAKEN.format(root=app.state.settings.data_root))
@@ -2029,18 +2059,22 @@ async def _running_app(
         app.state.root_lock = held
     try:
         if data_root.resolve() != FIXTURES.resolve():
+            startphases.step(_recover_messages)
             _recover_messages(app, data_root)
     except BaseException:
         if watch:
             app.state.root_lock.close()
         raise
     if watch:
+        startphases.step(_start_app_watchers)
         app.state.watchers = _start_app_watchers(
             app.state.settings.data_root,
             app.state.store,
             app.state.run_background_write,
         )
+        startphases.step(_start_disk_catalogue)
         _start_disk_catalogue(app.state.store)
+        startphases.step("start:loops", makes_tasks=True)
         app.state.backup_task = asyncio.create_task(_backup_loop(app))
         app.state.mirror_task = asyncio.create_task(_mirror_loop(app))
         app.state.memory_task = asyncio.create_task(_memory_loop(app))
@@ -2055,6 +2089,7 @@ async def _running_app(
         app.state.archive_task = asyncio.create_task(_archive_loop(app))
         resurface_task = asyncio.create_task(_resurface_loop(app, background_stop))
         usage_units_task = asyncio.create_task(_usage_units_loop(app, background_stop))
+        startphases.step("start:threads")
         # The system monitor samples the machine in the background; it
         # reads its own settings and idles while they say off.
         try:
@@ -2123,6 +2158,7 @@ async def _running_app(
             target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done, _when_quiet),
             name="sp-start-warm", daemon=True,
         ).start()
+    startphases.ready()
     try:
         yield
     finally:
@@ -2181,8 +2217,7 @@ async def _running_app(
             task = getattr(app.state, name, None)
             if task is not None:
                 task.cancel()
-        await asyncio.to_thread(ultralog.shutdown)
-        request_profile.ultra_log_switched()
+        await asyncio.to_thread(ultralog.shutdown, max(0.1, LOG_STOP_S - (time.monotonic() - stop_started)))
 
 def _register_middleware(app: FastAPI, settings: Settings) -> None:
     app.add_middleware(
@@ -2346,7 +2381,6 @@ def _configure_root_switch(
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
-        request_profile.ultra_log_switched()
         app.state.tab_rhythm.reset(new_store)
         _stop_disk_catalogue(app.state.store)
         if getattr(app.state, "message_wal", None) is not None:
@@ -2434,9 +2468,11 @@ def create_app(
     if data_root is not None:
         settings = dataclasses.replace(settings, data_root=Path(data_root))
     root = settings.data_root
+    startphases.step(backup_engine.resume_pending_restore)
     backup_engine.resume_pending_restore(root)
     # Task documents written in the old L2-with-markers shape are rewritten
     # into Description/Turn sections once, before the store reads anything.
+    startphases.step(migrate_task_docs)
     try:
         migrated = migrate_task_docs(root)
         if migrated:
@@ -2448,6 +2484,7 @@ def create_app(
     if root.resolve() != FIXTURES.resolve():
         try:
             from .entrypointlib import migrate as migrate_entrypoints
+            startphases.step(migrate_entrypoints)
             got = migrate_entrypoints(root)
             if got["migrated"]:
                 log.info("entry points migrated: %d, ways in read from their records: %d",
@@ -2460,6 +2497,7 @@ def create_app(
     if root.resolve() != FIXTURES.resolve():
         try:
             from .timelib import migrate_offsets
+            startphases.step(migrate_offsets)
             got = migrate_offsets(root)
             if got["changed"]:
                 log.info("time entries migrated: %d of %d rows given their UTC offset (copy before: %s)",
@@ -2469,10 +2507,12 @@ def create_app(
     store = _open_store(root)
     from .tasklib import migrate_legacy_board_lanes
     if root.resolve() != FIXTURES.resolve():
+        startphases.step(migrate_legacy_board_lanes)
         try:
             migrate_legacy_board_lanes(store)
         except OSError as exc:
             log.warning("board lane migration skipped: %s", exc)
+        startphases.step(gitmirror.migrate_legacy_choices)
         try:
             gitmirror.migrate_legacy_choices(root)
         except OSError as exc:
@@ -2481,6 +2521,7 @@ def create_app(
     # missing (nowlib.stamp_starts); never on the shipped fixtures.
     if root.resolve() != FIXTURES.resolve():
         from .nowlib import stamp_starts
+        startphases.step(stamp_starts)
         try:
             stamp_starts(root)
         except OSError as exc:
@@ -2490,6 +2531,7 @@ def create_app(
     if root.resolve() != FIXTURES.resolve():
         try:
             from .publishlib import migrate as migrate_publish
+            startphases.step(migrate_publish)
             got = migrate_publish(store)
             if got["frozen"] or got["dropped"]:
                 log.info("publish cards migrated: %d task links kept, %d of another project dropped",
@@ -2500,6 +2542,7 @@ def create_app(
     if os.environ.get("SP_EXAMPLES", "1") != "0":
         try:
             from .examples import seed as seed_examples
+            startphases.step(seed_examples)
             seed_examples(store)
         except OSError as exc:
             log.warning("examples skipped: %s", exc)
@@ -2507,9 +2550,11 @@ def create_app(
     # them, and a changed template is the next version on the next start.
     try:
         from .skilllib import seed_builtin_skills
+        startphases.step(seed_builtin_skills)
         seed_builtin_skills(store)
     except (OSError, ValueError) as exc:
         log.warning("built-in skills skipped: %s", exc)
+    startphases.step(create_app)        # the app itself: routes, middleware, the page
 
     def install_builtin_skills() -> None:
         """Built-in skills are on from the start: each goes into All projects
@@ -2536,6 +2581,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        startphases.step(msgledger.messagedb.server_session)
         try:
             msgledger.messagedb.clean_registry_snapshot(app.state.store.data_root)
         except OSError:
@@ -2702,6 +2748,7 @@ def __getattr__(name: str) -> Any:
     if name == "app":
         global _app
         if _app is None:
+            startphases.begin()
             sys.setswitchinterval(_server_switch_interval())
             sandbox = os.environ.get("SP_SANDBOX") == "1"
             _app = create_app(autoinstall_skills=not sandbox, run_monitor=not sandbox)
@@ -2710,6 +2757,8 @@ def __getattr__(name: str) -> Any:
 
 
 def main() -> None:  # pragma: no cover
+    startphases.begin()
+    startphases.step("start:web_server")
     import uvicorn
 
     settings = Settings.from_env()

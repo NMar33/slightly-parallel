@@ -8,7 +8,7 @@ from threading import Event
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import logbook, ultralog
+from backend import request_profile, ultralog
 from backend.db import ViewStore
 from backend.routers.deps import etag_for
 from backend.server import create_app
@@ -365,7 +365,7 @@ def test_agent_task_write_does_not_join_a_transcript_rebuild(tmp_path, monkeypat
         build.result(timeout=5)
 
 
-def test_slow_turns_record_worker_and_overlapping_rebuild(client, data_root, tmp_path, monkeypatch):
+def test_turns_beside_a_rebuild_have_their_job_and_the_rebuild_its_stages(client, data_root, tmp_path, monkeypatch):
     from backend.routers import sessions_api
 
     store = client.app.state.store
@@ -380,7 +380,6 @@ def test_slow_turns_record_worker_and_overlapping_rebuild(client, data_root, tmp
     url = f"/api/sessions/turns?ids={sid}"
     baseline = client.get(url)
     baseline.raise_for_status()
-    assert store._rebuild_timings is None
 
     entered, done = Event(), Event()
     build = sessions_api._turns_with_work
@@ -391,7 +390,7 @@ def test_slow_turns_record_worker_and_overlapping_rebuild(client, data_root, tmp
         return build(*args, **kwargs)
 
     monkeypatch.setattr(sessions_api, "_turns_with_work", pause)
-    monkeypatch.setattr(logbook, "SLOW_REQUEST_MS", 0)
+    monkeypatch.setattr(request_profile, "FOLD_BELOW_MS", 0)
     archive = tmp_path / "turn-timings"
     with ultralog.Recorder(archive) as recorder, ultralog.configured(recorder), ThreadPoolExecutor(1) as pool:
         pending = pool.submit(client.get, url)
@@ -403,77 +402,13 @@ def test_slow_turns_record_worker_and_overlapping_rebuild(client, data_root, tmp
             done.set()
         observed = pending.result(timeout=10)
     assert (observed.content, observed.headers.get("ETag")) == (baseline.content, baseline.headers.get("ETag"))
-    row, = [r for r in ultralog.read(archive) if r["kind"] == "request" and r["route"] == "/api/sessions/turns"]
-    worker = row["worker"]
-    assert 0 <= worker["queued_ms"] <= worker["entered_ms"] <= worker["returned_ms"]
-    assert worker["returned_ms"] <= worker["resumed_ms"] <= row["headers_ms"]
-    assert worker["loop_ready_delay_ms"] >= 0
-    derive, materialize = row["rebuild_stages"]
-    assert [derive["stage"], materialize["stage"]] == ["derive", "materialize"]
-    assert worker["entered_ms"] <= derive["started_ms"] <= derive["finished_ms"] <= materialize["started_ms"]
-    assert materialize["started_ms"] <= materialize["finished_ms"] <= worker["returned_ms"]
-    resolution = row["thread_cpu_resolution_ms"]
-    assert resolution > 0
-    for span in (worker, derive, materialize):
-        if span["thread_cpu_ms"] is None:
-            assert span["wall_ms"] <= resolution
-        else:
-            assert span["wall_ms"] + 0.001 >= resolution
-            assert 0 <= span["thread_cpu_ms"] <= span["wall_ms"] + resolution + 0.01
-
-
-def test_cancelled_ultra_request_keeps_its_worker_snapshot(tmp_path, monkeypatch):
-    import asyncio
-    from types import SimpleNamespace
-
-    from starlette import concurrency
-
-    from backend import request_profile
-
-    entered, release, exited = Event(), Event(), Event()
-    run_in_threadpool = concurrency.run_in_threadpool
-
-    async def observe_exit(fn, *args, **kwargs):
-        def run():
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                exited.set()
-        return await run_in_threadpool(run)
-
-    def worker():
-        entered.set()
-        assert release.wait(5)
-
-    def agent_snapshot():
-        # The request has ended, but its worker can finish while the row is formatted.
-        release.set()
-        assert exited.wait(5)
-        return []
-
-    async def app(scope, receive, send):
-        await request_profile.timed_worker(worker)
-
-    async def cancel_request():
-        owner = SimpleNamespace(state=SimpleNamespace(profile_requests=False,
-                                store=SimpleNamespace(agent_snapshot=agent_snapshot)))
-        profile = request_profile.RequestProfile(app, owner=owner)
-        pending = asyncio.create_task(profile({"type": "http", "method": "GET"}, None, None))
-        try:
-            assert await asyncio.to_thread(entered.wait, 5)
-            pending.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await pending
-        finally:
-            release.set()
-
-    archive = tmp_path / "cancelled-ultra"
-    monkeypatch.setattr(concurrency, "run_in_threadpool", observe_exit)
-    monkeypatch.setattr(logbook, "SLOW_REQUEST_MS", 0)
-    with ultralog.Recorder(archive) as recorder, ultralog.configured(recorder):
-        asyncio.run(cancel_request())
-    row, = [r for r in ultralog.read(archive) if r["kind"] == "request"]
-    assert row["complete"] is False
-    timing = row["worker"]
-    assert 0 <= timing["queued_ms"] <= timing["entered_ms"] <= timing["resumed_ms"]
-    assert (timing["returned_ms"], timing["wall_ms"], timing["thread_cpu_ms"]) == (None, None, None)
+    found = list(ultralog.read(archive))
+    asked, = [r for r in found if r["kind"] == "request" and r["route"] == "/api/sessions/turns"]
+    job, = [r for r in found if r.get("owner") == "backend.routers.sessions_api:_sessions_turns"]
+    assert (job["work_kind"], job["root_work"], job["after_parent"]) == ("pool", asked["work"], False)
+    assert 0 <= job["pool_queue_ms"] <= job["ms"] <= asked["ms"] + 0.01
+    build, = [r for r in found if r.get("work_kind") == "rebuild"]
+    stages = [r for r in found if r.get("work_kind") == "stage" and r["parent_work"] == build["work"]]
+    assert [r["owner"].rpartition(".")[2] for r in stages] == ["_derive", "_materialize_sessions"]
+    assert found.index(stages[0]) < found.index(stages[1]) < found.index(build) < found.index(job), "all of it while the job ran"
+    assert 0 < sum(r["ms"] for r in stages) <= min(build["ms"], job["ms"]) + 0.01

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from backend import gitwork, sessions, termlib
+from backend import gitwork, sessions, termlib, ultramarts
 
 PERF = Path(__file__).resolve().parents[2] / "scripts" / "perf"
 sys.path[:0] = [str(PERF), str(PERF.parent / "hooks")]
@@ -319,7 +319,7 @@ def test_every_window_asks_for_a_tasks_work_and_the_first_asks_every_route_and_c
         assert seconds == 90 and all(0 <= event.offset_s < seconds for event in events)
         assert sum(event.operation == bench_run.WORK for event in events) == bench_run.ASKS >= bench_run.MIN_CALLS
     reads, ordinary = ({event.operation for event in window.schedule[1]} for window in chosen[:2])
-    assert len({*bench_run.POLLS, *bench_run.PAGES} & reads) == 19 + 20
+    assert len({*ultramarts.POLL_CALLS, *ultramarts.PAGE_CALLS} & reads) == 19 + 20
     assert not reads & set(profile_replay.WRITES)
     assert {"capture", "message_send"} <= ordinary
 

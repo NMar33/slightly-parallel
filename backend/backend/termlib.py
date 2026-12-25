@@ -60,7 +60,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping, TypeGuard
 
-from . import hookshared, request_profile, ultralog
+from . import hookshared, request_profile
 from .csvio import read_rows
 from .docs_md import resolve_under
 from .file_safety import (FILE_LOCK_TIMEOUT_S, STAMP_SETTLED_S, FileSafetyError, acquire_flock, atomic_write, edit_json,
@@ -445,15 +445,12 @@ def _tmux(data_root: Path, args: tuple[str, ...], *, timeout: float, input: str 
                              encoding="utf-8", errors="replace", timeout=timeout)
         ms = (time.perf_counter() - t0) * 1000
         termlog.REC.tmux_call(cmd, ms)
-        ultralog.emit("tmux", operation=cmd, ms=round(ms, 3), status=out.returncode)
         return out
     except subprocess.TimeoutExpired:
         ms = (time.perf_counter() - t0) * 1000
         termlog.REC.tmux_call(cmd, ms, timed_out=True)
-        ultralog.emit("tmux", operation=cmd, ms=round(ms, 3), error="timeout")
         raise TmuxError(f"tmux did not answer in {timeout:g} s ({args[0] if args else 'tmux'})") from None
     except OSError as exc:
-        ultralog.emit("tmux", operation=cmd, ms=ultralog.elapsed(t0), error=type(exc).__name__)
         raise TmuxError(f"tmux could not run: {exc}") from None
 
 
@@ -4174,7 +4171,6 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
     return out, next_cache
 
 
-@request_profile.terminal_stage("agent_links")
 def agent_links(data_root: Path, *, fresh: bool = False, panes: dict[str, dict[str, Any]] | None = None,
                 recent: bool = False) -> dict[str, dict[str, Any]]:
     """Terminal → newest recorded agent. Codex requires process proof for a
@@ -4211,7 +4207,8 @@ def agent_links(data_root: Path, *, fresh: bool = False, panes: dict[str, dict[s
             _link_refreshing[root] = _link_refreshing.get(root, 0) + 1
     kept = False
     try:
-        out, next_cache = _scan_agent_links(root, meta_cache, panes, walk, by_recency, read.touched, watched)
+        with request_profile.stage(agent_links):        # not for an answer that was kept: most calls get one
+            out, next_cache = _scan_agent_links(root, meta_cache, panes, walk, by_recency, read.touched, watched)
         with _link_lock:
             # Each read starts from the kept view of every chat and writes it
             # back whole; one that another overtook answers its caller and keeps nothing.
@@ -4290,7 +4287,6 @@ def _foreground_process_group(pid: int) -> int:
                                        timeout=FOREGROUND_PS_TIMEOUT_S, encoding="utf-8").strip())
 
 
-@request_profile.terminal_stage("pid_walk")
 def _codex_tui_agent(pane: dict[str, Any], display: DisplayProcesses | None = None) -> str:
     """The thread whose writer lock the foreground local Codex TUI holds before its first prompt."""
     foreground = pane.get("fg")
@@ -4298,7 +4294,12 @@ def _codex_tui_agent(pane: dict[str, Any], display: DisplayProcesses | None = No
         return ""
     if Path(foreground).stem.lower() not in {"node", "codex"}:
         return ""
+    return _codex_writer(pane, display)
 
+
+@request_profile.staged
+def _codex_writer(pane: dict[str, Any], display: DisplayProcesses | None) -> str:
+    """What the processes of a pane that may run a Codex TUI say (_codex_tui_agent)."""
     import psutil
 
     try:
@@ -4616,7 +4617,7 @@ def input_line(data_root: Path, sid: str) -> dict[str, Any]:
             "idle_shell": shell_idle(parts[2] if len(parts) > 2 else None) is True}
 
 
-@request_profile.terminal_stage("pid_walk")
+@request_profile.staged
 def foreground_of_pid(pid: int, children: dict[int, list[int]] | None = None) -> str:
     """Windows has no foreground process group: the program a plain terminal
     runs is read from its shell's process tree instead — the newest process

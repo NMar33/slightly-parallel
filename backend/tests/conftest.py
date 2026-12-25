@@ -87,7 +87,7 @@ os.environ.setdefault("SP_FSYNC", "0")
 os.environ.setdefault("SP_EXAMPLE", "0")
 
 import json
-from typing import NoReturn
+from typing import Iterator, NoReturn
 
 import pytest
 from fastapi.testclient import TestClient
@@ -203,6 +203,23 @@ TestClient.websocket_connect = _loopback_socket
 # ---------------------------------------------------------------------------
 # Helpers shared by several test files (import from tests.conftest)
 # ---------------------------------------------------------------------------
+
+
+@contextmanager
+def closed_folder(path: Path, mode: int = 0) -> Iterator[None]:
+    """A folder, or a file, the server has no right to open."""
+    before = path.stat().st_mode
+    path.chmod(mode)
+    try:
+        yield
+    finally:
+        path.chmod(before)
+
+
+#: Beside every test that uses it. test_backup, test_delete_move_failures, test_storage_faults,
+#: test_setup and test_settings still write this skip out by hand.
+needs_closed_folders = pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="permissions do not stop this user: Windows, or root")
 
 
 def make_chat(root: Path, project: str, agent: str, turns: list[tuple[str, str, str]], *,

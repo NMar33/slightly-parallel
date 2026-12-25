@@ -23,9 +23,26 @@ import duckdb
 
 from . import ultraindex
 from . import ultraindex_schema as schema
+from .census import CENSUS_CEILING_MB, CENSUS_MB_PER_H, CENSUS_MIN_MINUTES, CENSUS_R2, CENSUS_WINDOW_MINUTES
 from .ultraindex_schema import SETTLE_S, TERMINAL_ROUTES, quoted
 
-#: The routes the screen asks for by itself, again and again.
+#: The calls of an open screen, for whoever makes them again (scripts/perf): those it repeats by itself, and those of its
+#: pages. The words in braces are filled in by the caller. TAB_CALLS are the two the daily replay counts one by one.
+TAB_CALLS = ("GET /api/terminal/tabs", "GET /api/terminal/sessions")
+POLL_CALLS = (*TAB_CALLS, *(f"GET /api/{path}" for path in (
+    "terminal/sessions?fresh=true", "terminal/limit", "terminal/usage", "terminal/restore", "terminal/state", "terminal/services", "terminal/groups",
+    "terminal/drafts", "terminal/sessions/{tab}/excerpts", "agents/{agent}/membership", "agents/ping-status", "messages/waiting", "sessions?agent_id={agent}",
+    "time/running", "time/summary", "usage/limits", "health")))
+#: Repeated by the screen too, and not made by the bench: its series would no longer compare with the ones before.
+UNBENCHED_POLL_CALLS = ("GET /api/terminal/sessions/{tab}/pos", "GET /api/monitor/now", "GET /api/time/auto", "POST /api/messages/inbox")
+PAGE_CALLS = tuple(f"GET /api/{path}" for path in (
+    "boards", "tasks?project={project}&limit=2000", "tasks/lanes?project={project}", "tasks/mentions/summary?project={project}",
+    "tasks/status-since?project={project}", "tasks/notes/summary?project={project}", "tasks/evidence/summary?project={project}",
+    "tasks/links?project={project}", "snapshot", "sessions?limit=100", "agents/profiles?project={project}", "agents/links?project={project}",
+    "agents/groups?project={project}", "agents/{agent}/profile", "agent/{agent}", "project/{project}", "projects/folders",
+    "tasks/timeline?project={project}&window=7d&limit=0", "tasks/mentions/by-agent?project={project}", "time-entries?project={project}&limit=1000"))
+#: The routes the screen asks for by itself, again and again, as the log names them. When a page begins to poll another
+#: route, add it here and its call above: nothing else finds out.
 POLLED_ROUTES = [f"GET /api/{r}" for r in (
     "terminal/sessions", "terminal/tabs", "terminal/sessions/{sid}/pos", "messages/waiting", "terminal/drafts", "monitor/now", "sessions",
     "time/auto", "terminal/services")] + ["POST /api/messages/inbox"]
@@ -38,7 +55,6 @@ JUMP_RATIO, JUMP_CLOSE_RATIO, JUMP_MIN_MS, JUMP_MIN_CALLS, HEALTHY_LIVES = 2, 1.
 BUDGET_P50_MS, BUDGET_MIN_CALLS = 1000, 10
 START_P95_MS, START_MIN_REQUESTS, START_JOB_S, START_WATCH_S = 5000, 10, 300, 3600
 EPISODE_GAP_MINUTES = 15
-CENSUS_MB_PER_H, CENSUS_R2, CENSUS_WINDOW_MINUTES, CENSUS_MIN_MINUTES, CENSUS_CEILING_MB = 200, 0.7, 120, 100, 4096
 SLOW_MS = 300
 EDGE_MIN_MS, CHAIN_DEPTH_MAX, ROOT_PASSES_AT_MOST = 20, 8, 0.2
 SCALE_MIN_POINTS, SCALE_MIN_SPAN, SCALE_LIMIT_MS = 8, 2, 1000
@@ -52,7 +68,16 @@ CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM now_work_events WHERE ended_
 CREATE OR REPLACE TEMP VIEW all_works AS {schema.works_sql('events')};
 CREATE OR REPLACE TEMP VIEW works AS SELECT * FROM all_works WHERE ended_at_us>=getvariable('from_us');
 CREATE OR REPLACE TEMP VIEW requests AS SELECT *, ended_at_us/1e6 AS ts, ended_at_us/1e6-ms/1000 AS t0 FROM works WHERE record_kind='request' AND ms IS NOT NULL;
-CREATE OR REPLACE TEMP VIEW children AS SELECT * FROM now_child_runs WHERE ended_at_us>=getvariable('from_us') AND ended_at_us<getvariable('until_us');
+-- A child that a stage started is counted for the work around its stages, and one of a request's job for the request, as
+-- the records say it of a child that no stage started: the children of one request stay together.
+CREATE OR REPLACE TEMP VIEW children AS WITH RECURSIVE
+  stages AS (SELECT DISTINCT work_id, parent_work_id, root_work_id FROM events WHERE work_kind='stage' AND parent_work_id IS NOT NULL),
+  up AS (SELECT work_id AS stage_id, parent_work_id AS at_id, root_work_id FROM stages WHERE work_id IN (SELECT work_id FROM now_child_runs)
+    UNION ALL SELECT stage_id, s.parent_work_id, s.root_work_id FROM up JOIN stages s ON s.work_id=at_id),
+  around AS (SELECT stage_id, CASE WHEN at_id IN (SELECT work_id FROM events WHERE work_kind='pool') AND root_work_id IN (SELECT work_id FROM events WHERE record_kind='request')
+      THEN root_work_id ELSE at_id END AS around_id FROM up WHERE at_id NOT IN (SELECT work_id FROM stages))
+  SELECT c.* REPLACE (coalesce(around_id, c.work_id) AS work_id) FROM now_child_runs c LEFT JOIN around ON stage_id=c.work_id
+  WHERE c.ended_at_us>=getvariable('from_us') AND c.ended_at_us<getvariable('until_us');
 CREATE OR REPLACE TEMP VIEW snapshots AS SELECT * FROM now_server_snapshots WHERE at_us>=getvariable('from_us') AND at_us<getvariable('until_us');
 CREATE OR REPLACE TEMP VIEW changes AS SELECT *, at_us//60000000 AS minute FROM now_fs_events WHERE at_us>=getvariable('from_us') AND at_us<getvariable('until_us');
 CREATE OR REPLACE TEMP VIEW logged AS SELECT minute FROM changes UNION SELECT at_us//60000000 FROM snapshots
@@ -192,15 +217,35 @@ def _share(x: str) -> str:
     return f"round(100*sum({x})/sum(ms), 1)"
 
 
-_DECOMPOSITION = f"""SELECT owner_key, count(*) AS works, round(sum(ms)/1000, 1) AS wall_s, {', '.join(f"{_share(c)} AS {c.removesuffix('_ms')}_pct" for c in _PARTS)},
-  {_share(f'ms-({_NAMED})')} AS unnamed_pct FROM works WHERE cpu_scope='work' AND ms>={SLOW_MS} GROUP BY owner_key ORDER BY wall_s DESC, owner_key"""
+def _at_most(limit: str, x: str) -> str:
+    """The smaller of the two, and nothing where ``x`` is not known: ``least`` alone would answer the limit."""
+    return f"CASE WHEN {x} IS NOT NULL THEN least({limit}, {x}) END"
+
+
+# How long a request's jobs waited for a thread and what they used are in their own records. Old requests hold it themselves.
+_JOBS = """jobs AS (SELECT root_work_id AS work_id, sum(pool_queue_ms) AS queue_ms, sum(cpu_ms) AS job_cpu_ms FROM events WHERE work_kind='pool' GROUP BY 1)"""
+
+# The works inside a work, as one stretch where they overlap and only while it ran: what it waited for them, a pool's job
+# or a stage. A job's ms begin when it is handed over: its wait for a thread is left out where the request itself has that
+# as pool_queue_ms, or it would count twice. No more than the measured parts leave, so that tasks beside each other do not make more than the whole.
+_DECOMPOSITION = f"""WITH {_JOBS},
+  slow AS (SELECT works.* REPLACE (CASE WHEN record_kind='request' THEN coalesce(pool_queue_ms, {_at_most('ms-cpu_ms', 'queue_ms')}) ELSE pool_queue_ms END AS pool_queue_ms)
+    FROM works LEFT JOIN jobs USING (work_id) WHERE cpu_scope='work' AND ms>={SLOW_MS}),
+  spans AS (SELECT w.work_id, greatest(c.ended_at_us-greatest(0, c.ms-CASE WHEN w.record_kind='request' AND w.pool_queue_ms IS NOT NULL THEN coalesce(c.pool_queue_ms, 0) ELSE 0 END)*1000, w.ended_at_us-w.ms*1000) AS a, least(c.ended_at_us, w.ended_at_us) AS z
+    FROM all_works c JOIN slow w ON c.parent_work_id=w.work_id WHERE c.ms IS NOT NULL AND NOT coalesce(c.is_after_parent, false)),
+  apart AS (SELECT work_id, z-greatest(a, coalesce(max(z) OVER (PARTITION BY work_id ORDER BY a, z ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), a)) AS us FROM spans),
+  held AS (SELECT work_id, sum(us)/1000 AS ms FROM apart WHERE us>0 GROUP BY work_id),
+  parts AS (SELECT s.*, least(coalesce(held.ms, 0), greatest(0, s.ms-({_NAMED}))) AS inner_work_ms FROM slow s LEFT JOIN held USING (work_id))
+SELECT owner_key, count(*) AS works, round(sum(ms)/1000, 1) AS wall_s, {', '.join(f"{_share(c)} AS {c.removesuffix('_ms')}_pct" for c in (*_PARTS, 'inner_work_ms'))},
+  {_share(f'ms-({_NAMED})-inner_work_ms')} AS unnamed_pct FROM parts GROUP BY owner_key ORDER BY wall_s DESC, owner_key"""
 
 # Requests of the old recorder name only locks, the pool's queue and the last pool job; their children are linked by the trace.
-_DECOMPOSITION_OLD = f"""WITH c AS (SELECT work_id, sum(ms) AS ms FROM children WHERE NOT is_from_hook GROUP BY 1),
+_DECOMPOSITION_OLD = f"""WITH {_JOBS},
+  c AS (SELECT work_id, sum(ms) AS ms FROM children WHERE NOT is_from_hook GROUP BY 1),
   e AS (SELECT work_id, sum(wait_ms) AS ms FROM now_wait_edges WHERE ended_at_us<getvariable('until_us') GROUP BY 1),
-  r AS (SELECT w.ms, coalesce(cpu_ms, 0) AS cpu, least(w.ms, coalesce(e.ms, 0)) AS lock, least(w.ms, coalesce(c.ms, 0)) AS child, coalesce(pool_queue_ms, 0) AS pool,
-      least(w.ms, coalesce(cpu_ms, 0)+coalesce(e.ms, 0)+coalesce(c.ms, 0)+coalesce(pool_queue_ms, 0)) AS named
-    FROM requests w LEFT JOIN c USING (work_id) LEFT JOIN e USING (work_id) WHERE w.ms>={SLOW_MS} AND cpu_scope IS DISTINCT FROM 'work')
+  r AS (SELECT w.ms, coalesce(cpu_ms, {_at_most('w.ms', 'job_cpu_ms')}, 0) AS cpu, least(w.ms, coalesce(e.ms, 0)) AS lock, least(w.ms, coalesce(c.ms, 0)) AS child,
+      coalesce(pool_queue_ms, {_at_most('w.ms', 'queue_ms')}, 0) AS pool, least(w.ms, cpu+lock+child+pool) AS named
+    FROM requests w LEFT JOIN jobs USING (work_id) LEFT JOIN c USING (work_id) LEFT JOIN e USING (work_id) WHERE w.ms>={SLOW_MS} AND cpu_scope IS DISTINCT FROM 'work')
 SELECT count(*) AS slow_requests, round(sum(ms)/6e4, 1) AS wall_min, {', '.join(f'{_share(x)} AS {x}_pct' for x in ('cpu', 'lock', 'child', 'pool'))},
   {_share('ms-named')} AS unnamed_pct FROM r HAVING count(*)>0"""
 
@@ -322,7 +367,7 @@ FROM ranked JOIN now_stack_texts USING (stack_id) WHERE place<=3 ORDER BY owner_
 
 MARTS = GUARDS + (
     Mart("age_guard_hindsight", "minutes with a request open for as long, found from its length once it had ended: for records without open works", _AGE_HINDSIGHT),
-    Mart("decomposition", f"works of {SLOW_MS} ms or more by owner: the share of each measured part; unnamed is the rest, the interpreter's lock and uncounted reads", _DECOMPOSITION),
+    Mart("decomposition", f"works of {SLOW_MS} ms or more by owner: the share of each measured part and of the works inside it; unnamed is the rest, the interpreter's lock and uncounted reads", _DECOMPOSITION),
     Mart("decomposition_old_records", "the same for requests whose processor was not measured", _DECOMPOSITION_OLD),
     Mart("root_blockers", "works others waited for: a wait inside which the holder itself waited is passed on to whom it waited for; a root passes on a fifth at most", _ROOTS),
     Mart("blockers_ranked", "by owner: the wait it caused itself, as a share of the time of all works; its processor, disk and page turnover beside it", _BLOCKERS),

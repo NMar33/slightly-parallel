@@ -203,6 +203,43 @@ def names_a_folder(agent: str) -> bool:
     return bool(agent) and agent not in {".", ".."} and not any(mark in agent for mark in "/\\:")
 
 
+def is_project_name(name: str) -> bool:
+    """Whether a folder in ``projects/`` is a project's: not a hidden one."""
+    return not name.startswith(".")
+
+
+def is_there(path: Path) -> bool | None:
+    """Whether a file is there; None when nobody can look now (no right, a failing disk)."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError, ValueError):   # ValueError: no path can have this name
+        return False
+    except OSError:
+        return None
+    return True
+
+
+def maybe_there(path: Path) -> bool:
+    """Whether a file is there. One that cannot be looked at now is."""
+    return is_there(path) is not False
+
+
+def may_have_chat(root: str | os.PathLike[str], agent: str, *, unseen: bool = False) -> bool:
+    """Whether a chat of this agent (its meta.json) is on disk, or may be: a folder that cannot be opened now can hold it.
+    A chat that was not found is gone only when this says no. With ``unseen`` a chat that can be looked at
+    does not count, only one that cannot. ``folders_of`` gives the folders that are there for sure."""
+    if not names_a_folder(agent):
+        return False
+    try:
+        projects = [name for name in os.listdir(Path(root) / PROJECTS) if is_project_name(name)]
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    chats = (folder(root, project, agent) for project in projects)
+    return any(look is None or look and not unseen for look in (is_there(chat / "meta.json") for chat in chats))
+
+
 def folders_of(root: str | os.PathLike[str], agent: str, *, has: str | None = None) -> Iterator[tuple[str, Path]]:
     """``(project, folder)`` for every project that has a chat folder named
     ``agent``, by project; with ``has``, only where that entry exists."""

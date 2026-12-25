@@ -33,6 +33,8 @@ def clock(monkeypatch):
     monkeypatch.setattr(request_profile, "time", SimpleNamespace(
         perf_counter=lambda: held.now, monotonic=lambda: held.now, time=lambda: held.now,
         thread_time=lambda: 0.0, get_clock_info=lambda _name: SimpleNamespace(implementation="", resolution=1e-9)))
+    # What a thread learnt from this clock goes with it: the next test in this process has the real one.
+    monkeypatch.setattr(request_profile, "_threads", threading.local())
     return held
 
 
@@ -70,7 +72,7 @@ async def request(body, *, status: int = 200) -> None:
     async def transport(_message):
         pass
 
-    store = SimpleNamespace(agent_snapshot=lambda: [], _rebuild_timings=None)
+    store = SimpleNamespace(agent_snapshot=lambda: [])
     owner = SimpleNamespace(state=SimpleNamespace(profile_requests=False, store=store))
     await request_profile.RequestProfile(app, owner=owner)({"type": "http", "method": "GET"}, None, transport)
 

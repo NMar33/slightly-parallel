@@ -1,4 +1,6 @@
 """Server-owned message database with separate transactions for every operation."""
+from __future__ import annotations
+
 import csv
 import hashlib
 import os

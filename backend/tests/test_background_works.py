@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import errno
 import gc
-import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -99,6 +99,7 @@ def memory(monkeypatch):
     monkeypatch.setattr(logbook, "resource_sample", lambda tasks: {"asyncio_tasks": tasks, "seen": len(done)})
     monkeypatch.setattr(logbook, "record_resources", lambda history, sample: done.append(("recorded", sample["seen"], history.maxlen)))
     monkeypatch.setattr(logbook, "note_memory", lambda: done.append("noted"))
+    monkeypatch.setattr(server.snapshots.Snapshots, "take", lambda *_args: None)     # test_snapshots.py
     return done
 
 
@@ -391,8 +392,8 @@ class Served:
         from backend import request_profile
         end_long, wait = request_profile._end_long, asyncio.wait
 
-        def ended(work, result):
-            end_long(work, result)
+        def ended(work, result, **more):
+            end_long(work, result, **more)
             if work.owner == WALK:
                 self.walk_ended.set()
 
@@ -536,9 +537,9 @@ def test_the_stop_in_the_middle_of_a_build_longer_than_it_can_wait(tmp_path, mon
     assert build["owner"].endswith(":ViewStore.rebuild") and build["ms"] > 0
 
 
-@pytest.mark.parametrize("past, left", [(1.0, 6.5), (6.5, 1.0), (9.0, 0.1)])
-def test_the_stop_waits_for_what_is_left_of_one_limit(tmp_path, monkeypatch, resumed, past, left):
-    """The catalogue's own waiting for the same build counts in it."""
+@pytest.mark.parametrize("past, left, for_the_log", [(1.0, 6.5, 8.0), (6.5, 1.0, 2.5), (9.0, 0.1, 0.1)])
+def test_the_stop_waits_for_what_is_left_of_one_limit(tmp_path, monkeypatch, resumed, past, left, for_the_log):
+    """The catalogue's own waiting for the same build counts in it, and in the time of the log's writer."""
     monkeypatch.setattr(disk_catalogue, "STOP_BUILD_S", 0.05)
     served, now = Served(tmp_path, monkeypatch), [1000.0]
     served.hold_a_build()
@@ -549,8 +550,11 @@ def test_the_stop_waits_for_what_is_left_of_one_limit(tmp_path, monkeypatch, res
     served.stopping = lambda: monkeypatch.setattr(server, "time", SimpleNamespace(**{**vars(server.time), "monotonic": lambda: now[0]}))
     served.after(server, "_stop_disk_catalogue", passes)
     served.at_close = served.over.set
+    close, writer = ultralog.Recorder.close, []
+    monkeypatch.setattr(ultralog.Recorder, "close", lambda self, timeout_s: (writer.append(timeout_s), close(self))[1])
     served.run()
     assert served.waits == [pytest.approx(left)]
+    assert writer == [pytest.approx(for_the_log)]
 
 
 def test_a_build_that_ends_in_time_has_its_record_before_the_log_ends(tmp_path, monkeypatch, resumed):
@@ -831,15 +835,28 @@ def test_the_check_sees_a_thread_without_a_name():
     assert unnamed("t = Timer(1, f)\nt.name = 'sp-x'\nThread(target=f, name=f'sp-x-{n}')\n") == []
 
 
-def test_the_watcher_s_threads_have_names(tmp_path):
-    from backend.watcher import Watcher
+@pytest.mark.parametrize("observes", ["as it is here", "watchdog's own classes", "polling"])
+def test_the_watcher_s_threads_have_names(tmp_path, monkeypatch, observes):
+    from backend import watcher as module
+    polls = observes == "polling"
+    if observes == "watchdog's own classes":        # as with a watchdog that ours were not checked with
+        monkeypatch.setattr(module, "_ClosingInotifyObserver", None)
+    if polls:       # as when the system has no more inotify watches or instances to give
+        def full(_observer):
+            raise OSError(errno.EMFILE, "invented")
+        monkeypatch.setattr(module, "_new_observer", lambda: type("Full", (module.PollingObserver,), {"start": full})())
     before = set(threading.enumerate())
-    watcher = Watcher(tmp_path, lambda: None)
+    watcher = module.Watcher(tmp_path, lambda: None)
     watcher.start()
     try:
-        names = [thread.name for thread in set(threading.enumerate()) - before]
+        names = sorted(thread.name for thread in set(threading.enumerate()) - before)
+        observer = watcher._observer
     finally:
         watcher.stop()
-    assert "sp-watch" in names
-    if sys.platform.startswith("linux"):
-        assert sorted(names) == ["sp-watch", "sp-watch-emit", "sp-watch-read"]
+    assert isinstance(observer, module.PollingObserver) or not polls
+    # An inotify observer has a reader beside the two threads of every kind.
+    reads = module._InotifyObserver is not None and isinstance(observer, module._InotifyObserver)
+    if reads or polls:
+        assert names == ["sp-watch", "sp-watch-emit"] + ["sp-watch-read"] * reads
+    else:
+        assert {"sp-watch", "sp-watch-emit"} <= set(names)

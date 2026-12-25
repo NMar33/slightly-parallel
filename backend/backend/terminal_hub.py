@@ -10,7 +10,6 @@ import secrets
 import threading
 import time
 from contextlib import nullcontext
-from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable
 from weakref import WeakValueDictionary
@@ -19,7 +18,7 @@ from anyio import from_thread as anyio_from_thread
 from fastapi import HTTPException, Response, WebSocket
 from fastapi.responses import JSONResponse
 
-from . import app_settings, hookshared, tablink, terminal_diagnostics, terminal_limit, termlib
+from . import app_settings, hookshared, request_profile, tablink, terminal_diagnostics, terminal_limit, termlib
 from .file_safety import FileSafetyError
 from .answers import not_found
 from .db import ViewStore
@@ -600,7 +599,7 @@ class TerminalHub:
             self._opened.setdefault(root, {})[sid] = time.time()
             self.display_revision += 1
         if self._opened_task is None or self._opened_task.done():
-            self._opened_task = asyncio.create_task(self._persist_opened(), context=Context())
+            self._opened_task = request_profile.detached_task(self._persist_opened())
 
     async def _persist_opened(self) -> None:
         while True:

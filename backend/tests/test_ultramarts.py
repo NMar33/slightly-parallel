@@ -318,6 +318,36 @@ def test_slices_change_no_answer_of_any_mart(tmp_path, monkeypatch):
     assert wrong >= {"start_budget", "age_guard_hindsight", "decomposition", "decomposition_old_records", "scaling", "quiet_polling", "child_bursts"}, wrong
 
 
+@pytest.mark.parametrize("pieces", [1, 4])
+def test_the_works_inside_a_work_have_a_share_of_their_own(tmp_path, pieces):
+    def work(n: int, owner: str, began: float, ms: float, **more) -> list[dict]:
+        return sliced({"kind": "work", "ts": START + 10 + (began + ms) / 1000, "work": number(n), "owner": owner, "ms": ms, "cpu_ms": 100, **more}, pieces)
+    # The first waits for two that overlap, from 100 to 700; a third goes on after it. The second is all children, one longer than itself.
+    rows = [*work(1, "m:asks", 0, 1000, lock_wait_ms=100), *work(2, "m:a", 100, 400, parent_work=number(1), after_parent=False),
+            *work(3, "m:b", 300, 400, parent_work=number(1), after_parent=False), *work(4, "m:late", 800, 5000, parent_work=number(1), after_parent=True),
+            *work(5, "m:gathers", 20_000, 1000), *work(6, "m:c", 20_000, 1000, parent_work=number(5), after_parent=False),
+            *work(7, "m:c", 19_900, 1200, parent_work=number(5), after_parent=False)]
+    with index(tmp_path, rows) as db:
+        shares = {row["owner_key"]: (row["cpu_pct"], row["lock_wait_pct"], row["inner_work_pct"], row["unnamed_pct"]) for row in ask(db, "decomposition")}
+    assert shares["m:asks"] == (10, 10, 60, 20)
+    assert shares["m:gathers"] == (10, None, 90, 0), "what the parts leave, and not more"
+    assert shares["m:late"] == (2, None, 0, 98)
+
+
+@pytest.mark.parametrize("told, shares", [(True, (40, 20, 40)), (False, (None, 60, 40))], ids=["the request has the queue too", "only the job has it"])
+def test_the_queue_of_a_request_s_job_is_counted_once(tmp_path, told, shares):
+    # 0..400 in the pool's queue, 400..600 working, 600..1000 a wait nobody counted.
+    worker = {"worker": {"queued_ms": 0, "entered_ms": 400}} if told else {}
+    rows = [{**request(START + 1, number(1), 1000, cpu_ms=0, **worker), "work": number(1)},
+            {"kind": "work", "ts": START + .6, "work": number(2), "owner": "m:job", "work_kind": "pool", "ms": 600, "cpu_ms": 100, "pool_queue_ms": 400,
+             "parent_work": number(1), "after_parent": False}]
+    with index(tmp_path, rows) as db:
+        found = {row["owner_key"]: row for row in ask(db, "decomposition")}
+    asked, job = found["GET /api/x"], found["m:job"]
+    assert (asked["pool_queue_pct"], asked["inner_work_pct"], asked["unnamed_pct"]) == shares
+    assert (job["pool_queue_pct"], job["inner_work_pct"]) == (66.7, 0)
+
+
 def test_a_question_about_the_past_sees_only_the_slices_written_by_then(tmp_path):
     waits = [{"wait_kind": "lock", "resource": "view", "wait_ms": 400, "started_ms": 0}]
     rows = [*sliced(request(START + 40, number(1), 4000, waits=waits), 4), *sliced({"kind": "work", "ts": START + 40, "work": number(2), "owner": "m:f", "ms": 4000, "cpu_ms": 400, "waits": []}, 4)]
@@ -325,6 +355,67 @@ def test_a_question_about_the_past_sees_only_the_slices_written_by_then(tmp_path
     with index(tmp_path, rows, until_us=round((START + 38.5) * US)) as db:
         assert [(r["works"], r["wall_s"], r["cpu_pct"]) for r in ask(db, "decomposition")] == [(1, 2.0, 10.0)]
         assert [(r["slow_requests"], r["lock_pct"]) for r in ask(db, "decomposition_old_records")] == [(1, 10.0)]
+
+
+@pytest.mark.parametrize("clock", ["fine", "coarse"])
+def test_a_request_with_no_job_in_a_pool_waited_for_no_thread(tmp_path, clock):
+    """Nothing is known of a queue, so none is named: the time nobody counted stays with nobody."""
+    own = {"cpu_ms": 200} if clock == "fine" else {}
+    with index(tmp_path, [started(START), request(START + 5, number(1), 2000, **own)]) as db:
+        [asked] = [row for row in ask(db, "decomposition" if clock == "fine" else "decomposition_old_records") if row.get("owner_key", "GET /api/x") == "GET /api/x"]
+    if clock == "fine":
+        assert (asked["pool_queue_pct"], asked["cpu_pct"], asked["unnamed_pct"]) == (None, 10.0, 90.0)
+    else:
+        assert (asked["pool_pct"], asked["cpu_pct"], asked["unnamed_pct"]) == (0.0, 0.0, 100.0)
+
+
+@pytest.mark.parametrize("clock", ["fine", "coarse"])
+def test_the_wait_for_a_pool_s_thread_is_the_request_s_too_from_its_job_s_record(tmp_path, clock):
+    """Old requests said it themselves. ``coarse``: a request has no processor time of its own, as on Windows, and its job has."""
+    own = {"cpu_ms": 200} if clock == "fine" else {}
+    mart = "decomposition" if clock == "fine" else "decomposition_old_records"
+    old = [started(START), request(START + 5, number(1), 2000, **own, worker={"queued_ms": 10, "entered_ms": 510, "thread_cpu_ms": 100})]
+    # The job runs in a task of the request, so the request is its root and not its parent.
+    new = [started(START), request(START + 5, number(1), 2000, **own), *sliced({
+        "kind": "work", "ts": START + 5, "work": number(2), "parent_work": number(3), "root_work": number(1), "work_kind": "pool", "owner": "m:read", "ms": 1900, "cpu_ms": 100, "pool_queue_ms": 500}, 2)]
+    answers = []
+    for name, rows in (("old", old), ("new", new)):
+        with index(tmp_path / name, rows) as db:
+            answers.append([row for row in ask(db, mart) if row.get("owner_key", "GET /api/x") == "GET /api/x"])
+    assert answers[0] == answers[1] and len(answers[0]) == 1
+    assert (answers[0][0]["pool_pct" if clock == "coarse" else "pool_queue_pct"], answers[0][0]["cpu_pct"]) == (25.0, 5.0 if clock == "coarse" else 10.0)
+
+
+def test_a_request_that_waits_for_a_thread_then_works_then_waits_for_nobody_knows_what(tmp_path):
+    """1000 ms: 0..400 in the pool's queue, 400..600 its job at work, 600..1000 not counted. A job's ``ms`` begins when it
+    is handed over, so its time in the queue is in it: whoever adds the works inside a work must not add that twice."""
+    rows = [started(START), request(START + 5, number(1), 1000, cpu_ms=0),
+            {"kind": "work", "ts": START + 4.6, "work": number(2), "parent_work": number(1), "root_work": number(1), "work_kind": "pool", "owner": "m:read",
+             "after_parent": False, "ms": 600, "cpu_ms": 200, "pool_queue_ms": 400}]
+    with index(tmp_path, rows) as db:
+        [asked] = [row for row in ask(db, "decomposition") if row["owner_key"] == "GET /api/x"]
+    # Without a column for the works inside it, their 20 % are in the part nobody named.
+    expected = (40.0, 20.0, 40.0) if "inner_work_pct" in asked else (40.0, None, 60.0)
+    assert (asked["pool_queue_pct"], asked.get("inner_work_pct"), asked["unnamed_pct"]) == expected
+
+
+def test_the_children_of_a_request_s_stages_are_the_request_s_burst(tmp_path):
+    """The same children, named by the request itself and by the stages of its job, one of them inside another. A stage of
+    a job of the start counts for that job."""
+    def child(at: float, work: int) -> dict:
+        return {"kind": "subprocess", "ts": START + at, "work": number(work), "executable": "ps", "phase": "exit", "ms": 100.0, "exit_code": 0}
+
+    def work(n: int, parent: int, root: int, kind: str) -> dict:
+        return {"kind": "work", "ts": START + 5, "work": number(n), "parent_work": number(parent), "root_work": number(root), "work_kind": kind, "owner": f"m:w{n}", "ms": 300, "cpu_ms": 1}
+
+    around = [started(START), request(START + 5, number(1), 1000, cpu_ms=0), work(2, 1, 1, "pool"), {**work(9, 0, 0, "start"), "parent_work": None, "root_work": None}]
+    stages = [work(3, 2, 1, "stage"), work(4, 3, 1, "stage"), work(5, 2, 1, "stage"), work(10, 9, 9, "stage")]
+    answers = []
+    for name, by_request, by_start in (("old", (1, 1, 1), 9), ("new", (3, 4, 5), 10)):
+        children = [child(4 + i / 10, of) for i, of in enumerate(by_request)] + [child(4.5 + i / 10, by_start) for i in range(3)]
+        with index(tmp_path / name, [*around, *(stages if name == "new" else []), *children]) as db:
+            answers.append(ask(db, "child_bursts"))
+    assert answers[0] == answers[1] and [(row["owner_key"], row["children"]) for row in answers[0]] == [("GET /api/x", 3), ("m:w9", 3)]
 
 
 def ultraindex_works() -> str:
@@ -433,6 +524,23 @@ def test_the_routes_the_marts_name_are_the_servers_own():
     from backend.server import app
     routes = {f"{method.upper()} {path}" for path, methods in app.openapi()["paths"].items() for method in methods}
     assert {*ultramarts.POLLED_ROUTES, *ultramarts.SCREEN_ROUTES} <= routes
+
+
+def test_every_polled_route_has_its_call_and_every_call_a_route_of_the_server(data_root):
+    from starlette.routing import Match
+
+    from tests.test_route_uniqueness import _routes
+    routes = _routes(data_root)         # in the order they are tried
+
+    def key(call: str) -> str:
+        """As the log names the route that answers this call."""
+        method, _, path = re.sub(r"\{\w+\}", "x", call).partition(" ")
+        scope = {"type": "http", "method": method, "path": path.partition("?")[0], "root_path": "", "headers": []}
+        return f"{method} {next(route.path for route in routes if route.matches(scope)[0] is Match.FULL)}"
+    polled = {key(call) for call in (*ultramarts.POLL_CALLS, *ultramarts.UNBENCHED_POLL_CALLS)}
+    assert set(ultramarts.POLLED_ROUTES) <= polled
+    served = {f"{method} {route.path}" for route in routes if route.include_in_schema for method in route.methods or ()}
+    assert polled | {key(call) for call in ultramarts.PAGE_CALLS} <= served, "and none of them falls to the page"
 
 
 def test_the_command_asks_the_index_and_changes_nothing(tmp_path):

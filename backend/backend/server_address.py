@@ -1,4 +1,7 @@
-"""The default server address, also read by the Electron window."""
+"""The default server address, also read by the Electron window and by the
+capture hooks (under the system's own Python, 3.9 on macOS)."""
+
+from __future__ import annotations
 
 import json
 from collections.abc import Mapping

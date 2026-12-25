@@ -183,8 +183,6 @@ def terminal_tabs(request: Request, store: ViewStore = Depends(get_store)) -> JS
     _guard(request)
     root = store.data_root
     profile = request_profile.counts.get()
-    if profile is not None:
-        profile.observe_terminal_display()
     rows = termlib.rows(root)
     links = termlib.agent_links(root, recent=True) if rows else {}
     observed: dict[str, str] = {}

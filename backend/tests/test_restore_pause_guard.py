@@ -171,6 +171,10 @@ NON_DATA_ROOT_EXEMPT: dict[tuple[str, str, str], tuple[str, str | None]] = {
         "the event loop's own pool (asyncio.to_thread): what it runs is handed over by the tasks and routes listed here",
         None,
     ),
+    ("backend/backend/request_profile.py", "detached_task", "create_task:coro"): (
+        "starts what it is given: each caller is listed here by the coroutine it hands over",
+        None,
+    ),
     ("backend/backend/entrypointlib.py", "check_ports", "ThreadPoolExecutor:probes"): (
         "request-scoped read-only entrypoint probe",
         None,
@@ -208,7 +212,7 @@ def _kwarg(call: ast.Call, name: str) -> ast.AST | None:
 
 def _spawn_descriptor(call: ast.Call) -> str | None:
     func = _dotted(call.func)
-    if func in ("asyncio.create_task", "asyncio.ensure_future") or func.endswith(".create_task"):
+    if func in ("asyncio.create_task", "asyncio.ensure_future", "request_profile.detached_task", "detached_task") or func.endswith(".create_task"):
         target = _dotted(call.args[0]) if call.args else ""
         return f"create_task:{target}"
     if func in ("threading.Thread", "Thread"):

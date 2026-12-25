@@ -87,15 +87,12 @@ def _ps_parents() -> dict[int, int] | None:
     return parents or None
 
 
-@request_profile.terminal_stage("pid_walk")
+@request_profile.staged
 def _process_parents(*, fallback: bool = True) -> dict[int, int]:
     # This is the snapshot used by psutil's own Process.children. On
     # Windows a call to Process.ppid would rescan the process table.
     snapshot = getattr(psutil, "_ppid_map", None)
     linux = sys.platform.startswith("linux")
-    if (linux or snapshot is not None) and not fallback and (timing := request_profile.terminal_timings()) is not None:
-        # One whole-table read per call, by ps or by psutil's snapshot.
-        timing.full_map_attempts += 1
     if linux and (table := _ps_parents()) is not None:
         return table
     if snapshot is not None:

@@ -7,7 +7,7 @@ import sys
 import psutil
 import pytest
 
-from backend import request_profile, terminal_limit
+from backend import request_profile, terminal_limit, ultralog
 
 # The real reader: conftest replaces the module's name for tests that fake psutil's table.
 _real_ps = terminal_limit._ps_parents
@@ -65,15 +65,21 @@ def test_other_systems_keep_psutil(monkeypatch) -> None:
 
 
 @linux
-def test_the_ps_read_counts_as_one_full_table_read(monkeypatch) -> None:
+def test_a_read_of_the_whole_table_is_one_stage_with_its_ps(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(terminal_limit, "_ps_parents", _real_ps)
-    profile = request_profile.Counts(terminal=request_profile.TerminalTimings())
-    token = request_profile.counts.set(profile)
-    try:
-        table = terminal_limit._process_parents(fallback=False)
-    finally:
-        request_profile.counts.reset(token)
-    assert table[os.getpid()] == os.getppid()
-    assert profile.terminal is not None
-    assert profile.terminal.full_map_attempts == 1
-    assert profile.terminal.pid_walk_ms > 0
+    monkeypatch.setattr(request_profile, "FOLD_BELOW_MS", 0)
+    tables = []
+
+    @request_profile.start_job
+    def display() -> None:
+        processes = terminal_limit.DisplayProcesses()
+        tables.extend((processes.children, processes.children))
+
+    with ultralog.Recorder(tmp_path) as recorder, ultralog.configured(recorder):
+        display()
+    assert os.getpid() in tables[0][os.getppid()] and tables[1] is tables[0]
+    found = list(ultralog.read(tmp_path))
+    stage, = [row for row in found if row.get("work_kind") == "stage"]
+    ran, = [row for row in found if row["kind"] == "subprocess" and row["phase"] == "exit"]
+    assert (stage["owner"], ran["executable"], ran["work"]) == ("backend.terminal_limit:_process_parents", "ps", stage["work"])
+    assert stage["ms"] >= ran["ms"] > 0

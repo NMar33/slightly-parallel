@@ -1,8 +1,13 @@
 """The module routers' built routes are shared from the second app of a process on, and change nothing.
 
 An app takes them already built (route_table.py); the same app with FastAPI's
-own building, the path taken on a FastAPI version nobody read, is what every
-answer here is compared with.
+own building is what every answer here is compared with.
+
+On a FastAPI version nobody read, every app is built by FastAPI itself. A test
+that takes ``shares`` runs with the installed version as it is and, where that
+is a known one, again as if it were unknown; of the tests with whole servers
+only one runs again. The id says which. On an unknown version a test relies on nothing private of FastAPI:
+it holds that route_table changed nothing and that the answers are FastAPI's.
 
 Each test begins as if the process had made its first app already, the one
 that is left alone: "first" and "second" here are the first two after it. The
@@ -22,6 +27,7 @@ import json
 import logging
 import re
 import shutil
+import sys
 import threading
 import time
 import types
@@ -34,12 +40,9 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, Optional
 
 import annotated_types
+import fastapi
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, routing
-from fastapi._compat import ModelField
-from fastapi.datastructures import DefaultPlaceholder
-from fastapi.dependencies import utils as dependencies_utils
-from fastapi.dependencies.models import Dependant
 from fastapi.responses import PlainTextResponse
 from fastapi.security import APIKeyHeader
 from fastapi.testclient import TestClient
@@ -54,6 +57,73 @@ from backend.routers import deps, prefs, terminal
 from backend.server import create_app
 from backend.terminal_hub import TerminalHub
 from tests.test_backup_under_load import Server
+
+# By the version alone: a known one that is not recognized any more must be red here, not taken for unknown.
+FASTAPI_KNOWN = fastapi.__version__ in route_table.KNOWN_FASTAPI
+UNKNOWN_VERSION = "0.999.0"
+LOCK = Path(__file__).parents[1] / "requirements.lock"
+
+
+def _internal(module: str, name: str) -> Any:
+    """A private name of FastAPI; None where this version has none, and there no test needs it."""
+    try:
+        return getattr(importlib.import_module(module), name, None)
+    except ImportError:
+        return None
+
+
+ModelField = _internal("fastapi._compat", "ModelField")
+DefaultPlaceholder = _internal("fastapi.datastructures", "DefaultPlaceholder")
+Dependant = _internal("fastapi.dependencies.models", "Dependant")
+dependencies_utils = _internal("fastapi.dependencies", "utils")
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    installed = "fastapi-known" if FASTAPI_KNOWN else "fastapi-unknown"
+    if "shares" in metafunc.fixturenames:
+        # Tests with whole servers (data_root) build 500 routes an app: under the faked version only this one does,
+        # beside test_an_unknown_version_builds_every_app_by_itself. All run on an unknown version that is installed.
+        again = FASTAPI_KNOWN and (
+            "data_root" not in metafunc.fixturenames
+            or metafunc.function is test_of_two_apps_made_at_once_exactly_one_is_the_first)
+        metafunc.parametrize("shares", [installed, *["fastapi-unknown-faked"] * again], indirect=True)
+    elif "installed" in metafunc.fixturenames:  # says in the id what the test could check
+        metafunc.parametrize("installed", [installed])
+
+
+@pytest.fixture()
+def shares(request: pytest.FixtureRequest) -> Iterator[bool]:
+    """Whether apps share builds. Where they do not, every app of the test is held to be FastAPI's own."""
+    if request.param == "fastapi-known":
+        yield True
+        return
+    hook = route_table.build_module_routes_once
+    seen: list[Any] = []
+
+    def rows(app: FastAPI) -> list[Any]:
+        return [(id(row), {name: id(value) for name, value in getattr(row, "__dict__", {}).items()})
+                for row in app.router.routes]
+
+    def watched(app: FastAPI, **kwargs: Any) -> None:
+        before = rows(app)
+        hook(app, **kwargs)
+        assert rows(app) == before, "route_table changed an app on a FastAPI nobody read"
+        seen.extend(getattr(row, "original_router", None) for row in app.router.routes)
+
+    with pytest.MonkeyPatch.context() as patch:
+        if FASTAPI_KNOWN:
+            patch.setattr(fastapi, "__version__", UNKNOWN_VERSION)
+        for router in _module_routers():  # kept by an earlier test
+            patch.delitem(vars(router), route_table._KEPT, raising=False)
+        patch.setattr(route_table, "build_module_routes_once", watched)
+        yield False
+        assert not [x for x in (*_module_routers(), *seen) if route_table._KEPT in getattr(x, "__dict__", {})]
+
+
+def _module_routers() -> list[APIRouter]:
+    """The product's routers that are module objects, found without FastAPI's classes."""
+    return [value for name, module in list(sys.modules.items()) if name.startswith("backend.")
+            for value in list(vars(module).values()) if isinstance(value, APIRouter)]
 
 
 @pytest.fixture(autouse=True)
@@ -71,7 +141,7 @@ def _app(root: Path) -> FastAPI:
 
 def _app_built_by_fastapi(root: Path) -> FastAPI:
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(route_table, "KNOWN_FASTAPI", frozenset())
+        patch.setattr(route_table, "build_module_routes_once", lambda app, **_: None)
         return _app(root)
 
 
@@ -88,8 +158,10 @@ class Build(NamedTuple):
 
 @pytest.fixture()
 def built(monkeypatch: pytest.MonkeyPatch) -> list[Build]:
-    """Every route FastAPI builds, as it builds it."""
+    """Every route FastAPI builds, as it builds it. Seen on a known version only."""
     seen: list[Build] = []
+    if not FASTAPI_KNOWN:
+        return seen
     build = routing._populate_api_route_state
 
     def counted(route: Any, path: str, endpoint: Any, **kwargs: Any) -> None:
@@ -231,8 +303,12 @@ def _shape(value: Any) -> Any:
     return value
 
 
-def _table(app: FastAPI) -> list[tuple[Any, ...]]:
-    """Every route in the order it is tried, with all that decides its answer, in OpenAPI or not."""
+def _table(app: FastAPI, shares: bool = True) -> Any:
+    """Every route in the order it is tried, with all that decides its answer, in OpenAPI or not.
+
+    Of an app that shares nothing, only what any FastAPI tells: the schema."""
+    if not shares:
+        return app.openapi()
     rows = []
     for context in _routes(app):
         built = context._effective_route
@@ -276,9 +352,35 @@ def _get(app: FastAPI, path: str = "/x") -> Any:
         return c.get(path).json()
 
 
-def _small_app(router: APIRouter, **options: Any) -> FastAPI:
+def _answer(app: FastAPI, path: str = "/x") -> Any:
+    """What a request comes to: also the error, where a version cannot do what a test does to it."""
+    try:
+        with TestClient(app) as c:
+            r = c.get(path)
+            return r.status_code, r.headers.get("content-type"), r.text
+    except Exception as exc:  # noqa: BLE001
+        return type(exc).__name__
+
+
+def _built_by_fastapi(router: APIRouter, **options: Any) -> FastAPI:
     app = FastAPI()
     app.include_router(router, **options)
+    return app
+
+
+def _answers_as_fastapi(router: APIRouter, expected: Any, *apps: FastAPI, path: str = "/x", **options: Any) -> None:
+    """Three new apps, or the given ones, answer what the router answers without route_table.
+
+    ``expected``, a body or a status, is what the known version answers; an unknown one may differ in it."""
+    own = _answer(_built_by_fastapi(router, **options), path)
+    answers = [_answer(app, path) for app in apps or [_small_app(router, **options) for _ in range(3)]]
+    assert answers == [own] * len(answers)
+    if FASTAPI_KNOWN:
+        assert own[0] == expected if isinstance(expected, int) else (own[0], json.loads(own[2])) == (200, expected)
+
+
+def _small_app(router: APIRouter, **options: Any) -> FastAPI:
+    app = _built_by_fastapi(router, **options)
     route_table.build_module_routes_once(app, own_routers=())
     return app
 
@@ -289,11 +391,13 @@ def _router(endpoint: Callable[..., Any], **options: Any) -> APIRouter:
     return router
 
 
-def test_the_table_and_the_schema_are_what_fastapi_builds_itself(data_root: Path, second_root: Path) -> None:
-    _table(_app(second_root))  # so the app compared takes routes built for another
+def test_the_table_and_the_schema_are_what_fastapi_builds_itself(
+    shares: bool, data_root: Path, second_root: Path,
+) -> None:
+    _table(_app(second_root), shares)  # so the app compared takes routes built for another
     ours, plain = _app(data_root), _app_built_by_fastapi(data_root)
-    assert len(_table(plain)) > 500
-    assert _table(ours) == _table(plain)
+    assert len(_table(plain) if shares else plain.openapi()["paths"]) > (500 if shares else 400)
+    assert _table(ours, shares) == _table(plain, shares)
 
     with TestClient(ours) as a, TestClient(plain) as b:
         assert a.get("/openapi.json").content == b.get("/openapi.json").content
@@ -310,9 +414,9 @@ def test_the_table_and_the_schema_are_what_fastapi_builds_itself(data_root: Path
     ("POST", "/api/prefs", None, 422),
 ])
 def test_a_refusal_is_the_one_fastapi_gives_by_itself(
-    data_root: Path, second_root: Path, method: str, path: str, body: Any, status: int,
+    installed: str, data_root: Path, second_root: Path, method: str, path: str, body: Any, status: int,
 ) -> None:
-    _table(_app(second_root))
+    _table(_app(second_root), installed == "fastapi-known")
     answers = []
     for app in (_app(data_root), _app_built_by_fastapi(data_root)):
         with TestClient(app) as c:
@@ -322,6 +426,7 @@ def test_a_refusal_is_the_one_fastapi_gives_by_itself(
     assert answers[0][0] == status
 
 
+@pytest.mark.usefixtures("shares")
 def test_two_apps_read_and_write_only_their_own_data(
     data_root: Path, second_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -360,18 +465,18 @@ def test_two_apps_read_and_write_only_their_own_data(
 
 
 def _is_plain(app: FastAPI) -> bool:
-    """Whether every included router of the app is as FastAPI made it."""
-    rows = [row for row in app.router.routes if isinstance(row, routing._IncludedRouter)]
-    own = routing._IncludedRouter._build_effective_context
-    return bool(rows) and all(
-        "_build_effective_context" not in vars(row) and row._build_effective_context.__func__ is own for row in rows)
+    """Whether every row of the app's table is as FastAPI made it: the hook works by this attribute alone."""
+    return bool(app.router.routes) and not any(
+        "_build_effective_context" in getattr(row, "__dict__", {}) for row in app.router.routes)
 
 
 def test_the_first_app_of_a_process_is_left_to_fastapi(
-    data_root: Path, second_root: Path, built: list[Build], monkeypatch: pytest.MonkeyPatch,
+    shares: bool, data_root: Path, second_root: Path, built: list[Build], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The server's own case: one app, and none of route_table's work is done for it."""
-    routers = [row.original_router for row in _module_rows(_app(data_root))]
+    _app(data_root)
+    routers = _module_routers()
+    assert len(routers) > 50
     for router in routers:  # as in a new process
         monkeypatch.delitem(vars(router), route_table._KEPT, raising=False)
     _next_app_is_the_first(monkeypatch)
@@ -388,6 +493,11 @@ def test_the_first_app_of_a_process_is_left_to_fastapi(
             assert c.get("/openapi.json").status_code == 200
     assert _is_plain(first)
     assert not any(route_table._KEPT in vars(router) for router in routers)
+    if not shares:
+        later = [_app(second_root) for _ in range(2)]
+        assert [_is_plain(app) for app in later] == [True, True]
+        assert [app.openapi() for app in later] == [first.openapi()] * 2
+        return
     ordinary = _of_module_routers(built)
     assert len(ordinary) > 450
 
@@ -414,7 +524,7 @@ def test_the_first_app_of_a_process_is_left_to_fastapi(
 WATCHED_SERVER = """
 import json, runpy, sys, threading, time
 from pathlib import Path
-from fastapi import routing
+from fastapi import APIRouter
 from backend import route_table
 
 asked, answer = map(Path, sys.argv[1:])
@@ -428,18 +538,18 @@ def tell():
     while not asked.exists():
         time.sleep(0.05)
     serving = sys.modules["backend.server"]._app
-    rows = [row for row in serving.router.routes if isinstance(row, routing._IncludedRouter)]
-    own = routing._IncludedRouter._build_effective_context
+    rows = serving.router.routes
+    routers = [value for name, module in list(sys.modules.items()) if name.startswith("backend.")
+               for value in list(vars(module).values()) if isinstance(value, APIRouter)]
     draft = answer.with_suffix(".draft")
     draft.write_text(json.dumps({
         "apps made": len(made),
         "the one that serves": [app is serving for app in made],
         "a first app was seen": route_table._seen_first_app,
-        "routers": len(rows) > 50,
-        "routers used": any(row._effective_candidates_version is not None for row in rows),
-        "routers not FastAPI's own": sum(
-            "_build_effective_context" in vars(row) or row._build_effective_context.__func__ is not own for row in rows),
-        "routers that keep builds": sum(route_table._KEPT in vars(row.original_router) for row in rows),
+        "routes and routers": len(rows) > 50 and len(routers) > 50,
+        "its schema was asked for": serving.openapi_schema is not None,
+        "rows not FastAPI's own": sum("_build_effective_context" in getattr(row, "__dict__", {}) for row in rows),
+        "routers that keep builds": sum(route_table._KEPT in vars(router) for router in routers),
     }), encoding="utf-8")
     draft.replace(answer)
 
@@ -458,6 +568,8 @@ def test_the_server_as_it_is_started_makes_one_app_and_shares_nothing(data_root:
         with urllib.request.urlopen(f"{served.url}/api/tasks", timeout=60) as r:
             assert r.status == 200 and "tk_alpha_auth" in r.read().decode()
         assert served.post("/api/prefs", {"values": {"x": "1"}})
+        with urllib.request.urlopen(f"{served.url}/openapi.json", timeout=60) as r:
+            assert r.status == 200
         asked.touch()
         for _ in range(600):
             if answer.exists() or served.proc.poll() is not None:
@@ -465,15 +577,17 @@ def test_the_server_as_it_is_started_makes_one_app_and_shares_nothing(data_root:
             time.sleep(0.05)
         assert json.loads(answer.read_text(encoding="utf-8")) == {
             "apps made": 1, "the one that serves": [True], "a first app was seen": True,
-            "routers": True, "routers used": True, "routers not FastAPI's own": 0, "routers that keep builds": 0,
+            "routes and routers": True, "its schema was asked for": True,
+            "rows not FastAPI's own": 0, "routers that keep builds": 0,
         }
     finally:
         served.stop()
 
 
 def test_of_two_apps_made_at_once_exactly_one_is_the_first(
-    data_root: Path, second_root: Path, monkeypatch: pytest.MonkeyPatch,
+    shares: bool, data_root: Path, second_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """On an unknown FastAPI the second is left alone too."""
     _next_app_is_the_first(monkeypatch)
     together = threading.Barrier(2, timeout=60)
     hook = route_table.build_module_routes_once
@@ -482,23 +596,30 @@ def test_of_two_apps_made_at_once_exactly_one_is_the_first(
         together.wait()
         hook(app, **kwargs)
 
-    monkeypatch.setattr(route_table, "build_module_routes_once", at_once)
     apps: list[Any] = [None, None]
 
     def make(n: int, root: Path) -> None:
         apps[n] = _app(root)
 
     threads = [threading.Thread(target=make, args=(n, root)) for n, root in enumerate((data_root, second_root))]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert sorted(_is_plain(app) for app in apps) == [False, True]
-    assert _table(apps[0]) == _table(apps[1])
+    with monkeypatch.context() as patch:  # undone before ``shares`` puts the hook back
+        patch.setattr(route_table, "build_module_routes_once", at_once)
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    assert sorted(_is_plain(app) for app in apps) == [not shares, True]
+    assert _table(apps[0], shares) == _table(apps[1], shares)
 
 
-def test_no_route_of_one_app_leads_to_another(data_root: Path, second_root: Path) -> None:
+def test_no_route_of_one_app_leads_to_another(shares: bool, data_root: Path, second_root: Path) -> None:
     first, second = _app(data_root), _app(second_root)
+    if not shares:  # how its routes hold an app is this FastAPI's affair: a write must stay in its own
+        with TestClient(first) as one, TestClient(second) as two:
+            assert one.post("/api/prefs", json={"values": {"whose": "first"}}).status_code == 200
+            assert "whose" not in two.get("/api/prefs").json()["prefs"]
+        assert _is_plain(first) and _is_plain(second)
+        return
     assert len(_module_routes(first)) == len(_module_routes(second)) > 450
     for app in (first, second):
         own = {id(app), id(app.state.store), id(app.state.terminal_hub)}
@@ -518,6 +639,11 @@ class _ByKey(APIKeyHeader):
     """A dependency that is an object with a call."""
 
 
+def _pop_route(router: Any) -> None:
+    router.routes.pop()
+    getattr(router, "_mark_routes_changed", lambda: None)()
+
+
 @pytest.fixture()
 def _unusual_route() -> Iterator[None]:
     """An ordinary route of a module router with the kinds of annotation and dependency no route of ours has yet."""
@@ -531,13 +657,20 @@ def _unusual_route() -> Iterator[None]:
 
     prefs.router.add_api_route("/api/unusual", endpoint, methods=["GET"], dependencies=[Depends(before_it)])
     yield
-    prefs.router.routes.pop()
-    prefs.router._mark_routes_changed()
+    _pop_route(prefs.router)
 
 
 @pytest.mark.usefixtures("_unusual_route")
-def test_a_handed_out_route_shares_only_what_cannot_be_changed(data_root: Path, second_root: Path) -> None:
+def test_a_handed_out_route_shares_only_what_cannot_be_changed(
+    shares: bool, data_root: Path, second_root: Path,
+) -> None:
     first, second = _app(data_root), _app(second_root)
+    if not shares:
+        own = _app_built_by_fastapi(data_root)
+        assert "/api/unusual" in own.openapi()["paths"]
+        assert first.openapi() == second.openapi() == own.openapi()
+        assert _answer(first, "/api/unusual") == _answer(second, "/api/unusual") == _answer(own, "/api/unusual")
+        return
     assert "/api/unusual" in [route.path for route in _module_routes(first)]
     kept = [built for row in _module_rows(first) for _ref, _state, built in _kept(row.original_router)]
     assert "/api/unusual" in [built.path for built in kept]
@@ -566,7 +699,7 @@ def _passing_through(dependant: Any) -> None:
 
 
 def test_nothing_that_is_kept_changes_however_apps_are_used(
-    data_root: Path, second_root: Path, monkeypatch: pytest.MonkeyPatch,
+    shares: bool, data_root: Path, second_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The shared fields, settings and adapters are only read: said by route_table, held here."""
     def use(app: FastAPI) -> None:
@@ -580,6 +713,15 @@ def test_nothing_that_is_kept_changes_however_apps_are_used(
             assert c.get("/openapi.json").status_code == 200
 
     first = _app(data_root)
+    if not shares:  # nothing is kept that could change: apps used one after another stay FastAPI's own
+        schema = _app_built_by_fastapi(data_root).openapi()
+        use(first)
+        other = _app(second_root)
+        other.dependency_overrides[deps.get_store] = _store_of(first)
+        for app in (other, first, _app(second_root)):
+            use(app)
+            assert _is_plain(app) and app.openapi() == schema
+        return
     assert _module_routes(first)
     routers = [row.original_router for row in _module_rows(first)]
     nodes = {id(x) for router in routers for _ref, _state, built in _kept(router)
@@ -605,6 +747,7 @@ def test_nothing_that_is_kept_changes_however_apps_are_used(
         assert not nodes & seen
 
 
+@pytest.mark.usefixtures("shares")
 def test_a_dependency_override_acts_on_its_own_app_only(data_root: Path, second_root: Path) -> None:
     first, second = _app(data_root), _app(second_root)
     with TestClient(first) as one, TestClient(second) as two:
@@ -625,6 +768,7 @@ def test_a_dependency_override_acts_on_its_own_app_only(data_root: Path, second_
         assert whose() == ["first", "second"]
 
 
+@pytest.mark.usefixtures("shares")
 def test_an_override_of_a_dependency_s_dependency_acts_on_its_own_app_only() -> None:
     def inner() -> str:
         return "plain"
@@ -642,12 +786,19 @@ def test_an_override_of_a_dependency_s_dependency_acts_on_its_own_app_only() -> 
     assert [_get(app) for app in (first, second, third, first)] == ["outer one", "outer two", "outer plain", "outer one"]
 
 
+def test_the_locked_fastapi_is_a_known_one() -> None:
+    """Of the lock, not of what is installed. Red when the lock is raised: route builds would stop being shared.
+
+    Read the new version as route_table.KNOWN_FASTAPI says, then add it there."""
+    [locked] = re.findall(r"^fastapi==(\S+)", LOCK.read_text(encoding="utf-8"), re.MULTILINE)
+    assert locked in route_table.KNOWN_FASTAPI, "a FastAPI nobody read, see route_table.KNOWN_FASTAPI"
+
+
 def test_a_later_app_builds_no_module_route_again(
-    data_root: Path, second_root: Path, built: list[Build],
+    shares: bool, data_root: Path, second_root: Path, built: list[Build],
 ) -> None:
-    """Red after a FastAPI upgrade: read the new version as route_table.KNOWN_FASTAPI says, then add it."""
-    differences = route_table._differences()
-    assert differences == [], f"a FastAPI nobody read, see route_table.KNOWN_FASTAPI: {', '.join(differences)}"
+    """On an unknown FastAPI it does build them, by FastAPI's own code."""
+    assert bool(route_table._differences()) is not shares
     with TestClient(_app(data_root)) as c:
         assert c.get("/api/no-such-route").status_code == 404
     second = _app(second_root)
@@ -655,14 +806,19 @@ def test_a_later_app_builds_no_module_route_again(
     with TestClient(second) as c:
         assert c.get("/api/tasks").status_code == 200
         assert c.get("/api/no-such-route").status_code == 404
-    assert built and _of_module_routers(built) == []
+    assert _is_plain(second) is not shares
+    if shares:
+        assert built and _of_module_routers(built) == []
+    elif FASTAPI_KNOWN:
+        assert len(_of_module_routers(built)) > 450
 
 
 def test_the_first_requests_of_two_apps_at_once_build_each_route_once(
-    data_root: Path, second_root: Path, built: list[Build],
+    shares: bool, data_root: Path, second_root: Path, built: list[Build],
 ) -> None:
     apps = _app(data_root), _app(second_root)
-    _forget_builds(apps[0])
+    if shares:
+        _forget_builds(apps[0])
     built.clear()
     together = threading.Barrier(2, timeout=60)
     answers: list[Any] = [None, None]
@@ -678,19 +834,20 @@ def test_the_first_requests_of_two_apps_at_once_build_each_route_once(
     for thread in threads:
         thread.join()
     assert [r.status_code for r in answers] == [404, 404]
-    expected = Counter(route.path for route in _module_routes(apps[0]))
-    assert Counter(_of_module_routers(built)) == expected
-    assert _table(apps[0]) == _table(apps[1])
+    if shares:
+        expected = Counter(route.path for route in _module_routes(apps[0]))
+        assert Counter(_of_module_routers(built)) == expected
+    assert _table(apps[0], shares) == _table(apps[1], shares)
 
 
 def test_no_module_router_holds_a_nested_router(data_root: Path) -> None:
     """Not about FastAPI's version: a nested router works, but its routes are built again for every app."""
-    nested = [route for row in _module_rows(_app(data_root)) for route in row.original_router.routes
-              if isinstance(route, routing._IncludedRouter)]
+    _app(data_root)
+    nested = [route for router in _module_routers() for route in router.routes if hasattr(route, "original_router")]
     assert nested == [], "a nested router is not shared between apps: include it in server._register_routers instead"
 
 
-def test_a_nested_router_is_built_for_each_app_and_keeps_its_overrides(built: list[Build]) -> None:
+def test_a_nested_router_is_built_for_each_app_and_keeps_its_overrides(shares: bool, built: list[Build]) -> None:
     def word() -> str:
         return "plain"
 
@@ -700,10 +857,11 @@ def test_a_nested_router_is_built_for_each_app_and_keeps_its_overrides(built: li
     first.dependency_overrides[word] = lambda: "one"
     built.clear()
     assert [_get(app, "/nested/x") for app in (first, second)] == ["one", "plain"]
-    assert [build.path for build in built] == ["/nested/x", "/nested/x"]
+    if shares:
+        assert [build.path for build in built] == ["/nested/x", "/nested/x"]
 
 
-def test_each_set_of_include_options_has_its_own_builds(built: list[Build]) -> None:
+def test_each_set_of_include_options_has_its_own_builds(shares: bool, built: list[Build]) -> None:
     router = _router(lambda: "x")
     for prefix, builds in (("/other", ["/other/x"]), ("", ["/x"]), ("", []), ("/other", [])):
         app = _small_app(router, prefix=prefix)
@@ -711,7 +869,8 @@ def test_each_set_of_include_options_has_its_own_builds(built: list[Build]) -> N
         with TestClient(app) as c:
             assert c.get(f"{prefix}/x").json() == "x"
             assert c.get("/x" if prefix else "/other/x").status_code == 404
-        assert [build.path for build in built] == builds
+        if shares:
+            assert [build.path for build in built] == builds
 
 
 def _holding(app: FastAPI) -> Callable[..., str]:
@@ -722,7 +881,7 @@ def _holding(app: FastAPI) -> Callable[..., str]:
 
 
 @pytest.mark.parametrize("option", ["dependencies", "callbacks", "responses", "generate_unique_id_function"])
-def test_options_that_may_hold_an_app_are_not_kept(option: str, built: list[Build]) -> None:
+def test_options_that_may_hold_an_app_are_not_kept(option: str, shares: bool, built: list[Build]) -> None:
     router = _router(lambda: "x")
     for _ in range(2):
         app = FastAPI()
@@ -736,10 +895,12 @@ def test_options_that_may_hold_an_app_are_not_kept(option: str, built: list[Buil
         route_table.build_module_routes_once(app, own_routers=())
         built.clear()
         assert _get(app) == "x"
-        assert [build.path for build in built] == ["/x"]
+        if shares:
+            assert [build.path for build in built] == ["/x"]
     assert route_table._KEPT not in vars(router)
 
 
+@pytest.mark.usefixtures("shares")
 def test_nothing_is_made_ready_for_a_router_already_known(data_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _app(data_root)
     monkeypatch.setattr(route_table, "_BuiltRoutes", None)  # calling it would fail
@@ -774,11 +935,14 @@ def _refuse() -> None:
     _new_dependency, _dependency_added_in_place, _dependency_replaced_in_place, _new_endpoint, _new_status,
 ])
 def test_a_route_changed_after_it_was_built_is_built_again(
-    change: Callable[..., None], monkeypatch: pytest.MonkeyPatch,
+    shares: bool, change: Callable[..., None], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     router = _router(lambda: "x", dependencies=[Depends(lambda: None)])
     assert _get(_small_app(router)) == "x"
     change(router.routes[0], monkeypatch)
+    if not shares:
+        _answers_as_fastapi(router, 418)
+        return
     with TestClient(_small_app(router)) as c:
         assert c.get("/x").status_code == 418
     monkeypatch.undo()
@@ -793,7 +957,7 @@ class _Outer(BaseModel):
     a: _Inner = _Inner()
 
 
-def test_a_change_deep_inside_a_route_s_settings_is_seen() -> None:
+def test_a_change_deep_inside_a_route_s_settings_is_seen(shares: bool) -> None:
     router = APIRouter()
     router.add_api_route(
         "/x", lambda: _Outer(), methods=["GET"], response_model=_Outer, response_model_include={"a": {"b"}},
@@ -803,43 +967,53 @@ def test_a_change_deep_inside_a_route_s_settings_is_seen() -> None:
 
     def answers() -> tuple[Any, Any]:
         app = _small_app(router)
-        plain = FastAPI()
-        plain.include_router(router)
+        plain = _built_by_fastapi(router)
         got = _get(app), _get(app, "/openapi.json")
         assert got == (_get(plain), _get(plain, "/openapi.json"))
         return got
 
-    body, schema = answers()
-    assert body == {"a": {"b": 1}} and "_Refusal" not in schema["components"]["schemas"]
+    seen = [answers()]
     route.responses[404]["model"] = _Refusal
-    assert "_Refusal" in answers()[1]["components"]["schemas"]
+    seen.append(answers())
     route.openapi_extra["x-notes"]["list"].append("second")
-    assert answers()[1]["paths"]["/x"]["get"]["x-notes"] == {"list": ["first", "second"]}
+    seen.append(answers())
     route.openapi_extra["x-notes"]["list"][0] = "other"
-    assert answers()[1]["paths"]["/x"]["get"]["x-notes"] == {"list": ["other", "second"]}
+    seen.append(answers())
     route.response_model_include["a"].add("c")
-    assert answers()[0] == {"a": {"b": 1, "c": 2}}
+    seen.append(answers())
+    if not (shares or FASTAPI_KNOWN):
+        return  # equal to FastAPI's own each time; what an unknown version sees of such a change is its affair
+    assert [body for body, _schema in seen] == [{"a": {"b": 1}}] * 4 + [{"a": {"b": 1, "c": 2}}]
+    assert ["_Refusal" in schema["components"]["schemas"] for _body, schema in seen] == [False] + [True] * 4
+    assert [schema["paths"]["/x"]["get"]["x-notes"]["list"] for _body, schema in seen] == [
+        ["first"], ["first"], ["first", "second"], ["other", "second"], ["other", "second"]]
 
 
 class _Refusal(BaseModel):
     detail: str
 
 
-def test_a_router_s_own_defaults_changed_later_are_seen() -> None:
+def test_a_router_s_own_defaults_changed_later_are_seen(shares: bool) -> None:
     router = _router(lambda: "x")
     assert _get(_small_app(router)) == "x"
     router.default_response_class = PlainTextResponse
+    if not shares:
+        _answers_as_fastapi(router, 200)
+        return
     with TestClient(_small_app(router)) as c:
         assert c.get("/x").headers["content-type"].startswith("text/plain")
 
 
-def test_a_removed_route_is_not_kept_alive() -> None:
+def test_a_removed_route_is_not_kept_alive(shares: bool) -> None:
     router = _router(lambda: "x")
     router.add_api_route("/temporary", lambda: "t", methods=["GET"])
     assert _get(_small_app(router), "/temporary") == "t"
-    assert len(_kept(router)) == 2
-    router.routes.pop()
-    router._mark_routes_changed()
+    assert len(_kept(router)) == (2 if shares else 0)
+    _pop_route(router)
+    if not shares:
+        _answers_as_fastapi(router, 404, path="/temporary")
+        _answers_as_fastapi(router, "x")
+        return
     gc.collect()
     assert len(_kept(router)) == 1
     assert _get(_small_app(router)) == "x"
@@ -856,6 +1030,21 @@ def _wrap_call(dependant: Any) -> None:
     dependant.call = counted
 
 
+def _wrap_call_once(dependant: Any) -> None:
+    """The same, but never on top of itself: an unknown FastAPI may give two apps one dependant."""
+    if not isinstance(getattr(dependant, "call", None), _Wrapped):
+        dependant.call = _Wrapped(dependant.call)
+
+
+class _Wrapped:
+    def __init__(self, call: Any) -> None:
+        self.call = call
+        functools.update_wrapper(self, call)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return f"<{self.call(*args, **kwargs)}>"
+
+
 def _another_dependency(route: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     route.dependencies.append(Depends(lambda: None))
 
@@ -865,24 +1054,31 @@ def _another_endpoint(route: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _a_wrapper_below(route: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    get_dependant = dependencies_utils.get_dependant
+    get_dependant = getattr(dependencies_utils, "get_dependant", None)
 
     def wrapping_get_dependant(**kwargs: Any) -> Any:
-        dependant = get_dependant(**kwargs)
+        dependant = get_dependant(**kwargs)  # type: ignore[misc]
         _passing_through(dependant)
         return dependant
 
-    monkeypatch.setattr(dependencies_utils, "get_dependant", wrapping_get_dependant)
+    if get_dependant is not None:  # an unknown FastAPI may do without
+        monkeypatch.setattr(dependencies_utils, "get_dependant", wrapping_get_dependant)
     monkeypatch.setattr(route, "summary", "changed too, or the build before it is still right")
 
 
 @pytest.mark.parametrize("change", [_another_dependency, _another_endpoint, _a_wrapper_below])
 def test_a_route_that_cannot_be_kept_is_built_once_for_each_app(
-    change: Callable[..., None], built: list[Build], monkeypatch: pytest.MonkeyPatch,
+    shares: bool, change: Callable[..., None], built: list[Build], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     router = _router(lambda value=Depends(lambda: "x"): value)
     route: Any = router.routes[0]
     assert _get(_small_app(router)) == "x"
+    if not shares:
+        with monkeypatch.context() as patch:
+            change(route, patch)
+            _answers_as_fastapi(router, "x")
+        _answers_as_fastapi(router, "x")
+        return
     assert len(_kept(router)) == 1
     with monkeypatch.context() as patch:
         change(route, patch)
@@ -923,9 +1119,10 @@ def _raising(name: str) -> Callable[..., None]:
     ids=["circle", "match", "snapshot", "build", "copy"])
 @pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold"])
 def test_an_error_in_the_shared_path_leaves_the_route_to_fastapi(
-    warm: bool, change: Callable[..., None], built: list[Build], monkeypatch: pytest.MonkeyPatch,
+    shares: bool, warm: bool, change: Callable[..., None], built: list[Build], monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """On an unknown FastAPI the shared path is not entered, so there is no error to say."""
     router = _router(lambda: "x")
     router.add_api_route("/other", lambda: "other", methods=["GET"])
     route: Any = router.routes[0]
@@ -933,6 +1130,11 @@ def test_an_error_in_the_shared_path_leaves_the_route_to_fastapi(
         assert _get(_small_app(router)) == "x"
     change(route, monkeypatch)
     caplog.set_level(logging.DEBUG, "sp.routes")
+    if not shares:
+        _answers_as_fastapi(router, "x")
+        _answers_as_fastapi(router, "other", path="/other")
+        assert [record for record in caplog.records if record.name == "sp.routes"] == []
+        return
     for n in range(2):
         built.clear()
         caplog.clear()
@@ -946,9 +1148,13 @@ def test_an_error_in_the_shared_path_leaves_the_route_to_fastapi(
         assert len(said) == 1 and said[0].startswith("route /x is left to FastAPI: ") and "purpose" not in said[0]
 
 
-def test_only_the_death_of_its_own_route_drops_what_is_kept() -> None:
+def test_only_the_death_of_its_own_route_drops_what_is_kept(shares: bool) -> None:
     router = _router(lambda: "x")
     assert _get(_small_app(router)) == "x"
+    if not shares:
+        assert route_table._KEPT not in vars(router)  # nothing to drop
+        _answers_as_fastapi(router, "x")
+        return
     [kept] = vars(router)[route_table._KEPT].values()
     [(route_id, (own_ref, _state, _built))] = kept._built.items()
     gone = weakref.ref(_router(lambda: "gone").routes[0])
@@ -961,7 +1167,7 @@ def test_only_the_death_of_its_own_route_drops_what_is_kept() -> None:
 
 
 def test_another_class_in_the_place_of_apiroute_is_not_shared(
-    built: list[Build], monkeypatch: pytest.MonkeyPatch,
+    shares: bool, built: list[Build], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Own(routing.APIRoute):
         def get_route_handler(self) -> Any:  # its own, so nothing else tells the two classes apart
@@ -971,23 +1177,34 @@ def test_another_class_in_the_place_of_apiroute_is_not_shared(
     router = _router(lambda: "x", route_class=Own)
     built.clear()
     assert [_get(_small_app(router)) for _ in range(3)] == ["x"] * 3
-    assert [build.path for build in built] == ["/x"] * 3 and _kept(router) == []
+    assert _kept(router) == []
+    if shares:
+        assert [build.path for build in built] == ["/x"] * 3
 
 
-def test_a_route_class_that_wraps_the_call_wraps_it_once_for_each_app() -> None:
+def _being_built(route: Any) -> Any:
+    """What a route's handler is made from: FastAPI's context for the app, or the route itself."""
+    current = getattr(routing, "_effective_route_context_var", None)
+    return (current.get() if current is not None else None) or route
+
+
+def test_a_route_class_that_wraps_the_call_wraps_it_once_for_each_app(shares: bool) -> None:
     made_for: list[Any] = []
 
     class Wrapping(routing.APIRoute):
         def get_route_handler(self) -> Any:
-            context: Any = routing._effective_route_context_var.get() or self
+            context = _being_built(self)
             made_for.append(context.dependency_overrides_provider)
-            _wrap_call(context.dependant)
+            (_wrap_call if shares else _wrap_call_once)(context.dependant)
             return super().get_route_handler()
 
     def endpoint() -> str:
         return "x"
 
     router = _router(endpoint, route_class=Wrapping)
+    if not shares:
+        _answers_as_fastapi(router, "<x>")
+        return
     made_for.clear()
     apps = [_small_app(router) for _ in range(3)]
     assert [_get(app) for app in apps] == ["<x>"] * 3
@@ -995,20 +1212,23 @@ def test_a_route_class_that_wraps_the_call_wraps_it_once_for_each_app() -> None:
     assert _kept(router) == []
 
 
-def test_a_route_class_of_its_own_is_built_for_each_app(built: list[Build]) -> None:
+def test_a_route_class_of_its_own_is_built_for_each_app(shares: bool, built: list[Build]) -> None:
     class Own(routing.APIRoute):
         pass
 
     router = _router(lambda: "x", route_class=Own)
     built.clear()
     assert [_get(_small_app(router)) for _ in range(2)] == ["x", "x"]
-    assert [build.path for build in built] == ["/x", "/x"] and _kept(router) == []
+    assert _kept(router) == []
+    if shares:
+        assert [build.path for build in built] == ["/x", "/x"]
 
 
 @pytest.mark.parametrize("where", ["class", "route", "get_request_handler"])
 def test_an_integration_that_wraps_the_call_wraps_it_once_for_each_app(
-    where: str, monkeypatch: pytest.MonkeyPatch,
+    where: str, shares: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    wrap = _wrap_call if shares else _wrap_call_once
     def endpoint() -> str:
         return "x"
 
@@ -1016,24 +1236,22 @@ def test_an_integration_that_wraps_the_call_wraps_it_once_for_each_app(
     route: Any = router.routes[0]
     made_for: list[Any] = []
     if where == "get_request_handler":
-        make = routing.get_request_handler
-
-        def wrapping_make(dependant: Any, *args: Any, **kwargs: Any) -> Any:
-            _wrap_call(dependant)
-            return make(dependant, *args, **kwargs)
-
-        monkeypatch.setattr(routing, "get_request_handler", wrapping_make)
+        _replace_name(monkeypatch, wrap)
     else:
         plain = routing.APIRoute.get_route_handler
 
         def wrapping(self: Any = route) -> Any:
-            context: Any = routing._effective_route_context_var.get() or self
+            context = _being_built(self)
             made_for.append(context.dependency_overrides_provider)
-            _wrap_call(context.dependant)
+            wrap(context.dependant)
             return plain(self)
 
         monkeypatch.setattr(routing.APIRoute if where == "class" else route, "get_route_handler", wrapping,
                             raising=False)
+    if not shares:
+        # A handler put on the route itself: an older FastAPI copies the route for each app without it.
+        _answers_as_fastapi(router, "<x>")
+        return
     apps = [_small_app(router) for _ in range(3)]
     assert [_get(app) for app in apps] == ["<x>"] * 3
     if where != "get_request_handler":
@@ -1042,13 +1260,15 @@ def test_an_integration_that_wraps_the_call_wraps_it_once_for_each_app(
     assert _kept(router) == []
 
 
-def _wrap_call_below(dependant: Any) -> None:
+def _wrap_call_below(dependant: Any, wrap: Callable[[Any], None] = _wrap_call) -> None:
     for below in dependant.dependencies:
-        _wrap_call(below)
+        wrap(below)
 
 
 def _replace_name(monkeypatch: pytest.MonkeyPatch, wrap: Callable[[Any], None]) -> None:
-    make = routing.get_request_handler
+    make: Any = getattr(routing, "get_request_handler", None)
+    if make is None:  # an unknown FastAPI may do without: there is nothing to replace
+        return
 
     def wrapping_make(dependant: Any, *args: Any, **kwargs: Any) -> Any:
         wrap(dependant)
@@ -1059,7 +1279,9 @@ def _replace_name(monkeypatch: pytest.MonkeyPatch, wrap: Callable[[Any], None]) 
 
 def _replace_code(monkeypatch: pytest.MonkeyPatch, wrap: Callable[[Any], None]) -> None:
     """The same function object with other code: no look at names or identities shows it."""
-    make = routing.get_request_handler
+    make: Any = getattr(routing, "get_request_handler", None)
+    if not isinstance(make, types.FunctionType) or make.__closure__:  # as above
+        return
     names: Any = vars(routing)
     monkeypatch.setitem(names, "_test_make", types.FunctionType(make.__code__, names, "make", make.__defaults__))
     monkeypatch.setitem(names, "_test_wrap", wrap)
@@ -1076,7 +1298,7 @@ def _replace_code(monkeypatch: pytest.MonkeyPatch, wrap: Callable[[Any], None]) 
 @pytest.mark.parametrize("replace", [_replace_name, _replace_code])
 @pytest.mark.parametrize(("wrap", "wrapped"), [(_wrap_call, "<x dep>"), (_wrap_call_below, "x <dep>")])
 def test_an_integration_put_in_later_changes_only_the_apps_made_under_it(
-    earlier: str, warm: bool, replace: Callable[..., None], wrap: Callable[[Any], None], wrapped: str,
+    shares: bool, earlier: str, warm: bool, replace: Callable[..., None], wrap: Callable[[Any], None], wrapped: str,
     monkeypatch: pytest.MonkeyPatch, built: list[Build],
 ) -> None:
     def word() -> str:
@@ -1089,10 +1311,24 @@ def test_an_integration_put_in_later_changes_only_the_apps_made_under_it(
     if earlier == "first of the process":
         _next_app_is_the_first(monkeypatch)
     before = _small_app(router)
-    assert _is_plain(before) is (earlier == "first of the process")
+    assert _is_plain(before) is (earlier == "first of the process" or not shares)
     if warm:
         assert _get(before) == "x dep"
         assert _get(_small_app(router)) == "x dep"  # what is kept is built
+    if not shares:
+        def wrap_once(dependant: Any) -> None:
+            if wrap is _wrap_call:
+                _wrap_call_once(dependant)
+            else:
+                _wrap_call_below(dependant, _wrap_call_once)
+
+        with monkeypatch.context() as patch:
+            replace(patch, wrap_once)
+            _answers_as_fastapi(router, wrapped)
+        _answers_as_fastapi(router, "x dep")
+        if warm:
+            assert _get(before) == "x dep"
+        return
     untouched = _kept_untouched(router) if warm else nullcontext()
     with untouched:
         with monkeypatch.context() as patch:
@@ -1119,18 +1355,25 @@ def test_an_integration_put_in_later_changes_only_the_apps_made_under_it(
         assert built == []
 
 
-def test_a_call_wrapped_while_the_route_is_built_is_not_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_call_wrapped_while_the_route_is_built_is_not_kept(shares: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     def word() -> str:
         return "dep"
 
     router = _router(lambda value=Depends(word): value)
-    get_dependant = dependencies_utils.get_dependant
+    get_dependant: Any = getattr(dependencies_utils, "get_dependant", None)
 
     def wrapping_get_dependant(**kwargs: Any) -> Any:
         dependant = get_dependant(**kwargs)
-        _wrap_call(dependant)
+        (_wrap_call if shares else _wrap_call_once)(dependant)
         return dependant
 
+    if not shares:
+        with monkeypatch.context() as patch:
+            if get_dependant is not None:
+                patch.setattr(dependencies_utils, "get_dependant", wrapping_get_dependant)
+            _answers_as_fastapi(router, "<dep>")
+        _answers_as_fastapi(router, "dep")
+        return
     with monkeypatch.context() as patch:
         patch.setattr(dependencies_utils, "get_dependant", wrapping_get_dependant)  # as it calls itself, below
         assert [_get(_small_app(router)) for _ in range(2)] == ["<dep>"] * 2
@@ -1138,50 +1381,100 @@ def test_a_call_wrapped_while_the_route_is_built_is_not_kept(monkeypatch: pytest
     assert _get(_small_app(router)) == "dep"
 
 
-def test_an_unknown_fastapi_builds_every_app_by_itself(data_root: Path, built: list[Build]) -> None:
-    _table(_app(data_root))
-    app = _app_built_by_fastapi(data_root)
-    built.clear()
-    _table(app)
-    assert len(_of_module_routers(built)) > 450
+def _as_version(monkeypatch: pytest.MonkeyPatch, version: str, *known: str) -> None:
+    """The installed FastAPI under another number, and the numbers that count as read."""
+    monkeypatch.setattr(fastapi, "__version__", version)
+    monkeypatch.setattr(route_table, "KNOWN_FASTAPI", frozenset(known))
+
+
+def test_an_unknown_version_builds_every_app_by_itself(
+    installed: str, data_root: Path, second_root: Path, built: list[Build], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The version alone decides: whatever else is as it was read."""
+    for router in _module_routers():
+        monkeypatch.delitem(vars(router), route_table._KEPT, raising=False)
+    known = route_table.KNOWN_FASTAPI
+    _as_version(monkeypatch, UNKNOWN_VERSION, *known)
+    assert f"version {UNKNOWN_VERSION}" in route_table._differences()
+    _next_app_is_the_first(monkeypatch)
+    schemas = []
+    for root in (data_root, second_root, data_root):
+        app = _app(root)
+        built.clear()
+        with TestClient(app) as c:
+            assert c.get("/api/tasks").status_code == 200
+            assert c.get("/api/no-such-route").status_code == 404
+            schemas.append(c.get("/openapi.json").content)
+        assert _is_plain(app)
+        if installed == "fastapi-known":
+            assert len(_of_module_routers(built)) > 450
+    assert schemas == [schemas[0]] * 3
+    assert not any(route_table._KEPT in vars(router) for router in _module_routers())
+
+
+def test_a_version_said_to_be_known_shares_only_when_its_private_parts_are_as_read(
+    installed: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _as_version(monkeypatch, UNKNOWN_VERSION, UNKNOWN_VERSION)
+    as_read = not route_table._differences()
+    router = _router(lambda: "x")
+    apps = [_small_app(router) for _ in range(2)]
+    assert [_is_plain(app) for app in apps] == [not as_read] * 2
+    if installed == "fastapi-known":
+        assert as_read
+        assert [_get(app) for app in apps] == ["x", "x"] and len(_kept(router)) == 1
 
 
 def test_a_changed_private_class_under_a_known_version_builds_every_app_by_itself(
-    data_root: Path, built: list[Build], monkeypatch: pytest.MonkeyPatch,
+    installed: str, data_root: Path, built: list[Build], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _table(_app(data_root))
-    context: Any = routing._RouterIncludeContext
-    known = context.__dataclass_fields__
-    renamed = dataclasses.field()
-    renamed.name = "added_upstream"
-    renamed._field_type = known["prefix"]._field_type  # type: ignore[attr-defined]
-    monkeypatch.setattr(context, "__dataclass_fields__", {**known, "added_upstream": renamed})
-
-    assert route_table._differences() == ["_RouterIncludeContext.added_upstream is new"]
+    if installed == "fastapi-known":
+        _table(_app(data_root))
+        context: Any = routing._RouterIncludeContext
+        known = context.__dataclass_fields__
+        renamed = dataclasses.field()
+        renamed.name = "added_upstream"
+        renamed._field_type = known["prefix"]._field_type  # type: ignore[attr-defined]
+        monkeypatch.setattr(context, "__dataclass_fields__", {**known, "added_upstream": renamed})
+        assert route_table._differences() == ["_RouterIncludeContext.added_upstream is new"]
+    else:  # its classes may be any: what was read of them is changed instead
+        _as_version(monkeypatch, fastapi.__version__, fastapi.__version__)
+        monkeypatch.setitem(route_table._KNOWN_FIELDS, "_RouterIncludeContext", frozenset({"no such field"}))
+        assert route_table._differences()
     app = _app(data_root)
     assert _is_plain(app)
     built.clear()
     with TestClient(app) as c:
         assert c.get("/api/tasks").status_code == 200
         assert c.get("/api/no-such-route").status_code == 404
-    assert len(_of_module_routers(built)) > 450
+    if installed == "fastapi-known":
+        assert len(_of_module_routers(built)) > 450
 
 
 @pytest.mark.parametrize("path", [*route_table._KNOWN_SYMBOLS, *route_table._BUILD_FUNCTIONS])
-def test_a_missing_private_name_is_not_a_known_fastapi(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert route_table._fastapi_matches()
+def test_a_missing_private_name_is_not_a_known_fastapi(
+    path: str, installed: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _as_version(monkeypatch, fastapi.__version__, fastapi.__version__)  # so that the version is no reason
+    if installed == "fastapi-known":
+        assert route_table._fastapi_matches()
     owner: Any = routing
     *parents, name = path.split(".")
     for parent in parents:
-        owner = getattr(owner, parent)
+        owner = getattr(owner, parent, None)
     with monkeypatch.context() as patch:
-        patch.delattr(owner, name)
-        assert f"no fastapi.routing.{path}" in route_table._differences()
+        if name in getattr(owner, "__dict__", {}):
+            patch.delattr(owner, name)
         assert not route_table._fastapi_matches()
+        if not isinstance(route_table._PRIVATE, str):  # else the first name that was missing is all it says
+            assert f"no fastapi.routing.{path}" in route_table._differences()
 
 
-def test_every_function_a_build_goes_through_is_watched() -> None:
+def test_every_function_a_build_goes_through_is_watched(installed: str) -> None:
     """Read from FastAPI's code: what fastapi.routing calls by name, from its two builders on."""
+    if installed == "fastapi-unknown":
+        assert not route_table._fastapi_matches()  # the list is another version's, and is not relied on
+        return
     todo: list[Any] = [routing._EffectiveRouteContext.from_api_route, routing.APIRoute.get_route_handler]
     names: set[str] = set()
     while todo:
@@ -1199,15 +1492,18 @@ def test_every_function_a_build_goes_through_is_watched() -> None:
     ("fastapi.routing", "get_request_handler"), ("fastapi.routing", "_IncludedRouter"),
 ])
 def test_a_fastapi_without_an_internal_name_still_serves(
-    module: str, name: str, data_root: Path, monkeypatch: pytest.MonkeyPatch,
+    module: str, name: str, installed: str, data_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The module is read anew where the name is gone, as at a server's start."""
     spec: Any = importlib.util.spec_from_file_location("backend.route_table_read_anew", route_table.__file__)
     anew: Any = importlib.util.module_from_spec(spec)
     with monkeypatch.context() as patch:
-        patch.delattr(importlib.import_module(module), name)
+        if _internal(module, name) is not None:
+            patch.delattr(f"{module}.{name}")
         spec.loader.exec_module(anew)
-    assert any(name in difference for difference in anew._differences())
+    assert anew._differences()
+    if installed == "fastapi-known":
+        assert any(name in difference for difference in anew._differences())
     anew._seen_first_app = True
     monkeypatch.setattr(server, "route_table", anew)
     app = _app(data_root)
@@ -1221,7 +1517,7 @@ def test_a_server_starts_without_a_private_class_it_would_share_with(
     data_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with monkeypatch.context() as patch:
-        patch.delattr(routing, "_EffectiveRouteContext")
+        patch.delattr(routing, "_EffectiveRouteContext", raising=False)
         app = _app(data_root)
     assert _is_plain(app)
     with TestClient(app) as c:

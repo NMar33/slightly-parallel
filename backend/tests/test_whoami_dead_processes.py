@@ -38,6 +38,17 @@ def test_a_gone_process_is_answered_without_ps(monkeypatch):
     assert hookshared.process_started(os.getpid()) is not None
 
 
+@pytest.mark.skipif(not ON_PROCFS, reason="reads /proc (Linux)")
+def test_a_start_and_the_mark_of_a_lock_read_it_in_one_place(monkeypatch):
+    ticks = hookshared._started_ticks(os.getpid())
+    assert ticks is not None and hookshared.process_started(os.getpid()) is not None
+    monkeypatch.setattr(hookshared, "_started_ticks", lambda _pid: ticks + 100 * os.sysconf("SC_CLK_TCK"))
+    later = hookshared.process_started(os.getpid())
+    monkeypatch.undo()
+    started = hookshared.process_started(os.getpid())
+    assert later is not None and started is not None and round(later - started) == 100
+
+
 def test_without_proc_the_answer_still_comes_from_ps(monkeypatch):
     """Another system, imitated: no /proc. The lookup goes through ps."""
     real_isdir = os.path.isdir

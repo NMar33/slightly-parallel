@@ -78,13 +78,17 @@ class WorkLock:
                 half = _PAST_MAX // 2
                 past[:half] = [(None, past[half - 1][1])]
 
+    def _held_by(self) -> _Holder:
+        return request_profile.named(self._holder)
+
     def _wait(self, timeout: float) -> bool:
         """Somebody else has it. The wait is kept however it ends."""
         me, taken, before = object(), False, self._holder
         start = time.perf_counter()
         self._waiting.append(me)
         try:
-            taken = self._inner.acquire(True, timeout)
+            with request_profile.waiting_for("lock", self._held_by):
+                taken = self._inner.acquire(True, timeout)
             return taken
         finally:
             end = time.perf_counter()
@@ -189,12 +193,15 @@ class WorkCondition(threading.Condition):
         self._release_save, self._acquire_restore = self._leave, self._return
         self._told: dict[Any, tuple[_Holder, float]] = {}      # by waiter: who notified it, and when
 
-    def _leave(self) -> tuple[Any, float, int]:
-        return self._waiters[-1], time.perf_counter(), self._own._release_save()
+    def _leave(self) -> tuple[Any, float, request_profile.waiting_for, int]:
+        waiting = request_profile.waiting_for("notify")
+        waiting.__enter__()
+        return self._waiters[-1], time.perf_counter(), waiting, self._own._release_save()
 
-    def _return(self, state: tuple[Any, float, int]) -> None:
-        waiter, start, depth = state
+    def _return(self, state: tuple[Any, float, request_profile.waiting_for, int]) -> None:
+        waiter, start, waiting, depth = state
         end = time.perf_counter()
+        waiting.__exit__()
         self._own._acquire_restore(depth)
         by, told = self._told.pop(waiter, (None, end))
         # Told after the time was up, while it waited for the lock: nobody ended this wait.

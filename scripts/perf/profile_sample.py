@@ -27,7 +27,7 @@ from profile_replay import (
     replay,
     summarize,
 )
-from profile_support import REBUILD_TABLES, read_records, segment_paths, verify_tabs
+from profile_support import REBUILD_TABLES, read_records, verify_tabs
 from terminal_poll import (
     HEALTH_CHECK_ATTEMPTS,
     HTTP_TIMEOUT_S,
@@ -36,11 +36,12 @@ from terminal_poll import (
 )
 
 # isort: split
+from backend import ultralog
 from backend.logbook import log_files
 
 
 def telemetry(directory, windows, ready_wall):
-    segments = segment_paths(directory)
+    segments = [segment.path for segment in ultralog.segments(directory)]
     errors = Counter()
     ready = {}
     rows = {name: {"http_completed": 0, "publications": 0, "tables": 0} for name in windows}

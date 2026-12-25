@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import threading
@@ -15,7 +16,7 @@ from backend import ultraindex_schema as schema
 from backend.db import ViewStore
 from tests.conftest import make_chat
 from tests.test_ultraindex import START, content, log, write
-from tests.test_work_records import of, request, rows  # noqa: F401 — the fixture
+from tests.test_work_records import clock, of, request, rows  # noqa: F401 — fixtures
 
 REASONS = {"cold", "caller_full", "unknown_change", "full_walk_due", "partial", "nothing_told", "fallback_full"}
 CHAT_REASONS = {"not_built", "parse_again", "chats_changed", "setting_changed"}
@@ -117,7 +118,49 @@ def test_the_chat_tables_say_why_they_were_made_again_or_are_not_named(store, ro
     assert {setting["chat_tables_reason"], again["chat_tables_reason"], "not_built", "chats_changed"} == CHAT_REASONS
 
 
+def test_the_two_long_steps_of_a_build_are_stages_of_it(store, rows, monkeypatch):  # noqa: F811
+    """Whether a request is slow beside it or not. A build that keeps the chat tables has none."""
+    monkeypatch.setattr(request_profile, "FOLD_BELOW_MS", 0)
+    another_turn(store)
+    store.note_chat_changed(chat_folder(store))
+    store.rebuild(partial_ok=True)
+    store.rebuild(partial_ok=True)
+    build, kept = builds(rows)
+    stages = [row for row in of(rows, "work") if row["work_kind"] == "stage"]
+    assert [row["owner"] for row in stages] == list(schema.REBUILD_STAGES.values())
+    assert {row["parent_work"] for row in stages} == {build["work"]} and kept["children_open_count"] == 0
+    assert all(row["result"] == "ok" and row["thread_kind"] == build["thread_kind"] for row in stages)
+    assert 0 < sum(row["ms"] for row in stages) <= build["ms"] + 0.01
+
+
 # ---------------------------------------------------------------- who asked
+
+
+def test_a_rebuild_of_the_scans_alone_names_their_file(store, rows):  # noqa: F811
+    (store.data_root / "scans.csv").write_text("scan_id\n", encoding="utf-8")
+    store.rebuild()
+    [row] = builds(rows)
+    assert (row["tables_count"], row["sources"]) == (1, {"scans.csv": 1})
+
+
+@pytest.mark.parametrize("ms, fails, results", [(request_profile.FOLD_BELOW_MS - 1, False, []), (request_profile.FOLD_BELOW_MS + 1, False, ["ok"]), (0, True, ["error"])],
+                         ids=["fast", "slow", "failed"])
+def test_a_publication_of_the_tasks_is_a_stage_when_it_is_slow_or_fails(store, rows, clock, monkeypatch, ms, fails, results):  # noqa: F811
+    def publish(*_args):
+        clock.pass_ms(ms)
+        if fails:
+            raise OSError("invented")
+        return True
+    monkeypatch.setattr(store, "_publish_task_files", publish)
+
+    @request_profile.start_job
+    def writes():
+        with contextlib.suppress(OSError):
+            store.rebuild_tasks()
+    writes()
+    stages = [row for row in of(rows, "work") if row["work_kind"] == "stage"]
+    assert [(row["owner"], row["result"]) for row in stages] == [("backend.db:ViewStore.rebuild_tasks", result) for result in results]
+    assert not builds(rows), "it is no rebuild"
 
 
 def test_the_cause_is_the_request_that_asked(store, rows):  # noqa: F811

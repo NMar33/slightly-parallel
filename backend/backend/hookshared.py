@@ -2364,6 +2364,17 @@ def _started_ticks(pid: int) -> int | None:
         return None
 
 
+def process_age_s(pid: int) -> float | None:
+    """How long ``pid`` has been there; None when it is gone. On Linux by the clock its start is kept in, exact to
+    a tick: ``process_started`` goes by the moment of the boot, which /proc gives in whole seconds."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    ticks = _started_ticks(pid) if clock is not None else None
+    if clock is not None and ticks is not None:
+        return time.clock_gettime(clock) - ticks / os.sysconf("SC_CLK_TCK")
+    started = process_run_start(pid)
+    return None if started is None else time.time() - started
+
+
 def _ps_parents() -> dict[int, int]:
     """Every process's parent from one ``ps`` call (macOS and other systems
     without /proc); empty when ps cannot be run."""
@@ -2480,10 +2491,9 @@ def process_started(pid: int) -> float | None:
         if os.name == "nt":
             return _win_started(pid)
         if os.path.isdir(f"/proc/{pid}"):
-            fields = _proc_fields(pid)
-            if fields[0] in ("Z", "X"):
+            ticks = _started_ticks(pid)
+            if ticks is None:
                 return None
-            ticks = int(fields[19])
             with open("/proc/stat", encoding="utf-8") as f:
                 boot = next(int(line.split()[1]) for line in f if line.startswith("btime "))
             return boot + ticks / os.sysconf("SC_CLK_TCK")

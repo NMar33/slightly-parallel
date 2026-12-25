@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import membership_fold, memberships, msgdeliver, msgledger, notelib
+from . import chatstore, membership_fold, memberships, msgdeliver, msgledger, notelib
 from .actors import is_agent
 from .csvio import append_row, read_rows, read_rows_for_write, read_task_row
 from .date_utils import now_iso
@@ -63,6 +63,9 @@ DISPATCH_COLUMNS: tuple[str, ...] = (
     "id", "note_id", "chat", "digest_key", "msg_id", "act_ids", "items_json",
     "sent_at", "supersedes_msg_id", "status",
 )
+
+#: The chat was not found, and a folder that cannot be opened now may hold it: its summary waits.
+UNSEEN = "unseen"
 
 _HANDLED_CHAT_STATUSES = frozenset({"sent", "skipped_archived", "skipped_non_member", "noop"})
 
@@ -235,7 +238,8 @@ def _chat_eligibility(
     meta_cache: dict[str, dict[str, Any] | None] | None = None,
     disk_ledger_box: list[tuple[list[dict[str, str]], int, set[str]]] | None = None,
 ) -> str:
-    """Return ``'ok'``, ``'skipped_archived'``, or ``'skipped_non_member'``."""
+    """Return ``'ok'``, ``'skipped_archived'``, ``'skipped_non_member'``, or
+    ``UNSEEN``: nothing can be said of the chat now, so nothing is written off."""
     root = _root_of(store_or_root)
     if meta_cache is not None and chat in meta_cache:
         meta = meta_cache[chat]
@@ -243,10 +247,13 @@ def _chat_eligibility(
         meta = msgdeliver.chat_meta(root, chat)
         if meta_cache is not None:
             meta_cache[chat] = meta
+    if meta is None and chatstore.may_have_chat(root, chat):
+        return UNSEEN
     if _chat_is_archived(meta):
         return "skipped_archived"
     if not _chat_is_project_member(store_or_root, chat, note_project, meta, disk_ledger_box=disk_ledger_box):
-        return "skipped_non_member"
+        # Another folder of the chat may be in a project that is closed now.
+        return UNSEEN if chatstore.may_have_chat(root, chat, unseen=True) else "skipped_non_member"
     return "ok"
 
 
@@ -778,6 +785,7 @@ def flush_due(
         # newly arrived acts, so a crash after msgledger.record (before status='sent')
         # never bundles already-sent acts with new ones under a new digest_key.
         seen_planned: set[str] = set()
+        waiting: set[tuple[str, str]] = set()   # (note, chat) whose chat cannot be seen now
         for row in rows:
             if row.get("status") != "planned":
                 continue
@@ -845,6 +853,9 @@ def flush_due(
             assert note is not None
             note_project = str(note.get("project") or "").strip()
             elig = _chat_eligibility(store_or_root, chat, note_project)
+            if elig == UNSEEN:
+                waiting.add((nid, chat))
+                continue
             if elig != "ok":
                 at = now_iso()
                 append_row(dispatches_path, DISPATCH_COLUMNS, {
@@ -937,7 +948,11 @@ def flush_due(
                 if not todo:
                     continue
                 todo_ids = sorted({a["act_id"] for a in todo})
-                elig = _chat_eligibility(store_or_root, chat, note_project)
+                # A batch planned before is sent as it was planned: no second plan beside it.
+                elig = UNSEEN if (nid, chat) in waiting else _chat_eligibility(store_or_root, chat, note_project)
+                if elig == UNSEEN:
+                    waiting.add((nid, chat))
+                    continue
                 if elig != "ok":
                     at = now_iso()
                     append_row(dispatches_path, DISPATCH_COLUMNS, {
@@ -1023,6 +1038,8 @@ def flush_due(
                 log.info("note summary dispatched note=%s chat=%s msg=%s key=%s", nid, chat, msg_row["id"], dkey)
                 results.append({"note_id": nid, "chat": chat, "msg_id": msg_row["id"], "status": "sent"})
 
+            if any((nid, chat) in waiting for chat in subs):
+                continue
             # Mark all acts in this batch settled so they are not re-evaluated on future ticks.
             settled_at = now_iso()
             append_row(dispatches_path, DISPATCH_COLUMNS, {
@@ -1105,9 +1122,12 @@ def delivery_status(
     # Latest sent dispatch per (note_id, item_key, chat) and per (note_id, (kind, item_key)).
     latest_sent: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
     sent_kind_keys: dict[str, set[tuple[str, str]]] = {}
+    settled_acts: dict[tuple[str, str], set[str]] = {}   # sent to the chat, or found to need no message
     needed_mids: set[str] = set()
     for row in dispatches_rows:
         nid = str(row.get("note_id") or "")
+        if nid in note_ids and row.get("chat") and row.get("status") in ("sent", "noop"):
+            settled_acts.setdefault((nid, str(row["chat"])), set()).update(_split_ids(row.get("act_ids", "")))
         if nid not in note_ids or row.get("status") != "sent":
             continue
         chat = str(row.get("chat") or "")
@@ -1208,7 +1228,7 @@ def delivery_status(
                         disk_ledger_box=disk_ledger_box,
                     )
                     elig_cache[key] = elig
-                if elig == "ok":
+                if elig in ("ok", UNSEEN):
                     active_subs.append(chat)
         else:
             active_subs = []
@@ -1232,8 +1252,12 @@ def delivery_status(
                     continue
                 pending_keys.add(ikey)
             for ikey in pending_keys:
+                # One chat can have its summary while another's waits for a closed folder.
+                acts = {a["act_id"] for a in pending if str(a.get("item") or NOTE_ITEM_KEY) == ikey}
+                served = {e["chat"]: e for e in items_map.get(ikey, [])
+                          if acts <= settled_acts.get((nid, e["chat"]), set())}
                 items_map[ikey] = [
-                    {"chat": chat, "state": "pending", "at": "", "msg_id": ""}
+                    served.get(chat) or {"chat": chat, "state": "pending", "at": "", "msg_id": ""}
                     for chat in active_subs
                 ]
 

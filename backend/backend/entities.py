@@ -20,7 +20,7 @@ from typing import Any
 from dataclasses import dataclass, field
 
 from . import membership_fold as _membership_fold
-from .hookshared import ANY_AGENT_PREFIX as _ANY_AGENT_PREFIX
+from .hookshared import ANY_AGENT_PREFIX as _ANY_AGENT_PREFIX, QUOTE_SPANS_FILE as _QUOTE_SPANS_FILE
 
 
 @dataclass(frozen=True)
@@ -794,7 +794,7 @@ KNOWN_FILES = frozenset({
     *(e.csv for e in ENTITIES.values()), *(name for _, name, _ in LEDGERS), _membership_fold.LEDGER, "scans.csv",
     "sp.sqlite", "sp.sqlite-wal", "sp.sqlite-shm", "monitor.sqlite", "monitor.sqlite-wal", "monitor.sqlite-shm",
     "meta.json", "chat.md", "turns.jsonl", "work.jsonl", "usage.jsonl", "facts.jsonl", "skills.jsonl",
-    "quote-index.jsonl", "quote-spans.jsonl", "limits.jsonl", "log.csv", "state.json", "sudo.json", "sp-mirror.json",
+    "quote-index.jsonl", _QUOTE_SPANS_FILE, "limits.jsonl", "log.csv", "programs.csv", "state.json", "sudo.json", "sp-mirror.json",
     "delivery", "task_domain", "capture-stamps", ".message-restore", ".message-restore.gate", ".log.csv.append.tmp",
     "FETCH_HEAD", "HEAD", "packed-refs", "index", "config", "maintenance",
 })

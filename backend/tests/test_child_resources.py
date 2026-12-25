@@ -185,6 +185,41 @@ def test_no_descriptor_stays_open(rows):
     assert len(ends(rows)) == 201 and open_accounts() == before
 
 
+@pytest.mark.skipif(not LINUX, reason="reads /proc, and only Linux opens a file per child")
+def test_the_account_is_opened_before_anything_else_has_a_turn(rows, monkeypatch):
+    """subprocess has only just learnt the child's number: it still has to ask whether the program could be started."""
+    launch, opened_by_then = ultralog._popen._execute_child, []  # type: ignore[attr-defined]
+
+    def launched(self, *args):
+        launch(self, *args)
+        opened_by_then.append(self._sp_io is not None)
+        first, self.pid = self._sp_io, self.pid
+        assert self._sp_io == first, "the same number again opens nothing"
+    monkeypatch.setattr(ultralog._popen, "_execute_child", launched)
+    child = subprocess.Popen(python("import sys; sys.stdin.read()"), stdin=subprocess.PIPE)
+    child.communicate()
+    assert opened_by_then == [True] and ends(rows)[0]["io_missed"] is False
+
+
+@pytest.mark.skipif(not LINUX, reason="reads /proc, and only Linux opens a file per child")
+def test_a_program_that_cannot_be_started_leaves_no_account_open(rows, monkeypatch):
+    opened, plain = [], ultralog._open_child_io
+
+    def opens(pid):
+        opened.append(os.dup(null) if (fd := plain(pid)) is None else fd)       # it can be gone already
+        return opened[-1]
+    null = os.open(os.devnull, os.O_RDONLY)
+    monkeypatch.setattr(ultralog, "_open_child_io", opens)
+    with pytest.raises(FileNotFoundError):
+        subprocess.Popen(["/nowhere/invented"])
+    os.close(null)
+    fd, = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    row, = rows
+    assert (row["phase"], row["error"]) == ("spawn", "FileNotFoundError") and "io_missed" not in row
+
+
 @pytest.mark.skipif(not LINUX, reason="reads /proc: the account of a child somebody else waited for")
 def test_a_child_somebody_else_waited_for_leaves_nothing_open(rows):
     child = subprocess.Popen(["true"])
@@ -250,6 +285,61 @@ def test_a_child_names_the_work_that_started_it_and_its_operation(rows, tmp_path
     assert request_profile.current() is None
 
 
+@pytest.mark.parametrize("stopped_in", ["spawn", "exit"])
+def test_the_two_records_of_a_child_are_one_run_however_long_the_thread_was_stopped_in_one(tmp_path, monkeypatch, stopped_in):
+    """As a busy machine does it: after the time since the start was taken, and before the record's own moment."""
+    from backend import ultraindex
+
+    taken, elapsed = [], ultralog.elapsed
+
+    def then_stopped(start: float) -> float:
+        ms = elapsed(start)
+        taken.append(ms)
+        if stopped_in == ("spawn", "exit")[len(taken) - 1]:
+            time.sleep(0.05)
+        return ms
+
+    logs, path = tmp_path / "log", tmp_path / "analytics/index.duckdb"
+    with ultralog.Recorder(logs) as recorder, ultralog.configured(recorder):
+        monkeypatch.setattr(ultralog, "elapsed", then_stopped)
+        subprocess.run(python("raise SystemExit(3)"))
+    ultraindex.update(logs, path)
+    with ultraindex.reader(path) as db:
+        assert db.execute("SELECT spawn_ms, ms, exit_code FROM child_runs").fetchall() == [(*taken, 3)]
+
+
+@pytest.mark.parametrize("fold_below_ms", [0, 3_600_000])
+def test_a_child_started_in_a_stage_names_a_stage_that_has_a_record(rows, monkeypatch, fold_below_ms):
+    """However short the stage was: when the child starts, nobody knows yet that it will be. One without a child is
+    counted in the work around it, as ever."""
+    monkeypatch.setattr(request_profile, "FOLD_BELOW_MS", fold_below_ms)
+
+    def around() -> None:
+        """The invented name of a stage."""
+
+    def within() -> None:
+        """Another."""
+
+    def idle() -> None:
+        """A third, which starts nothing."""
+
+    @request_profile.start_job
+    def job() -> None:
+        subprocess.run(python("pass"), check=True)
+        with request_profile.stage(around):
+            with request_profile.stage(within):
+                subprocess.run(python("pass"), check=True)
+            with request_profile.stage(idle):
+                pass
+            subprocess.run(python("pass"), check=True)
+
+    job()
+    works = {row["work"]: row["owner"].rpartition(".")[2] for row in rows if row["kind"] == "work"}
+    assert [works[row["work"]] for row in ends(rows)] == ["job", "within", "around"]
+    assert [row["work"] for row in rows if row.get("phase") == "spawn"] == [row["work"] for row in ends(rows)]
+    assert ("idle" in works.values()) is (fold_below_ms == 0)
+
+
 @pytest.mark.parametrize("argv, operation", [
     (["tmux", "-L", "private", "-f", "kill-session", "list-panes", "-a"], "list-panes"),
     (["tmux", "-L", "private", "private-name"], "unknown"),
@@ -257,6 +347,28 @@ def test_a_child_names_the_work_that_started_it_and_its_operation(rows, tmp_path
 ])
 def test_a_tmux_call_is_named_by_its_command_only(argv, operation):
     assert ultralog._tmux_operation(argv) == operation
+
+
+@pytest.mark.skipif(not POSIX, reason="no tmux on Windows")
+def test_the_index_names_a_real_call_of_tmux_by_the_child_s_own_record(tmp_path, monkeypatch):
+    """Also one that failed and one that did not answer: it was stopped, and its record says by which signal."""
+    from backend import termlib, ultraindex
+
+    program = tmp_path / "tmux"
+    program.write_text("#!/bin/sh\ncase \"$*\" in *display-message*) exec sleep 60;; *has-session*) exit 1;; esac\n", encoding="utf-8")
+    program.chmod(0o755)
+    monkeypatch.setattr(termlib, "tmux_path", lambda: str(program))
+    logs, path = tmp_path / "log", tmp_path / "analytics/index.duckdb"
+    with ultralog.Recorder(logs) as recorder, ultralog.configured(recorder):
+        assert termlib.tmux_read(tmp_path, "list-panes", "-a", timeout=60).returncode == 0
+        assert termlib.tmux_read(tmp_path, "has-session", "-t", "private-name", timeout=60).returncode == 1
+        with pytest.raises(termlib.TmuxError):
+            termlib.tmux(tmp_path, "display-message", "private-text", running_only=True, timeout=0.5)
+    assert {row["kind"] for row in ultralog.read(logs)} == {"subprocess"}, "none of its own"
+    ultraindex.update(logs, path)
+    with ultraindex.reader(path) as db:
+        assert db.execute("SELECT operation, exit_code FROM child_runs WHERE executable='tmux' ORDER BY ended_at_us").fetchall() == [
+            ("list-panes", 0), ("has-session", 1), ("display-message", -9)]
 
 
 def test_the_flags_the_server_gives_tmux_do_not_hide_the_command(tmp_path, monkeypatch):

@@ -17,6 +17,7 @@ Design notes
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -39,7 +40,7 @@ from .csvio import csv_escape
 from .file_safety import given_path
 from . import chatstore, membership_fold, memberships
 from .data_root import home_data_root, named_data_root
-from .entities import ENTITIES, LEDGERS, Entity
+from .entities import ENTITIES, KNOWN_FILES, LEDGERS, Entity
 from .hookshared import BOARD_LANES_FILE
 
 log = logging.getLogger("sp.db")
@@ -338,6 +339,7 @@ class ProjectFolder:
     activity_csv: Path | None
     log_md: Path | None
     chats_root: Path | None
+    closed: bool = False   # it could not be opened: nothing is known of what it holds
 
     @classmethod
     def discover(cls, path: Path) -> "ProjectFolder":
@@ -550,6 +552,9 @@ class ViewStore:
         # recorded (kept, so a table not rebuilt still reports its damage).
         self._sigs: dict[str, tuple] = {}
         self._view_errors: dict[str, list[dict[str, str]]] = {}
+        # The project folders that could not be opened at the last look: each is logged once.
+        self._closed_projects: set[str] = set()
+        self._closed_lock = threading.Lock()
         # What the last session derivation was built from — see _chats_signature.
         self._chats_sig: tuple | None = None
         # chat path → (its stat and settings, its sessions); see _derive.
@@ -618,7 +623,6 @@ class ViewStore:
         # The areas those tables belong to; a rebuilt table moves its area's
         # stamp even when no mtime grew (see _rebuild_inner).
         self._built_areas: set[str] = set()
-        self._rebuild_timings: request_profile.RebuildTimings | None = None
         # The catalogue on disk (disk_catalogue.py): set by the server only,
         # told after each publication.
         self.disk_catalogue: Any = None
@@ -687,8 +691,23 @@ class ViewStore:
             return []
         out: list[ProjectFolder] = []
         for p in sorted(root.iterdir()):
-            if p.is_dir() and not p.name.startswith("."):
+            if not chatstore.is_project_name(p.name):
+                continue
+            try:
+                if not p.is_dir():
+                    continue
                 out.append(ProjectFolder.discover(p))
+            except PermissionError as exc:
+                # One closed folder must not stop the others. The project stays, with nothing in it to read.
+                out.append(ProjectFolder(p.name, p, None, None, None, None, None, closed=True))
+                with self._closed_lock:
+                    new = p.name not in self._closed_projects
+                    self._closed_projects.add(p.name)
+                if new:
+                    log.warning("project folder %s cannot be opened, its chats are left out until it can: %s", p.name, exc)
+            else:
+                with self._closed_lock:
+                    self._closed_projects.discard(p.name)
         return out
 
     # The files of a chat that session derivation reads. Not usage.jsonl or
@@ -699,9 +718,14 @@ class ViewStore:
 
     def _chat_entries(self, chat: Path, into: dict[str, tuple[tuple, tuple[str, float, int]]]) -> None:
         project, agent = chatstore.project_folder_of(chat), chat.name
-        for f in sorted(chat.glob("*")):
-            if f.name not in self._SIGNED_CHAT_FILES:
+        try:
+            names = os.listdir(chat)
+        except OSError:   # gone, or closed: it has nothing to read
+            return
+        for name in sorted(names):
+            if name not in self._SIGNED_CHAT_FILES:
                 continue
+            f = chat / name
             try:
                 st = f.stat()
             except OSError:
@@ -728,7 +752,7 @@ class ViewStore:
         else:
             entries = dict(self._sig_entries)
             for chat in partial:
-                if not chat.is_dir():
+                if not os.path.isdir(chat):   # also when its project was closed just now
                     raise _FullWalkNeeded()
                 inside = str(chat) + os.sep
                 for key in [k for k in entries if k.startswith(inside)]:
@@ -1048,6 +1072,17 @@ class ViewStore:
                 self._build_cv.notify_all()
             raise
 
+    @property
+    def published_revision(self) -> int:
+        """Grows with every publication: a write to the data that a table shows, or a rebuild that changed one."""
+        return self._published.revision
+
+    def chat_sizes(self) -> list[int] | None:
+        """The size of each chat's ``chat.md`` as the build behind the published tables found it. None before the
+        first one: nothing is walked for this."""
+        signed = self._chats_sig
+        return None if signed is None else [size for path, _, size in signed[0] if os.path.basename(path) == "chat.md"]
+
     def build_state(self) -> tuple[int, bool, float]:
         """Builds finished so far, whether one runs now, and when the last
         ended (``time.monotonic``): when the server may give memory back."""
@@ -1133,9 +1168,8 @@ class ViewStore:
     def _known_sources(self) -> dict[str, int]:
         """The files behind this build by name: those it was told of, the chats' that moved, and the CSV of a
         table that was made again. A name that is not the server's own is only counted."""
-        from .ultraindex_schema import KNOWN_FILES
         files = Counter(self._build_sources)
-        for view, csv in [*((ent.view, ent.csv) for ent in ENTITIES.values()), *((view, csv) for view, csv, _ in LEDGERS)]:
+        for view, csv in [*((ent.view, ent.csv) for ent in ENTITIES.values()), *((view, csv) for view, csv, _ in LEDGERS), ("scans", "scans.csv")]:
             if view in self._built and csv not in files:
                 files[csv] = 1
         known: Counter[str] = Counter()
@@ -1329,6 +1363,7 @@ class ViewStore:
             return None
         return before, prefix
 
+    @request_profile.staged
     def rebuild_tasks(self, appended: TaskAppend | None = None) -> None:
         """Publish the durable task files without joining the transcript rebuild."""
         if (read := self._read_request()) is not None:
@@ -1493,6 +1528,9 @@ class ViewStore:
         errors: list[dict[str, str]] = []
         partial = self._partial
         projects = self._discover_projects()
+        if partial is not None and any(p.closed for p in projects + self._published.projects) and (
+                {p.code for p in projects if p.closed} != {p.code for p in self._published.projects if p.closed}):
+            raise _FullWalkNeeded()   # the chats of a whole project came or went, and no event told of them
         # The mtime snapshot is taken before any table is staged, not after:
         # a write landing while a table is built must bump the next build's
         # stamp, not be folded into this one's while the table predates it
@@ -1627,7 +1665,7 @@ class ViewStore:
             try:
                 agents = (self._reload_agents(agents, partial) if partial is not None and agents is not None
                           else self._load_agents(projects))
-                with request_profile.rebuild_stage(self, "derive"):
+                with request_profile.stage(self._derive):
                     derived = self._derive(agents)
                 self._rederive = False
             except _FullWalkNeeded:
@@ -1639,7 +1677,7 @@ class ViewStore:
                 chats_sig = old_sig
         # The session tables are written again only from new derived rows.
         if derived is not None or "sessions" not in self._sigs:
-            with request_profile.rebuild_stage(self, "materialize"):
+            with request_profile.stage(self._materialize_sessions):
                 self._materialize_sessions(con, derived)
             self._note_build(chat_tables_reason=why)
             for table in self._DERIVED_TABLES:
@@ -1836,7 +1874,7 @@ class ViewStore:
             # A partial walk trusts the last build for the chats it was not
             # told about: no stat of their files (_build_once).
             if chat_path is not None and ((partial is not None and chat_path.parent not in partial
-                                           and str(chat_path) in self._chat_cache) or chat_path.exists()):
+                                           and str(chat_path) in self._chat_cache) or os.path.exists(chat_path)):
                 chats.append(
                     (str(a.get("project") or ""), str(a.get("agent_id") or ""), chat_path)
                 )
@@ -2378,7 +2416,7 @@ class ViewStore:
                 continue
             seen.add(folder)
             meta_path = folder / "meta.json"
-            obj = self._read_meta(meta_path) if meta_path.exists() else None
+            obj = self._read_meta(meta_path) if os.path.exists(meta_path) else None
             if obj is None:
                 raise _FullWalkNeeded()
             out.append(self._agent_of(obj, meta_path, chatstore.project_folder_of(folder)))
@@ -2465,7 +2503,9 @@ class ViewStore:
         """Read chat metadata from disk independently of any staged rebuild.
         One agent is read from the folders that carry its id. Every chat is
         read when none of them holds it, or when one does not say whose it
-        is: where case does not count, the folder may be another agent's."""
+        is: where case does not count, the folder may be another agent's.
+        Raises when one agent is asked for, is not found, and may be in a folder
+        that cannot be opened: who asks for one decides by the answer."""
         if chatstore.names_a_folder(agent):
             found = ((code, chat / "meta.json") for code, chat in
                      chatstore.folders_of(self.data_root, agent, has="meta.json") if not code.startswith("."))
@@ -2473,7 +2513,10 @@ class ViewStore:
                                                if (obj := self._read_meta(path)) is not None])
             if own:
                 return own
-        return self._load_agents(self._discover_projects(), agent=agent)
+        rows = self._load_agents(self._discover_projects(), agent=agent)
+        if agent and not rows and chatstore.may_have_chat(self.data_root, agent, unseen=True):
+            raise PermissionError(errno.EACCES, f"the chat of {agent} may be in a folder that cannot be opened")
+        return rows
 
     def agent_snapshot(self) -> list[dict[str, Any]]:
         """Read-only reference to the last published agent list."""

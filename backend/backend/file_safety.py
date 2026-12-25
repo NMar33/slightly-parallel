@@ -34,7 +34,7 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar, Union
@@ -636,7 +636,10 @@ def acquire_flock(
     profile = request_profile.counts.get()
     started = time.perf_counter() if profile is not None else 0
     holders = _FileHolders(started) if profile is not None and ultralog.enabled() else None
-    with hookshared.lock_file(p, mode=mode, timeout_s=timeout_s, poll_s=poll_s, on_wait=holders) as (fh, held):
+    # Around the lock: a wait can also end by an error, and then nothing is waited for either.
+    with holders or nullcontext(), hookshared.lock_file(p, mode=mode, timeout_s=timeout_s, poll_s=poll_s, on_wait=holders) as (fh, held):
+        if holders is not None:
+            holders.over()
         if profile is not None:
             ended = time.perf_counter()
             profile.charge("file_lock_wait_ms", (ended - started) * 1000)
@@ -660,12 +663,36 @@ class _FileHolders:
     def __init__(self, started: float) -> None:
         self.started = started
         self.seen: list[tuple[float, request_profile.FileHolder | None]] = []
+        self.waiting: request_profile.waiting_for | None = None
+        self.looked_again = False       # and the last one was still there
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, *_exc: object) -> None:
+        self.over()
+
+    def over(self) -> None:
+        """The wait is, however it ended. Whoever says it again changes nothing."""
+        waiting, self.waiting = self.waiting, None
+        if waiting is not None:
+            waiting.__exit__()
+
+    def last(self) -> tuple[str, str] | None:
+        """Asked by another thread, while the list is written."""
+        for _since, holder in self.seen[-1:]:
+            return None if holder is None else holder[0]
+        return None
 
     def __call__(self, lock: Any) -> None:
+        if self.waiting is None:
+            self.waiting = request_profile.waiting_for("file", self.last)
+            self.waiting.__enter__()
         now, mark = time.perf_counter(), hookshared.lock_holder(lock)
         # Named while it holds the lock: a work of this server can be gone when the wait is over.
         holder = None if mark is None else request_profile.holder_of_file(mark)
-        if self.seen and self.seen[-1][1] == holder:
+        self.looked_again = bool(self.seen) and self.seen[-1][1] == holder
+        if self.looked_again:
             return
         if mark is None:
             since = now if self.seen else self.started
@@ -681,8 +708,12 @@ class _FileHolders:
 
     def parts(self, ended: float) -> list[tuple[float, float, request_profile.FileHolder | None]]:
         seen = self.seen or [(self.started, None)]
+        # A holder takes its mark away just before the lock. Whoever looks between the two finds nobody, and the next
+        # try has the lock: that was the same holder still. By looks, not by time: a busy machine makes a sleep longer.
+        if len(seen) > 1 and seen[-1][1] is None and not self.looked_again:
+            seen = seen[:-1]
         ends = [since for since, _ in seen[1:]] + [ended]
-        return [(since, until, holder) for (since, holder), until in zip(seen, ends, strict=True)]
+        return [(since, until, holder) for (since, holder), until in zip(seen, ends)]
 
 
 def _lock_label(name: str) -> str:

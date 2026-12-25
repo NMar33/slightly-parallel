@@ -138,7 +138,6 @@ if sys.platform.startswith("linux"):
         class _ClosingInotifyBuffer(InotifyBuffer):
             def __init__(self, path: bytes, *, recursive: bool = False, event_mask: int | None = None) -> None:
                 BaseThread.__init__(self)
-                self.name = "sp-watch-read"
                 self._queue = DelayedQueue[InotifyEvent | tuple[InotifyEvent, InotifyEvent]](self.delay)
                 self._inotify = _ClosingInotify(path, recursive=recursive, event_mask=event_mask)
                 try:
@@ -178,7 +177,6 @@ if sys.platform.startswith("linux"):
             _inotify: InotifyBuffer | None = None  # until the start has made one
 
             def on_thread_start(self) -> None:
-                self.name = "sp-watch-emit"
                 path = os.fsencode(self.watch.path)
                 event_mask = self.get_event_mask_from_filter()
                 self._inotify = _ClosingInotifyBuffer(path, recursive=self.watch.is_recursive, event_mask=event_mask)
@@ -575,7 +573,12 @@ class Watcher:
         try:
             obs.schedule(self._handler, str(self.path), recursive=self.recursive, event_filter=CHANGE_EVENTS)
             obs.name = "sp-watch"
+            for emitter in obs.emitters:        # whichever kind this observer has
+                emitter.name = "sp-watch-emit"
             obs.start()
+            for thread in _observer_threads(obs):       # an inotify emitter makes its reader when it starts
+                if thread is not obs and thread not in obs.emitters:
+                    thread.name = "sp-watch-read"
         except BaseException:
             try:
                 _stop_observer(obs, _observer_threads(obs))

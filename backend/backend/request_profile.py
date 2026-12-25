@@ -29,39 +29,53 @@ task is in. A task made inside a work is a work too. A small one that ends befor
 that work does leaves no record: it is counted in its parent. A task made outside
 any work, the server's own loops and the web server's, shares one work with the
 others of its coroutine.
+
+A long work on a pool's thread, or on a thread of its own, can name its stages (``stage``): each is a work
+inside it, named by a function of this code. One that went well in less than ``FOLD_BELOW_MS`` leaves no
+record: what it used and waited for goes back to the work around it, to the last count.
+
+A work is in the log when it ends. One that does not end is told of meanwhile, in the
+``open_works`` records of the ultra-log's writer (``write_open_works``). The connection of a
+terminal (``_Connection``) is a work too, with ``ws`` records of its own.
 """
 from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import logging
 import os
 import threading
 import time
 import uuid
 import weakref
-from collections import deque
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import Context, ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 try:
     import resource
 except ImportError:     # Windows
     resource = None
 
-from . import hookshared, logbook, ultralog
+from . import hookshared, ultralog
 
+# file_safety imports this module, and the capture hooks import that one for an
+# agent's role: under Python 3.9 on macOS (tests/test_hook_python.py).
 if TYPE_CHECKING:
+    from typing import ParamSpec
+
     from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-    from .db import ViewStore
+    from .startphases import Counted
+
+    P = ParamSpec("P")
 
 KEY = "monitor.request_profile"
 NO_HANDLER = "(no handler)"
@@ -84,16 +98,39 @@ _IO_FIELDS = {
 # The CPU clock of one thread, readable from another. Not on macOS and Windows.
 _clock_of_thread = getattr(time, "pthread_getcpuclockid", None)
 _read_clock = getattr(time, "clock_gettime", None)
-ThreadKind = Literal["pool", "own", "loop"]
-#: A child task that used less CPU than this is counted in its parent.
+
+
+def thread_cpu_ms(tid: int) -> float | None:
+    """The same clock of a thread that never came here, by its kernel number. Linux only. None: it has ended.
+
+    ``pthread_getcpuclockid`` must not be asked for it: with a thread that has ended it reads freed memory, and only
+    the thread itself (``_Thread``) can be sure it has not. The kernel makes the clock's id of the number, as glibc
+    does, and refuses one that is gone."""
+    try:
+        return 1000 * time.clock_gettime(~tid << 3 | 6)
+    except OSError:
+        return None
+
+
+#: ``process``: a phase of the server's start, counted for all threads of the process (startphases.py).
+ThreadKind = Literal["pool", "own", "loop", "process"]
+#: A child task that used less CPU than this is counted in its parent, and so is a stage that took less time:
+#: one that waited long for the disk used little CPU, and is the one looked for.
 FOLD_BELOW_MS = 20
 #: How many of its waits a record tells one by one: the longest.
 WAITS_MAX = 16
 WaitKind = Literal["lock", "notify", "file"]
-WorkKind = Literal["request", "loop", "pool", "task", "rebuild", "start"]
+#: What a work can be waiting for at a moment. How long it waited for a child program is only in the child's record.
+# Written without ``|``: the capture hooks load this module under the Python their tool finds, and an older one joins no types so.
+WaitingKind = Literal[WaitKind, "child"]
+#: A work that has been going on for less is not told of in ``open_works``, which names the oldest.
+OPEN_WORKS_FROM_S = 5.0
+OPEN_WORKS_MAX = 32
+OPEN_WORKS_SCHEMA = 1
+WS_SCHEMA = 1
+WorkKind = Literal["request", "loop", "pool", "task", "rebuild", "start", "stage"]
 Result = Literal["ok", "error", "cancelled"]
 log = logging.getLogger("sp.profile")
-P = ParamSpec("P")
 T = TypeVar("T")
 
 
@@ -106,93 +143,6 @@ def _thread_cpu_resolution_ms() -> float:
     # GetThreadTimes reports 100 ns units, with a default accounting tick of 15.625 ms.
     resolution = clock.resolution * 1000
     return max(resolution, 15.625) if clock.implementation == "GetThreadTimes()" else resolution
-
-
-def _duration_fields(
-    start: float | None, end: float | None, cpu_ms: float | None, resolution_ms: float,
-) -> dict[str, float | None]:
-    if start is None or end is None:
-        return {"wall_ms": None, "thread_cpu_ms": None}
-    wall_ms = 1000 * (end - start)
-    return {"wall_ms": round(wall_ms, 3), "thread_cpu_ms": cpu_ms if wall_ms >= resolution_ms else None}
-
-
-@dataclass(frozen=True)
-class WorkerTimings:
-    queued: float
-    entered: float | None = None
-    returned: float | None = None
-    resumed: float | None = None
-    loop_ready: float | None = None
-    cpu_ms: float | None = None
-
-    def fields(self, start: float, resolution_ms: float) -> dict[str, float | None]:
-        return {"queued_ms": _ms(start, self.queued), "entered_ms": _ms(start, self.entered),
-                "returned_ms": _ms(start, self.returned), "resumed_ms": _ms(start, self.resumed),
-                "loop_ready_delay_ms": _ms(self.queued, self.loop_ready),
-                **_duration_fields(self.entered, self.returned, self.cpu_ms, resolution_ms)}
-
-
-@dataclass(frozen=True)
-class RebuildStage:
-    name: str
-    started: float
-    ended: float | None = None
-    cpu_ms: float | None = None
-
-
-class RebuildTimings:
-    """Keep only recent stages of this store's single serialized rebuild."""
-
-    def __init__(self) -> None:
-        self.lock = Lock()
-        self.recent: deque[RebuildStage] = deque(maxlen=16)
-        self.active: RebuildStage | None = None
-
-    def overlapping(self, start: float, end: float, resolution_ms: float) -> list[dict[str, str | float | None]]:
-        with self.lock:
-            stages = (*self.recent, self.active)
-        rows = []
-        for stage in stages:
-            if stage is None or stage.started > end or (stage.ended is not None and stage.ended < start):
-                continue
-            finished = stage.ended if stage.ended is not None and stage.ended <= end else None
-            rows.append({"stage": stage.name, "started_ms": _ms(start, stage.started),
-                         "finished_ms": _ms(start, finished),
-                         **_duration_fields(stage.started, finished, stage.cpu_ms, resolution_ms)})
-        return rows
-
-
-@contextmanager
-def rebuild_stage(store: ViewStore, name: str):
-    if not ultralog.enabled():
-        yield
-        return
-    timings = store._rebuild_timings
-    if timings is None:
-        timings = store._rebuild_timings = RebuildTimings()
-    start, cpu = time.perf_counter(), time.thread_time()
-    with timings.lock:
-        timings.active = RebuildStage(name, start)
-    try:
-        yield
-    finally:
-        finished = None
-        if ultralog.enabled():
-            cpu_ms = _ms(cpu, time.thread_time())
-            finished = RebuildStage(name, start, time.perf_counter(), cpu_ms)
-        with timings.lock:
-            if finished is not None:
-                timings.recent.append(finished)
-            timings.active = None
-
-
-@dataclass
-class TerminalTimings:
-    agent_links_ms: float = 0
-    pid_walk_ms: float = 0
-    full_map_attempts: int = 0
-    in_pid_walk: bool = False
 
 
 @dataclass
@@ -209,20 +159,41 @@ class _Slices:
 
 
 class _Reading:
-    """What the kernel had counted for one thread at one moment. A counter that could not be read is not in it."""
-    __slots__ = ("values", "schedstat_size", "io_size")
+    """What the kernel had counted for one thread, or the process, at one moment. A counter that could not be read is
+    not in it. The sizes are of what the reading itself read: before its ``io`` (``schedstat``), that, and after it."""
+    __slots__ = ("values", "ahead_size", "io_size", "behind_size")
 
-    def __init__(self, values: dict[str, float], schedstat_size: int, io_size: int) -> None:
-        self.values, self.schedstat_size, self.io_size = values, schedstat_size, io_size
+    def __init__(self, values: dict[str, float], ahead_size: int, io_size: int, behind_size: int = 0) -> None:
+        self.values, self.ahead_size, self.io_size, self.behind_size = values, ahead_size, io_size, behind_size
 
     def since(self, before: _Reading) -> dict[str, float]:
-        """What was counted between two readings, without the readings themselves: the kernel counts the
-        first one's ``io`` after answering it, and the second one's ``schedstat`` before its ``io``."""
+        """What was counted between two readings, without the readings themselves: the kernel counts the first one's
+        ``io`` after answering it, so with what that one read behind it, and what the second one read ahead of its own."""
         spent = {name: value - before.values[name] for name, value in self.values.items() if name in before.values}
         if "read_calls_count" in spent:
-            spent["read_calls_count"] = max(0, spent["read_calls_count"] - 1 - bool(self.schedstat_size))
-            spent["read_logical_bytes"] = max(0, spent["read_logical_bytes"] - before.io_size - self.schedstat_size)
+            spent["read_calls_count"] = max(0, spent["read_calls_count"] - 1 - bool(before.behind_size) - bool(self.ahead_size))
+            spent["read_logical_bytes"] = max(0, spent["read_logical_bytes"] - before.io_size - before.behind_size - self.ahead_size)
         return spent
+
+
+def _io_counts(text: bytes) -> dict[str, int]:
+    """The kernel's ``io`` of a thread or a process, as a record names it."""
+    lines = (line.partition(b": ") for line in text.splitlines())
+    return {_IO_FIELDS[name]: int(value) for name, _, value in lines if name in _IO_FIELDS}
+
+
+def _usage_counts(used: Any) -> dict[str, int]:
+    """Of what ``getrusage`` says, the switches and the faults."""
+    return {"vol_switches_count": used.ru_nvcsw, "invol_switches_count": used.ru_nivcsw,
+            "minor_faults_count": used.ru_minflt, "major_faults_count": used.ru_majflt}
+
+
+def readings(process: Counted, thread: Counted) -> tuple[_Reading, _Reading]:
+    """Of the whole process and of one thread, which took them in this order: each has read the other's ``io`` too."""
+    def reading(of: Counted, ahead_size: int, behind_size: int) -> _Reading:
+        values = {"cpu_ms": 1000 * of.cpu_s, **_io_counts(of.io), **(_usage_counts(of.usage) if of.usage is not None else {})}
+        return _Reading(values, ahead_size, len(of.io), behind_size)
+    return reading(process, 0, len(thread.io)), reading(thread, len(process.io), 0)
 
 
 def _close(files: tuple[int | None, ...]) -> None:
@@ -243,9 +214,11 @@ class _Thread:
         self.lock = Lock()              # its own thread moves on while the writer's looks
         self.work: Counts | None = None
         self.last: _Reading | None = None
+        self.in_work_ms = 0.0           # the CPU of all works on this thread, to the last boundary
         self.clock = _clock_of_thread(threading.get_ident()) if _clock_of_thread is not None else None
         self.schedstat, self.io = self._open("schedstat"), self._open("io")
         weakref.finalize(self, _close, (self.schedstat, self.io)).atexit = False
+        self.tid = _enroll(self)
 
     @staticmethod
     def _open(name: str) -> int | None:
@@ -276,14 +249,9 @@ class _Thread:
         schedstat, io = self._text(self.schedstat), self._text(self.io)
         if schedstat:
             values["runq_ms"] = int(schedstat.split()[1]) / 1e6
-        for line in io.splitlines():
-            name, _, value = line.partition(b": ")
-            if name in _IO_FIELDS:
-                values[_IO_FIELDS[name]] = int(value)
+        values.update(_io_counts(io))
         if here and resource is not None and hasattr(resource, "RUSAGE_THREAD"):
-            used = resource.getrusage(resource.RUSAGE_THREAD)
-            values.update(vol_switches_count=used.ru_nvcsw, invol_switches_count=used.ru_nivcsw,
-                          minor_faults_count=used.ru_minflt, major_faults_count=used.ru_majflt)
+            values.update(_usage_counts(resource.getrusage(resource.RUSAGE_THREAD)))
         return _Reading(values, len(schedstat) if here else 0, len(io))
 
     def switch(self, to: Counts | None) -> Counts | None:
@@ -291,7 +259,9 @@ class _Thread:
         with self.lock:
             now, was = self.read(here=True), self.work
             if was is not None and self.last is not None:
-                was.add_used(now.since(self.last))
+                spent = now.since(self.last)
+                was.add_used(spent)
+                self.in_work_ms += spent.get("cpu_ms", 0)
             self.work, self.last = to, now if to is not None else None
         return was
 
@@ -304,8 +274,26 @@ class _Thread:
                     used[name] = used.get(name, 0) + value
         return used
 
+    def in_work(self, cpu_ms: float) -> float:
+        """From any thread, at this reading of the thread's CPU clock: how much of it was spent in works."""
+        with self.lock:
+            going_on = cpu_ms - self.last.values["cpu_ms"] if self.work is not None and self.last is not None else 0
+            return self.in_work_ms + max(0.0, going_on)
+
 
 _threads = threading.local()
+#: What every thread that was in a work is measured with: for the snapshot of the server (snapshots.py).
+_measured: weakref.WeakValueDictionary[int, _Thread | _LoopThread] = weakref.WeakValueDictionary()
+
+
+def _enroll(held: _Thread | _LoopThread) -> int:
+    """On the thread itself. Returns the kernel's number of it."""
+    _measured[id(held)] = held
+    return threading.get_native_id()
+
+
+def measured_threads() -> list[_Thread | _LoopThread]:
+    return [held for ref in _measured.valuerefs() if (held := ref()) is not None]
 
 
 class _LoopThread:
@@ -320,14 +308,24 @@ class _LoopThread:
         self.factory: _TaskFactory | None = None            # the one in use: steps are measured for it
         # Windows counts in ticks longer than a step: that says nothing about whose the time was.
         self.counts_cpu = _thread_cpu_resolution_ms() < 1
+        self.in_work_ms = 0.0                               # the CPU of all works here, to the last switch
+        self.steps = 0
+        self.tid = _enroll(self)
 
     def switch(self, to: Counts | None) -> Counts | None:
         """The CPU since the last switch goes to the work it was in. Returns that work."""
-        now, was = time.thread_time(), self.work
-        if was is not None and self.counts_cpu:
-            was.used["cpu_ms"] += 1000 * (now - self.since)
+        now, was, since = time.thread_time(), self.work, self.since
         self.work, self.since = to, now
+        if was is not None and "cpu_ms" in was.used:    # as it was when the work began to be counted here
+            spent = 1000 * (now - since)
+            was.used["cpu_ms"] += spent
+            self.in_work_ms += spent        # after ``since``: whoever reads both beside us never has a step twice
         return was
+
+    def in_work(self, cpu_ms: float) -> float:
+        """As ``_Thread.in_work``, without a lock: a step that ends meanwhile can be missing, until the next look."""
+        total, work, since = self.in_work_ms, self.work, self.since
+        return total + max(0.0, cpu_ms - 1000 * since) if work is not None else total
 
     def will_count(self, work: Counts, *, steps: int = 0) -> None:
         """This work will be counted here. Before anybody else knows it."""
@@ -362,13 +360,14 @@ class _Origin:
 
     @classmethod
     def of(cls, sealed: Counts) -> _Origin:
+        sealed = sealed.standing()
         if sealed.slices is not None and sealed.slices.charged_at is not None:
             # Itself a work of pool jobs, closed for its silence, and a job goes on: they outlived the same one.
             return cls(sealed.parent_work, sealed.root_work, sealed.owner)
         return cls(sealed.work, sealed.root_work or sealed.work, sealed.owner)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _Wait:
     """A part of the time a work waited, and the one it waited for: its ``work`` and ``owner``, where known."""
     kind: WaitKind
@@ -397,8 +396,6 @@ class Counts:
     view_wait_ms: float = 0
     view_hold_ms: float = 0
     file_lock_wait_ms: float = 0
-    terminal: TerminalTimings | None = None
-    worker: WorkerTimings | None = None
     work: str = ""
     work_kind: WorkKind = "request"
     owner: str = NO_HANDLER
@@ -415,15 +412,21 @@ class Counts:
     used: dict[str, float] = field(default_factory=dict)
     thread: _Thread | None = None
     thread_kind: ThreadKind | None = None
-    #: A request's pool job: what it is charged with is the request's.
+    #: A request's pool job, whose charges are the request's, or a stage, whose charges are those of the work around it.
     charges_request: bool = False
     #: What runs a task's work. A task can be thrown away without an end.
     task: weakref.ref[_Stepped] | None = None
-    #: The tasks of one coroutine that belong to no work: it has no end, and is silent while they are.
+    #: One for all tasks of a coroutine that belong to no work: silent while they are.
     shared: bool = False
     recorded_children: bool = False
     #: Another work's record names it: it has to have one of its own.
     named: bool = False
+    #: The work it was counted in, instead of a record of its own.
+    folded_into: Counts | None = None
+    #: Has no end of its own, as those that are ``shared``, or goes on for as long as a terminal does: that it is old says nothing.
+    lasting: bool = False
+    #: What the code that runs in it waits for at this moment, and who can say whom that is.
+    waiting: tuple[WaitingKind, Callable[[], tuple[str, str] | None] | None] | None = None
     #: An open request's: the function that answers it is found on the way.
     scope: Scope | None = None
     waited_ms: dict[WaitKind, float] = field(default_factory=lambda: {"lock": 0.0, "notify": 0.0, "file": 0.0})
@@ -515,6 +518,30 @@ class Counts:
             fields["cause_work"] = self.cause_work
         return fields
 
+    def still_open(self, now: float) -> dict[str, Any] | None:
+        """What an ``open_works`` record says of it, on the writer's thread. None: it has ended meanwhile."""
+        who = named(self)       # so it gets a record when it ends, and is not counted in its parent
+        with self.lock:
+            if self.sealed or who is None:
+                return None
+        fields: dict[str, Any] = {"work": who[0], "owner": who[1], "work_kind": self.work_kind, "age_ms": round(1000 * self.age(now))}
+        if self.thread_kind is not None:
+            fields["thread_kind"] = self.thread_kind
+        # Another thread's CPU can be read by its clock. On the event loop only what the steps before this one used is known.
+        thread, waiting = self.thread, self.waiting
+        if thread is not None and thread.clock is not None and (cpu_ms := thread.used_by(self).get("cpu_ms")) is not None:
+            fields["cpu_ms"] = round(cpu_ms, 3)
+        kind, holder = waiting or ("none", None)
+        fields["waiting_kind"] = kind
+        if holder is not None and (whom := holder()) is not None and whom[0]:
+            fields["waiting_on_work"] = whom[0]
+        return fields
+
+    def age(self, now: float) -> float:
+        """How long it has been going on. Pool jobs that outlived a request: until the last sign of one."""
+        silent = self.slices is not None and self.slices.charged_at is not None
+        return (self.slices.charged_at if silent else now) - self.started
+
     def note(self, **facts: Any) -> None:
         """Say more of this work in the records it writes from now on."""
         with self.lock:
@@ -534,9 +561,17 @@ class Counts:
         _child_recorded(parent)
         return fields
 
+    def standing(self) -> Counts:
+        """This work, or the one it was counted in: a record of that one there will be."""
+        work = self
+        while work.folded_into is not None:
+            work = work.folded_into
+        return work
+
     def fold(self) -> bool:
-        """Count a small task that is over in the work it was made in, instead of a record. Not when a record
-        names it, its own slice, a child's or that of a work that waited for it, nor when its parent is measured on another thread."""
+        """Count a small work that is over in the one it was made in, instead of a record. Not when a record
+        names it, its own slice, a child's or that of a work that waited for it. The caller knows that it is
+        small and that its parent is measured on this thread."""
         parent = self.parent
         if parent is None:
             return False
@@ -545,10 +580,12 @@ class Counts:
         with parent.lock, self.lock:
             used = self.used
             if (self.sealed or self.named or self.recorded_children or self.children_open or self.slices is None or self.slices.count
-                    or used.get("cpu_ms", 0) >= FOLD_BELOW_MS or parent.sealed or parent.thread_kind != "loop"):
+                    or parent.sealed):
                 return False
             parent.children_open -= 1
-            parent.add_used({**used, "folded_tasks_count": 1 + used.get("folded_tasks_count", 0)})
+            parent.add_used(used)
+            if self.work_kind == "task":
+                parent.add_used({"folded_tasks_count": 1})
             for name in _CHARGED:
                 setattr(parent, name, getattr(parent, name) + getattr(self, name))
             for kind, ms in self.waited_ms.items():
@@ -556,7 +593,7 @@ class Counts:
             for wait in self.waits:
                 parent._keep(wait)
             parent.waits_cut += self.waits_cut
-            self.sealed, self.parent = True, None
+            self.sealed, self.parent, self.folded_into = True, None, parent
         return True
 
     def write_slice(self, now: float, *, last: bool) -> bool:
@@ -605,10 +642,6 @@ class Counts:
                              **self.identity(result, partial=partial, slice=slices.count))
         slices.written, slices.count = {**slices.written, **now}, slices.count + 1
 
-    def observe_terminal_display(self) -> None:
-        if ultralog.trace_id.get():
-            self.terminal = TerminalTimings()
-
 
 def _child_recorded(parent: Counts | None) -> None:
     """A work inside this one is over and has a record that names it. The caller holds no work's lock."""
@@ -624,8 +657,8 @@ counts: ContextVar[Counts | None] = ContextVar("request_counts", default=None)
 # The work of the pool job or task this code runs in, where ``counts`` stays the request's.
 _inner: ContextVar[Counts | None] = ContextVar("inner_work", default=None)
 
-# The works that write ``work`` records and have not ended, and by the sealed work those of the pool jobs that
-# outlived it. The writer's thread sees a work from the moment it is here: it is put in complete.
+# The works that have not ended, requests too, and by the sealed work those of the pool jobs that outlived it.
+# The writer's thread sees a work from the moment it is here: it is put in complete.
 _long: dict[str, Counts] = {}
 _long_pool: dict[str, Counts] = {}
 _long_lock = Lock()
@@ -633,16 +666,24 @@ _long_lock = Lock()
 
 def innermost(context: Context | None = None) -> Counts | None:
     if context is None:
-        return _inner.get() or counts.get()
-    return context.get(_inner) or context.get(counts)
+        work = _inner.get() or counts.get()
+    else:
+        work = context.get(_inner) or context.get(counts)
+    return work.standing() if work is not None else None
 
 
 def named(work: Counts | None) -> tuple[str, str] | None:
     """How another work's record names this one, which from now on has to have a record itself."""
     if work is None or not work.work:
         return None
-    work.named = True
-    handler = work.scope.get("endpoint") if work.scope is not None else None
+    while True:
+        with work.lock:         # it is folded before this or not at all
+            if work.folded_into is None:
+                work.named = True
+                break
+        work = work.standing()
+    scope = work.scope          # gone as soon as the request is over, and this can be another thread
+    handler = scope.get("endpoint") if scope is not None else None
     return work.work, work.owner if handler is None else ultralog.function_name(handler)
 
 
@@ -662,7 +703,7 @@ ultralog.work_id = _file_taken
 
 
 #: How a record names who holds a lock file: the work and its owner, or the kind of the other process and its number.
-FileHolder = tuple[tuple[str, str], int | None]
+FileHolder = tuple[tuple[str, str], "int | None"]
 
 
 def holder_of_file(mark: hookshared.LockMark) -> FileHolder:
@@ -678,6 +719,24 @@ def waited(kind: WaitKind, resource: str, started: float, ended: float, holder: 
         work.waited(_Wait(kind, resource, started, ended, holder, pid))
 
 
+class waiting_for:
+    """While the code here waits: what for, and who can say which work that is. For ``open_works``.
+    Inside another wait of the same work, the outer one is there again when this one is over."""
+    __slots__ = ("wait", "work", "outer")
+
+    def __init__(self, kind: WaitingKind, holder: Callable[[], tuple[str, str] | None] | None = None) -> None:
+        self.wait = kind, holder
+
+    def __enter__(self) -> None:
+        self.work = innermost() if ultralog.enabled() else None
+        if self.work is not None:
+            self.outer, self.work.waiting = self.work.waiting, self.wait
+
+    def __exit__(self, *_exc: object) -> None:
+        if self.work is not None:
+            self.work.waiting = self.outer
+
+
 def _is_open_request(work: Counts | None) -> bool:
     """Whose pool jobs and tasks are charged to it, and not to works of their own."""
     return work is not None and work.work_kind == "request" and not work.sealed
@@ -687,6 +746,14 @@ def current() -> Counts | None:
     """The work this code is in: never a sealed one."""
     work = counts.get()
     return _outlived(work) if work is not None and work.sealed else work
+
+
+def starter() -> Counts | None:
+    """The work that a child program started here belongs to: the stage this code is in, else as for the counters, so
+    that a job of a request starts it for the request. Not simply ``innermost``: that is the pool job there, and the
+    children of one request would be scattered over its jobs."""
+    work = innermost()
+    return work if work is not None and work.work_kind == "stage" and not work.sealed else current()
 
 
 def asked_by() -> str:
@@ -726,19 +793,24 @@ class current_work:
         return work
 
     def __exit__(self, _kind: object, exc: BaseException | None, _where: object) -> None:
+        work = self.work
         self.thread.switch(self.was)
-        self.work.thread = None
+        work.thread = None
         _inner.reset(self.in_pool)
         if self.found is not None:
             counts.reset(self.found)
-        _end_long(self.work, _result_of(exc))
+        small = (work.work_kind == "stage" and self.was is work.parent
+                 and 1000 * (time.perf_counter() - work.started) < FOLD_BELOW_MS)
+        _end_long(work, _result_of(exc), small=small)
 
     def cut_off(self) -> None:
         _end_long(self.work, "cancelled")
 
 
-def _end_long(work: Counts, result: Result) -> None:
-    work.seal(result)
+def _end_long(work: Counts, result: Result, *, small: bool = False) -> None:
+    """A ``small`` one that went well is counted in its parent where it can be."""
+    if not (small and result == "ok" and work.fold()):
+        work.seal(result)
     with _long_lock:
         _long.pop(work.work, None)
 
@@ -750,9 +822,35 @@ def start_job(fn: Callable[P, T]) -> Callable[P, T]:
     @wraps(fn)
     def run(*args: P.args, **kwargs: P.kwargs) -> T:
         recorder = ultralog.current_recorder()
-        if recorder is None:
-            return fn(*args, **kwargs)
+        if recorder is None or (around := innermost()) is not None and (around.work_kind, around.owner) == ("start", owner):
+            return fn(*args, **kwargs)      # or it is the phase of the start that is named after it (startphases.py)
         with current_work(Counts.begin("start", owner, recorder)):
+            return fn(*args, **kwargs)
+    return run
+
+
+_NO_STAGE = nullcontext()
+
+
+def stage(fn: Callable[..., Any]) -> AbstractContextManager[object]:
+    """``with stage(fn): fn(…)`` makes this part of a long work a work inside it, with the name of ``fn``: its
+    own CPU, reading, writing and waits. Only the name of ``fn`` is taken, so a record never holds one of the user's.
+
+    Nothing where no work is running, and on an event loop's thread: there the kernel's counters are those of
+    all works that take turns, so the part stays in the work it is in."""
+    recorder = ultralog.current_recorder()
+    if recorder is None or asyncio._get_running_loop() is not None or (around := innermost()) is None or not around.work:
+        return _NO_STAGE
+    work = Counts.begin("stage", ultralog.function_name(fn), recorder)
+    work.charges_request = True
+    return current_work(work)
+
+
+def staged(fn: Callable[P, T]) -> Callable[P, T]:
+    """Every call of this function is a ``stage`` of the work it is called in."""
+    @wraps(fn)
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        with stage(fn):
             return fn(*args, **kwargs)
     return run
 
@@ -791,7 +889,26 @@ def _task_owner(task: asyncio.Task[Any]) -> str:
     return _coroutine_name(task.get_coro())
 
 
+#: How far a name is looked for under anyio's own coroutine: it has an end whatever it is given.
+ANYIO_STEPS_MAX = 4
+
+
+def _inside_anyio(coro: Any) -> Any:
+    """The coroutine a task group of anyio was given, of the one of its own that it made a task of; None for any other.
+    Only anyio's frame is looked into."""
+    frame = getattr(coro, "cr_frame", None)
+    if frame is None or getattr(coro, "__qualname__", "") != "TaskHandle._run_coro" or not str(frame.f_globals.get("__name__")).startswith("anyio."):
+        return None
+    inner = getattr(frame.f_locals.get("self"), "_coro", None)
+    return inner if inspect.iscoroutine(inner) else None
+
+
 def _coroutine_name(coro: Any) -> str:
+    for _ in range(ANYIO_STEPS_MAX):
+        inner = _inside_anyio(coro)
+        if inner is None:
+            break
+        coro = inner
     frame = getattr(coro, "cr_frame", None)
     module = frame.f_globals.get("__name__") if frame is not None else type(coro).__module__
     return f"{module}:{getattr(coro, '__qualname__', type(coro).__qualname__)}"
@@ -820,6 +937,22 @@ def write_slices(recorder: ultralog.Recorder, last: bool) -> None:
 
 
 ultralog.write_slices = write_slices
+
+
+def write_open_works(recorder: ultralog.Recorder) -> None:
+    """Called by the ultra-log's writer every few seconds: the works that are still going on, the oldest first.
+    Without those that have no end (``lasting``): they would be the oldest for ever, and hide the rest."""
+    now = time.perf_counter()
+    with _long_lock:
+        works = [work for work in _long.values() if not (work.lasting or work.sealed)
+                 and (work.slices is None or work.slices.recorder is recorder) and work.age(now) >= OPEN_WORKS_FROM_S]
+    works.sort(key=lambda work: work.age(now), reverse=True)
+    told = [fields for work in works[:OPEN_WORKS_MAX] if (fields := work.still_open(now)) is not None]
+    if told:
+        recorder.emit("open_works", schema=OPEN_WORKS_SCHEMA, works=told, works_cut_count=max(0, len(works) - OPEN_WORKS_MAX))
+
+
+ultralog.write_open_works = write_open_works
 
 
 class _Stepped(Coroutine[Any, Any, Any]):
@@ -865,6 +998,7 @@ class _Stepped(Coroutine[Any, Any, Any]):
         if self.fresh:
             self._enter()
         self.work.used["steps_count"] += 1
+        thread.steps += 1
         was, stepping, thread.stepping = thread.switch(self.work), thread.stepping, True
         try:
             sent = go_on(*value)
@@ -902,12 +1036,9 @@ class _Stepped(Coroutine[Any, Any, Any]):
         work = self.own
         if work is None or work.sealed:
             return
-        result = _result_of(None if isinstance(exc, StopIteration) else exc)
-        if result == "ok" and work.fold():
-            with _long_lock:
-                _long.pop(work.work, None)
-        else:
-            _end_long(work, result)
+        parent = work.parent
+        small = parent is not None and parent.thread_kind == "loop" and work.used.get("cpu_ms", 0) < FOLD_BELOW_MS
+        _end_long(work, _result_of(None if isinstance(exc, StopIteration) else exc), small=small)
 
 
 class _TaskFactory:
@@ -916,7 +1047,7 @@ class _TaskFactory:
     def __init__(self, loop: asyncio.AbstractEventLoop, recorder: ultralog.Recorder) -> None:
         self.before, self.recorder = loop.get_task_factory(), recorder
         self.thread = _loop_thread()
-        self.thread.factory = self
+        self.thread.factory, self.thread.counts_cpu = self, _thread_cpu_resolution_ms() < 1
         self.shared: dict[str, Counts] = {}
 
     def __call__(self, loop: asyncio.AbstractEventLoop, coro: Any, **options: Any) -> Any:
@@ -947,11 +1078,16 @@ class _TaskFactory:
         work = self.shared.get(name)
         if work is None:
             work = self.shared[name] = Counts.begin("task", name, self.recorder, context=Context())
-            work.shared = True
+            work.shared = work.lasting = True
             self.thread.will_count(work)
             with _long_lock:
                 _long[work.work] = work
         return work
+
+
+def detached_task(coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    """A task that is no part of the work this code runs in, and does not end with it."""
+    return asyncio.create_task(coro, context=Context())
 
 
 _task_factories: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _TaskFactory] = weakref.WeakKeyDictionary()
@@ -972,6 +1108,9 @@ def ultra_log_switched() -> None:
             loop.call_soon_threadsafe(_follow_on, loop)
         except RuntimeError:        # closed
             pass
+
+
+ultralog.switched = ultra_log_switched
 
 
 def _follow_on(loop: asyncio.AbstractEventLoop) -> None:
@@ -1081,6 +1220,7 @@ class WorkPool(ThreadPoolExecutor):
                 ending.add_done_callback(lambda done: whole.cut_off() if done.cancelled() else None)
         if recorder is not None:
             whole = self._whole = current_work(Counts.begin("pool", self._owner, recorder))
+            whole.work.lasting = True
             try:
                 super().submit(self._begin, whole)
             except RuntimeError:
@@ -1152,83 +1292,6 @@ async def _run_sync(func: Callable[..., Any], *args: Any, **options: Any) -> Any
         job.drop()
 
 
-async def timed_worker(fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
-    # Capture hooks import this module through file_safety without server dependencies.
-    from starlette.concurrency import run_in_threadpool
-
-    profile = counts.get() if ultralog.trace_id.get() and ultralog.enabled() else None
-    if profile is None or profile.sealed:
-        return await run_in_threadpool(fn, *args, **kwargs)
-    queued = time.perf_counter()
-    loop_ready_at: float | None = None
-    entered: float | None = None
-    completion: tuple[float, float | None] | None = None
-
-    def loop_ready() -> None:
-        # Measure one event-loop turn at queue entry.
-        nonlocal loop_ready_at
-        if ultralog.enabled():
-            loop_ready_at = time.perf_counter()
-
-    @wraps(fn)
-    def run() -> T:
-        nonlocal entered, completion
-        if not ultralog.enabled():
-            return fn(*args, **kwargs)
-        entered, cpu = time.perf_counter(), time.thread_time()
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            if ultralog.enabled():
-                cpu_ms = _ms(cpu, time.thread_time())
-                completion = (time.perf_counter(), cpu_ms)
-
-    callback = asyncio.get_running_loop().call_soon(loop_ready)
-    try:
-        return await run_in_threadpool(run)
-    finally:
-        if ultralog.enabled():
-            # Cancellation can leave a worker running. Only publish what
-            # it had reported when the request resumed.
-            resumed = time.perf_counter()
-            started, done = entered, completion
-            returned, cpu_ms = done if done is not None and done[0] <= resumed else (None, None)
-            if started is not None and started > resumed:
-                started = None
-            if not profile.sealed:
-                profile.worker = WorkerTimings(queued, started, returned, resumed, loop_ready_at, cpu_ms)
-        callback.cancel()
-
-
-def terminal_timings() -> TerminalTimings | None:
-    profile = counts.get()
-    return profile.terminal if profile is not None and not profile.sealed else None
-
-
-def terminal_stage(stage: Literal["agent_links", "pid_walk"]):
-    def decorate(fn):
-        @wraps(fn)
-        def timed(*args, **kwargs):
-            timing = terminal_timings()
-            is_pid = stage == "pid_walk"
-            if timing is None or (is_pid and timing.in_pid_walk):
-                return fn(*args, **kwargs)
-            start = time.perf_counter()
-            if is_pid:
-                timing.in_pid_walk = True
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                ms = 1000 * (time.perf_counter() - start)
-                if is_pid:
-                    timing.pid_walk_ms += ms
-                    timing.in_pid_walk = False
-                else:
-                    timing.agent_links_ms += ms
-        return timed
-    return decorate
-
-
 @contextmanager
 def view_lock(lock):
     """Hold a lock of the views. How long is counted once, for the outermost this thread holds in the same
@@ -1245,6 +1308,112 @@ def view_lock(lock):
         finally:
             _threads.views_of = outer
             profile.charge("view_hold_ms", (time.perf_counter() - acquired) * 1000)
+
+
+@contextmanager
+def _over_steps(work: Counts):
+    """Run code that awaits in this work: its CPU is that of the steps it takes on the event loop. The writer's
+    thread knows the work meanwhile."""
+    token = counts.set(work)
+    steps, before = _loop_thread() if work.work else None, None
+    if steps is not None and steps.stepping:        # else its task was made before the ultra-log was switched on
+        steps.will_count(work, steps=1)         # the one it begins in
+        before = steps.switch(work)
+    if work.work:
+        with _long_lock:
+            _long[work.work] = work
+    try:
+        yield
+    finally:
+        if work.work:
+            with _long_lock:
+                _long.pop(work.work, None)
+        counts.reset(token)
+        if steps is not None and steps.work is work:
+            steps.switch(before)
+
+
+class _Connection:
+    """A WebSocket, a terminal's: a work for as long as it lasts, and a ``ws`` record when it is accepted, when the
+    first output of the terminal has gone to the page, and when it closes. Times are from the page's asking for it.
+    Of its address only the route's template is told: the rest names the terminal."""
+
+    def __init__(self, recorder: ultralog.Recorder, scope: Scope, receive: Receive, send: Send) -> None:
+        self.recorder, self.scope, self.plain_receive, self.plain_send = recorder, scope, receive, send
+        self.work = Counts.begin("task", NO_HANDLER, recorder)
+        self.work.lasting = True
+        self.accepted = False
+        self.frames_in = self.bytes_in = self.frames_out = self.bytes_out = 0
+        self.known: dict[str, Any] = {}         # what not every connection has: it is absent then
+        # The web server's end of the connection, where it is one that shows how much waits to be sent.
+        self.queued: Callable[[], int] | None = getattr(
+            getattr(getattr(send, "__self__", None), "transport", None), "get_write_buffer_size", None)
+
+    async def run(self, app: ASGIApp) -> None:
+        work = self.work
+        result: Result = "ok"
+        try:
+            with _over_steps(work):
+                await app(self.scope, self.receive, self.send)
+        except BaseException as exc:
+            result = _result_of(exc)
+            raise
+        finally:
+            if self.accepted and self._is_on():
+                self._say("close", ms=_ms(work.started, time.perf_counter()), frames_out_count=self.frames_out, frames_in_count=self.frames_in,
+                          bytes_out=self.bytes_out, bytes_in=self.bytes_in, **self.known)
+            self._name()            # one that was refused has a handler too
+            work.seal(result)
+
+    def _name(self) -> None:
+        if (handler := self.scope.get("endpoint")) is not None:
+            self.work.owner = ultralog.function_name(handler)
+
+    def _say(self, phase: Literal["open", "first_frame", "close"], **facts: Any) -> None:
+        route = getattr(self.scope.get("route"), "path", None) or "(unmatched)"
+        self.recorder.emit("ws", schema=WS_SCHEMA, phase=phase, work=self.work.work, route=route, **facts)
+
+    def _is_on(self) -> bool:
+        return ultralog.current_recorder() is self.recorder
+
+    @staticmethod
+    def _size(message: Message) -> int:
+        data = message.get("bytes")
+        if data is None:
+            data = message.get("text") or ""
+            return len(data) if data.isascii() else len(data.encode("utf-8", "surrogatepass"))
+        return len(data)
+
+    async def receive(self) -> Message:
+        message = await self.plain_receive()
+        if self._is_on():
+            if message["type"] == "websocket.receive":
+                self.frames_in += 1
+                self.bytes_in += self._size(message)
+            elif message["type"] == "websocket.disconnect" and message.get("code") is not None:
+                self.known.setdefault("close_code", message["code"])
+        return message
+
+    async def send(self, message: Message) -> None:
+        await self.plain_send(message)
+        if not self._is_on():
+            return
+        kind = message["type"]
+        if kind == "websocket.send":
+            self.frames_out += 1
+            self.bytes_out += self._size(message)
+            if self.queued is not None:
+                self.known["send_queue_max_bytes"] = max(self.known.get("send_queue_max_bytes", 0), self.queued())
+            # The terminal's output goes as bytes; text frames are the server's own notices, and can come long before it.
+            if message.get("bytes") is not None and "first_frame_ms" not in self.known:
+                self.known["first_frame_ms"] = _ms(self.work.started, time.perf_counter())
+                self._say("first_frame", first_frame_ms=self.known["first_frame_ms"])
+        elif kind == "websocket.accept":
+            self.accepted = True
+            self._name()
+            self._say("open")
+        elif kind == "websocket.close":
+            self.known.setdefault("close_code", message.get("code", 1000))
 
 
 class RequestProfile:
@@ -1274,6 +1443,10 @@ class RequestProfile:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         detailed = self.owner.state.profile_requests
         archive = ultralog.enabled()
+        if scope["type"] == "websocket" and (recorder := ultralog.current_recorder()) is not None:
+            measure_anyio_jobs()        # a page's connections can come before its first request
+            await _Connection(recorder, scope, receive, send).run(self.app)
+            return
         if scope["type"] != "http" or not (detailed or archive):
             await self.app(scope, receive, send)
             return
@@ -1282,13 +1455,7 @@ class RequestProfile:
         if archive:
             count.work, count.scope = uuid.uuid4().hex, scope
             measure_anyio_jobs()
-        token = counts.set(count)
         trace = ultralog.trace_id.set(count.work) if archive else None
-        steps = _loop_thread() if archive else None
-        before = None
-        if steps is not None and steps.stepping:        # else its task was made before the ultra-log was switched on
-            steps.will_count(count, steps=1)        # the one it begins in
-            before = steps.switch(count)
         result: Result = "ok"
         status, size, complete = 500, 0, False
         first = None
@@ -1308,15 +1475,13 @@ class RequestProfile:
                     end = time.perf_counter()
 
         try:
-            await self.app(scope, receive, measured)
+            with _over_steps(count):
+                await self.app(scope, receive, measured)
         except BaseException as exc:
             result = _result_of(exc)
             raise
         finally:
-            counts.reset(token)
             identity = {}
-            if steps is not None and steps.work is count:
-                steps.switch(before)
             if trace is not None:
                 if (handler := scope.get("endpoint")) is not None:
                     count.owner = ultralog.function_name(handler)
@@ -1339,21 +1504,6 @@ class RequestProfile:
                 log.info("request profile", extra={"profile": profile})
             if trace is not None:
                 try:
-                    extra: dict[str, object] = {}
-                    if ultralog.enabled() and 1000 * elapsed >= logbook.SLOW_REQUEST_MS:
-                        if count.terminal is not None:
-                            extra.update(agent_links_ms=round(count.terminal.agent_links_ms, 3),
-                                         pid_walk={"ms": round(count.terminal.pid_walk_ms, 3),
-                                                   "full_map_attempts": count.terminal.full_map_attempts})
-                        if count.worker is not None or profile["route"] == "/api/terminal/sessions":
-                            resolution = _thread_cpu_resolution_ms()
-                            extra["thread_cpu_resolution_ms"] = resolution
-                            if count.worker is not None:
-                                extra["worker"] = count.worker.fields(start, resolution)
-                            timings = getattr(store, "_rebuild_timings", None)
-                            extra["rebuild_stages"] = [] if timings is None else timings.overlapping(
-                                start, finished, resolution,
-                            )
-                    ultralog.emit("request", **profile, **identity, **count.measured(), **extra)
+                    ultralog.emit("request", **profile, **identity, **count.measured())
                 finally:
                     ultralog.trace_id.reset(trace)

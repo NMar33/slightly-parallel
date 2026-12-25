@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 
 from ..file_safety import given_path
-from .. import gitwork, memberships, produced, request_profile, sessions, usagelib
+from .. import gitwork, memberships, produced, sessions, usagelib
 from ..db import ViewStore
 from ..viewrows import JOINED_IDS, joined_ids
 from .deps import attach_agent, etag_for, get_store, json_response, maybe_304, not_found
@@ -159,7 +160,7 @@ async def sessions_turns(
     chat's usage is read once per request; the ETag follows the store and
     the files the usage reads beside it (the limits, the status line).
     """
-    return await request_profile.timed_worker(_sessions_turns, request, ids, store)
+    return await run_in_threadpool(_sessions_turns, request, ids, store)
 
 
 def _content_etag(built_from: str) -> str:

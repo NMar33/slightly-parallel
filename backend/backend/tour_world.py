@@ -29,13 +29,12 @@ from datetime import date
 from pathlib import Path
 from typing import Iterator
 
-from . import example
+from . import config, example
 
 STAMP = "tour_world.json"
 START_SECONDS = 60
 HEALTH_REQUEST_TIMEOUT_S = 2
 START_POLL_INTERVAL_S = 0.3
-SERVER_STOP_TIMEOUT_S = 10
 
 
 def world_home(port: int) -> Path:
@@ -113,7 +112,7 @@ def server(root: Path) -> Iterator[str]:
     env = {k: v for k, v in os.environ.items() if k not in ("SCAN_DATA_ROOT", "DATA_ROOT", "SCAN_PORT", "PORT")}
     env.update({
         "SP_DATA_ROOT": str(root), "SP_PORT": str(port), "SP_SANDBOX": "1",
-        "SP_LOG_FILE": "0", "SHELL": env.get("SHELL") or "/bin/sh",
+        "SP_LOG_FILE": "0", "SHELL": env.get("SHELL") or "/bin/sh", config.STOP_TIMEOUT: str(config.STOP_TIMEOUT_S),
     })
     backend = Path(__file__).resolve().parents[1]
     proc = subprocess.Popen(
@@ -131,6 +130,6 @@ def server(root: Path) -> Iterator[str]:
     finally:
         proc.terminate()
         try:
-            proc.wait(timeout=SERVER_STOP_TIMEOUT_S)
+            proc.wait(timeout=config.STOP_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             proc.kill()

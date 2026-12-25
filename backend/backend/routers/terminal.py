@@ -212,7 +212,7 @@ def _run_plain(session: PtySession, pending: str, *, enter: bool) -> None:
     if session.closed:
         return
     if session.pump_task is None or session.pump_task.done():
-        session.pump_task = asyncio.create_task(_pump(session))
+        session.pump_task = request_profile.detached_task(_pump(session))
     if not pending or session.type_task is not None:
         return
 
@@ -322,7 +322,7 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         display_reads += 1
         number = display_reads   # taken before the read begins: a read begun later has a larger one
         notes = gen[4]
-        response, count, starting = await request_profile.timed_worker(read_sessions, root, "", store, notes, private=gen[-1])
+        response, count, starting = await run_in_threadpool(read_sessions, root, "", store, notes, private=gen[-1])
         body = bytes(response.body)
         headers = {"Cache-Control": response.headers["Cache-Control"]} if "Cache-Control" in response.headers else {}
         # A starting label requires current liveness and has a deadline.
@@ -341,11 +341,9 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         root = request.app.state.settings.data_root
         store = request.app.state.store
         profile = request_profile.counts.get()
-        if profile is not None and not fresh:
-            profile.observe_terminal_display()
         private = _operator_page(request.headers, request.app) and agentops_mode.team_enabled(root)
         if fresh or project or PLAIN_POLL_CACHE_S <= 0:
-            response, count, _ = await request_profile.timed_worker(
+            response, count, _ = await run_in_threadpool(
                 read_sessions, root, project, store, fresh=fresh, private=private)
             if profile is not None:
                 profile.response_rows = count
@@ -1118,7 +1116,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
             if mirror:
                 tmux_ready = websocket.room.ready
             if fresh:
-                session.pump_task = asyncio.create_task(_pump(session, tmux_ready))
+                session.pump_task = request_profile.detached_task(_pump(session, tmux_ready))
         else:
             _run_plain(session, pending, enter=row.get("launch") == "run")
 

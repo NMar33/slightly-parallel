@@ -17,12 +17,13 @@ from profile_support import (
 from profile_support import (
     read_records as _records,
 )
-from profile_support import (
-    segment_paths as _segments,
-)
+
+# isort: split
+from backend import ultralog
+from backend.ultramarts import TAB_CALLS
 
 RESOURCE_FIELDS = ("cpu_seconds", "rss_bytes", "threads", "fds_or_handles", "children")
-POLL_ROUTES = {"/api/terminal/tabs": "tabs", "/api/terminal/sessions": "sessions"}
+POLL_ROUTES = {call.removeprefix("GET "): call.rpartition("/")[2] for call in TAB_CALLS}
 REQUEST_FIELDS = ("ms", "view_wait_ms", "view_hold_ms", "dispatch_ms", "file_lock_wait_ms", "sql_rows")
 MAX_MINUTES = 120
 MAX_ROUTES = 64
@@ -180,7 +181,7 @@ def summarize_ultra(log_dir, raw_path, *, minutes_path=None):
     """
     raw_path = Path(raw_path)
     minutes_path = Path(minutes_path) if minutes_path is not None else raw_path.with_name("ultra-minutes.jsonl")
-    segments = _segments(Path(log_dir))
+    segments = [segment.path for segment in ultralog.segments(Path(log_dir))]
     counters = Counter()
     completed_polls = dict.fromkeys(POLL_ROUTES, 0)
     metrics = _stats(REQUEST_FIELDS)

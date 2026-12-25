@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 from .db import default_data_root, home_data_root, make_data_root
 from .server_address import DEFAULT_HOST, DEFAULT_PORT, loopback_url, server_port
@@ -21,6 +22,24 @@ _DEFAULT_CORS_ORIGINS = (
     loopback_url(host="localhost"),
     loopback_url(),
 )
+
+
+_Default = TypeVar("_Default")
+
+
+def from_launcher(name: str, default: _Default) -> float | _Default:
+    """A number sp.py passed to this server in the environment; the default where something else started it. Taken
+    out of the environment, or every terminal of this server would hand it on: so it is read once, and kept."""
+    try:
+        return float(os.environ.pop(name, ""))
+    except ValueError:
+        return default
+
+
+#: How long this server may take to stop, in seconds from the signal: after it sp.py kills it. The number is
+#: sp.py's STOP_TIMEOUT_S; the default is for a server that something else started.
+STOP_TIMEOUT = "SP_STOP_TIMEOUT_S"
+STOP_TIMEOUT_S: float = from_launcher(STOP_TIMEOUT, 10.0)
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,7 @@
 """Deliver committed Registry discrepancies without waking a coordinator."""
 import logging
 
-from .. import memberships, msgdeliver
+from .. import chatstore, memberships, msgdeliver
 from . import contract as c, lifecycle, registry
 from .store import Store
 
@@ -20,8 +20,10 @@ def _unconfirmed(store, target, project):
     if not any(p.agent_id == target and not p.left_at for p in store.all(c.Participation)):
         return False
     current = memberships.agent_view(store.view_store, target, for_write=True)
-    if not current or project not in current.members:
+    if not current:
         return False
+    if project not in current.members:   # another folder of the chat may be in a project that is closed now
+        return chatstore.may_have_chat(store.view_store.data_root, target, unseen=True)
     return (not msgdeliver.chat_meta(store.view_store.data_root, target)
             or target in registry.scan_recipients(store, project))
 

@@ -47,6 +47,13 @@ restarted:
 On Windows the same commands are `sp up`, `sp status`, … in the
 repository folder (Command Prompt or PowerShell).
 
+`down` and `restart` let the server finish its own stop: they wait as long
+as it takes, 10 seconds at most, and kill it only after that. A request
+still being answered delays the server's own stop: a long one can use up
+the 10 seconds, and the server is killed then all the same. On Windows
+the server is ended at once and does no work at its stop; the next start
+reads again what changed.
+
 ## At login, and a shortcut
 
 ```bash

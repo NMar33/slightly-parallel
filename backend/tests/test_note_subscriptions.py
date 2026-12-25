@@ -23,9 +23,10 @@ import pytest
 
 from fastapi.testclient import TestClient
 
-from backend import backup, chatstore, msgledger, notelib, notesubs, project_admin, storage_sync, watcher
+from backend import backup, chatstore, memberships, msgledger, notelib, notesubs, project_admin, storage_sync, watcher
 from backend.db import ViewStore
 from backend.server import create_app
+from tests.conftest import closed_folder, needs_closed_folders
 
 
 def _make_chat(root: Path, project: str, agent_id: str, *, archived: bool = False) -> Path:
@@ -1000,3 +1001,131 @@ def test_reader_pulses_expire_independently_and_recover_after_damage(tmp_path: P
     assert not notesubs._readers(root, datetime.now().timestamp())
     notesubs.reader_pulse(store, first)
     assert set(json.loads(marker.read_bytes())) == {first}
+
+
+@needs_closed_folders
+def test_an_answer_waits_while_the_folder_of_its_chat_is_closed_and_is_sent_once(tmp_path: Path) -> None:
+    root = _setup_root(tmp_path)
+    store = ViewStore(root)
+    store.rebuild()
+    nid = _write_note(store)["id"]
+    item = _first_item(nid, notelib.one(store, nid)["body"], "choice")
+    notelib.mark(store, nid, {"item": item, "kind": "answer", "value": 1, "version": 1})
+    ledger = root / notesubs.DISPATCHES_FILE
+    queued = ledger.read_bytes()
+    with closed_folder(root / "projects" / "alpha"):
+        for later in (120.0, 600.0):
+            assert notesubs.flush_due(root, now=_future_epoch(later)) == []
+        assert ledger.read_bytes() == queued, "nothing is written off"
+        assert [e["state"] for e in notesubs.delivery_status(root, {nid})[nid]["items"][item]] == ["pending"]
+    for later in (720.0, 840.0):
+        notesubs.flush_due(root, now=_future_epoch(later))
+    assert [(m["to_agent"], "JSON Lines" in m["text"]) for m in msgledger.read_rows(root)] == [("cc-11111111", True)]
+
+
+@needs_closed_folders
+def test_a_batch_planned_before_the_folder_closed_is_sent_once_and_as_planned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _setup_root(tmp_path)
+    store = ViewStore(root)
+    store.rebuild()
+    nid = _write_note(store)["id"]
+    notelib.comment(store, nid, {"text": "First act ALPHA_1", "request_id": "req-1"})
+
+    def crash(*_a: object, **_kw: object) -> None:
+        raise OSError("stopped before the message was written")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(msgledger, "record", crash)
+        with pytest.raises(OSError):
+            notesubs.flush_due(root, now=_future_epoch(120.0))
+    notelib.comment(store, nid, {"text": "Second act BETA_2", "request_id": "req-2"})
+    # It opens between the look at the planned batch and the look at the new act.
+    seen: list[bool] = []
+
+    def once(_root: Path, _agent: str) -> bool:
+        seen.append(True)
+        (root / "projects" / "alpha").chmod(0o755)
+        return True
+
+    with closed_folder(root / "projects" / "alpha"), monkeypatch.context() as patch:
+        patch.setattr(chatstore, "may_have_chat", once)
+        notesubs.flush_due(root, now=_future_epoch(240.0))
+        assert seen == [True] and msgledger.read_rows(root) == []
+    for later in (360.0, 480.0):
+        notesubs.flush_due(root, now=_future_epoch(later))
+    texts = [m["text"] for m in msgledger.read_rows(root)]
+    assert ["ALPHA_1" in t for t in texts] == [True, False] and ["BETA_2" in t for t in texts] == [False, True]
+
+
+@needs_closed_folders
+def test_only_the_chat_in_the_closed_folder_is_shown_as_pending(tmp_path: Path) -> None:
+    root = _setup_root(tmp_path)
+    _make_chat(root, "beta", "cc-44444444")
+    memberships.write(root, "cc-44444444", "join", "alpha")
+    store = ViewStore(root)
+    store.rebuild()
+    nid = _write_note(store)["id"]
+    notesubs.subscribe(store, nid, "cc-44444444")
+    item = _first_item(nid, notelib.one(store, nid)["body"], "choice")
+
+    def states() -> dict[str, str]:
+        return {e["chat"]: e["state"] for e in notesubs.delivery_status(root, {nid})[nid]["items"][item]}
+
+    notelib.mark(store, nid, {"item": item, "kind": "answer", "value": 1, "version": 1})
+    assert states() == {"cc-11111111": "pending", "cc-44444444": "pending"}
+    with closed_folder(root / "projects" / "beta"):
+        for later in (120.0, 240.0):
+            notesubs.flush_due(root, now=_future_epoch(later))
+        assert [m["to_agent"] for m in msgledger.read_rows(root)] == ["cc-11111111"]
+        assert states() == {"cc-11111111": "sent", "cc-44444444": "pending"}
+        # Another answer to the same item: now both wait for the newer one.
+        notelib.mark(store, nid, {"item": item, "kind": "answer", "value": 0, "version": 1})
+        assert states() == {"cc-11111111": "pending", "cc-44444444": "pending"}
+    notesubs.flush_due(root, now=_future_epoch(600.0))
+    assert states() == {"cc-11111111": "sent", "cc-44444444": "sent"}
+    assert sorted(m["to_agent"] for m in msgledger.read_rows(root)) == ["cc-11111111", "cc-11111111", "cc-44444444"]
+
+
+@needs_closed_folders
+@pytest.mark.parametrize("closed", ["one of its two folders", "its description"])
+def test_an_answer_waits_for_a_chat_that_is_seen_only_in_part(tmp_path: Path, closed: str) -> None:
+    root = _setup_root(tmp_path)
+    if closed == "one of its two folders":
+        _make_chat(root, "beta", "cc-11111111")
+        shut = root / "projects" / "alpha"
+    else:
+        shut = root / "projects" / "alpha" / "chats" / "cc-11111111" / "meta.json"
+    store = ViewStore(root)
+    store.rebuild()
+    nid = _write_note(store)["id"]
+    notelib.comment(store, nid, {"text": "Synthetic remark", "request_id": "req-1"})
+    with closed_folder(shut):
+        store.rebuild()
+        for target in (root, store):
+            assert notesubs.flush_due(target, now=_future_epoch(120.0)) == []
+    store.rebuild()
+    notesubs.flush_due(store, now=_future_epoch(240.0))
+    assert [m["to_agent"] for m in msgledger.read_rows(root)] == ["cc-11111111"]
+
+
+@needs_closed_folders
+def test_a_choice_taken_back_does_not_turn_a_sent_remark_into_a_pending_one(tmp_path: Path) -> None:
+    root = _setup_root(tmp_path)
+    _make_chat(root, "beta", "cc-44444444")
+    memberships.write(root, "cc-44444444", "join", "alpha")
+    store = ViewStore(root)
+    store.rebuild()
+    nid = _write_note(store)["id"]
+    notesubs.subscribe(store, nid, "cc-44444444")
+    item = _first_item(nid, notelib.one(store, nid)["body"], "choice")
+    with closed_folder(root / "projects" / "beta"):
+        notelib.comment(store, nid, {"item": item, "text": "Synthetic remark", "request_id": "req-1"})
+        notesubs.flush_due(root, now=_future_epoch(120.0))
+        notelib.mark(store, nid, {"item": item, "kind": "answer", "value": 1, "version": 1})
+        notelib.mark(store, nid, {"item": item, "kind": "answer", "value": None, "version": 1})
+        notesubs.flush_due(root, now=_future_epoch(600.0))
+        states = {e["chat"]: e["state"] for e in notesubs.delivery_status(root, {nid})[nid]["items"][item]}
+        assert states == {"cc-11111111": "sent", "cc-44444444": "pending"}
+        assert len(msgledger.read_rows(root)) == 1

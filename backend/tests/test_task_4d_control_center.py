@@ -26,7 +26,7 @@ from backend.db import ViewStore
 from backend.entities import ENTITIES, TASK_AGENT_STATE_COLUMNS
 from backend.routers import tasks_extra
 from backend.server import create_app
-from tests.conftest import make_chat, make_task
+from tests.conftest import closed_folder, make_chat, make_task, needs_closed_folders
 
 LOCK_WAIT_TIMEOUT_S = 5.0
 
@@ -4962,3 +4962,142 @@ def test_wave2_kanban_tasks_api_exposes_open_questions_from_task_entries_without
             },
         ).raise_for_status()
         assert client.get(f"/api/tasks/{tk}").json()["metadata"]["open_items"] == []
+
+
+@needs_closed_folders
+def test_a_closed_project_folder_does_not_stop_the_tags_of_the_others(
+    tagged_chats: Any, caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, store, root, think, queued = tagged_chats
+    waiting = make_task(client, "Synthetic task marked in the closed folder", project="ALPHA", status="todo")
+    passed_by = make_task(client, "Synthetic task marked in both folders", project="ALPHA", status="todo")
+    make_chat(root, "BETA", "cc-closed", [
+        ("2026-12-10T10:00:00", "start", "ready"),
+        ("2026-12-10T10:40:00", f"#think {waiting}", "marked"),
+        ("2026-12-10T10:41:00", f"#think {passed_by}", "marked"),
+    ])
+    make_chat(root, "ALPHA", "cc-later", [("2026-12-10T11:30:00", f"#think-off {passed_by}", "free")])
+    beta = root / "projects" / "BETA"
+
+    def said() -> int:
+        return sum("project folder BETA cannot be opened" in r.getMessage() for r in caplog.records)
+
+    with closed_folder(beta):
+        assert _refused_for_its_mark(_report(client, think))
+        body = {**AGENT, "complexity": "simple", "request_id": "closed-1"}
+        assert client.post(f"/api/tasks/{queued}/assess", json=body).status_code == 200
+        assert "cc-tags" in {r["agent_id"] for r in read_rows(root / "p_queue.csv")}, "the #p1 of the open folder"
+        assert thinklib.reason(store, think, "cc-worker1", "reporting it")
+        assert not _row_of(root, waiting)["think_at"], "nobody can read it now"
+        store.rebuild()
+        assert said() == 1
+    assert _refused_for_its_mark(_report(client, waiting)), "it waited, and is applied at the next write"
+    assert _row_of(root, waiting)["think_at"] and not _row_of(root, passed_by)["think_at"], "the newer tag stays"
+    with closed_folder(beta):
+        store.rebuild()
+    assert said() == 2, "opened and closed again: said again"
+
+
+@needs_closed_folders
+def test_a_closed_project_folder_does_not_stop_the_board_and_its_chats_come_back_whole(tagged_chats: Any) -> None:
+    client, store, root, think, queued = tagged_chats
+    make_chat(root, "BETA", "cc-closed", [
+        ("2026-12-10T10:00:00", "start", "ready"), ("2026-12-10T10:40:00", f"about {think}", "seen")])
+    (root / "projects" / "BETA" / "goals.csv").write_text("id,project,title\ngl_beta0001,BETA,Synthetic goal\n", encoding="utf-8")
+    body = {**AGENT, "complexity": "simple", "request_id": "whole-1"}
+    assert client.post(f"/api/tasks/{queued}/assess", json=body).status_code == 200
+    assert _row_of(root, think)["think_at"] and _row_of(root, queued)["priority"] == "p1", "no tag is left to apply"
+    store.rebuild()
+
+    def board() -> dict[str, Any]:
+        tables = {name: sorted(map(repr, store.query(f"SELECT * FROM {name}")))
+                  for name in ("sessions", "task_mentions", "think_tags", ENTITIES["goal"].view)}
+        return {**tables, "chats": sorted(repr(sorted(a.items())) for a in store.agents()),
+                "projects": [p.code for p in store.projects]}
+
+    def files() -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*")
+                if p.is_file() and not p.relative_to(root).parts[0].startswith(".")}
+
+    whole, on_disk = board(), files()
+    assert "cc-closed" in str(whole["sessions"]) and "gl_beta0001" in str(whole[ENTITIES["goal"].view])
+    with closed_folder(root / "projects" / "BETA"):
+        store.rebuild()
+        thinklib.adopt(store)
+        for page in ("/api/agents", "/api/tasks", "/api/projects/BETA", "/api/memberships"):
+            assert client.get(page).status_code < 500, page
+        assert not store.load_errors, "the board is built, not kept from before"
+        shut = board()
+        assert "cc-closed" not in str(shut["chats"]) and "cc-tags" in str(shut["chats"])
+        assert shut["projects"] == whole["projects"], "the project itself stays"
+    assert files() == on_disk, "nothing is written because chats are missing"
+    store.rebuild()
+    assert board() == whole
+
+
+@needs_closed_folders
+def test_a_closed_hidden_folder_does_not_make_a_tag_wait(tagged_chats: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, store, root, _think, _queued = tagged_chats
+    task, write = _two_tags_in_one_second(client, store, root, "#think-off", "#think")
+    write(monkeypatch)
+    assert _row_of(root, task)["think_at"]
+    (root / "projects" / "ALPHA" / "chats" / "cc-newer").rename(root / "moved-away")   # a chat that is gone has no order
+    other = make_task(client, "Synthetic task written to later", project="ALPHA", status="todo")
+    hidden = root / "projects" / ".kept"
+    hidden.mkdir()
+    with closed_folder(hidden):
+        body = {**AGENT, "complexity": "simple", "comment": "again", "request_id": "h-1"}
+        assert client.post(f"/api/tasks/{other}/assess", json=body).status_code == 200
+    assert not _row_of(root, task)["think_at"]
+
+
+def test_an_agent_id_that_names_no_folder_is_no_chat_on_disk(tagged_chats: Any) -> None:
+    _client, store, root, think, _queued = tagged_chats
+    at = "2026-12-10T12:00:00"
+    for name in ("chat.md", "meta.json"):   # where a path built from ".." would look
+        (root / "projects" / "ALPHA" / name).write_text("{}", encoding="utf-8")
+    ledger = [{"agent_id": agent, "turn": "1", "task_id": think, "at": at} for agent in ("..", "", "a/b")]
+    assert thinklib._not_listed(store, ledger, set(), {at}) == set()
+
+
+@needs_closed_folders
+def test_a_closed_project_folder_is_not_deleted_half(tagged_chats: Any) -> None:
+    client, store, root, _think, _queued = tagged_chats
+    task = make_task(client, "Synthetic task of the closed project", project="BETA", status="todo")
+    make_chat(root, "BETA", "cc-closed", [("2026-12-10T10:00:00", "start", "ready")])
+    beta = root / "projects" / "BETA"
+    rows = (root / "tasks.csv").read_bytes()
+    with closed_folder(beta):
+        store.rebuild()
+        assert "BETA" in {p["code"] for p in project_admin.known_projects(store)}
+        with pytest.raises(project_admin.DeleteRefused):
+            project_admin.delete_project_data(store, "BETA")
+    assert (beta / "chats" / "cc-closed" / "chat.md").exists() and (root / "tasks.csv").read_bytes() == rows
+    store.rebuild()
+    assert "cc-closed" in {a["agent_id"] for a in store.agents()} and _row_of(root, task)
+
+
+@needs_closed_folders
+def test_a_closed_project_folder_makes_an_older_tag_of_the_same_second_wait(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, store, root, _think, _queued = tagged_chats
+    task, write = _two_tags_in_one_second(client, store, root, "#think-off", "#think")
+    write(monkeypatch)
+    beta = root / "projects" / "BETA" / "chats"
+    beta.mkdir(parents=True)
+    (root / "projects" / "ALPHA" / "chats" / "cc-newer").rename(beta / "cc-newer")
+    other = make_task(client, "Synthetic task written to later", project="ALPHA", status="todo")
+
+    def later(n: int) -> None:
+        body = {**AGENT, "complexity": "simple", "comment": "again", "request_id": f"s-{n}"}
+        assert client.post(f"/api/tasks/{other}/assess", json=body).status_code == 200
+
+    def older() -> list[str]:
+        return [r["result"] for r in read_rows(root / thinklib.THINK_CSV) if r["agent_id"] == "cc-older"]
+
+    with closed_folder(beta.parent):
+        later(1)
+        assert _row_of(root, task)["think_at"] and older() == [], "it waits: nobody knows now which was later"
+    later(2)
+    assert _row_of(root, task)["think_at"] and older() == ["skipped_older"]

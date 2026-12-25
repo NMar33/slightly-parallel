@@ -247,3 +247,26 @@ def test_replay_waits_for_a_build_that_is_running(client: TestClient) -> None:
         assert example.replay(app) == "the example project is being played already"
     finally:
         example._state(app)["building"] = False
+
+
+def test_the_tour_s_server_has_the_time_to_stop_that_every_server_has(tmp_path: Path, monkeypatch) -> None:
+    """One number: it is waited for that long, and plans its own stop below it."""
+    from backend import config, tour_world
+    started, waited = [], []
+
+    class Server:
+        def __init__(self, _argv, *, env, **_) -> None:
+            started.append(env)
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout) -> None:
+            waited.append(timeout)
+
+    monkeypatch.setattr(config, "STOP_TIMEOUT_S", 3.0)
+    monkeypatch.setattr(tour_world.subprocess, "Popen", Server)
+    monkeypatch.setattr(tour_world, "_up", lambda _url: True)
+    with tour_world.server(tmp_path):
+        pass
+    assert waited == [3.0] and started[0]["SP_STOP_TIMEOUT_S"] == "3.0"

@@ -5,10 +5,13 @@ import asyncio
 import contextvars
 import gc
 import inspect
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -94,7 +97,7 @@ async def request(body, *, status: int = 200) -> None:
     async def transport(_message):
         pass
 
-    store = SimpleNamespace(agent_snapshot=lambda: [], _rebuild_timings=None)
+    store = SimpleNamespace(agent_snapshot=lambda: [])
     owner = SimpleNamespace(state=SimpleNamespace(profile_requests=False, store=store))
     await request_profile.RequestProfile(app, owner=owner)({"type": "http", "method": "GET"}, None, transport)
 
@@ -172,6 +175,26 @@ def test_small_tasks_are_counted_in_the_work_that_made_them(rows, run):
     assert all(row["parent_work"] == asked["work"] and not row["after_parent"] for row in works)
     if CPU:
         assert charged(named(rows, "large"), spent["large"])
+
+
+def test_a_small_task_that_started_a_child_has_the_record_the_child_names(rows, run, monkeypatch):
+    monkeypatch.setattr(subprocess, "Popen", ultralog._MeasuredProcess)
+
+    async def small(starts: bool):
+        if starts:
+            subprocess.run([sys.executable, "-I", "-S", "-c", "pass"], check=True)
+
+    async def outer():
+        recorder = ultralog.current_recorder()
+        assert recorder is not None
+        with request_profile._over_steps(request_profile.Counts.begin("start", "invented:outer", recorder)):
+            await asyncio.create_task(small(False))
+            await asyncio.create_task(small(True))
+
+    monkeypatch.setattr(request_profile, "FOLD_BELOW_MS", 3_600_000)
+    run(outer)
+    task, = [row for row in rows if row["kind"] == "work" and row["owner"].endswith("small")]
+    assert {row["work"] for row in rows if row["kind"] == "subprocess"} == {task["work"]}
 
 
 def test_a_task_that_outlives_its_request_is_charged_to_its_own_work(rows, run):
@@ -616,6 +639,112 @@ def test_the_writer_never_sees_a_loop_s_work_get_a_new_key(rows, run, monkeypatc
     assert owners >= {"small", "at_once", "main"}, "a child task, a work inside a step, a task of no work"
     for work, keys in published:
         assert keys == every == set(work.used), work.owner
+
+
+def test_a_detached_task_is_no_part_of_the_work_that_started_it(rows, run):
+    async def goes_on():
+        await asyncio.sleep(0)
+        return "done"
+
+    async def body():
+        assert await request_profile.detached_task(goes_on()) == "done"
+
+    async def main():
+        await asyncio.create_task(request(body))
+
+    run(main)
+    flush()
+    asked, alone = named(rows, "handler"), named(rows, "goes_on")
+    assert asked["folded_tasks_count"] == 0 and alone["steps_count"] == 2
+    assert not {"parent_work", "root_work", "after_parent"} & alone.keys()
+
+
+def test_a_task_of_an_anyio_group_has_the_name_of_its_own_function(rows, run):
+    import anyio
+
+    async def given():
+        await asyncio.sleep(0)
+
+    async def body():
+        async with anyio.create_task_group() as group:
+            group.start_soon(given)
+            await asyncio.sleep(0)
+            recorder = ultralog.current_recorder()
+            assert recorder is not None
+            request_profile.write_slices(recorder, True)        # so that a small one has a record
+            await asyncio.sleep(0)
+
+    async def main():
+        await asyncio.create_task(request(body))
+        async with anyio.create_task_group() as group:
+            group.start_soon(given)
+
+    run(main)
+    flush()
+    owners = {row["owner"].rpartition(".")[2] for row in rows if row["kind"] == "work"}
+    assert "given" in owners and "_run_coro" not in owners
+
+
+def test_only_the_frame_of_anyio_s_own_wrapper_is_looked_into():
+    class Frame:
+        f_globals = {"__name__": "m"}
+
+        @property
+        def f_locals(self):
+            raise AssertionError("looked into")
+    name = request_profile._coroutine_name
+    for qualname in ("f", "TaskHandle._run_coro"):
+        assert name(SimpleNamespace(cr_frame=Frame(), __qualname__=qualname)) == f"m:{qualname}"
+    assert name(MagicMock()).endswith(":MagicMock")
+    mock = MagicMock(__qualname__="TaskHandle._run_coro")
+    mock.cr_frame.f_globals = {"__name__": "anyio.invented"}
+    assert name(mock) == "anyio.invented:TaskHandle._run_coro"
+
+    # One that holds itself has a name too.
+    made: dict = {"__name__": "anyio.invented"}
+    exec("async def wrapper(self): pass", made)
+    made["wrapper"].__qualname__ = "TaskHandle._run_coro"
+    handle = SimpleNamespace()
+    handle._coro = made["wrapper"](handle)
+    assert name(handle._coro) == "anyio.invented:TaskHandle._run_coro"
+    handle._coro.close()
+
+
+def test_whoever_switches_the_ultra_log_need_not_tell_the_loops(tmp_path, monkeypatch, run):
+    monkeypatch.setenv("SP_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(request_profile, "_long", {})
+
+    async def main():
+        loop, seen = asyncio.get_running_loop(), []
+        for switch in (lambda: ultralog.configure(True), lambda: ultralog.configure(True), lambda: ultralog.configure(False),
+                       lambda: ultralog.configure(True), ultralog.shutdown):
+            await asyncio.to_thread(switch)
+            await asyncio.sleep(0)
+            seen.append(isinstance(loop.get_task_factory(), request_profile._TaskFactory))
+        return seen
+
+    try:
+        assert run(main) == [True, True, False, True, False]
+    finally:
+        ultralog.shutdown()
+
+
+@pytest.mark.parametrize("fine", [True, False])
+def test_a_loop_s_thread_does_not_remember_the_clock_of_the_loop_before(rows, run, monkeypatch, fine):
+    """Another test of this process had a clock of its own, and the thread is the same."""
+    monkeypatch.setattr(request_profile, "_threads", threading.local())
+
+    async def main():
+        await asyncio.create_task(request(nothing))
+
+    async def nothing():
+        pass
+
+    for resolution_ms in (20.0, 1e-6) if fine else (1e-6, 20.0):
+        monkeypatch.setattr(request_profile, "_thread_cpu_resolution_ms", lambda now=resolution_ms: now)
+        rows.clear()
+        run(main)
+    assert ("cpu_ms" in named(rows, "handler")) is fine
 
 
 def test_the_real_server_counts_its_requests_and_its_own_loops(tmp_path, monkeypatch):

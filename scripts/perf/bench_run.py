@@ -9,7 +9,7 @@ server on it with live terminals (profile_sample), waits for the start-up work
 and then for QUIET_S seconds in which the server writes nothing, and replays
 three windows of 90 seconds: the reads alone, an ordinary and a busy one. In
 all of them /api/tasks/{id}/work is asked too, and among the reads every route
-of POLLS and PAGES. A captured turn also adds its line to the chat's
+of ultramarts.POLL_CALLS and PAGE_CALLS. A captured turn also adds its line to the chat's
 work.jsonl, as the capture hook does. The chat asked for has the same shape at
 every size (bench_data.pinned).
 
@@ -55,6 +55,7 @@ from profile_replay import plan as plan_window
 from profile_sample import Limits, ReplayWindow, measure
 
 from backend import app_settings, sessions
+from backend.ultramarts import PAGE_CALLS, POLL_CALLS
 
 SCALES = (1, 2, 4)
 ROUNDS = 4
@@ -66,21 +67,6 @@ WARMUP_LIMIT_S = 600
 LIMITS = Limits(start_attempts=3_000, request_s=90, capture_s=60, http_s=120)
 TIMED_OUT = "timed out"
 WORK = "GET /api/tasks/{task}/work"
-#: The routes whose work backend/tests/test_core_volume.py counts at two sizes; here they are timed. One
-#: list for both once that test is in master: until then a change there is made here as well.
-POLLS = tuple(f"GET /api/{path}" for path in (
-    "terminal/tabs", "terminal/sessions", "terminal/sessions?fresh=true", "terminal/limit", "terminal/usage",
-    "terminal/restore", "terminal/state", "terminal/services", "terminal/groups", "terminal/drafts",
-    "terminal/sessions/{tab}/excerpts", "agents/{agent}/membership", "agents/ping-status", "messages/waiting",
-    "sessions?agent_id={agent}", "time/running", "time/summary", "usage/limits", "health"))
-PAGES = tuple(f"GET /api/{path}" for path in (
-    "boards", "tasks?project={project}&limit=2000", "tasks/lanes?project={project}",
-    "tasks/mentions/summary?project={project}", "tasks/status-since?project={project}",
-    "tasks/notes/summary?project={project}", "tasks/evidence/summary?project={project}",
-    "tasks/links?project={project}", "snapshot", "sessions?limit=100", "agents/profiles?project={project}",
-    "agents/links?project={project}", "agents/groups?project={project}", "agents/{agent}/profile", "agent/{agent}",
-    "project/{project}", "projects/folders", "tasks/timeline?project={project}&window=7d&limit=0",
-    "tasks/mentions/by-agent?project={project}", "time-entries?project={project}&limit=1000"))
 ASKS = 3
 #: A median of fewer calls says little; such a cost is named, not judged.
 MIN_CALLS = 3
@@ -138,7 +124,7 @@ def windows(miniature: bool = False) -> tuple[ReplayWindow, ...]:
     """The reads alone with every route asked for, then the ordinary and the busy window."""
     chosen = []
     for name, source, events, routes in (
-            ("reads", "ordinary", plan_reads("ordinary"), (WORK, *POLLS, *PAGES)),
+            ("reads", "ordinary", plan_reads("ordinary"), (WORK, *POLL_CALLS, *PAGE_CALLS)),
             ("ordinary", "ordinary", plan_window("ordinary"), (WORK,)), ("peak", "peak", plan_window("peak"), (WORK,))):
         seconds = float(WINDOWS[source].duration)
         if miniature:

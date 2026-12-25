@@ -994,14 +994,19 @@ MEMORY_JUMP_MB = 300
 _last_rss = 0.0
 
 
+def memory_info() -> Any:
+    """This process's memory in bytes, as psutil gives it: ``rss`` and ``vms``, on Windows ``peak_wset`` too."""
+    import psutil
+    return psutil.Process().memory_info()
+
+
 def process_memory() -> dict[str, Any]:
     """This process: memory now and at its peak, threads, open files — on
     Linux, macOS and Windows (psutil; the peak from the OS's own count)."""
     out: dict[str, Any] = {"rss_mb": 0.0, "peak_mb": 0.0, "threads": 0, "open_files": 0}
     try:
         import psutil
-        p = psutil.Process()
-        mi = p.memory_info()
+        mi, p = memory_info(), psutil.Process()
         out["rss_mb"] = round(mi.rss / 1048576, 1)
         out["peak_mb"] = round(getattr(mi, "peak_wset", 0) / 1048576, 1)     # Windows
         out["threads"] = p.num_threads()
@@ -1025,15 +1030,26 @@ RESOURCE_EVERY_S = 60
 RESOURCE_GROWTH = {"threads": 8, "open_files": 8, "child_processes": 4, "asyncio_tasks": 8, "rss_mb": 64}
 
 
+#: The names the server and the libraries it runs on give their threads, without the numbers in them.
+_THREAD_NAME = re.compile(r"sp-sysmon|sp-ultralog|sp(?:-[a-z]+)+|MainThread|asyncio|uvloop|AnyIO(?: worker thread)?"
+                          r"|ThreadPoolExecutor|pty|Thread")
+#: What a ``resources`` record counts together; any other thread is ``other`` there.
+_THREAD_GROUPS = {"pty": "pty", "asyncio": "asyncio", "AnyIO": "AnyIO", "AnyIO worker thread": "AnyIO", "Thread": "Thread",
+                  "ThreadPoolExecutor": "Thread", "MainThread": "MainThread", "sp-sysmon": "sysmon", "sp-ultralog": "ultra"}
+
+
+def thread_name(name: str) -> str:
+    """Which of the known threads this is, for every record that names threads: the ``snapshot`` has a row under this
+    name, ``resources`` a count of its group. A name nobody here gives is ``other``."""
+    known = _THREAD_NAME.match(name)
+    return known[0] if known is not None else "other"
+
+
 def resource_sample(asyncio_tasks: int) -> dict[str, Any]:
     import psutil
 
     sample = process_memory()
-    prefixes = ("pty", "asyncio", "AnyIO", "Thread", "MainThread", "sp-sysmon", "sp-ultralog")
-    groups = Counter(next((p for p in prefixes if t.name.startswith(p)), "other") for t in threading.enumerate())
-    for name, shown in (("sp-ultralog", "ultra"), ("sp-sysmon", "sysmon")):
-        if name in groups:
-            groups[shown] = groups.pop(name)
+    groups = Counter(_THREAD_GROUPS.get(thread_name(t.name), "other") for t in threading.enumerate())
     try:
         children = len(psutil.Process().children())
     except psutil.Error:

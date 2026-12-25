@@ -19,7 +19,7 @@ import time
 import uuid
 from collections import defaultdict, deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,6 +35,7 @@ KEY = "monitor.ultra_log"
 SEGMENT_BYTES = 16 * 1024 * 1024
 _BATCH = 4096
 _SYNC_INTERVAL_S = 0.25
+#: For the writer to end while the server lives on (the log switched off). A stop of the server has less: server.LOG_STOP_S.
 _SHUTDOWN_TIMEOUT_S = 15
 DEFAULT_SLOW_REQUEST_LIMIT = 30
 _SPOOL_INFLIGHT = ".spool-inflight"
@@ -315,11 +316,21 @@ def read(root: Path, start: float = 0, end: float = math.inf):
 #: Set by request_profile.py: writes the slices of long works, on the writer's own thread.
 #: Called with the recorder, and with True once, when it is about to stop.
 write_slices: Callable[[Recorder, bool], None] | None = None
+#: Set there too: tells of the works that are still going on, on the same thread, this often. The writer comes
+#: round twice in the margin, so that a work is told of within that time of any age it reaches.
+write_open_works: Callable[[Recorder], None] | None = None
+OPEN_WORKS_EVERY_S = 5.0
+_OPEN_WORKS_MARGIN_S = 2 * _SYNC_INTERVAL_S
+#: Set there too: called from any thread after ``configure`` or ``shutdown`` has switched the log on or off.
+switched: Callable[[], None] | None = None
 #: Set there too: the id of the work this code runs in, for the mark of a lock file it takes.
 work_id: Callable[[], str] | None = None
 
 
 class Recorder:
+    #: Records that found no room in the queue. It has no limit, so there are none; one that gets a limit counts here.
+    dropped = 0
+
     def __init__(self, root: Path, *, segment_bytes: int = SEGMENT_BYTES) -> None:
         self.root = root
         self.git_projects: dict[Path, str] = {}
@@ -352,14 +363,14 @@ class Recorder:
             raise
 
     def emit(self, kind: str, **fields: Any) -> None:
-        event = {**fields, "kind": kind, "ts": time.time()}
+        event = {"ts": time.time(), **fields, "kind": kind}     # what is told later says itself when it was
         if trace := trace_id.get():
             event.setdefault("trace", trace)
         self.events.put(event)
 
-    def close(self) -> None:
+    def close(self, timeout_s: float = _SHUTDOWN_TIMEOUT_S) -> None:
         self.stop.set()
-        self._worker.join(timeout=_SHUTDOWN_TIMEOUT_S)
+        self._worker.join(timeout=timeout_s)
         if _abandoned:      # dropped after the writer's last look
             _reap_abandoned(self, True)
 
@@ -628,7 +639,7 @@ class Recorder:
         durable: set[Path] = set()
         inflight_recovered = False
         spool_errors: list[str] = []
-        next_spool = 0.0
+        next_spool = next_open_works = 0.0
         stopping = False
         try:
             while True:
@@ -636,6 +647,9 @@ class Recorder:
                     stopping = self.stop.is_set()
                     if write_slices is not None:
                         write_slices(self, stopping)
+                    if write_open_works is not None and not stopping and time.monotonic() >= next_open_works:
+                        next_open_works = time.monotonic() + OPEN_WORKS_EVERY_S - _OPEN_WORKS_MARGIN_S
+                        write_open_works(self)
                     _reap_abandoned(self, stopping)
                 more_hooks = False
                 try:
@@ -834,6 +848,7 @@ class _MeasuredProcess(_popen):
     whatever else ends at the same time. It includes the children it waited for itself."""
     _sp_recorder: Recorder | None = None
     _sp_io: int | None = None
+    _sp_pid: Any = None
 
     def __init__(self, args, *pos, **kw):
         self._sp_recorder = _recorder
@@ -842,7 +857,9 @@ class _MeasuredProcess(_popen):
         self._sp_ended = False
         executable = kw.get("executable") or (args[0] if isinstance(args, (tuple, list)) and args else "")
         self._sp_name = Path(os.fsdecode(executable)).name if executable else "(shell)"
-        self._sp_fields: dict[str, Any] = {"schema": CHILD_SCHEMA}
+        # The start, once for both records: they are paired by it. It cannot be counted back from each one's own moment,
+        # which is taken after its ``ms``: a busy machine can stop the thread between the two.
+        self._sp_fields: dict[str, Any] = {"schema": CHILD_SCHEMA, "spawned_ts": round(time.time(), 6)}
         self._sp_used: dict[str, Any] = {}
         if self._sp_recorder is not None:
             try:
@@ -852,24 +869,35 @@ class _MeasuredProcess(_popen):
         try:
             super().__init__(args, *pos, **kw)
         except BaseException as exc:
+            self._sp_take_io()          # a program that cannot be started was a process for a moment
             if self._sp_recorder is not None:
                 self._sp_recorder.emit("subprocess", executable=self._sp_name, phase="spawn",
                                        ms=elapsed(self._sp_start), error=type(exc).__name__, **self._sp_fields)
             raise
         if self._sp_recorder is not None:
-            if _child_io is not None:
-                self._sp_io = _open_child_io(self.pid)
-                self._sp_used["io_missed"] = self._sp_io is None
             self._sp_recorder.emit("subprocess", executable=self._sp_name, phase="spawn",
                                    ms=elapsed(self._sp_start), **self._sp_fields)
         self._sp_report(self.returncode)
+
+    @property
+    def pid(self):
+        return self._sp_pid
+
+    @pid.setter
+    def pid(self, pid) -> None:  # pyright: ignore[reportIncompatibleVariableOverride]
+        """subprocess sets it as soon as the child is there: the earliest moment to open the child's account. After
+        Popen() has returned other threads have had their turns, and a ``git`` call can be over."""
+        self._sp_pid = pid
+        if pid is not None and self._sp_io is None and self._sp_recorder is not None and _child_io is not None:
+            self._sp_io = _open_child_io(pid)
+            self._sp_used["io_missed"] = self._sp_io is None
 
     def _sp_origin(self, args, kw) -> dict[str, Any]:
         """Whose work started the child, and which of the known operations it is."""
         from . import request_profile       # the layer above: it imports this module
 
-        work = request_profile.current()
-        fields: dict[str, Any] = {"work": work.work} if work is not None and work.work else {}
+        work = request_profile.named(request_profile.starter())       # it has a record from now on, however small it is
+        fields: dict[str, Any] = {"work": work[0]} if work is not None else {}
         name = self._sp_name.lower().removesuffix(".exe")
         if not kw.get("shell") and self._sp_recorder is not None and name in ("git", "tmux"):
             argv = args if isinstance(args, (tuple, list)) else ()
@@ -938,8 +966,20 @@ class _MeasuredProcess(_popen):
                           ms=elapsed(self._sp_start), **self._sp_fields, **self._sp_used,
                           **({"trace": self._sp_trace} if self._sp_trace else {}))
 
+    def _sp_waiting(self) -> AbstractContextManager[None]:
+        if self._sp_recorder is None:
+            return nullcontext()
+        from . import request_profile       # the layer above: it imports this module
+
+        return request_profile.waiting_for("child")
+
+    def communicate(self, input=None, timeout=None):
+        with self._sp_waiting():        # it reads until the child has ended or closed its output
+            return super().communicate(input, timeout=timeout)
+
     def wait(self, timeout=None):
-        status = super().wait(timeout=timeout)
+        with self._sp_waiting():
+            status = super().wait(timeout=timeout)
         self._sp_report(status)
         return status
 
@@ -1049,15 +1089,19 @@ def configure(on: bool, *, data_root: Path | None = None) -> None:
             shutdown()
         if on and data_root is not None:
             refresh_git_projects(data_root)
+        if old is None and _recorder is not None and switched is not None:
+            switched()
 
 
-def shutdown() -> None:
+def shutdown(timeout_s: float = _SHUTDOWN_TIMEOUT_S) -> None:
     """Flush the writer on server stop; enabled hooks can spool across a restart."""
     with _config_lock:
         old = _recorder
         if old is not None:
             _attach(None)
-            old.close()
+            old.close(timeout_s)
+            if switched is not None:
+                switched()
 
 
 def status(root: Path | None = None) -> dict[str, Any]:

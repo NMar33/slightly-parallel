@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -718,3 +723,256 @@ def test_terminal_command_sends_the_setting_and_closes_the_response(launcher, mo
     assert req.get_header("Cookie") == "session=test"
     assert json.loads(req.data) == {"values": {"terminal.enabled": setting == "on"}}
     assert reply.closed
+
+
+# ---------------------------------------------------------------------------
+# A stop lets every server stop by itself, and kills it only after the promised time
+# ---------------------------------------------------------------------------
+
+process_groups = pytest.mark.skipif(os.name == "nt", reason="POSIX process-group kill: Windows ends a server with taskkill /F")
+
+#: Stands for the server. It notes what happens to it, and stops as many seconds after the first signal as it is told.
+SERVER = '''
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+folder, name, takes = Path(os.environ["STANDIN"]), os.environ.get("STANDIN_NAME", "server"), float(os.environ["STANDIN_TAKES"])
+born, asked = time.monotonic(), []
+
+
+def note(what):
+    with open(folder / f"{name}.notes", "a", encoding="utf-8") as out:
+        out.write(f"{what} {time.monotonic()}\\n")
+
+
+def ask(*_):
+    asked.append(time.monotonic())
+    note("asked")
+
+
+signal.signal(signal.SIGTERM, ask)
+note("started")
+(folder / "serving").touch()
+while time.monotonic() < (asked[0] + takes if asked else born + 60):
+    (folder / f"{name}.beat").write_text(str(time.monotonic()), encoding="utf-8")
+    time.sleep(0.02)
+(folder / "serving").unlink(missing_ok=True)
+note("ended")
+'''
+
+#: sp.py itself with a folder of its own for everything: named sp.py, as the commands of its processes are read.
+SHIM = '''
+import importlib.util
+import os
+import sys
+import threading
+from pathlib import Path
+
+over = threading.Timer(90, os._exit, (3,))      # whatever becomes of the test, nothing of it stays
+over.daemon = True
+over.start()
+spec = importlib.util.spec_from_file_location("launcher", os.environ["STANDIN_LAUNCHER"])
+sp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sp)
+sp._state_lock()                                # read from beside the real one, and kept
+sp.__file__ = __file__
+sp.ROOT = sp.STATE = Path(__file__).parent
+for name, file in {"PID_FILE": "supervisor.pid", "MODE_FILE": "mode", "LOG_FILE": "server.log", "APP_LOG": "sp.log",
+                   "ENV_FILE": ".env", "CHILDREN": "children"}.items():
+    setattr(sp, name, sp.STATE / file)
+sp.venv_python = lambda: Path(sys.executable)
+sp.preflight = lambda **_: None
+sp.builds_ui = lambda dev: False
+sp.install_backend = lambda: False
+sp.health = lambda: "ok" if (sp.STATE / "serving").exists() else ""
+sp.STOP_TIMEOUT_S = float(os.environ.get("STANDIN_TIMEOUT", 10))
+sp.main(sys.argv[1:])
+'''
+
+
+class Standin:
+    """Stand-ins for the server: started by the launcher's own supervisor and run, or left behind by one."""
+
+    def __init__(self, launcher, folder: Path) -> None:
+        self.launcher, self.folder, self.left = launcher, folder, []
+        (folder / "backend" / "backend").mkdir(parents=True)
+        (folder / "backend" / "backend" / "server.py").write_text(SERVER, encoding="utf-8")
+        (folder / "sp.py").write_text(SHIM, encoding="utf-8")
+
+    def env(self, **more: object) -> dict[str, str]:
+        return {**os.environ, "STANDIN": str(self.folder), "STANDIN_LAUNCHER": str(LAUNCHER),
+                "SP_DATA_ROOT": str(self.folder / "data"), **{key: str(value) for key, value in more.items()}}
+
+    def sp(self, command: str, **more: object) -> subprocess.Popen:
+        return subprocess.Popen([sys.executable, str(self.folder / "sp.py"), command], env=self.env(**more),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def up(self, takes: float, timeout: float = 10) -> None:
+        assert self.sp("up", STANDIN_TAKES=takes, STANDIN_TIMEOUT=timeout).wait(30) == 0
+        # The run records its server a moment after it has started it.
+        self.until(lambda: self.launcher.read_pids(self.launcher.CHILDREN))
+
+    def orphan(self, name: str, takes: float) -> subprocess.Popen:
+        proc = subprocess.Popen([sys.executable, "-m", "backend.server"], cwd=self.folder / "backend", process_group=0,
+                                env=self.env(STANDIN_NAME=name, STANDIN_TAKES=takes))
+        self.left.append(proc)
+        self.until(lambda: self.notes(name))
+        with open(self.launcher.CHILDREN, "a", encoding="utf-8") as out:
+            out.write(self.launcher.stamp(proc.pid) + "\n")
+        return proc
+
+    def notes(self, name: str = "server") -> list[str]:
+        return [what for what, _ in self.moments(name)]
+
+    def moments(self, name: str = "server") -> list[tuple[str, float]]:
+        try:
+            lines = (self.folder / f"{name}.notes").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        return [(line.split()[0], float(line.split()[1])) for line in lines]
+
+    def lived_after_asked(self, name: str = "server") -> float:
+        asked = next(at for what, at in self.moments(name) if what == "asked")
+        return float((self.folder / f"{name}.beat").read_text(encoding="utf-8")) - asked
+
+    @staticmethod
+    def until(holds) -> None:
+        for _ in range(1000):
+            if holds():
+                return
+            time.sleep(0.02)
+        pytest.fail("the stand-in did not get there in 20 s")
+
+
+@pytest.fixture()
+def standin(state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    made = Standin(state, tmp_path)
+    yield made
+    monkeypatch.setattr(state, "STOP_TIMEOUT_S", 0.5, raising=False)
+    state.cmd_down()
+    for proc in made.left:
+        proc.kill()
+        proc.wait()
+
+
+def took(what) -> float:
+    began = time.monotonic()
+    what()
+    return time.monotonic() - began
+
+
+#: What a stop may take more than the server or the deadline: a poll, and a busy machine..
+TOLERANCE_S = 2.5
+
+
+@process_groups
+def test_down_waits_for_a_server_that_needs_eight_seconds(standin) -> None:
+    """The supervisor ends at once; its run stops the server, and nobody asks the server a second time."""
+    standin.up(takes=8)
+    standin.launcher.cmd_down()
+    assert standin.notes() == ["started", "asked", "ended"]
+    assert not standin.launcher.CHILDREN.exists() and not standin.launcher.PID_FILE.exists()
+
+
+@process_groups
+def test_a_server_that_stops_quickly_is_not_waited_for_longer(standin) -> None:
+    proc = standin.orphan("quick", takes=0.2)
+    assert took(standin.launcher.cmd_down) < 0.2 + TOLERANCE_S
+    assert proc.wait(5) == 0 and standin.notes("quick") == ["started", "asked", "ended"]
+
+
+@process_groups
+def test_a_server_that_never_stops_is_killed_after_the_deadline(standin, monkeypatch) -> None:
+    monkeypatch.setattr(standin.launcher, "STOP_TIMEOUT_S", 3.0, raising=False)
+    standin.up(takes=60, timeout=3)
+    assert 3.0 <= took(standin.launcher.cmd_down) < 3.0 + TOLERANCE_S
+    assert standin.notes() == ["started", "asked"]
+    assert standin.lived_after_asked() > 2.0, "killed before its time"
+
+
+@process_groups
+def test_one_deadline_for_the_supervisor_and_all_servers(standin, monkeypatch) -> None:
+    monkeypatch.setattr(standin.launcher, "STOP_TIMEOUT_S", 3.0, raising=False)
+    supervisor = standin.orphan("supervisor", takes=60)
+    standin.launcher.PID_FILE.write_text(standin.launcher.stamp(supervisor.pid), encoding="utf-8")
+    standin.launcher.CHILDREN.unlink()
+    servers = [standin.orphan(name, takes=60) for name in ("one", "two")]
+    assert took(standin.launcher.cmd_down) < 3.0 + TOLERANCE_S
+    assert [proc.wait(5) for proc in (supervisor, *servers)] == [-signal.SIGKILL] * 3
+
+
+@process_groups
+def test_two_servers_left_behind_share_one_deadline(standin, monkeypatch) -> None:
+    monkeypatch.setattr(standin.launcher, "STOP_TIMEOUT_S", 3.0, raising=False)
+    servers = [standin.orphan(name, takes=takes) for name, takes in (("slow", 0.5), ("stuck", 60))]
+    assert 3.0 <= took(standin.launcher.stop_children) < 3.0 + TOLERANCE_S
+    assert [proc.wait(5) for proc in servers] == [0, -signal.SIGKILL]
+    assert standin.lived_after_asked("stuck") > 2.0, "killed before its time"
+
+
+@process_groups
+def test_restart_starts_the_new_server_after_the_old_one_has_ended(standin) -> None:
+    standin.up(takes=3)
+    assert standin.sp("restart", STANDIN_TAKES=0).wait(40) == 0
+    assert standin.notes() == ["started", "asked", "ended", "started"]
+
+
+@process_groups
+def test_a_second_down_leaves_the_stop_under_way_alone(standin) -> None:
+    """The first was interrupted, or is still waiting: the supervisor is gone, the run is stopping its server."""
+    standin.up(takes=3)
+    first = standin.sp("down")
+    standin.until(lambda: "asked" in standin.notes())
+    standin.until(lambda: not standin.launcher.running())
+    standin.launcher.cmd_down()
+    assert first.wait(20) == 0
+    assert standin.notes() == ["started", "asked", "ended"]
+
+
+@process_groups
+def test_a_server_whose_run_was_killed_is_asked_and_waited_for(standin) -> None:
+    standin.up(takes=2)
+    os.killpg(standin.launcher.supervisor_pid(), signal.SIGKILL)
+    standin.until(lambda: not standin.launcher.running())
+    standin.launcher.cmd_down()
+    assert standin.notes() == ["started", "asked", "ended"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX zombie process state (Linux and macOS)")
+def test_a_process_that_ended_is_not_alive_before_its_parent_waited_for_it(launcher) -> None:
+    import psutil
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    assert launcher.alive(proc.pid)
+    proc.kill()
+    Standin.until(lambda: psutil.Process(proc.pid).status() == psutil.STATUS_ZOMBIE)
+    os.kill(proc.pid, 0)                        # the system still answers for it
+    assert not launcher.alive(proc.pid)
+    proc.wait()
+
+
+def test_the_launcher_tells_the_server_how_long_it_may_take(repo, monkeypatch) -> None:
+    launcher, root, _, _ = repo
+    monkeypatch.setenv("SP_DATA_ROOT", str(root / "data"))
+    monkeypatch.setenv("SP_STOP_TIMEOUT_S", "99")           # handed on by somebody: the launcher's own number counts
+    assert float(launcher.prepare(ui=False)["SP_STOP_TIMEOUT_S"]) == launcher.STOP_TIMEOUT_S == 10.0
+
+
+@pytest.mark.parametrize("told, limits", [
+    (None, (10, 6, 7.5, 9)), ("10.0", (10, 6, 7.5, 9)), ("5", (5, 1, 2.5, 4)), ("3", (3, 0.5, 0.5, 2))])
+def test_the_server_plans_its_stop_below_the_time_it_was_told(told, limits) -> None:
+    """`python -m backend.server` reads its own module twice, as __main__ and for uvicorn: both know the number."""
+    code = ("import os, runpy; first = runpy.run_module('backend.server', run_name='first'); "
+            "from backend import config, disk_catalogue, server; "
+            "print(first['WALK_STOP_S'], 'SP_STOP_TIMEOUT_S' in os.environ, "
+            "config.STOP_TIMEOUT_S, disk_catalogue.STOP_BUILD_S, server.WALK_STOP_S, server.LOG_STOP_S)")
+    env = {**os.environ, **({"SP_STOP_TIMEOUT_S": told} if told else {})}
+    got = subprocess.run([sys.executable, "-c", code], cwd=LAUNCHER.parent / "backend", env=env, capture_output=True,
+                         text=True, timeout=120)
+    assert got.returncode == 0, got.stderr
+    first, handed_on, *numbers = got.stdout.split()
+    whole, build, walk, writer = map(float, numbers)
+    assert (whole, build, walk, writer) == limits and float(first) == walk and handed_on == "False"
+    assert build <= walk < writer < whole
