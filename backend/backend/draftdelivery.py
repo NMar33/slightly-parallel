@@ -145,9 +145,11 @@ def _copy_name() -> str:
 def holds_tab(root: Path, sid: str) -> bool:
     """Must the tab's copy stay the tab's? Yes while SP brings it back, and
     when its draft was never seen to leave the field whole: what stands there
-    now may be that draft, or the rest of it."""
+    now may be that draft, or the rest of it. An SP that did not name its
+    copies yet said nothing of that: such a copy makes room, once, and stays
+    among the saved drafts."""
     record = saved(root, sid)
-    return record is not None and (awaits_restore(root, sid) or not record.get("moved"))
+    return record is not None and (awaits_restore(root, sid) or "copy" in record and not record.get("moved"))
 
 
 def make_room(root: Path, sid: str) -> None:

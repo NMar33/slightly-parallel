@@ -23,6 +23,7 @@ import os
 import sys
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -32,7 +33,8 @@ from typing import Any, Iterable, Iterator
 
 import duckdb
 
-from . import request_profile
+from . import request_profile, ultralog
+from .worklocks import WorkCondition, WorkLock, WorkRLock
 from .csvio import csv_escape
 from .file_safety import given_path
 from . import chatstore, membership_fold, memberships
@@ -492,7 +494,7 @@ class _PublishedRead:
 class _ReadRequest:
     def __init__(self, store: ViewStore):
         self.store: ViewStore | None = store
-        self.lock = threading.Lock()
+        self.lock = WorkLock("read")
         self.snapshot: _PublishedRead | None = None
 
     def pinned(self, store: ViewStore) -> _PublishedRead:
@@ -537,7 +539,7 @@ class ViewStore:
         self.data_root = Path(data_root) if data_root else default_data_root()
         from .storage_sync import StorageSync
         self.storage_sync: StorageSync | None = None
-        self._lock = threading.RLock()
+        self._lock = WorkRLock("view")
         self._con = self._connect()
         self._con.execute("CREATE TABLE _sp_publication (revision BIGINT); INSERT INTO _sp_publication VALUES (0)")
         # The reader factory never executes statements on its own connection.
@@ -577,11 +579,20 @@ class ViewStore:
         self._changed_other = False
         self._changes_unknown = True
         self._full_wanted = False
+        # Only while the ultra-log is on: the work that told of a changed chat last, and of those that
+        # asked for the next build the first, or the first that wants the full walk: (full, work).
+        self._told_by = ""
+        self._asker: tuple[bool, str] | None = None
         self._last_full_walk = 0.0
         # The build under way: whether it must walk every file, and the
         # chats a partial walk reads (None: every file). Attributes, not
         # arguments, so the build methods keep their signatures.
         self._next_build_full = True
+        self._next_build_asker: tuple[bool, str] | None = None
+        self._build_told_by = ""
+        # The record of the build under way, and the files that made it: by name, how many.
+        self._build_work: request_profile.Counts | None = None
+        self._build_sources: Counter[str] = Counter()
         self._partial: set[Path] | None = None
         self._partial_sources: set[Path] = set()
         # The last full walk's results, kept for partial walks: each chat
@@ -611,11 +622,11 @@ class ViewStore:
         self._marks_cache: tuple[float, dict[str, dict[str, int]]] | None = None
         self._posts_cache: tuple[float, dict[str, list[tuple[str, str, str]]]] | None = None
         # One build at a time, off the read lock — see rebuild().
-        self._build_cv = threading.Condition()
+        self._build_cv = WorkCondition("build")
         # Cached queries can continue during restore. Builds must close the
         # live source files first so Windows can rename their directories.
-        self.source_files_lock = threading.Lock()
-        self.task_sources_lock = threading.Lock()
+        self.source_files_lock = WorkLock("source_files")
+        self.task_sources_lock = WorkLock("task_sources")
         self._building = False
         self._requested = 0
         self._completed = 0
@@ -873,8 +884,10 @@ class ViewStore:
 
     def note_chat_changed(self, folder: Path) -> None:
         """A capture hook wrote this chat folder's files."""
+        by = request_profile.asked_by() if ultralog.enabled() else ""
         with self._changes_lock:
             self._changed_chats.add(Path(folder))
+            self._told_by = by or self._told_by
 
     def note_watch_event(self, path: str | None, *, folder: str | None = None) -> None:
         """The watcher saw ``path`` change (None: nothing it can place;
@@ -961,6 +974,7 @@ class ViewStore:
             taken = (self._changed_chats, self._changed_sources, self._changed_other, self._changes_unknown)
             self._changed_chats, self._changed_sources = set(), set()
             self._changed_other = self._changes_unknown = False
+            self._build_told_by, self._told_by = self._told_by, ""
         return taken
 
     def rebuild(self, *, partial_ok: bool = False) -> None:
@@ -993,6 +1007,8 @@ class ViewStore:
                 self._warm_wake.set()   # a build waits: a warm build resting ends its rest
             if not partial_ok:
                 self._full_wanted = True
+            if ultralog.enabled() and (self._asker is None or not (partial_ok or self._asker[0])):
+                self._asker = (not partial_ok, request_profile.asked_by())
             if self._building:
                 while self._completed < want:
                     self._build_cv.wait()
@@ -1004,8 +1020,10 @@ class ViewStore:
                     target = self._requested
                     self._building_for = target
                     full, self._full_wanted = self._full_wanted, False
+                    asker, self._asker = self._asker, None
                 with self.source_files_lock:
                     self._next_build_full = full
+                    self._next_build_asker = asker
                     self._build_once()
                 with self._build_cv:
                     self._completed = target
@@ -1040,22 +1058,24 @@ class ViewStore:
 
     def _build_once(self) -> None:
         full, self._next_build_full = self._next_build_full, True
+        asker, self._next_build_asker = self._next_build_asker, None
         changed, sources, other, unknown = self._take_changes()
         self._partial = None
         self._partial_sources = set()
         # Nothing told is not «nothing changed»: a caller that noted nothing
         # (a test, a command sync run by hand) gets the full walk.
-        told = bool(changed or sources or other)
-        if told and not (full or unknown or self._last_stamps is None or self.full_walk_due()):
+        reason = ("cold" if self._last_stamps is None else "caller_full" if full else "unknown_change" if unknown
+                  else "full_walk_due" if self.full_walk_due() else "partial" if changed or sources or other
+                  else "nothing_told")
+        if reason == "partial":
             self._partial = changed
             self._partial_sources = sources
         try:
-            try:
-                self._rebuild_inner()
-            except _FullWalkNeeded:
-                log.info("partial walk not enough — walking every file")
-                self._partial = None
-                self._rebuild_inner()
+            recorder = ultralog.current_recorder()
+            if recorder is None:
+                self._walk_and_build()
+            else:
+                self._build_recorded(recorder, reason, asker, changed, sources)
         except Exception as exc:  # noqa: BLE001 — the store must survive anything
             with self._changes_lock:
                 self._changes_unknown = True
@@ -1066,6 +1086,63 @@ class ViewStore:
                     "file": str(self.data_root), "stage": "rebuild",
                     "error": f"{type(exc).__name__}: {exc}",
                 }])
+
+    def _walk_and_build(self) -> None:
+        try:
+            self._rebuild_inner()
+        except _FullWalkNeeded:
+            log.info("partial walk not enough — walking every file")
+            self._partial = None
+            self._note_build(reason="fallback_full")
+            self._rebuild_inner()
+
+    def _build_recorded(self, recorder: ultralog.Recorder, reason: str, asker: tuple[bool, str] | None,
+                        changed: set[Path], sources: set[Path]) -> None:
+        """The build as a work of the ultra-log. Its record says why every file was walked or not (``reason``),
+        why the chat tables were made again, and how many files of each name moved. Names only of files the
+        server names itself; no path, chat or title."""
+        full, asked = asker or (False, "")
+        # The watcher asks for whoever changed a chat, when that one said so.
+        cause = asked if full or not self._build_told_by else self._build_told_by
+        self._build_sources = Counter(path.name for path in sources)
+        work = request_profile.Counts.begin("rebuild", ultralog.function_name(type(self)._build_once), recorder,
+                                            cause=cause, reason=reason, chats_count=len(changed))
+        self._build_work = work
+        try:
+            with request_profile.current_work(work):
+                try:
+                    self._walk_and_build()
+                finally:
+                    if reason != "cold":        # then every file is new
+                        self._note_build(sources=self._known_sources())
+        finally:
+            self._build_work = None
+
+    def _note_build(self, **facts: Any) -> None:
+        if self._build_work is not None:
+            self._build_work.note(**facts)
+
+    def _known_sources(self) -> dict[str, int]:
+        """The files behind this build by name: those it was told of, the chats' that moved, and the CSV of a
+        table that was made again. A name that is not the server's own is only counted."""
+        from .ultraindex_schema import KNOWN_FILES
+        files = Counter(self._build_sources)
+        for view, csv in [*((ent.view, ent.csv) for ent in ENTITIES.values()), *((view, csv) for view, csv, _ in LEDGERS)]:
+            if view in self._built and csv not in files:
+                files[csv] = 1
+        known: Counter[str] = Counter()
+        for name, count in files.items():
+            known[name if name in KNOWN_FILES else "other"] += count
+        return dict(sorted(known.items()))
+
+    def _why_chat_tables(self, chats_sig: tuple) -> str:
+        """Which condition of _build_views makes the chat tables again: all of them, whatever moved."""
+        old = self._chats_sig
+        if self._published.agents is None or "sessions" not in self._sigs:
+            return "not_built"
+        if self._rederive:
+            return "parse_again"
+        return "chats_changed" if old is None or chats_sig[0] != old[0] else "setting_changed"
 
     @staticmethod
     def _file_sig(paths: Iterable[Path]) -> tuple:
@@ -1103,6 +1180,30 @@ class ViewStore:
             log.warning("view %s unreadable (%s) — degraded to empty", name, exc)
             con.execute(f"CREATE OR REPLACE TABLE {name}__n AS {empty_sql}")
         con.execute(f"DROP VIEW IF EXISTS {v}")
+
+    @staticmethod
+    def _no_file(sig: tuple) -> bool:
+        """Whether a table's signature (_file_sig) names no file that exists.
+        An empty or damaged file exists: it takes _stage, with its errors."""
+        return all(entry[1] is None for entry in sig)
+
+    @staticmethod
+    def _stage_batch(con: duckdb.DuckDBPyConnection, selects: dict[str, str]) -> None:
+        """Build each ``name`` as ``name__n`` from its SELECT, all in one call
+        and one transaction. For sources known to read: nothing is probed and
+        an error fails the batch."""
+        if not selects:
+            return
+        con.execute("BEGIN TRANSACTION")
+        try:
+            con.execute(";\n".join(f'CREATE OR REPLACE TABLE "{name}__n" AS {sql}' for name, sql in selects.items()))
+            con.execute("COMMIT")
+        except BaseException:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                log.exception("table batch: rollback failed")
+            raise
 
     def _commit_publication(
         self, publication: _Publication, swaps: dict[str, str], *, aliases: bool = False,
@@ -1326,6 +1427,7 @@ class ViewStore:
                     current = self._view_errors.get(name, [])
                     if [error for error in errors if error["file"] == str(path)] != current:
                         errors = [error for error in errors if error["file"] != str(path)] + current
+            self._note_build(tables_count=len(swaps))
             publication = self._next_publication(errors, projects, agents, chats_sig, collected, stamps)
             # The rebuild request still completes and wakes its waiters. An
             # unchanged catalog needs neither new aliases nor a new revision.
@@ -1392,6 +1494,9 @@ class ViewStore:
         self._last_stamps = dict(stamps)
         collected = max(stamps.values(), default=0.0)
         self._built_areas = set()
+        # Tables with no file behind them: their empty SELECTs, staged in one
+        # batch below (a new data folder has about 60 of them).
+        no_file: dict[str, str] = {}
 
         # One canonical view per registered entity. Each view unions the
         # mutual CSV at data_root with any per-project overlay CSVs
@@ -1447,7 +1552,10 @@ class ViewStore:
                 # children_n is derived from actual child rows so the
                 # count is always truthful, whatever the CSV column says.
                 body = _wrap_goal_children(ent, body)
-            self._stage(con, ent.view, body, _empty_entity_sql(ent), sources[0] if sources else None, errors)
+            if not parts and self._no_file(sig):
+                no_file[ent.view] = body
+            else:
+                self._stage(con, ent.view, body, _empty_entity_sql(ent), sources[0] if sources else None, errors)
             errors = errors_all
             errors.extend(view_errors)
             self._built[ent.view], self._built_errors[ent.view] = sig, view_errors
@@ -1463,7 +1571,10 @@ class ViewStore:
                 continue
             full_sql, empty_sql = self._ledger_sql(ledger_csv, cols)
             view_errors = []
-            self._stage(con, view_name, full_sql, empty_sql, ledger_csv, view_errors)
+            if full_sql == empty_sql and self._no_file(sig):
+                no_file[view_name] = empty_sql
+            else:
+                self._stage(con, view_name, full_sql, empty_sql, ledger_csv, view_errors)
             errors.extend(view_errors)
             self._built[view_name], self._built_errors[view_name] = sig, view_errors
             self._built_areas.add(self._area(Path(csv_name)))
@@ -1474,21 +1585,33 @@ class ViewStore:
         if self._sigs.get("scans") == sig:
             errors.extend(self._view_errors.get("scans", []))
         else:
-            scans_sql = _SCANS_SELECT.format(path=_sql_escape(str(scans_csv))) if scans_csv.exists() else _empty_scans_sql()
+            empty_sql = _empty_scans_sql()
+            scans_sql = _SCANS_SELECT.format(path=_sql_escape(str(scans_csv))) if scans_csv.exists() else empty_sql
             view_errors = []
-            self._stage(con, "scans", scans_sql, _empty_scans_sql(), scans_csv, view_errors)
+            if scans_sql == empty_sql and self._no_file(sig):
+                no_file["scans"] = empty_sql
+            else:
+                self._stage(con, "scans", scans_sql, empty_sql, scans_csv, view_errors)
             errors.extend(view_errors)
             self._built["scans"], self._built_errors["scans"] = sig, view_errors
             self._built_areas.add("scans")
         # (scans_mutual, the alias call sites use, is a view made at the swap.)
+        self._stage_batch(con, no_file)
 
         # agents + sessions: parsed only when the transcripts themselves
         # moved. Everything above is a view over CSVs and costs
         # milliseconds; the parse reads every chat log, so it runs on its
         # own signal and its rows are kept for the builds in between.
+        walked = self._sig_entries
         chats_sig = self._chats_signature(projects, partial)
         agents = self._published.agents
         old_sig = self._chats_sig
+        why = ""
+        if self._build_work is not None:
+            now = self._sig_entries
+            self._build_sources.update((now.get(key) or walked[key])[0][2] for key in now.keys() | walked.keys()
+                                       if now.get(key) != walked.get(key))
+            why = self._why_chat_tables(chats_sig)
         derived = None
         if chats_sig != old_sig or agents is None or "sessions" not in self._sigs or self._rederive:
             if partial is not None and (agents is None or self._rederive):
@@ -1510,6 +1633,7 @@ class ViewStore:
         if derived is not None or "sessions" not in self._sigs:
             with request_profile.rebuild_stage(self, "materialize"):
                 self._materialize_sessions(con, derived)
+            self._note_build(chat_tables_reason=why)
             for table in self._DERIVED_TABLES:
                 self._built[table], self._built_errors[table] = ("derived", chats_sig), []
             self._built_areas.add("chats")
@@ -1544,19 +1668,10 @@ class ViewStore:
         """Publish a catalogue read from Parquet files (disk_catalogue.load)
         as the first publication, in place of a first build: the files were
         checked unchanged since it was written. Only before any build."""
-        statements = []
-        for name, path in files.items():
-            escaped = str(path).replace("'", "''")
-            statements.append(f'CREATE OR REPLACE TABLE "{name}__n" AS SELECT * FROM read_parquet(\'{escaped}\')')
         con = self._con.cursor()
         try:
-            con.execute("BEGIN TRANSACTION")
-            try:
-                con.execute(";\n".join(statements))
-                con.execute("COMMIT")
-            except BaseException:
-                con.execute("ROLLBACK")
-                raise
+            self._stage_batch(con, {name: f"SELECT * FROM read_parquet('{_sql_escape(str(path))}')"
+                                    for name, path in files.items()})
         finally:
             con.close()
         collected = max(stamps.values(), default=0.0)
@@ -2010,6 +2125,7 @@ class ViewStore:
             try:
                 if (layout := self._stage_changed_chats(con, blocks, old)) is not None:
                     self._staged_layout = layout
+                    self._note_build(chat_tables_written="changed_chats")
                     return
             except Exception:  # noqa: BLE001 — the full build is always right
                 log.exception("incremental session tables failed — writing them in full")
@@ -2025,6 +2141,7 @@ class ViewStore:
         for table in self._PER_CHAT_TABLES:
             self._stage_rows(con, table, rows[table])
         self._staged_layout = layout
+        self._note_build(chat_tables_written="all_chats")
 
     def _stage_rows(self, con: duckdb.DuckDBPyConnection, table: str, rows: list[tuple]) -> None:
         columns = self._DERIVED_TABLES[table]

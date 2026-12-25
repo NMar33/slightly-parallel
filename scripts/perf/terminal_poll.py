@@ -133,7 +133,8 @@ def slow_timer_app():
 
 @asynccontextmanager
 async def server(work, data, *, wait_profile=False, tree=ROOT, inherited_env=None, startup=None, weekly_probe=False,
-                 profile_clock=False, slow_timer=False):
+                 profile_clock=False, slow_timer=False, start_attempts=HEALTH_CHECK_ATTEMPTS,
+                 http_timeout_s: float = HTTP_TIMEOUT_S):
     # Pass an already-bound loopback socket so a port race cannot target a different service.
     with socket.socket() as listener, (work / "server.log").open("wb") as log:
         listener.bind(("127.0.0.1", 0))
@@ -178,9 +179,9 @@ async def server(work, data, *, wait_profile=False, tree=ROOT, inherited_env=Non
         )
         try:
             async with httpx.AsyncClient(
-                base_url=base, timeout=HTTP_TIMEOUT_S, trust_env=False, headers={"Origin": base}
+                base_url=base, timeout=http_timeout_s, trust_env=False, headers={"Origin": base}
             ) as api:
-                for _ in range(HEALTH_CHECK_ATTEMPTS):
+                for _ in range(start_attempts):
                     if proc.poll() is not None:
                         raise RuntimeError((work / "server.log").read_text()[-2000:])
                     if profile_clock:

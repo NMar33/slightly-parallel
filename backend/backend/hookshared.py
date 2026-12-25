@@ -23,11 +23,14 @@ import os
 import re
 import shutil
 import signal
+import stat
+import struct
 import subprocess
 import tempfile
 import threading
 import sys
 import time
+import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -1797,6 +1800,194 @@ def own_store(root: Path, path: Any, name: str) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Marks: which process holds a lock file
+# ---------------------------------------------------------------------------
+#
+# ``flock`` does not say who holds a lock. While a server keeps the ultra-log, whoever takes a lock file
+# writes its process into a table in memory, and a work of the server that waits for the lock reads it there.
+# One file for all of this user's processes, in the user's own runtime folder; without that folder (macOS,
+# Windows, a bare environment) there are no marks. A lock never depends on them: a mark that cannot be
+# written or read is no mark.
+#
+# The file has a fixed size and nothing in it is ever removed: a lock has one place by its inode, written when
+# it is taken and zeroed before it is let go. Two locks in one place: the later mark replaces the earlier one,
+# whose holder is then unknown. The mark of a process that died is told by its start time.
+#
+# It holds numbers only: the lock file's device and inode, the process, its kind and start, the moment, and the
+# id of the server's work. No path, no name, no id of an agent or a chat.
+
+LOCK_TABLE = "slightly-parallel-file-locks-1"
+LOCK_PLACES = 4096
+#: Marks are written until the moment in the table's head, which a server with the ultra-log on moves on.
+LOCK_LEASE_S = 90.0
+#: A process that finds no table, or none in use, does not look again for this long.
+LOCK_LOOK_AGAIN_S = 5.0
+#: A mark read while it is written is read again, this many times in all.
+LOCK_MARK_TRIES = 3
+LOCK_PROCESS_KINDS = ("", "hook", "server")
+_LOCK_MARK = struct.Struct("<QQQdI16sB3x")      # inode, device, start of the process, when taken, pid, work, kind
+_LOCK_HEAD = struct.Struct("<d")
+_LOCK_CRC = struct.Struct("<I")
+_LOCK_PLACE_BYTES = 64
+_LOCK_TABLE_BYTES = _LOCK_PLACE_BYTES * (1 + LOCK_PLACES)
+
+
+class LockMark(NamedTuple):
+    """Who holds a lock file, and since when by ``time.monotonic``, one clock for all processes of the system."""
+    kind: str
+    pid: int
+    since: float
+    work: str
+
+
+def _in_memory(info: os.stat_result) -> bool:
+    """The file system lives in memory: what is written there reaches no disk."""
+    device = f"{os.major(info.st_dev)}:{os.minor(info.st_dev)}"
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as mounts:
+        for line in mounts:
+            fields, _, kind = line.partition(" - ")
+            if fields.split()[2] == device:
+                return kind.split()[0] in ("tmpfs", "ramfs")
+    return False
+
+
+def _open_lock_table(*, make: bool = False) -> int | None:
+    """The table, if it and its folder are this user's alone. ``make``: the server's, which also sees to it
+    that the folder is in memory."""
+    folder = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not sys.platform.startswith("linux") or not os.path.isabs(folder):
+        return None
+    fd = None
+    try:
+        info = os.lstat(folder)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or make and not _in_memory(info):
+            return None
+        fd = os.open(os.path.join(folder, LOCK_TABLE), os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | (os.O_CREAT if make else 0), 0o600)
+        info = os.fstat(fd)
+        if make and not info.st_size and stat.S_ISREG(info.st_mode):
+            os.ftruncate(fd, _LOCK_TABLE_BYTES)
+            info = os.fstat(fd)
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+                and info.st_size == _LOCK_TABLE_BYTES):
+            return fd
+    except (OSError, ValueError, IndexError):
+        pass
+    if fd is not None:
+        os.close(fd)
+    return None
+
+
+def _lock_place(info: os.stat_result) -> int:
+    return _LOCK_PLACE_BYTES * (1 + info.st_ino % LOCK_PLACES)
+
+
+def _lock_lease(fd: int, now: float) -> float:
+    """Until when marks are asked for; 0 when nobody asks."""
+    until = _LOCK_HEAD.unpack(os.pread(fd, _LOCK_HEAD.size, 0))[0]
+    return until if now < until <= now + LOCK_LEASE_S else 0.0
+
+
+class LockMarks:
+    """The marks of this process. The table is opened for each lock and closed with it: a hook closes and
+    replaces files of its own, and a number kept for long could come to mean another file."""
+
+    def __init__(self, kind: str, work: Callable[[], str] | None = None) -> None:
+        self.kind, self.work = LOCK_PROCESS_KINDS.index(kind), work
+        self.until = self.look_at = self.lend_at = 0.0
+        self.me: tuple[int, int | None] = (0, None)
+
+    def lend(self) -> None:
+        """The server's: ask all processes for marks for a while longer. Called often, it writes seldom."""
+        now = time.monotonic()
+        if now < self.lend_at:
+            return
+        self.lend_at = now + LOCK_LEASE_S / 3
+        if (fd := _open_lock_table(make=True)) is None:
+            return
+        try:
+            os.pwrite(fd, _LOCK_HEAD.pack(now + LOCK_LEASE_S), 0)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    def put(self, lock: Any) -> tuple[int, int, bytes] | None:
+        """The lock was taken. What it returns goes to ``clear``."""
+        now = time.monotonic()
+        if now >= self.until and now < self.look_at:
+            return None
+        fd = _open_lock_table()
+        try:
+            if now >= self.until:
+                self.until = 0.0 if fd is None else _lock_lease(fd, now)
+                self.look_at = now + LOCK_LOOK_AGAIN_S
+            if fd is None or not self.until:
+                return None
+            if self.me[0] != (pid := os.getpid()):      # a fork is another process
+                self.me = pid, _started_ticks(pid)
+            if self.me[1] is None:
+                return None
+            info = os.fstat(lock.fileno())
+            work = bytes.fromhex(self.work()) if self.work is not None else b""
+            mark = _LOCK_MARK.pack(info.st_ino, info.st_dev, self.me[1], time.monotonic(), pid, work, self.kind)
+            place, entry = _lock_place(info), mark + _LOCK_CRC.pack(zlib.crc32(mark))
+            os.pwrite(fd, entry, place)
+            written, fd = fd, None
+            return written, place, entry
+        except Exception:  # noqa: BLE001 — the lock is held: whatever is wrong with its mark, the work goes on
+            return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    @staticmethod
+    def clear(mark: tuple[int, int, bytes]) -> None:
+        """Before the lock is let go: after that its place is the next holder's. It can be another's already: of
+        a second lock with this place, or of a second reader of the same one, who both still hold theirs."""
+        fd, place, entry = mark
+        try:
+            if os.pread(fd, len(entry), place) == entry:
+                os.pwrite(fd, bytes(_LOCK_PLACE_BYTES), place)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+#: None: this process writes no marks.
+lock_marks: LockMarks | None = None
+
+
+def mark_locks(kind: str | None, work: Callable[[], str] | None = None) -> None:
+    """From here on the locks of this process are marked: a capture hook's, and a server's while its
+    ultra-log is on. ``work``: the id of the work the calling code is in."""
+    global lock_marks
+    lock_marks = LockMarks(kind, work) if kind else None
+
+
+def lock_holder(lock: Any) -> LockMark | None:
+    """The process that says it holds this lock file, if it is still there."""
+    if (fd := _open_lock_table()) is None:
+        return None
+    try:
+        info = os.fstat(lock.fileno())
+        for _ in range(LOCK_MARK_TRIES):
+            raw = os.pread(fd, _LOCK_MARK.size + _LOCK_CRC.size, _lock_place(info))
+            if _LOCK_CRC.unpack_from(raw, _LOCK_MARK.size)[0] == zlib.crc32(raw[:_LOCK_MARK.size]):
+                break
+        else:
+            return None
+        inode, device, started, since, pid, work, kind = _LOCK_MARK.unpack_from(raw)
+        if (inode, device) != (info.st_ino, info.st_dev) or not 0 < kind < len(LOCK_PROCESS_KINDS) or _started_ticks(pid) != started:
+            return None
+        return LockMark(LOCK_PROCESS_KINDS[kind], pid, since, work.hex() if any(work) else "")
+    except (OSError, ValueError, struct.error):
+        return None
+    finally:
+        os.close(fd)
+
+
 _hook_deadline: ContextVar[float | None] = ContextVar("capture_lock_deadline", default=None)
 
 
@@ -1811,8 +2002,10 @@ def hook_lock_budget(deadline: float):
 
 @contextmanager
 def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK_TIMEOUT_S,
-              poll_s: float = HOOK_LOCK_POLL_INTERVAL_S, shared: bool = False):
-    """Yield the open lock file and whether it was acquired by the deadline."""
+              poll_s: float = HOOK_LOCK_POLL_INTERVAL_S, shared: bool = False,
+              on_wait: Callable[[Any], None] | None = None):
+    """Yield the open lock file and whether it was acquired by the deadline.
+    ``on_wait`` is told before each wait for it: never by a call that may not wait."""
     if timeout_s is None and fcntl is None and msvcrt is None:
         raise OSError("file locking is unavailable")
     with open(path, mode, encoding="utf-8") as lock:
@@ -1829,11 +2022,18 @@ def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK
             remaining = poll_s if deadline is None else deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if on_wait is not None:
+                on_wait(lock)
             wait(min(poll_s, remaining))
             held = attempt(lock)
+        mark = None
         try:
+            if held and (marks := lock_marks) is not None:
+                mark = marks.put(lock)
             yield lock, held
         finally:
+            if mark is not None:
+                LockMarks.clear(mark)
             if held:
                 unlock(lock)
 
@@ -2139,14 +2339,29 @@ def last_json(path: Any, key: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _proc_fields(pid: int) -> list[str]:
+    """What /proc says of ``pid`` (Linux) after its name: the state, the parent …"""
+    with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+        # "pid (name) state ppid …" — the name may hold spaces and brackets.
+        return f.read().rsplit(")", 1)[1].split()
+
+
 def _proc_parent(pid: int) -> int:
     """The parent of ``pid`` from /proc (Linux); 0 when it cannot be read."""
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-            # "pid (name) state ppid …" — the name may hold spaces and brackets.
-            return int(f.read().rsplit(")", 1)[1].split()[1])
+        return int(_proc_fields(pid)[1])
     except (OSError, ValueError, IndexError):
         return 0
+
+
+def _started_ticks(pid: int) -> int | None:
+    """When ``pid`` started, in the kernel's ticks: with the number it names one process until the machine
+    starts again. None when it is gone. Linux only."""
+    try:
+        fields = _proc_fields(pid)
+        return None if fields[0] in ("Z", "X") else int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _ps_parents() -> dict[int, int]:
@@ -2265,8 +2480,7 @@ def process_started(pid: int) -> float | None:
         if os.name == "nt":
             return _win_started(pid)
         if os.path.isdir(f"/proc/{pid}"):
-            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-                fields = f.read().rsplit(")", 1)[1].split()
+            fields = _proc_fields(pid)
             if fields[0] in ("Z", "X"):
                 return None
             ticks = int(fields[19])
@@ -2434,7 +2648,8 @@ TERMINAL_AGENT_KINDS: tuple[str, ...] = tuple(spec.terminal_kind for spec in AGE
 
 _HEX_AGENT_PREFIXES = "|".join(re.escape(spec.prefix) for spec in AGENT_TOOLS if not spec.alnum_suffix)
 _ALNUM_AGENT_PREFIXES = "|".join(re.escape(spec.prefix) for spec in AGENT_TOOLS if spec.alnum_suffix)
-_ALL_AGENT_PREFIXES = "|".join(re.escape(spec.prefix) for spec in AGENT_TOOLS)
+#: Any of them, for a pattern.
+ANY_AGENT_PREFIX = "|".join(re.escape(spec.prefix) for spec in AGENT_TOOLS)
 
 # Strict 8-char chat agent id: hex for cc/codex/cursor/ag; base-36 with at
 # least one digit for oc so plain words such as ``oc-assigned`` never match.
@@ -2452,7 +2667,7 @@ AGENT_PATH_ID_PATTERN = (
 )
 
 # Loose 8-char alphanumeric fullmatch for env/field checks such as SP_AGENT_ID.
-AGENT_ID_LOOSE_RE = re.compile(rf"^(?:{_ALL_AGENT_PREFIXES})-[0-9a-z]{{8}}$")
+AGENT_ID_LOOSE_RE = re.compile(rf"^(?:{ANY_AGENT_PREFIX})-[0-9a-z]{{8}}$")
 
 
 def agent_prefix_of(agent_id: str | None) -> str:

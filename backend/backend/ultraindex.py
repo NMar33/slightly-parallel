@@ -312,10 +312,14 @@ def fresh(root: Path, path: Path, *, data_root: Path | None = None, wait_s: floa
         for number, segment in enumerate(waiting, 1):
             if _load_unsealed(db, segment):
                 _fill(db, segment.name, segment.pid, -number, data_root)
+        # A rebuild's record and its line, one of them in the index and one not yet.
+        both = [schema.recorded_rebuilds_sql(a, b) for a, b in ((f"{stored}.work_events", "temp.main.work_events"), ("temp.main.work_events", f"{stored}.work_events"))]
+        db.execute(f"CREATE TEMP TABLE recorded_rebuilds AS {' UNION ALL '.join(both)}")
         for table in (*schema.SEGMENT_TABLES, *schema.SHARED_TABLES):
             twice = {"work_events": f" WHERE NOT (record_kind='rebuild_stages' AND work_id IN (SELECT work_id FROM {stored}.work_events))",
                      "stack_texts": f" WHERE stack_id NOT IN (SELECT stack_id FROM {stored}.stack_texts)"}.get(table, "")
-            db.execute(f"CREATE TEMP VIEW now_{table} AS SELECT * FROM {stored}.{table} UNION ALL SELECT * FROM temp.main.{table}{twice}")
+            told = " WHERE work_id NOT IN (SELECT work_id FROM temp.main.recorded_rebuilds)" if table == "work_events" else ""
+            db.execute(f"CREATE TEMP VIEW now_{table} AS SELECT * FROM (SELECT * FROM {stored}.{table} UNION ALL SELECT * FROM temp.main.{table}{twice}){told}")
         yield db
 
 

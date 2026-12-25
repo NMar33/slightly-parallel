@@ -15,11 +15,11 @@ import time
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from .. import easychat, easylib, hookshared, limits, mcp_args, taskretry, taskreview, thinklib, titlelib
+from .. import easychat, easylib, hookshared, limits, mcp_args, taskretry, taskreview, thinklib, titlelib, writekeys
+from ..answers import create_answer
 from ..csvio import read_rows, read_task_row, rewrite_rows
 from ..date_utils import now_iso
 from ..db import ViewStore
-from ..docs_md import resolve_under
 from ..entities import (
     CONTROL_CENTER_BATCH_COLUMNS, DONE_MOVE_COLUMN, DONE_STATUSES, DOC_ITEM_COLUMNS, ENTITIES,
     TASK_AGENT_STATE_COLUMNS, TASK_ASSESSMENT_COLUMNS, TASK_ENTRY_COLUMNS, TASK_EVENT_COLUMNS,
@@ -36,10 +36,7 @@ from ..project_admin import (
     split_rows,
     trash_stamp,
 )
-from ..turns import (
-    append_turn, description_of, replace_turn, turn_ref,
-)
-from ..file_safety import acquire_flock, lock_path
+from ..turns import Turn, append_turn, description_of, replace_turn, turn_ref
 from .deps import (
     AGENT_REFUSED, etag_for, get_read_store, get_store, iso_moment, json_response, known_project, maybe_304,
     not_found, refuse_agent, operator_only,
@@ -88,6 +85,18 @@ _UPDATE_META_KEYS = frozenset({"actor", "agent_id", "description", "turn", "comm
 COMMENT_MARK = "--- comment from agent:"
 _COMMENT_RECEIPTS = "sp_comment_receipts: "
 _KEYED_COMMENT = "request:"
+
+
+def _saved_receipts(fm: str, now: int) -> dict[str, taskretry.Receipt]:
+    """The receipts of accepted comments and rounds, kept in the document they were written with."""
+    stored = next((line[len(_COMMENT_RECEIPTS):] for line in fm.split("\n") if line.startswith(_COMMENT_RECEIPTS)), "")
+    return taskretry.recent(stored, now, keep_prefix=_KEYED_COMMENT)
+
+
+def _with_receipts(task_id: str, fm: str, receipts: dict[str, taskretry.Receipt]) -> str:
+    lines = (fm or f"---\nid: {task_id}\n---").split("\n")
+    head = [line for line in lines[:-1] if not line.startswith(_COMMENT_RECEIPTS)]
+    return "\n".join([*head, _COMMENT_RECEIPTS + taskretry.dump(receipts), lines[-1]])
 
 
 # Server-side actors that are not agents (the board writes as "operator";
@@ -424,11 +433,6 @@ def _update_task(
         if automatic:
             receipts[keyed_comment] = receipt._replace(result=keyed_patch, document_patch="history:" + key)
 
-    def with_receipts(fm: str, receipts: dict[str, taskretry.Receipt]) -> str:
-        lines = (fm or f"---\nid: {task_id}\n---").split("\n")
-        head = [line for line in lines[:-1] if not line.startswith(_COMMENT_RECEIPTS)]
-        return "\n".join([*head, _COMMENT_RECEIPTS + taskretry.dump(receipts), lines[-1]])
-
     def check_current_permissions(target: dict[str, str]) -> None:
         # Asked again on the row under the lock: the card may have changed
         # since the checks above read it.
@@ -464,9 +468,7 @@ def _update_task(
             md_ref, path = doc_path(store, ent, target, task_id)
             if path.is_file():
                 saved_doc = task_doc(store, md_ref, target, task_id, for_write=True)
-                stored = next((line[len(_COMMENT_RECEIPTS):] for line in saved_doc[0].split("\n")
-                               if line.startswith(_COMMENT_RECEIPTS)), "")
-                receipts = taskretry.recent(stored, accepted_at, keep_prefix=_KEYED_COMMENT)
+                receipts = _saved_receipts(saved_doc[0], accepted_at)
                 if keyed_comment and (exact := receipts.get(keyed_comment)) is not None:
                     if exact.result != keyed_patch:
                         raise HTTPException(status_code=409, detail="request_id was already used for a different comment update")
@@ -488,7 +490,7 @@ def _update_task(
                     if automatic:
                         keep_alias(receipts, replay_key, replay)
                         fm, turns = saved_doc
-                        doc_write.append((md_ref, with_receipts(fm, receipts), turns))
+                        doc_write.append((md_ref, _with_receipts(task_id, fm, receipts), turns))
                         replayed_comment = True
                     return False
         if request_id:
@@ -607,7 +609,7 @@ def _update_task(
                 )
                 keep_alias(receipts, key, receipts[key])
                 saved_history = True
-                fm = with_receipts(fm, receipts)
+                fm = _with_receipts(task_id, fm, receipts)
             # The comment and receipt are stored together, after tasks.csv.
             doc_write.append((md_ref, fm, turns))
         # A document minted for a task that had none is a change of the row
@@ -868,6 +870,7 @@ def _send_review_message(task_id: str, return_id: str, request: Request, store: 
 @router.post("/api/tasks/{task_id}/turn", status_code=201)
 def tasks_add_turn(
     task_id: str,
+    response: Response,
     body: dict = Body(...),
     store: ViewStore = Depends(get_store),
 ) -> dict:
@@ -877,56 +880,87 @@ def tasks_add_turn(
     description behind a turn marker (see ``backend/turns.py``) rather
     than replacing what is there, and the reference it will be copied
     under — ``tk_….2`` — comes back in ``ref``. A ``turn`` row lands in the
-    task's event log, so the rounds are visible in its history.
+    task's event log, so the rounds are visible in its history. A round
+    sent again under its ``request_id`` is the round it already made.
     """
-    text = str(body.get("text") or "").strip()
+    # Line ends as the document keeps them: a repeat with the other kind is the same round.
+    text = str(body.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         raise HTTPException(status_code=422, detail="a turn needs text: send text")
     if identity_of(body) not in _HOUSE_ACTORS:
         # The same rule as `turn` on /update: the rounds are the operator's.
         refuse_agent("a task's later rounds are the operator's",
                      f"add your words after the text: task_update {{id: \"{task_id}\", comment}}.")
-    row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
-    if not row:
-        raise not_found("task", task_id)
-
-    md_ref = str(row.get("md_ref") or "")
-    if not md_ref or resolve_under(store.data_root, md_ref) is None:
-        # A task created without text has no document yet (or its row points
-        # outside the data root) — the update path mints one; go through it
-        # with an empty description first.
-        tasks_update(task_id, {"description": "", "actor": identity_of(body) or _DEFAULT_ACTOR}, store)
-        row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,)) or row
-        md_ref = str(row.get("md_ref") or "")
+    # Who writes it, read the one way (deps.identity_of): an agent's write
+    # names itself in agent_id, and was logged as the operator's.
+    actor = identity_of(body) or _DEFAULT_ACTOR
+    # Beside the comments' receipts, never the same: a comment's fingerprint has two parts.
+    request = writekeys.key(body, actor)
+    key = _KEYED_COMMENT + taskretry.fingerprint(actor, "turn", request) if request else ""
+    said = taskretry.fingerprint("", text)
     date = str(body.get("created_date") or "").strip() or time.strftime("%y%m-%d")
     stamp = str(body.get("created_time") or "").strip() or time.strftime("%H:%M")
-    # Read, append and write under the lock tasks_update writes the document
-    # under: two turns at once each read the document, and the second write
-    # dropped the first one's turn.
-    with taskreview.task_write_guard(store):
-        taskreview.resume_task_ops(store, task_id)
-        with acquire_flock(lock_path(store.data_root / ENTITIES["task"].csv)):
-            fm, turns = task_doc(store, md_ref, row, task_id, for_write=True)
-            before = len(turns)
-            try:
-                turns = append_turn(turns, text, date, stamp)
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc))
+    ent = ENTITIES["task"]
+    receipt: taskretry.Receipt | None = None
+    existing = False
+    turns: list[Turn] = []
+    write: list[tuple[str, str]] = []
+
+    def add_round(rows: list[dict[str, str]]) -> bool:
+        """Every check, on the files as they are now, before anything is written; True when the row changed too."""
+        nonlocal receipt, existing, turns
+        target = next((r for r in rows if r.get("id") == task_id), None)
+        if target is None:
+            raise not_found("task", task_id)
+        # A task without text may have no document yet, or its row may point
+        # outside the data root: then the row gets the document's own place.
+        md_ref, _path = doc_path(store, ent, target, task_id)
+        fm, turns = task_doc(store, md_ref, target, task_id, for_write=True)
+        now = taskretry.now_ns()
+        receipts = _saved_receipts(fm, now) if key else {}
+        receipt = receipts.get(key)
+        if receipt is not None:
+            if receipt.result != said:
+                raise writekeys.conflict()
+            existing = True
+            return False
+        before = len(turns)
+        try:
+            turns = append_turn(turns, text, date, stamp)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        n = turns[-1].n
+        receipt = taskretry.Receipt(now, said, events_for(task_id, actor, [("turn", str(before), str(n))]), str(n))
+        if key:
+            # The round, its number and its event are one write of the document.
+            fm = _with_receipts(task_id, fm, {**receipts, key: receipt})
+        write.append((md_ref, fm))
+        minted = md_ref != str(target.get("md_ref") or "")
+        target["md_ref"] = md_ref
+        return minted
+
+    def write_round() -> None:
+        for md_ref, fm in write:
             write_task_doc(store, md_ref, fm, turns)
 
-        # Who wrote it, read the one way (deps.identity_of): an agent's write
-        # names itself in agent_id, and was logged as the operator's.
-        actor = identity_of(body) or _DEFAULT_ACTOR
-        _append_events(store, task_id, actor, [("turn", str(before), str(len(turns)))])
+    # One hold for the whole round. Two turns at once each read the document,
+    # and the second write dropped the first one's turn.
+    with taskreview.task_write_guard(store):
+        taskreview.resume_task_ops(store, task_id)
+        rewrite_rows(store.data_root / ent.csv, ent.columns, add_round, then=write_round)
+        assert receipt is not None
+        # A repeat finishes what a stopped request left: an event already in the history is not added twice.
+        append_history(store, receipt.events, receipt=(key, receipt.at) if key else None)
         store.rebuild()
+    n = int(receipt.document_patch)
     updated = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
-    return {
+    return create_answer({
         "task": updated or {},
-        "turn": len(turns),
-        "ref": turn_ref(task_id, len(turns)),
+        "turn": n,
+        "ref": turn_ref(task_id, n),
         "description": description_of(turns),
         "turns": [t.as_dict() for t in turns],
-    }
+    }, response, existing=existing)
 
 
 @router.get("/api/tasks/{task_id}/events")

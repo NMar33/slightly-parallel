@@ -151,7 +151,7 @@ def usage_limits_refresh(
         target=codexlimits.poll,
         args=(store.data_root,),
         kwargs={"write_gate": write_gate},
-        name="codex-limits-refresh",
+        name="sp-codex-limits-refresh",
         daemon=True,
     ).start()
     return {"refreshed": True}

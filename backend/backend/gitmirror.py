@@ -64,7 +64,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import hookshared
+from . import hookshared, ultralog
 from .file_safety import (GIT_BACKUP_FOLDER, FileSafetyError, acquire_flock, atomic_write_json, is_link,
                           path_touches, safe_read_json as safe_read_json, store_folder, walk_path_hops)
 
@@ -1034,6 +1034,7 @@ def targets(data_root: Path, folders: list[tuple[str, str]], *, chosen: str = ""
     return _targets_for_place(data_root, folders, root, unusable, run=run)
 
 
+@ultralog.measured("loop", "mirror")
 def sync_all(data_root: Path, folders: list[tuple[str, str]], *, general: bool, chosen: str = "",
              now: float | None = None, run: Run = subprocess.run) -> list[Turn]:
     """One turn on the repository of every project that is on (``on_for``); ``general`` is the setting.

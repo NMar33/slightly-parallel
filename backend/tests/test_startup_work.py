@@ -97,9 +97,9 @@ def test_startup_work_stays_bounded(tmp_path, monkeypatch):
     assert counts == warmup and counts["analytics_copies"] == 1
     assert cold["builds"] > 0 and cold["tables"] > 0 and counts["git"] > 0
     print("cold", dict(cold), "warm-up", dict(warmup - cold), "total", dict(counts))
-    # Usual counts are 376 DuckDB calls including 25 view queries,
-    # 3 Git processes, 184 Python reads, 2 builds and 69 published tables.
-    budgets = {"queries": 36, "sql": 455, "git": 4, "reads": 220, "builds": 3, "tables": 84}
+    # Usual counts are 223 DuckDB calls including 25 view queries,
+    # 3 Git processes, 189 Python reads, 2 builds and 75 published tables.
+    budgets = {"queries": 36, "sql": 270, "git": 4, "reads": 220, "builds": 3, "tables": 84}
     assert all(counts[key] <= limit for key, limit in budgets.items()), (dict(counts), budgets)
     # The batch must share attribution reads across all 32 tasks.
     assert warmup["queries"] - cold["queries"] <= 12, (dict(cold), dict(warmup))

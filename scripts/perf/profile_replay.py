@@ -39,6 +39,11 @@ MIX: tuple[tuple[str, int, int, int], ...] = (
     ("task_detail", 0, 1, 0), ("terminal_state", 0, 0, 1), ("task_report", 0, 1, 0),
 )
 NON_HTTP = ("capture", "rebuild_proxy", "terminal_output")
+# What changes a file or a terminal; plan_reads leaves these out.
+WRITES = (*NON_HTTP, "message_send", "task_update", "focus_pulse", "terminal_telemetry")
+# An operation outside the measured mix may be a route itself: "GET /api/tasks/{task}/work", with the
+# targets' {agent}, {project}, {tab} and {task}. The name stays the same whatever the ids are.
+ASKED = "GET "
 REQUEST_TIMEOUT_S = 30
 COLD_REQUEST_TIMEOUT_S = 70
 TERMINAL_DRAIN_S = 2
@@ -144,6 +149,11 @@ def plan(name: str) -> list[Event]:
     return sorted(events, key=lambda event: event.offset_s)
 
 
+def plan_reads(name: str) -> list[Event]:
+    """The window's reads at their own moments: the same polls while nothing changes."""
+    return [event for event in plan(name) if event.operation not in WRITES]
+
+
 _KEYS = ("planned", "started", "completed", "missed", "errors", "proxy", "bytes", "arrived_late")
 
 
@@ -176,6 +186,7 @@ async def execute(
     totals: dict[str, list[float]] = defaultdict(list)
     by_bucket: dict[int, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     status: dict[str, Counter] = defaultdict(Counter)
+    timed_out: Counter[str] = Counter()
     first: dict[str, dict[str, float]] = {}
     first_valid_completion: dict[str, dict[str, float]] = {}
     first_outcomes: dict[str, dict[str, float | str]] = {}
@@ -204,6 +215,8 @@ async def execute(
                     raise WrongPayload(f"unexpected HTTP status {observed.status}")
         except Exception as exc:  # noqa: BLE001 — retain partial operation evidence
             count(event, "errors")
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                timed_out[event.operation] += 1
             if first_offered:
                 first_outcomes[event.operation]["outcome"] = "failed"
             detail(violations if isinstance(exc, WrongPayload) else missing,
@@ -263,7 +276,8 @@ async def execute(
                                  "latency_ms": {name: summarize(seq) for name, seq in by_bucket[bucket].items()}}
                         for bucket, values in sorted(raw_counts.items())},
             "first": first, "first_valid_completion": first_valid_completion, "first_outcomes": first_outcomes,
-            "status": {name: dict(codes) for name, codes in status.items()}, "peak_in_flight": peak,
+            "status": {name: dict(codes) for name, codes in status.items()},
+            "timed_out": dict(timed_out), "peak_in_flight": peak,
             "duration_s": duration, "actual_s": loop.time() - start, "violations": violations, "missing": missing}
 
 
@@ -286,6 +300,8 @@ class Targets:
     initial_turns: int | None = None
     capture_at: datetime | None = None
     subscribers: int = 1
+    # Told each captured turn's number and time once it is in the transcript.
+    on_capture: Callable[[int, datetime], None] | None = None
 
 
 _CONTROL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*\x07|[@-_])")
@@ -373,15 +389,22 @@ async def replay(
     started: float | None = None,
     mini: bool = False,
     request=None,
+    schedule: tuple[float, Sequence[Event]] | None = None,
+    request_timeout_s: float | None = None,
+    capture_timeout_s: float = CAPTURE_READBACK_TIMEOUT_S,
 ) -> dict:
-    """Replay against a pre-seeded scratch server with no preliminary HTTP reads."""
+    """Replay against a pre-seeded scratch server with no preliminary HTTP reads.
+
+    ``schedule`` (seconds and arrivals) takes the place of the window's own plan,
+    ``request_timeout_s`` that of its limit for one request.
+    """
     base = str(api.base_url)
     if urlsplit(base).hostname != "127.0.0.1" or not 1 <= targets.subscribers <= 4:
         raise ValueError("replay requires a scratch loopback client and one to four subscribers")
     if name == "cold" and started is None:
         raise ValueError("cold replay must start at readiness on a newly started server")
     window = WINDOWS[name]
-    duration, events = mini_plan() if mini else (window.duration, plan(name))
+    duration, events = schedule or (mini_plan() if mini else (window.duration, plan(name)))
     request = api.request if request is None else request
     receipt = TerminalReceipt(api, targets, request, {"cold": "Q", "ordinary": "X", "peak": "Z"}[name])
     turn = targets.initial_turns
@@ -428,7 +451,10 @@ async def replay(
             with targets.transcript.open("a", encoding="utf-8") as fh:
                 fh.write(f"\n## Turn {turn} · {at.isoformat(timespec='seconds')}\n"
                          f"**User**: {marker}\n**Agent**: Synthetic replay answer.\n")
-        limit = asyncio.get_running_loop().time() + CAPTURE_READBACK_TIMEOUT_S
+            if targets.on_capture is not None:
+                # Off the loop: it may wait for the disk, and arrivals must not wait with it.
+                await asyncio.to_thread(targets.on_capture, turn, at)
+        limit = asyncio.get_running_loop().time() + capture_timeout_s
         while True:
             _, data = await read("GET", "/api/sessions", params={"agent_id": targets.agent, "q": marker})
             if data and any(row.get("agent_id") == targets.agent and row.get("matches", 0) > 0
@@ -484,6 +510,9 @@ async def replay(
             method, path, parameters = "POST", "/api/terminal/log", {
                 "json": {"rows": [{"t": int(datetime.now().timestamp() // 60) * 60}], "page": "synthetic-replay"},
             }
+        elif operation.startswith(ASKED):
+            path = operation.removeprefix(ASKED).format(
+                agent=targets.agent, project=targets.project, tab=targets.pane, task=targets.task)
         else:
             path = substitute[operation] if proxy else simple[operation]
         etag = etags.get(operation)
@@ -536,9 +565,11 @@ async def replay(
             proxy_routes[operation] += 1
         return Observation(response.status_code, len(response.content), proxy)
 
+    if request_timeout_s is None:
+        request_timeout_s = COLD_REQUEST_TIMEOUT_S if name == "cold" and not mini else REQUEST_TIMEOUT_S
     try:
         result = await execute(events, duration=duration, dispatch=dispatch, started=started,
-                               request_timeout=COLD_REQUEST_TIMEOUT_S if name == "cold" and not mini else REQUEST_TIMEOUT_S)
+                               request_timeout=request_timeout_s)
     finally:
         transport = await receipt.close()
     emitted = transport["emitted_marker_bytes"]

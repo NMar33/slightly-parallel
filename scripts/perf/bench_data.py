@@ -56,6 +56,7 @@ from profile_fixture_runtime import (
 from profile_replay import apportion
 
 from backend import chatstore, termlib
+from backend.hookshared import append_locked
 
 WORK_LOG = "work.jsonl"
 LEDGERS = ("tasks.csv", "notes.csv", "note_versions.csv", "note_images.csv", "messages.csv")
@@ -154,6 +155,15 @@ def _file_name(rng: random.Random, length: int) -> str:
     return name[:length - len(".py")].rstrip("_") + ".py"
 
 
+def _path_length(line: int) -> int:
+    """How long a file's name is, for a full list of them to fill a line of this size."""
+    return max(40, min(110, line // STAMP_PATHS - 45))
+
+
+def _widths(files: list[dict]) -> list[int]:
+    return [len(json.dumps(entry)) + len(", ") for entry in files]
+
+
 def _edited_files(rng: random.Random, length: int) -> list[dict]:
     """Uncommitted files as a stamp lists them; more than one stamp holds, so that the list drifts."""
     files: list[dict] = []
@@ -220,8 +230,8 @@ def write_work_log(path: Path, size: int, turns: int, last: datetime, rng: rando
     lines = max(1, min(turns, size // (SHORTEST_GIT_LINE if git else SHORTEST_LINE)))
     if git:
         lines = max(lines, -(-size // LONGEST_LINE))
-    files = _edited_files(rng, max(40, min(110, size // lines // STAMP_PATHS - 45))) if git else []
-    widths = [len(json.dumps(entry)) + len(", ") for entry in files]
+    files = _edited_files(rng, _path_length(size // lines)) if git else []
+    widths = _widths(files)
     first = last - TURN_GAP * (turns - 1)
     head = rng.randrange(len(commits)) if git else 0
     with path.open("wb") as out:
@@ -243,6 +253,23 @@ def write_work_log(path: Path, size: int, turns: int, last: datetime, rng: rando
 
 def work_log(made: SeededProfile, agent: str) -> Path:
     return chatstore.folder(made.data, made.agents[agent], agent) / WORK_LOG
+
+
+def turn_stamper(made: SeededProfile, agent: str) -> Callable[[int, datetime], None]:
+    """Appends one stamp to the chat's work log for a turn that began at the given time, under the
+    lock the capture hook takes. The stamp is as long as the log's lines are on average."""
+    path, rng = work_log(made, agent), _rng(made, f"turns-{agent}")
+    commits = _commits(made).get(made.agents[agent], [])
+    size = min(LONGEST_LINE, max(SHORTEST_GIT_LINE, path.stat().st_size // made.turns[agent])) if path.exists() else SHORTEST_GIT_LINE
+    files = _edited_files(rng, _path_length(size))
+    widths = _widths(files)
+
+    def stamp(turn: int, began: datetime) -> None:
+        moments = began.isoformat(timespec="seconds"), (began + ANSWER_TIME).isoformat(timespec="seconds")
+        line = _git_line(size, turn, *moments, commits[-1], [], files, widths) if commits else _plain_line(size, turn, *moments)
+        append_locked(path, line.decode())
+
+    return stamp
 
 
 def _commits(made: SeededProfile) -> dict[str, list[str]]:

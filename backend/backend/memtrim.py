@@ -25,6 +25,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from . import ultralog
+
 log = logging.getLogger(__name__)
 
 #: Seconds without a rebuild before the pages are given back.
@@ -79,6 +81,7 @@ class Trimmer:
         now = self._clock()
         return now - last_build_s >= QUIET_S and now - self._last_trim >= MIN_GAP_S
 
+    @ultralog.measured("loop", "trim")
     def maybe_trim(self, store: Any) -> bool:
         """Trim if the store rebuilt since the last trim and is quiet now."""
         builds, building, last = store.build_state()

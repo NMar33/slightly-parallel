@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -42,7 +43,7 @@ from typing import Any, Callable, Iterator, TypeVar, Union
 # replaces and locks files the same way, so the one copy is in hookshared.py.
 # ``own_store`` lives there too: ``diagnostics.py`` is loaded by path with no
 # package (``sp.py report``) and shares ``hookshared.py`` with the server.
-from . import hookshared, request_profile
+from . import hookshared, request_profile, ultralog
 from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
 
 
@@ -632,14 +633,66 @@ def acquire_flock(
 
     profile = request_profile.counts.get()
     started = time.perf_counter() if profile is not None else 0
-    with hookshared.lock_file(p, mode=mode, timeout_s=timeout_s, poll_s=poll_s) as (fh, held):
+    holders = _FileHolders(started) if profile is not None and ultralog.enabled() else None
+    with hookshared.lock_file(p, mode=mode, timeout_s=timeout_s, poll_s=poll_s, on_wait=holders) as (fh, held):
         if profile is not None:
-            profile.charge("file_lock_wait_ms", (time.perf_counter() - started) * 1000)
+            ended = time.perf_counter()
+            profile.charge("file_lock_wait_ms", (ended - started) * 1000)
+            # A wait can be a little shorter than asked for, and the mere opening of the file a long one.
+            if holders is not None and holders.seen or ended - started >= poll_s and timeout_s != 0:
+                for since, until, holder in holders.parts(ended) if holders is not None else ():
+                    named, pid = holder or (None, None)
+                    request_profile.waited("file", _lock_label(p.name), since, until, named, pid)
         if not held:
             raise FileSafetyError(f"could not acquire flock on {p} within {timeout_s}s")
         if hookshared.fcntl is None:  # pragma: no cover — the Windows lock moved the position
             fh.seek(0, os.SEEK_END)
         yield fh
+
+
+class _FileHolders:
+    """Who held a lock file while a work waited for it, one after the other. Told before each sleep."""
+    #: Between taking a lock and marking it: not told as a holder nobody knows.
+    TO_MARK_S = 0.001
+
+    def __init__(self, started: float) -> None:
+        self.started = started
+        self.seen: list[tuple[float, request_profile.FileHolder | None]] = []
+
+    def __call__(self, lock: Any) -> None:
+        now, mark = time.perf_counter(), hookshared.lock_holder(lock)
+        # Named while it holds the lock: a work of this server can be gone when the wait is over.
+        holder = None if mark is None else request_profile.holder_of_file(mark)
+        if self.seen and self.seen[-1][1] == holder:
+            return
+        if mark is None:
+            since = now if self.seen else self.started
+        else:       # it says since when, on the clock of all processes
+            since = max(self.started, min(now, mark.since + time.perf_counter() - time.monotonic()))
+        while self.seen and self.seen[-1][0] >= since:
+            self.seen.pop()
+        if not self.seen:
+            self.seen.append((self.started, None))
+        if self.seen[-1][1] is None and since - self.seen[-1][0] <= self.TO_MARK_S:
+            since = self.seen.pop()[0]
+        self.seen.append((since, holder))
+
+    def parts(self, ended: float) -> list[tuple[float, float, request_profile.FileHolder | None]]:
+        seen = self.seen or [(self.started, None)]
+        ends = [since for since, _ in seen[1:]] + [ended]
+        return [(since, until, holder) for (since, holder), until in zip(seen, ends, strict=True)]
+
+
+def _lock_label(name: str) -> str:
+    """Which kind of file the lock is for, by the names the server gives itself. Any other name can be the title
+    of somebody's document, so nothing of it is kept."""
+    from .entities import KNOWN_FILES, LOCK_KINDS       # here: a hook that only locks a file has no use for them
+
+    of = name.removesuffix(".lock")
+    if of in KNOWN_FILES or of == hookshared.SETTINGS_FILENAME:
+        return of
+    return next((kind.partition("-")[0] for pattern, kind in LOCK_KINDS if re.search(pattern, name)), "other")
+
 
 def cleanup_boundary(path: Path) -> bool:
     """A link, reparse point or mounted directory is outside a retention sweep."""

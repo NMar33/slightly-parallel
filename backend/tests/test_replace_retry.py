@@ -18,6 +18,7 @@ from backend import autostart, backup, hookshared, testhub, ultralog
 from backend import disk_catalogue as dc
 from backend.db import ViewStore
 from tests.conftest import make_chat
+from tests.source_scan import Guard, Source, offences, register
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -36,8 +37,19 @@ ALLOWED = {
 }
 
 
-def _raw_replaces(path: Path):
+def _is_raw_replace(node: ast.AST) -> bool:
+    """os.replace(...), or path.replace(dst): one positional argument
+    (str.replace and datetime.replace take two, or keywords)."""
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "replace"):
+        return False
+    target = node.func.value
+    return (isinstance(target, ast.Name) and target.id == "os") or (len(node.args) == 1 and not node.keywords)
+
+
+def _raw_replaces(source: Source) -> list[tuple[str, int]]:
     """(innermost function, line) of each raw replace in a file."""
+    if not any(_is_raw_replace(node) for node in source.nodes(ast.Call)):
+        return []
     found = []
 
     class Visitor(ast.NodeVisitor):
@@ -56,29 +68,35 @@ def _raw_replaces(path: Path):
             self._in_function(node)
 
         def visit_Call(self, node):  # noqa: N802
-            func = node.func
-            if isinstance(func, ast.Attribute) and func.attr == "replace":
-                target = func.value
-                # os.replace(...), or path.replace(dst): one positional
-                # argument (str.replace and datetime.replace take two, or keywords).
-                if (isinstance(target, ast.Name) and target.id == "os") or (len(node.args) == 1 and not node.keywords):
-                    found.append((self.functions[-1], node.lineno))
+            if _is_raw_replace(node):
+                found.append((self.functions[-1], node.lineno))
             self.generic_visit(node)
 
-    Visitor().visit(ast.parse(path.read_text(encoding="utf-8")))
+    Visitor().visit(source.tree)
     return found
 
 
-def test_every_data_file_replace_goes_through_the_patient_helper():
-    found = set()
-    for root in ("backend/backend", "scripts/hooks"):
-        for path in sorted((REPO / root).rglob("*.py")):
-            rel = path.relative_to(REPO).as_posix()
-            for function, line in _raw_replaces(path):
-                found.add((rel, function, line))
-    raw = {(rel, function) for rel, function, _ in found}
-    assert raw <= ALLOWED, sorted(f"{rel}:{line} in {function}" for rel, function, line in found
-                                  if (rel, function) not in ALLOWED)
+def _offences(rel: str, source: Source) -> list[str]:
+    return [f"{rel}:{line} in {function}" for function, line in _raw_replaces(source) if (rel, function) not in ALLOWED]
+
+
+register(Guard("test_every_data_file_replace_goes_through_the_patient_helper", __name__,
+               lambda rel: rel.startswith(("backend/backend/", "scripts/hooks/")), _offences))
+
+
+def test_every_data_file_replace_goes_through_the_patient_helper(request: pytest.FixtureRequest):
+    raw = offences("test_every_data_file_replace_goes_through_the_patient_helper", REPO, request.session)
+    assert not raw, raw
+
+
+def test_a_file_saved_with_a_byte_order_mark_is_scanned(request, tmp_path, monkeypatch):
+    package = tmp_path / "backend" / "backend"
+    package.mkdir(parents=True)
+    (tmp_path / "scripts" / "hooks").mkdir(parents=True)
+    (package / "store.py").write_text("import os\nos.replace(a, b)\n", encoding="utf-8-sig")
+    monkeypatch.setattr("tests.test_replace_retry.REPO", tmp_path)
+    with pytest.raises(AssertionError, match="store.py:2 in <module>"):
+        test_every_data_file_replace_goes_through_the_patient_helper(request)
 
 
 class _HeldOpen:

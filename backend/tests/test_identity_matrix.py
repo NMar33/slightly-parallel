@@ -32,17 +32,20 @@ the same-machine trust the server states (server.py, AgentsViaMcp); the
 
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import json
 import os
 import re
 import subprocess
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import IO, Any, Callable
 
 import pytest
+from fastapi.testclient import TestClient
 
 from backend import keeplib, mcp
 from backend import server as _server
@@ -62,22 +65,91 @@ FORGED = {
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
 
 
+Stamp = tuple[int, ...]
+#: What the last snapshots read, by path: a file's bytes, a folder's names
+#: (name, is it a folder), each with the stamp it had then.
+_READ: dict[str, tuple[Stamp, bytes]] = {}
+_LISTED: dict[str, tuple[Stamp, list[tuple[str, bool]]]] = {}
+#: What changed within this long before a snapshot may change again under the
+#: same stamp (a kernel's clock moves in steps of up to 10 ms): it is not kept.
+_SETTLED_NS = 100_000_000
+#: The clock file of each root, beside it: on the same file system.
+_CLOCKS: dict[Path, IO[bytes]] = {}
+
+
+def _kernel_now(root: Path) -> int:
+    """Now by the clock that stamps the files under ``root``: not a clock a
+    test can move, nor another file system's, which may step more coarsely. 0,
+    before every stamp, so that nothing is kept, where there is none to ask."""
+    if os.name == "nt":
+        return 0
+    if root not in _CLOCKS:
+        _CLOCKS[root] = open(root.parent / f".{root.name}.sp-clock", "wb", buffering=0)
+        atexit.register(_CLOCKS[root].close)
+    clock = _CLOCKS[root]
+    clock.seek(0)
+    clock.write(b"x")
+    stat = os.fstat(clock.fileno())
+    return stat.st_ctime_ns if stat.st_dev == os.stat(root).st_dev else 0
+
+
+def _stamp(path: str) -> Stamp:
+    """Equal stamps: nobody touched the file or the folder's list in between.
+    ctime says so, as in git's index: the kernel sets it on every write,
+    rename and new name, and no program can set it back (utime moves mtime
+    only). Empty, which is never kept, where it says less: Windows gives the
+    creation time there, and sqlite's shared memory is written unstamped."""
+    if os.name == "nt" or path.endswith("-shm"):
+        return ()
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _listed(directory: str, now: int) -> list[tuple[str, bool]]:
+    stamp = _stamp(directory)
+    known = _LISTED.get(directory)
+    if stamp and known is not None and known[0] == stamp:
+        return known[1]
+    names, links = [], False
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            links = links or entry.is_symlink()
+            if entry.is_dir(follow_symlinks=False):
+                names.append((entry.name, True))
+            elif entry.is_file():
+                names.append((entry.name, False))
+    # What a link leads to can come and go without a change of this folder.
+    if stamp and not links and stamp[-1] < now - _SETTLED_NS:
+        _LISTED[directory] = (stamp, names)
+    return names
+
+
+def _bytes(path: str, now: int) -> bytes:
+    stamp = _stamp(path)
+    known = _READ.get(path)
+    if stamp and known is not None and known[0] == stamp:
+        return known[1]
+    with open(path, "rb") as file:
+        data = file.read()
+    if stamp and stamp[-1] < now - _SETTLED_NS:
+        _READ[path] = (stamp, data)
+    return data
+
+
 def _files(root: Path) -> dict[str, bytes]:
-    """Read every checked file, including those outside the expected write paths."""
+    """The bytes of every checked file, including those outside the expected write paths."""
     files: dict[str, bytes] = {}
+    now = _kernel_now(root)
     pending = [(os.fspath(root), "")]
     while pending:
         directory, prefix = pending.pop()
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                relative = prefix + entry.name
-                if entry.is_dir(follow_symlinks=False):
-                    child = relative + "/"
-                    if "logs/" not in child:
-                        pending.append((entry.path, child))
-                elif not entry.name.endswith(".lock") and entry.is_file():
-                    with open(entry.path, "rb") as file:
-                        files[relative] = file.read()
+        for name, folder in _listed(directory, now):
+            relative, path = prefix + name, f"{directory}{os.sep}{name}"
+            if folder:
+                if "logs/" not in relative + "/":
+                    pending.append((path, relative + "/"))
+            elif not name.endswith(".lock"):
+                files[relative] = _bytes(path, now)
     return files
 
 
@@ -108,6 +180,73 @@ def test_identity_snapshot_detects_unexpected_content_and_paths(tmp_path: Path) 
     added = path.with_name("new")
     added.write_bytes(b"forged")
     assert _stored(tmp_path, {}, "forged") == (True, True)
+
+
+def _settle(root: Path) -> None:
+    """Wait until what is under the root is old enough to be kept, by its own
+    file system's clock, which may step a whole second."""
+    newest = max(os.stat(path).st_ctime_ns for path in (root, *root.rglob("*")))
+    for _ in range(120):
+        now = _kernel_now(root)
+        if now == 0 or newest < now - _SETTLED_NS:
+            return
+        time.sleep(0.01)
+
+
+def test_nothing_is_kept_by_another_file_systems_clock(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "state").write_bytes(b"before")
+    if os.name == "nt":    # no ctime there: nothing is ever kept
+        assert _kernel_now(root) == 0
+        return
+    _settle(root)
+    assert (tmp_path / ".root.sp-clock").exists()
+    stat = os.fstat(_CLOCKS[root].fileno())
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", lambda _fd: os.stat_result((*stat[:2], stat.st_dev + 1, *stat[3:])))
+        assert _kernel_now(root) == 0
+        assert _files(root) == {"state": b"before"}
+    assert os.fspath(root / "state") not in _READ and os.fspath(root) not in _LISTED
+    assert _files(root) == {"state": b"before"}
+    assert os.fspath(root / "state") in _READ and os.fspath(root) in _LISTED
+
+
+def test_a_kept_snapshot_sees_every_change(tmp_path: Path) -> None:
+    """The snapshot keeps what nobody touched. A write of the same size with
+    its times put back, a file moved over it, a new name and a lost one are seen."""
+    def settle() -> dict[str, bytes]:
+        _settle(tmp_path)
+        return _files(tmp_path)
+
+    path = tmp_path / "deep" / "state"
+    path.parent.mkdir()
+    path.write_bytes(b"before")
+    before = settle()
+    kept = _kernel_now(tmp_path) > 0
+    assert (os.fspath(path) in _READ, os.fspath(path.parent) in _LISTED) == (kept, kept)
+    assert _stored(tmp_path, before, "before") == (False, False)
+    times = path.stat()
+
+    path.write_bytes(b"forged")
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert _stored(tmp_path, before, "forged") == (True, True)
+    before = settle()
+
+    other = tmp_path.parent / f"{tmp_path.name}-other"
+    other.write_bytes(b"stolen")
+    os.utime(other, ns=(times.st_atime_ns, times.st_mtime_ns))
+    settle()
+    os.replace(other, path)
+    assert _stored(tmp_path, before, "stolen") == (True, True)
+    before = settle()
+
+    added = path.with_name("added")
+    added.write_bytes(b"forged")
+    assert _stored(tmp_path, before, "forged") == (True, True)
+    before = settle()
+    added.unlink()
+    assert _stored(tmp_path, before, "forged") == (True, False)
 
 
 class _Api(mcp.Api):
@@ -590,13 +729,20 @@ def _capture_request(ctx: Ctx, tool: str, args: dict) -> tuple[str, str, dict]:
     return method, path, body or {}
 
 
+def _plain_agent(ctx: Ctx) -> TestClient:
+    """An agent's own client: no operator cookie, no MCP mark. It shares the
+    running server's event loop; alone it would start one per request."""
+    agent = TestClient(ctx.c.app)
+    agent.cookies.clear()
+    agent.portal = ctx.c.portal
+    return agent
+
+
 def _http_rows(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
     """agents.mcp_only off: each route the tools post to, with the agent's own
     body (the tool's next valid request, captured) and one forged field."""
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: False)
-    from fastapi.testclient import TestClient
-    agent = TestClient(ctx.c.app)
-    agent.cookies.clear()
+    agent = _plain_agent(ctx)
     out: dict[str, dict[str, str]] = {}
     n = 5000
     for case, tool in WALKED.items():
@@ -648,10 +794,8 @@ def _lens_fields(ctx: Ctx, lens: dict, n: int) -> dict[str, Any]:
 def _lens_rows(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
     """agents.mcp_only off: write_entry's request for every lens an agent may
     create, replayed as the agent's own body with one forged field."""
-    from fastapi.testclient import TestClient
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: False)
-    agent = TestClient(ctx.c.app)
-    agent.cookies.clear()
+    agent = _plain_agent(ctx)
     lenses = [l for l in ctx.c.get("/api/schema").json()["lenses"] if l.get("agent_write", True)]
     assert len(lenses) >= 10, [l["name"] for l in lenses]
     out: dict[str, dict[str, str]] = {}

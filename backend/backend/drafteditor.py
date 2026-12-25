@@ -72,45 +72,49 @@ def handoff(folder: Path, path: Path, launch_token: str) -> int:
         return _ordinary_editor(path)
     request_id = str(request.get("id", ""))
     expiry = float(request.get("expires", 0))
-    if not hmac.compare_digest(str(request.get("launch", "")), launch_token) or time.monotonic() >= expiry:
+    if not hmac.compare_digest(str(request.get("launch", "")), launch_token):
         return 1
+    # The file is untouched from here to the grant. Antigravity shows an error
+    # in place of the draft after any other code, Codex trims it after 0.
+    declined = 0 if request.get("declined") == 0 else 1
+    mode = request.get("operation")
+    if mode == "verify_keep":
+        # A server started before "declined" existed says it so. To be removed in the release after this one.
+        mode, declined = "verify", 0
+    if time.monotonic() >= expiry:
+        return declined
     try:
         before = path.read_bytes()
         if len(before) > MAX_BYTES or _CONTROL.search(before) or _MARKER.search(before):
-            return 1
+            return declined
         before_text = before.decode("utf-8")
-        mode = request["operation"]
         if mode == "stash" and before:
             replacement = b""
         elif mode == "restore" and not before:
             # Codex trims at import. The caller uses bracketed paste for
             # drafts that have trailing whitespace.
             replacement = request["text"].encode("utf-8")
-        elif mode in ("verify", "verify_keep"):
+        elif mode == "verify":
             replacement = before
         else:
-            return 1
+            return declined
         # The caller cannot authorize the edit until it has saved the exact
         # bytes. Until then the source file is untouched.
         store(prepared, {"id": request_id, "text": before_text})
         while time.monotonic() < expiry:
             if load(grant).get("id") == request_id:
                 if load(request_path).get("id") != request_id or path.read_bytes() != before:
-                    return 1
-                if mode in ("verify", "verify_keep"):
-                    # "verify" declines the import (exit 1) so Codex cannot trim the live draft.
-                    # "verify_keep" exits 0 without touching the file: Antigravity treats any
-                    # non-zero editor exit as an error that replaces the composer, while exit 0
-                    # with an unmodified file leaves the draft and trailing whitespace intact.
+                    return declined
+                if mode == "verify":
                     store(prepared, {"id": request_id, "completed": True})
-                    return 0 if mode == "verify_keep" else 1
+                    return declined
                 atomic_write(path, replacement, mode=0o600)
                 store(prepared, {"id": request_id, "completed": True})
                 return 0
             time.sleep(HANDOFF_POLL_SECONDS)
     except (OSError, ValueError, KeyError, TypeError):
-        return 1
-    return 1
+        return declined
+    return declined
 
 
 def command(folder: Path, launch_token: str) -> str:
@@ -205,8 +209,9 @@ def connection(root: Path, sid: str, pid: int) -> tuple[Path, str] | None:
 
 def transfer(folder: Path, token: str, operation: str, text: str,
              trigger: Callable[[], bool | None], accept: Callable[[str], bool], *,
-             publish: Callable[[Callable[[], None]], bool] | None = None) -> bool:
-    """Commit only a matching editor's request after the caller has saved the draft."""
+             publish: Callable[[Callable[[], None]], bool] | None = None, declined: int = 1) -> bool:
+    """Commit only a matching editor's request after the caller has saved the draft.
+    ``declined``: the editor's exit code when it changes nothing."""
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     request, prepared, grant = _paths(folder)
     pending_grant = grant.with_suffix(".pending")
@@ -214,7 +219,7 @@ def transfer(folder: Path, token: str, operation: str, text: str,
     deadline = time.monotonic() + HANDOFF_TIMEOUT_SECONDS
     try:
         store(request, {"id": request_id, "launch": token, "expires": deadline,
-                        "operation": operation, "text": text})
+                        "operation": operation, "text": text, "declined": declined})
         if trigger() is not True:
             return False
         while time.monotonic() < deadline:

@@ -68,7 +68,7 @@ _session_data = Path(_SESSION_ROOT) / "data"
 _session_data.mkdir()
 os.environ.update(HOME=str(_session_home), USERPROFILE=str(_session_home),
                   SP_DATA_ROOT=str(_session_data))
-for _name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+for _name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
     os.environ.pop(_name, None)
 if os.name == "nt":
     for _name, _folder in (("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local")):

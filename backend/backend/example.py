@@ -176,7 +176,7 @@ def build(app: Any) -> bool:
         finally:
             _finish(st)
 
-    threading.Thread(target=run, name="example-build", daemon=True).start()
+    threading.Thread(target=run, name="sp-example-build", daemon=True).start()
     return True
 
 

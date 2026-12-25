@@ -233,7 +233,7 @@ def test_without_the_kernel_s_files_the_fields_are_absent(rows, tmp_path, monkey
 def test_a_boundary_puts_back_what_it_found(rows):
     def state():
         held = getattr(request_profile._threads, "held", None)
-        return request_profile.counts.get(), request_profile._pool_work.get(), held and (held.work, held.last)
+        return request_profile.counts.get(), request_profile._inner.get(), held and (held.work, held.last)
 
     @ultralog.measured("loop", "invented")
     def fails() -> None:
@@ -439,7 +439,7 @@ def test_the_server_s_pools_name_their_jobs_and_a_request_keeps_its_own_counters
     jobs = [row for row in found if row["kind"] == "work"]
     for route, name in (("/test/plain", "plain"), ("/test/async", "in_a_thread")):
         job = owned(jobs, name)
-        assert job["parent_work"] == asked[route]["work"] and job["work_kind"] == job["thread_kind"] == "pool"
+        assert job["root_work"] == asked[route]["work"] and job["work_kind"] == job["thread_kind"] == "pool"
         # Windows counts a thread's CPU in ticks of 15.6 ms: a shorter work has no cpu_ms at all.
         assert "cpu_ms" in job or sys.platform == "win32"
         assert job.get("cpu_ms", 0) >= 0

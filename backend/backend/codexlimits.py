@@ -176,7 +176,7 @@ def _rpc(exe: str, timeout: float) -> dict[int, Any]:
         finally:
             done.set()
 
-    reader = threading.Thread(target=pump, name="codex-limits-read", daemon=True)
+    reader = threading.Thread(target=pump, name="sp-codex-limits-read", daemon=True)
     reader.start()
     try:
         assert proc.stdin is not None
@@ -521,7 +521,7 @@ class Poller:
 
     def start(self) -> None:
         if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="codex-limits", daemon=True)
+            self._thread = threading.Thread(target=self._run, name="sp-codex-limits", daemon=True)
             self._thread.start()
 
     def stop(self, wait: float = 5.0) -> None:

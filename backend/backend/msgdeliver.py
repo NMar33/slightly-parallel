@@ -950,8 +950,9 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
                 draftdelivery.discard_saved(root, sid)
                 stuck_cause = "clear_failed"
 
-            # Path C: Secondary lossless external editor (multi-line / wrapped / markers).
-            if connection is not None and not (tool == "claude-code" and _claude_stash_present(root, pane) is not False):
+            # Path C: Secondary lossless external editor (multi-line / wrapped). Claude Code's
+            # own stash, path A, has used it already.
+            if connection is not None and tool != "claude-code":
                 moved_editor = _transfer_via_editor(root, sid, agent, pane, identity, revision, tool, connection)
                 if moved_editor is not None:
                     _clear_draft_stuck(root, sid)
@@ -1036,8 +1037,10 @@ def _move_claude_native_stash(
             text = exported[0]
             candidate = draftdelivery.Candidate(agent, "claude-code", identity, revision, text, 0)
             draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="claude_stash")
-            if not _stash_exported_claude(root, sid, agent, pane, revision):
+            stashed = _stash_exported_claude(root, sid, agent, pane, revision)
+            if stashed is False:
                 draftdelivery.discard_saved(root, sid)
+            if stashed is not True:
                 return None
             empty = _wait_for_empty_composer(root, sid, agent, identity, revision, require_claude_stash=True)
             if empty is not None:
@@ -1102,10 +1105,7 @@ def _transfer_via_editor(
     tool: str,
     connection: tuple[Path, str],
 ) -> tuple[dict[str, str], draftdelivery.Candidate] | None:
-    native = tool == "claude-code"
     opencode = tool == "opencode"
-    if native and _claude_stash_present(root, pane) is not False:
-        return None
     candidate = None
 
     def accept(text: str) -> bool:
@@ -1120,17 +1120,15 @@ def _transfer_via_editor(
         candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, text, 0)
         draftdelivery.save(
             root, sid, candidate, pane,
-            frame=pane["draft_row"] if native else "",
-            method="claude_stash" if native else "editor",
+            method="editor",
         )
         return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
 
-    mode = "verify" if (native or opencode) else "stash"
+    mode = "verify" if opencode else "stash"
     if not drafteditor.transfer(*connection, mode, "",
                                 lambda: _draft_editor_key(root, sid, agent, pane), accept,
-                                publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant)):
-        return None
-    if native and not _stash_exported_claude(root, sid, agent, pane, revision):
+                                publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
+                                declined=_editor_declined(agent)):
         return None
     if opencode:
         cleared = _clear_exported_opencode(root, sid, agent, pane, revision)
@@ -1138,7 +1136,7 @@ def _transfer_via_editor(
             draftdelivery.discard_saved(root, sid)
         if cleared is not True:
             return None
-    empty = _wait_for_empty_composer(root, sid, agent, identity, revision, require_claude_stash=native)
+    empty = _wait_for_empty_composer(root, sid, agent, identity, revision)
     if empty is not None and candidate is not None:
         return empty, candidate
     return None
@@ -1151,14 +1149,15 @@ def _claude_stash_present(root: Path, pane: dict[str, str]) -> bool | None:
     return "draft stashed" in frame.stdout.lower()
 
 
-def _stash_exported_claude(root: Path, sid: str, agent: str, before: dict[str, str], revision: int) -> bool:
+def _stash_exported_claude(root: Path, sid: str, agent: str, before: dict[str, str], revision: int) -> bool | None:
+    """Was the draft stashed? None: tmux did not tell whether the key went."""
     for _ in range(_DRAFT_REDRAW_ATTEMPTS):
         if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
             return False
         current = _draft_check(root, sid, agent, draft_probe=True)
         if (current and draftdelivery.pane_identity(current) == draftdelivery.pane_identity(before)
                 and current["draft_row"] == before["draft_row"] and _claude_stash_present(root, current) is False):
-            return _guarded_pane_action(root, sid, current, f"send-keys -t {current['id']} C-s") is True
+            return _guarded_pane_action(root, sid, current, f"send-keys -t {current['id']} C-s")
         time.sleep(_DRAFT_REDRAW_WAIT_S)
     return False
 
@@ -1173,6 +1172,14 @@ def _clear_exported_opencode(root: Path, sid: str, agent: str, before: dict[str,
             return _guarded_pane_action(root, sid, current, f"send-keys -t {current['id']} C-c")
         time.sleep(_DRAFT_REDRAW_WAIT_S)
     return False
+
+
+def _editor_declined(agent: str) -> int:
+    """How SP's editor exits when it leaves the draft alone. After an error
+    Antigravity shows the error in place of the draft until a key is pressed.
+    After 0 it reads the draft again: a folded paste is unfolded, empty lines
+    at the end are cut."""
+    return 0 if _tool_of_agent(agent) == "antigravity" else 1
 
 
 def _draft_editor_key(root: Path, sid: str, agent: str, pane: dict[str, str]) -> bool | None:
@@ -1414,6 +1421,7 @@ def _restore_codex_draft(root: Path, sid: str, agent: str, pane: dict[str, str],
         restored = drafteditor.transfer(
             *connection, "restore", text, lambda: _draft_editor_key(root, sid, agent, pane), accept,
             publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
+            declined=_editor_declined(agent),
         )
     else:
         # The external editor import trims trailing whitespace. Bracketed
@@ -1444,11 +1452,11 @@ def _verify_codex_draft(root: Path, sid: str, agent: str, identity: tuple[str, .
         current = _draft_check(root, sid, agent, draft_probe=True)
         if current and draftdelivery.pane_identity(current) == identity:
             connection = _draft_connection(root, sid, agent, current)
-            mode = "verify_keep" if _tool_of_agent(agent) == "antigravity" else "verify"
             return connection is not None and drafteditor.transfer(
-                *connection, mode, "", lambda pinned=current: _draft_editor_key(root, sid, agent, pinned),
+                *connection, "verify", "", lambda pinned=current: _draft_editor_key(root, sid, agent, pinned),
                 lambda before: before == text and unchanged(),
                 publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
+                declined=_editor_declined(agent),
             )
         if attempt + 1 < attempts:
             time.sleep(_DRAFT_REDRAW_WAIT_S)

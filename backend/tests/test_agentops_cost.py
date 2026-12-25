@@ -48,24 +48,21 @@ def reads(run):
     return found
 
 
-@pytest.fixture(scope="module", params=["no team", "team"])
-def big(request, tmp_path_factory):
-    """The mode alone was enough: the operator had not made a team."""
-    root = tmp_path_factory.mktemp("big")
-    for i in range(CHATS):
+def world(root, chats, tabs, team):
+    for i in range(chats):
         folder = root / "projects" / "app" / "chats" / f"cc-{i:08x}"
         folder.mkdir(parents=True)
         (folder / "meta.json").write_text(json.dumps({
             "agent_id": folder.name, "project": "app", "session_ref": f"s{i}", "agent_name": f"Vega {i}",
-            "tool": "claude-code", "terminal": f"t{i:08x}" if i < TABS else ""}), encoding="utf-8")
+            "tool": "claude-code", "terminal": f"t{i:08x}" if i < tabs else ""}), encoding="utf-8")
     (root / "projects" / "app" / "goals.csv").write_text("id,goal_text\n", encoding="utf-8")
     (root / "terminal").mkdir()
     (root / "terminal" / "sessions.json").write_text(json.dumps({"sessions": [
         {"id": f"t{i:08x}", "agent_id": f"cc-{i:08x}", "backend": "plain", "project": "app", "cwd": str(root),
-         "kind": "resume", "label": str(i)} for i in range(TABS)]}), encoding="utf-8")
+         "kind": "resume", "label": str(i)} for i in range(tabs)]}), encoding="utf-8")
     app_settings.save(root, {SETTING: True, "terminal.enabled": True})
     view = create_app(data_root=root, watch=False, run_monitor=False).state.store
-    if request.param == "team":
+    if team:
         with Store.open(root, "operator", view, write=True) as store:
             team = store.add(c.Team, "create", projects=["app"], name="Vega")
             head = store.add(c.Hub, "hub", team_id=team.id, name="Head", purpose="coordinate")
@@ -74,6 +71,12 @@ def big(request, tmp_path_factory):
                 store.add(c.Participation, "join", agent_id=f"cc-{i:08x}", session_ref=f"s{i}", joined_at=c.timestamp(),
                           hub_id=(head if i == 0 else hub).id, availability="available")
     return view
+
+
+@pytest.fixture(scope="module", params=["no team", "team"])
+def big(request, tmp_path_factory):
+    """The mode alone was enough: the operator had not made a team."""
+    return world(tmp_path_factory.mktemp("big"), CHATS, TABS, request.param == "team")
 
 
 @pytest.mark.parametrize("overview", [False, True])
@@ -208,7 +211,106 @@ def beside_a_busy_thread(*run):
     return max(took)
 
 
-@pytest.mark.parametrize("recent, seconds", [(TABS, 4), (CHATS, 8)], ids=["the open tabs wrote", "every chat wrote"])
+#: Python's own ways to the disk, the views and other programs, and a sleep: each call gives the interpreter away. psutil's modules
+#: count as well, whatever the system calls them. Not what only works on a path's text.
+AWAY = {"posix", "nt", "_io", "_sqlite3", "sqlite3", "fcntl", "msvcrt", "_winapi", "_posixsubprocess", "select",
+        "duckdb", "_duckdb"}
+ONLY_TEXT = {"fspath", "getpid", "_path_normpath", "_path_splitroot", "_path_splitroot_ex"}
+
+
+def calls(run):
+    """How often ``run`` gives the interpreter away, as Python sees it: ``stat`` too, which no audit event names.
+    What a library does inside one call (SQLite, a buffered read) is one call. Threads begun by ``run`` count too.
+    ``reads`` above counts files by name instead. One counter for both comes with tests/work_count.py."""
+    found = Counter()
+
+    def seen(_frame, event, function):
+        # At its end, answered or failed: DuckDB does not tell of a call's beginning.
+        if event in ("c_return", "c_exception") and function.__name__ not in ONLY_TEXT:
+            module = getattr(function, "__module__", None) or type(function.__self__).__module__
+            if module in AWAY or "_psutil_" in module or function is time.sleep:
+                found[function.__name__] += 1
+
+    threading.setprofile(seen)
+    sys.setprofile(seen)
+    try:
+        run()
+    finally:
+        sys.setprofile(None)
+        threading.setprofile(None)
+    return found
+
+
+def settled(view, recent):
+    """The first ``recent`` chats wrote five seconds ago, nobody else today, and the server has seen it."""
+    root, now = view.data_root, time.time()
+    for path in [root, *root.rglob("*")]:
+        os.utime(path, (now - 60, now - 60))
+    for i, meta in enumerate(sorted(root.glob("projects/app/chats/*/meta.json"))):
+        at = now - (5 if i < recent else 86400)
+        os.utime(meta, (at, at))
+    termlib.agent_links(root, fresh=True)
+
+
+def look_again(monkeypatch):
+    """What is known of the terminals lives three seconds. They have passed."""
+    for name in ("_link_cache", "_link_recent_cache"):
+        root, at, links = getattr(termlib, name)
+        monkeypatch.setattr(termlib, name, (root, at - 5, links))
+
+
+def price(view, recent, monkeypatch):
+    """The calls of a page: with the terminals known, and when it is the one to look at them again."""
+    def page():
+        snapshot.read(view, "app", overview=True)
+
+    settled(view, recent)
+    page()
+    known = calls(page)
+    look_again(monkeypatch)
+    page()                   # The first look by recency may still list what has just been made.
+    look_again(monkeypatch)
+    return known, calls(page)
+
+
+@pytest.mark.parametrize("recent", [TABS, CHATS], ids=["the open tabs wrote", "every chat wrote"])
+@pytest.mark.parametrize("team", [False, True], ids=["no team", "team"])
+def test_the_price_of_a_page(tmp_path, monkeypatch, record_property, team, recent):
+    """The promise to the operator: a page does not stand still while the server is busy. On 23 December it did,
+    and the cause was this number. It is the same on every machine, so ten more calls are red at once.
+    Raise it only with a reason, and with a measurement on a busy server.
+
+    A chat that wrote lately is looked at once more, whoever has a tab: one call for each, and no second.
+    Its own data folder: in ``big`` another test may have left a journal, and a page reads it."""
+    _, again = price(world(tmp_path, CHATS, TABS, team), recent, monkeypatch)
+    record_property("calls", sum(again.values()))
+    assert sum(again.values()) <= (104 if team else 78) + recent - TABS, again
+
+
+@pytest.mark.parametrize("everybody", [False, True], ids=["the open tabs wrote", "every chat wrote"])
+@pytest.mark.parametrize("team", [False, True], ids=["no team", "team"])
+def test_the_price_of_a_page_does_not_grow_with_the_chats(tmp_path, monkeypatch, team, everybody):
+    """Beside the one look at each chat that wrote lately, 350 chats cost what 35 do."""
+    prices = []
+    for chats in (35, 350):
+        wrote = chats if everybody else 30
+        known, again = price(world(tmp_path / str(chats), chats, 30, team), wrote, monkeypatch)
+        again["stat"] -= wrote
+        prices.append((known, again))
+    assert prices[0] == prices[1]
+
+
+#: Two pages are 2 x N calls (N: test_the_price_of_a_page), and each waits one turn of the busy thread. A turn is
+#: 15.6 ms on Windows, by its clock, and the test sets it everywhere: 2 x 96 x 15.6 ms = 3.0 s when both pages look
+#: at the terminals. On Windows other processes add to it: a full run took 1.8 to 3.9 s on the same code. So the
+#: number of calls is the guard, and there the seconds only tell a page that stands still (9 to 27 s) from one that waits.
+#: On Linux with Python 3.13 the first limit is near as well: 3.07, 2.92 and 2.89 s of 4 in the same three runs, at most
+#: 2.19 with 3.11, 3.12 and 3.14. A red there with the number of calls unchanged is that edge, not a new fault.
+SECONDS = {"the open tabs wrote": 8, "every chat wrote": 12} if os.name == "nt" else {"the open tabs wrote": 4, "every chat wrote": 8}
+
+
+@pytest.mark.parametrize("recent, seconds", [(TABS, SECONDS["the open tabs wrote"]), (CHATS, SECONDS["every chat wrote"])],
+                         ids=list(SECONDS))
 def test_two_pages_do_not_wait_for_a_busy_server(big, monkeypatch, record_property, recent, seconds):
     """Every file call gives the interpreter away and waits for it back. Beside a busy
     thread the page took 27 s here and 30 s with the operator, and 0.2 s alone.

@@ -25,6 +25,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +37,7 @@ from tests.conftest import free_port
 from fastapi.testclient import TestClient
 
 from backend import backup
+from backend.file_safety import acquire_flock
 from backend.server import FIXTURES, create_app
 
 HOOK = Path(__file__).resolve().parents[2] / "scripts" / "hooks" / "claude-code-capture.py"
@@ -159,8 +163,9 @@ def test_a_backup_taken_while_agents_write_restores_everything_acknowledged_befo
             w.join(60)
         server.stop()
     assert not failures, failures[:3]
-    # The only refusal a writer retried after is the one the contract names.
-    assert all("backup or restore is in progress" in text for text in refused), refused[:3]
+    # The only refusals a writer retried after are the two the contract names.
+    assert all("backup or restore is in progress" in text or "Another task write is still running" in text
+               for text in refused), refused[:3]
     assert again and all(answer["metadata"]["id"] == task_id and answer.get("existing") for task_id, answer in again), again[:2]
     with open(root / "tasks.csv", encoding="utf-8", newline="") as fh:
         written = [r.get("title") for r in csv.DictReader(fh) if str(r.get("title") or "").startswith("load ")]
@@ -251,11 +256,23 @@ _UNNAMED_ROUTES: dict[str, tuple[Any, Any]] = {
 }
 
 
+def _short_task_lock_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wait for the task lock, 5 s on a real server, is over at once here."""
+    from functools import partial
+
+    from backend import taskreview
+
+    monkeypatch.setattr(taskreview, "acquire_flock", partial(taskreview.acquire_flock, timeout_s=0.05))
+
+
+@pytest.mark.parametrize("busy", ["backup", "task write"])
 @pytest.mark.parametrize("route", sorted(_UNNAMED_ROUTES))
-def test_a_task_write_refused_during_a_backup_wrote_nothing_and_sent_again_writes_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str,
+def test_a_task_write_refused_while_the_server_is_busy_wrote_nothing_and_sent_again_writes_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, busy: str,
 ) -> None:
     from backend import taskreview
+
+    _short_task_lock_wait(monkeypatch)
 
     root = tmp_path / "data"
     for code in ("alpha", "beta"):
@@ -273,12 +290,12 @@ def test_a_task_write_refused_during_a_backup_wrote_nothing_and_sent_again_write
 
         held, release = threading.Event(), threading.Event()
 
-        def a_backup() -> None:
-            with backup.BUSY:
+        def a_holder() -> None:
+            with backup.BUSY if busy == "backup" else acquire_flock(root / taskreview.TASK_DOMAIN_LOCK_NAME):
                 held.set()
                 release.wait(30)
 
-        holder = threading.Thread(target=a_backup)
+        holder = threading.Thread(target=a_holder)
         holder.start()
         try:
             assert held.wait(10)
@@ -288,7 +305,9 @@ def test_a_task_write_refused_during_a_backup_wrote_nothing_and_sent_again_write
             # The refusal the page repeats after: 503, the wait named, the server's sentence.
             assert refused.status_code == 503, refused.text
             assert refused.headers.get("Retry-After") == "2"
-            assert "backup or restore is in progress" in refused.json()["detail"]
+            said = "A backup or restore is in progress" if busy == "backup" else "Another task write is still running"
+            assert refused.json()["detail"].startswith(said)
+            assert refused.json()["detail"].endswith("; retry shortly."), "no ID is named: this route may take none"
             assert holder.is_alive() and not release.is_set()
         finally:
             release.set()
@@ -300,3 +319,320 @@ def test_a_task_write_refused_during_a_backup_wrote_nothing_and_sent_again_write
         again = c.post(path, json=body)
         assert again.status_code in (200, 201), again.text
         assert written_once(root, task)
+
+
+def _old_task(c: TestClient, title: str = "an old task") -> str:
+    """A task from before every task had a document: its first round makes one."""
+    from backend.csvio import rewrite_rows
+    from backend.entities import ENTITIES
+
+    task = c.post("/api/tasks", json={"project": "alpha", "title": title, "status": "todo", "actor": "operator"})
+    task_id = task.json()["metadata"]["id"]
+
+    def without_document(rows: list[dict[str, str]]) -> bool:
+        next(r for r in rows if r["id"] == task_id)["md_ref"] = ""
+        return True
+
+    store = c.app.state.store
+    rewrite_rows(store.data_root / "tasks.csv", ENTITIES["task"].columns, without_document)
+    store.rebuild()
+    return task_id
+
+
+@pytest.fixture()
+def alpha(tmp_path: Path) -> Iterator[tuple[TestClient, Path]]:
+    root = tmp_path / "data"
+    (root / "projects" / "alpha").mkdir(parents=True)
+    with TestClient(create_app(data_root=root, watch=False, run_monitor=False, autoinstall_skills=False),
+                    base_url="http://127.0.0.1:8123", raise_server_exceptions=False) as c:
+        c.get("/api/health", headers={"Sec-Fetch-Site": "same-origin"})
+        yield c, root
+
+
+def test_the_first_round_of_a_task_without_a_document_is_written_under_one_hold(alpha, monkeypatch) -> None:
+    """Its document and its round were two locked writes: a backup between them refused a half-done request."""
+    from backend import taskreview
+
+    c, root = alpha
+    task = _old_task(c)
+    held, real = [], taskreview.acquire_task_domain_lock
+
+    @contextmanager
+    def counted(data_root):
+        if taskreview.task_domain_depth(data_root) == 0:
+            held.append(1)
+        with real(data_root):
+            yield
+
+    monkeypatch.setattr(taskreview, "acquire_task_domain_lock", counted)
+    made = c.post(f"/api/tasks/{task}/turn", json={"text": "the first words", "actor": "operator"})
+    assert made.status_code == 201 and made.json()["existing"] is False, made.text
+    assert len(held) == 1 and _task_row(root, task)["md_ref"]
+    assert made.json()["description"] == "the first words" and len(_events(root, task, "turn")) == 1
+
+
+def _round(c: TestClient, task: str, text: str, request_id: str = "") -> Any:
+    return c.post(f"/api/tasks/{task}/turn", json={"text": text, "actor": "operator",
+                                                   **({"request_id": request_id} if request_id else {})})
+
+
+@pytest.mark.parametrize("stopped", ["", "append_history", "rebuild"], ids=["answer lost", "before the event", "before the views"])
+def test_a_named_round_sent_again_is_the_round_it_made(alpha, monkeypatch, stopped: str) -> None:
+    from backend.db import ViewStore
+    from backend.routers import tasks_extra
+
+    c, root = alpha
+    task = _old_task(c)
+    if stopped:
+        def stops(*_a, **_k):
+            raise RuntimeError("the server stopped here")
+
+        # The document step of an old task goes through the update path: only the round itself is stopped.
+        real = tasks_extra.write_task_doc
+
+        def then_stops(*args, **kwargs):
+            real(*args, **kwargs)
+            if args[3]:
+                patch.setattr(*((tasks_extra, stopped) if stopped == "append_history" else (ViewStore, stopped)), stops)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tasks_extra, "write_task_doc", then_stops)
+            assert _round(c, task, "the next round", "one-round").status_code == 500
+        assert len(_events(root, task, "turn")) == (0 if stopped == "append_history" else 1)
+    else:
+        assert _round(c, task, "the next round", "one-round").status_code == 201
+
+    again = _round(c, task, "the next round", "one-round")
+    assert (again.status_code, again.json()["existing"], again.json()["turn"]) == (200, True, 1), again.text
+    assert [t["text"] for t in again.json()["turns"]] == ["the next round"]
+    assert len(_events(root, task, "turn")) == 1, "the round has its one event, also after a stop"
+    assert [e["field"] for e in c.get(f"/api/tasks/{task}/events").json()["events"]].count("turn") == 1
+    assert _round(c, task, "other words", "one-round").status_code == 409
+
+
+def test_a_named_round_is_found_by_its_id_and_never_by_its_words(alpha, monkeypatch) -> None:
+    from backend.routers import tasks_extra
+
+    c, root = alpha
+    task = _old_task(c)
+    assert _round(c, task, "first").json()["turn"] == 1
+
+    # Refused before anything was written; another round with the same words comes between.
+    def stops(*_a, **_k):
+        raise RuntimeError("the server stopped here")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks_extra, "write_task_doc", stops)
+        assert _round(c, task, "again", "mine").status_code == 500
+    assert _round(c, task, "again").json()["turn"] == 2
+    mine = _round(c, task, "again", "mine")
+    assert (mine.status_code, mine.json()["turn"], mine.json()["ref"]) == (201, 3, f"{task}.3")
+
+    # The operator rewords it, and more rounds follow: the ID still names round 3.
+    assert c.post(f"/api/tasks/{task}/update", json={"actor": "operator", "turn": {"n": 3, "text": "reworded"}}).status_code == 200
+    assert _round(c, task, "again", "another").json()["turn"] == 4
+    replay = _round(c, task, "again", "mine")
+    assert (replay.status_code, replay.json()["turn"], replay.json()["ref"]) == (200, 3, f"{task}.3")
+    assert [t["text"] for t in replay.json()["turns"]] == ["first", "again", "reworded", "again"]
+    assert [e["new_value"] for e in _events(root, task, "turn") if e["new_value"] != "(edited)"] == ["1", "2", "3", "4"]
+
+
+def test_a_refused_round_does_not_use_up_its_id(alpha, monkeypatch) -> None:
+    from backend import turns
+
+    c, _root = alpha
+    task = _old_task(c)
+    _round(c, task, "first")
+    with monkeypatch.context() as patch:
+        patch.setattr(turns, "MAX_TURNS", 1)
+        assert _round(c, task, "one too many", "mine").status_code == 422
+    assert _round(c, task, "shorter", "mine").status_code == 201
+
+
+def test_a_comment_and_a_round_under_one_id_are_two_writes(alpha) -> None:
+    c, root = alpha
+    task = _old_task(c)
+    _round(c, task, "first")
+    said = c.post(f"/api/tasks/{task}/update", json={"actor": "operator", "comment": "a note", "request_id": "same"})
+    assert said.status_code == 200, said.text
+    assert _round(c, task, "second", "same").status_code == 201
+    again = c.post(f"/api/tasks/{task}/update", json={"actor": "operator", "comment": "a note", "request_id": "same"})
+    assert again.json().get("existing") is True and _round(c, task, "second", "same").json()["existing"] is True
+    assert len(_events(root, task, "comment")) == 1 and len(_events(root, task, "turn")) == 2
+
+
+def test_a_round_after_a_stopped_write_keeps_the_text_and_the_comment(alpha, monkeypatch) -> None:
+    """The view still says the task has no document; the files say it has a text."""
+    c, root = alpha
+    store = c.app.state.store
+    task = _old_task(c)
+
+    def stops(*_a, **_k):
+        raise OSError("the server stopped here")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "rebuild_tasks", stops)
+        r = c.post(f"/api/tasks/{task}/update", json={"actor": "operator", "description": "initial spec",
+                                                      "comment": "my note", "request_id": "c1"})
+        assert r.status_code == 500
+    assert not store.query_one("SELECT md_ref FROM tasks_mutual WHERE id = ?", (task,))["md_ref"], "the view is behind"
+
+    made = _round(c, task, "round 2", "r1")
+    assert (made.status_code, made.json()["turn"]) == (201, 2), made.text
+    first, second = made.json()["turns"]
+    assert first["text"].startswith("initial spec") and "my note" in first["text"] and second["text"] == "round 2"
+    assert all(e["new_value"] != "(updated)" for e in _events(root, task, "description")[1:])
+
+
+def test_a_round_for_a_task_the_view_does_not_know_yet(alpha, monkeypatch) -> None:
+    """A create that stopped after its row: the task is in the files, so it is found. (Its text is written later in
+    a create, and comes when the create is sent again; here there is none to keep.)"""
+    from backend.db import ViewStore
+
+    c, root = alpha
+
+    def stops(*_a, **_k):
+        raise OSError("the server stopped here")
+
+    with monkeypatch.context() as patch:
+        for name in ("rebuild", "rebuild_tasks"):
+            patch.setattr(ViewStore, name, stops)
+        c.post("/api/tasks", json={"project": "alpha", "title": "new", "status": "todo", "actor": "operator"})
+    (row,) = _rows(root, "tasks.csv")
+    assert c.app.state.store.query_one("SELECT id FROM tasks_mutual WHERE id = ?", (row["id"],)) is None
+    made = _round(c, row["id"], "the first words")
+    assert made.status_code == 201 and [t["text"] for t in made.json()["turns"]] == ["the first words"], made.text
+
+
+@pytest.mark.parametrize("ref", ["", "../../x-turn.md"])
+def test_a_row_that_lost_its_document_finds_it_again(alpha, ref) -> None:
+    from backend.csvio import rewrite_rows
+    from backend.entities import ENTITIES
+
+    c, root = alpha
+    task = _old_task(c)
+    _round(c, task, "the first words")
+    kept = _task_row(root, task)["md_ref"]
+
+    def lost(rows: list[dict[str, str]]) -> bool:
+        next(r for r in rows if r["id"] == task)["md_ref"] = ref
+        return True
+
+    rewrite_rows(root / "tasks.csv", ENTITIES["task"].columns, lost)
+    c.app.state.store.rebuild()
+    made = _round(c, task, "the next")
+    assert [t["text"] for t in made.json()["turns"]] == ["the first words", "the next"], made.text
+    assert _task_row(root, task)["md_ref"] == kept
+
+
+@pytest.mark.parametrize("why", ["too many rounds", "the ID is taken"])
+def test_a_refused_round_writes_nothing_also_without_a_document(alpha, monkeypatch, why) -> None:
+    from backend import turns
+    from backend.csvio import rewrite_rows
+    from backend.entities import ENTITIES
+
+    c, root = alpha
+    task = _old_task(c)
+    _round(c, task, "first", "mine")
+
+    def lost(rows: list[dict[str, str]]) -> bool:
+        next(r for r in rows if r["id"] == task)["md_ref"] = ""
+        return True
+
+    rewrite_rows(root / "tasks.csv", ENTITIES["task"].columns, lost)
+    c.app.state.store.rebuild()
+    if why == "too many rounds":
+        monkeypatch.setattr(turns, "MAX_TURNS", 1)
+    before = _folder_bytes(root)
+    refused = _round(c, task, "other words", "mine" if why == "the ID is taken" else "")
+    assert refused.status_code == (409 if why == "the ID is taken" else 422), refused.text
+    after = _folder_bytes(root)
+    assert [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)] == []
+
+
+def test_a_round_with_other_line_ends_is_the_same_round(alpha) -> None:
+    c, root = alpha
+    task = _old_task(c)
+    made = _round(c, task, "line 1\r\nline 2\rline 3", "mine")
+    again = _round(c, task, "line 1\nline 2\nline 3", "mine")
+    assert again.status_code == 200 and again.json()["existing"], again.text
+    assert made.json()["turns"] == again.json()["turns"] and made.json()["description"] == "line 1\nline 2\nline 3"
+    assert len(_events(root, task, "turn")) == 1
+
+
+def test_the_page_knows_both_busy_sentences() -> None:
+    """The page sends an unnamed write again only after these words (frontend/src/lib/getJson.ts)."""
+    import re
+
+    from backend import taskreview
+
+    repo = Path(__file__).resolve().parents[2]
+    said = re.findall(r'_busy\("([^"]+)"\)', Path(taskreview.__file__).read_text(encoding="utf-8"))
+    listed = re.search(r"const BUSY_SENTENCES = \[(.+)\]", (repo / "frontend/src/lib/getJson.ts").read_text(encoding="utf-8"))
+    assert listed is not None and len(set(said)) == 2, said
+    known = re.findall(r"'([^']+)'", listed[1])
+    assert all(any(words in sentence for words in known) for sentence in said), (said, known)
+
+
+def test_a_long_wait_for_another_task_writer_is_not_called_a_backup(tmp_path: Path, monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    from backend import taskreview
+
+    monkeypatch.setattr(taskreview, "TASK_WRITER_LOCK_TIMEOUT_S", 0.2)
+    held, release = threading.Event(), threading.Event()
+
+    def a_writer() -> None:
+        with taskreview.task_write_guard(tmp_path):
+            held.set()
+            release.wait(30)
+
+    writer = threading.Thread(target=a_writer)
+    writer.start()
+    try:
+        assert held.wait(10)
+        with pytest.raises(HTTPException) as refused, taskreview.task_write_guard(tmp_path):
+            pass
+    finally:
+        release.set()
+        writer.join(30)
+    assert refused.value.status_code == 503 and refused.value.detail.startswith("Another task write is still running")
+    with taskreview.task_write_guard(tmp_path), taskreview.task_write_guard(tmp_path):
+        pass                                    # both locks came back, and one thread may hold them twice
+
+
+def test_task_writers_in_a_queue_never_see_a_backup(tmp_path: Path, monkeypatch) -> None:
+    """No wait for a backup at all here: one glimpse of the lock taken without its owner would be a refusal."""
+    from backend import taskreview
+
+    monkeypatch.setattr(taskreview, "TASK_BACKUP_BUSY_TIMEOUT_S", 0)
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    done: list[int] = []
+
+    def writes() -> None:
+        for _ in range(200):
+            with taskreview.acquire_backup_busy_for_task():
+                done.append(1)
+
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            for job in [pool.submit(writes) for _ in range(8)]:
+                job.result(60)
+    finally:
+        sys.setswitchinterval(interval)
+    assert len(done) == 1600
+
+
+def test_a_lock_error_inside_a_task_write_is_not_called_busy(alpha, monkeypatch) -> None:
+    from backend import taskreview
+    from backend.file_safety import FileSafetyError
+
+    c, _root = alpha
+
+    def fails(*_a, **_k):
+        raise FileSafetyError("could not acquire flock on another file")
+
+    monkeypatch.setattr(taskreview, "resume_task_ops", fails)
+    r = c.post("/api/tasks", json={"project": "alpha", "title": "t", "status": "todo", "actor": "operator"})
+    assert r.status_code == 500 and "Retry-After" not in r.headers

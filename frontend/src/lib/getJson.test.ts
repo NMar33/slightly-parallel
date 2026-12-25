@@ -110,9 +110,11 @@ describe('one error shape', () => {
 describe('postJson while the server is busy (a backup holds task writes)', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
-  const busy = () => ({
+  const BACKUP = 'A backup or restore is in progress; retry shortly.'
+  const WRITER = 'Another task write is still running; retry shortly.'
+  const busy = (detail = BACKUP) => ({
     ok: false, status: 503, headers: new Headers({ 'retry-after': '2', 'content-type': 'application/json' }),
-    json: async () => ({ detail: 'A backup or restore is in progress; retry with the same request_id shortly.' }),
+    json: async () => ({ detail }),
   })
   const done = (body: unknown) => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => body })
 
@@ -155,7 +157,7 @@ describe('postJson while the server is busy (a backup holds task writes)', () =>
     await expect(write).resolves.toEqual({ ok: true })
   })
 
-  it.each([
+  it.each([BACKUP, WRITER].flatMap((detail) => ([
     ['/api/tasks', { title: 'x' }],
     ['/api/tasks/tk_1/update', { status: 'doing' }],
     ['/api/tasks/tk_1/turn', { text: 'next' }],
@@ -163,9 +165,9 @@ describe('postJson while the server is busy (a backup holds task writes)', () =>
     ['/api/tasks/tk_1/easy', { marked: true }],
     ['/api/tasks/tk_1/move', { to: 'beta' }],
     ['/api/tasks/tk_1/delete', {}],
-  ])('sends %s again without a request_id after the backup refusal, and it lands once', async (path, body) => {
+  ] as const).map(([path, body]) => [path, detail, body] as const)))('sends %s again without a request_id after «%s», and it lands once', async (path, detail, body) => {
     vi.useFakeTimers()
-    const fetcher = vi.fn().mockResolvedValueOnce(busy()).mockResolvedValueOnce(done({ ok: true }))
+    const fetcher = vi.fn().mockResolvedValueOnce(busy(detail)).mockResolvedValueOnce(done({ ok: true }))
     vi.stubGlobal('fetch', fetcher)
     const write = postJson(path, body)
     await vi.advanceTimersByTimeAsync(2000)

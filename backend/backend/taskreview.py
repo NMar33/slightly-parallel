@@ -4,7 +4,7 @@ agent/assessment/handover ledgers, read-side enrichment, and operator verdicts."
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import logging
@@ -37,7 +37,7 @@ from .entities import (
     TASK_ITEM_COMMENT_COLUMNS,
     is_done,
 )
-from .file_safety import acquire_flock, atomic_write, atomic_write_json, given_path, safe_read_json
+from .file_safety import FileSafetyError, acquire_flock, atomic_write, atomic_write_json, given_path, safe_read_json
 
 if TYPE_CHECKING:  # pragma: no cover
     from .db import ViewStore
@@ -77,6 +77,7 @@ PRIORITY_COLUMNS: tuple[str, ...] = (
 
 TASK_BACKUP_BUSY_TIMEOUT_S = 0.25
 TASK_WRITER_LOCK_TIMEOUT_S = 15.0
+TASK_BACKUP_BUSY_POLL_S = 0.01
 STALE_TASK_OP_SECONDS = 60
 AUTO_COMPLEX_RETURNS_MIN = 2
 AUTO_COMPLEX_CRITIC_ROUNDS_MIN = 3
@@ -262,7 +263,9 @@ def set_pending_messages(row: dict[str, str], pending: list[dict[str, Any]]) -> 
 
 _domain_local = threading.local()
 _priority_lock = threading.Lock()
-_busy_owner_lock = threading.Lock()
+#: Guards the two names below. backup.BUSY is taken and given back by a task writer only while this is held,
+#: so whoever finds it taken can tell a task writer from a backup.
+_task_busy = threading.Condition()
 _task_busy_owner: int | None = None
 _task_busy_depth = 0
 
@@ -302,48 +305,58 @@ def acquire_task_domain_lock(data_root: Path) -> Iterator[None]:
             held.pop(root, None)
 
 
+def _busy(what: str) -> HTTPException:
+    return HTTPException(status_code=503, detail=f"{what}; retry shortly.",
+                         headers={"Retry-After": "2"})
+
+
 @contextmanager
 def acquire_backup_busy_for_task(*, timeout_s: float | None = None) -> Iterator[None]:
-    """Bounded wait on backup.BUSY when a backup/restore holds it, without false 503s between task writers."""
+    """Hold backup.BUSY for one task write: a short wait for a backup or restore, a longer one for another task writer."""
     global _task_busy_owner, _task_busy_depth
     wait_s = TASK_BACKUP_BUSY_TIMEOUT_S if timeout_s is None else timeout_s
     me = threading.get_ident()
     deadline = time.monotonic() + TASK_WRITER_LOCK_TIMEOUT_S
-    acquired = False
-    while True:
-        if backup.BUSY.acquire(blocking=True, timeout=wait_s):
-            acquired = True
-            break
-        with _busy_owner_lock:
-            held_by_task_writer = _task_busy_owner is not None
-        if not held_by_task_writer or time.monotonic() >= deadline:
-            break
-    if not acquired:
-        raise HTTPException(
-            status_code=503,
-            detail="A backup or restore is in progress; retry with the same request_id shortly.",
-            headers={"Retry-After": "2"},
-        )
-    with _busy_owner_lock:
-        if _task_busy_owner == me or _task_busy_owner is None:
+    backup_since: float | None = None
+    with _task_busy:
+        while not backup.BUSY.acquire(blocking=False):
+            now = time.monotonic()
+            if _task_busy_owner is not None:
+                backup_since = None
+                if now >= deadline:
+                    raise _busy("Another task write is still running")
+                _task_busy.wait(deadline - now)
+                continue
+            backup_since = now if backup_since is None else backup_since
+            if now - backup_since >= wait_s:
+                raise _busy("A backup or restore is in progress")
+            _task_busy.wait(TASK_BACKUP_BUSY_POLL_S)    # a backup gives the lock back without a word here
+        if _task_busy_owner in (None, me):
             _task_busy_owner = me
             _task_busy_depth += 1
     try:
         yield
     finally:
-        with _busy_owner_lock:
+        with _task_busy:
             if _task_busy_owner == me:
                 _task_busy_depth -= 1
                 if _task_busy_depth <= 0:
                     _task_busy_owner = None
                     _task_busy_depth = 0
-        backup.BUSY.release()
+            backup.BUSY.release()
+            _task_busy.notify_all()
 
 
 @contextmanager
 def task_write_guard(store_or_root: "ViewStore | Path") -> Iterator[None]:
     root = store_or_root if isinstance(store_or_root, Path) else store_or_root.data_root
-    with acquire_backup_busy_for_task(), acquire_task_domain_lock(root):
+    with ExitStack() as held:
+        held.enter_context(acquire_backup_busy_for_task())
+        # Only the wait for this lock is «busy». A lock error from the write itself passes as it is.
+        try:
+            held.enter_context(acquire_task_domain_lock(root))
+        except FileSafetyError as exc:
+            raise _busy("Another task write is still running") from exc
         yield
 
 

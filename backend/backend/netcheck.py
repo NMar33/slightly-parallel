@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import ultralog
+
 log = logging.getLogger("sp.netcheck")
 
 INTERVAL_S = 60.0
@@ -114,6 +116,7 @@ def _settings(data_root: Path) -> tuple[bool, list[tuple[str, int]]]:
     return bool(values.get("agent.network_check", True)), hosts_of(str(values.get("agent.network_check_hosts") or ""))
 
 
+@ultralog.measured("loop", "network_check")
 def step(
     current_root: Callable[[], Path | None],
     *,

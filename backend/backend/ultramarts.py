@@ -244,7 +244,7 @@ SELECT owner_key, k AS points, round(span, 2) AS volume_span, round(b, 3) AS b, 
   CASE WHEN span>={SCALE_MIN_SPAN} AND b-t*se>0 THEN round(exp((ln({SCALE_LIMIT_MS})-la)/b)) END AS n_at_limit FROM s ORDER BY verdict='grows' DESC, b_low DESC, owner_key"""
 
 
-_SCALING = f"""WITH {_law('''SELECT owner_key, chats_count AS n, cpu_ms AS c FROM (SELECT * FROM works WHERE cpu_scope='work' AND NOT is_partial) w
+_SCALING = f"""WITH {_law('''SELECT owner_key, s.chats_count AS n, cpu_ms AS c FROM (SELECT * FROM works WHERE cpu_scope='work' AND NOT is_partial) w
     ASOF JOIN (SELECT server_pid, at_us, chats_count FROM now_server_snapshots WHERE chats_count IS NOT NULL) s ON s.server_pid=w.server_pid AND s.at_us<=w.ended_at_us''')}"""
 
 _SCALING_LIVES = f"""WITH volume AS (SELECT l.server_pid, l.started_at_us, median(known_agents) AS n FROM lives_in_period l

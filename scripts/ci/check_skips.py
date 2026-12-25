@@ -29,12 +29,15 @@ ALLOWED: list[tuple[str, set[str]]] = [
     (r"the ps reader is Linux's", {MAC, WIN}),
     (r"a symlink needs privileges on Windows", {WIN}),
     (r"tmux is not (installed|on this machine)|no tmux on Windows", {WIN}),
+    # No runtime folder in memory there, so no marks: that the locks work without them is tested everywhere.
+    (r"lock marks need Linux's runtime folder", {MAC, WIN}),
     (r"requires Unix sockets", {WIN}),           # direct Codex delivery uses a Unix socket
     (r"a bash script, run on Linux and macOS", {WIN}),  # the operator's release script
     (r"Windows refuses to replace a file the archiver holds open", {WIN}),
     (r"needs a file its owner cannot read|read-only by permissions|permissions do not stop this user|root reads every file", {WIN}),
     (r"Linux entries are written on Linux", {WIN}),
     (r"reads /proc|Linux /proc", {MAC, WIN}),
+    (r"Windows has no wait4", {WIN}),  # test_child_resources.py: the rest of it runs there
     (r"requires Linux GIO", {MAC, WIN}),  # test_window_launcher.py exercises gio launch on Linux
     (r"inotify is Linux only", {MAC, WIN}),  # test_watcher_inotify_limits.py: watchdog's inotify observer
     (r"sp\.sh is the POSIX launcher", {WIN}),

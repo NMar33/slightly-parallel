@@ -67,15 +67,16 @@ const BUSY_WAIT_MAX_MS = 5_000
 
 /**
  * Task writes the page sends without a request_id and still sends again
- * after «a backup or restore is in progress»: for each of them the server's
+ * after «a backup or restore is in progress» or «another task write is still
+ * running»: for each of them the server's
  * refusal is proved to leave the data folder as it was, byte for byte, and
  * the same request sent after the backup to write once
  * (backend/tests/test_backup_under_load.py, _UNNAMED_ROUTES — the two lists
  * are kept the same). A route not proved there is not here.
  */
 export const BUSY_UNNAMED = /^\/api\/tasks(?:\/[^/?#]+\/(?:update|turn|archive|easy|move|delete))?$/
-/** The server's sentence for that refusal (backend/backend/taskreview.py, acquire_backup_busy_for_task). */
-const BUSY_SENTENCE = 'backup or restore is in progress'
+/** The server's sentences for that refusal (backend/backend/taskreview.py, task_write_guard). */
+const BUSY_SENTENCES = ['backup or restore is in progress', 'Another task write is still running']
 
 /** The wait a 503 names in Retry-After (seconds), or null when it names none. */
 function retryAfterMs(res: Response): number | null {
@@ -110,7 +111,8 @@ export function newRequestId(): string {
  *
  * A write without an id is sent again only on the routes of BUSY_UNNAMED
  * and only after exactly that refusal — the server's «a backup or restore
- * is in progress», which it gives before it writes anything. After any
+ * is in progress» or «another task write is still running», which it gives
+ * before it writes anything. After any
  * other answer, or none (a timeout, a broken connection), it is never sent
  * twice: the write may have happened.
  */
@@ -140,7 +142,7 @@ export async function postJson<T = unknown>(
       throw new TypeError(t('The server did not confirm the write. Reconnect to Slightly Parallel. Check the saved data before retrying.'), { cause: error })
     }
     if (res.ok) return data as T
-    const again = named || (BUSY_UNNAMED.test(path) && detailOf(data).includes(BUSY_SENTENCE))
+    const again = named || (BUSY_UNNAMED.test(path) && BUSY_SENTENCES.some((said) => detailOf(data).includes(said)))
     const wait = again && res.status === 503 && waited < BUSY_WAIT_TOTAL_MS ? retryAfterMs(res) : null
     if (wait == null) throw new ApiError(detailOf(data) || t('{path} answered {status}', { path, status: res.status }), res.status, data)
     // A wait of nothing still counts, so a server that names 0 cannot be asked for ever.

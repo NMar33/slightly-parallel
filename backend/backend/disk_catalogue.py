@@ -41,7 +41,7 @@ from typing import Any
 
 import duckdb
 
-from . import request_profile
+from . import request_profile, ultralog
 from .file_safety import atomic_write_json
 from .hookshared import replace_file, try_lock
 
@@ -149,7 +149,7 @@ def warm_in_background(store: Any) -> threading.Thread:
             # the warm build parses every chat and would share the processor
             # with it; it serves nobody until a chat moves.
             if not _warm_delay() and not getattr(store, "closed", False):
-                store.warm()
+                request_profile.start_job(store.warm)()
         finally:
             _WARMING.discard(thread)
     thread = threading.Thread(target=run, name="sp-catalogue-warm", daemon=True)
@@ -336,6 +336,7 @@ class DiskCatalogue:
                 return None   # stopped while this write waited
             return self._write()
 
+    @ultralog.measured("loop", "catalogue_write")
     def _write(self) -> int | None:
         store = self.store
         self._dirty = False

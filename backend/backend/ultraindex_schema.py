@@ -25,13 +25,13 @@ from __future__ import annotations
 
 import re
 
-from . import chatstore, membership_fold
-from .entities import ENTITIES, LEDGERS
-from .hookshared import AGENT_PREFIXES, DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER
+from . import chatstore
+from .entities import KNOWN_FILES, LOCK_KINDS
+from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER
 from .watcher import DebouncedHandler
 
 #: Raised when a table or a step changes: an index of another version is built anew.
-VERSION = 1
+VERSION = 2
 
 DDL = """
 -- One record of a unit of work. An ordinary work has one row. A long one has a slice a minute with is_partial, then a closing
@@ -99,10 +99,16 @@ CREATE TABLE work_events (
   active_agents_60s     INTEGER,
   tool                  VARCHAR,            -- hooks
   event                 VARCHAR,            -- backoff
-  reason                VARCHAR,            -- delivery, backoff
+  reason                VARCHAR,            -- delivery, backoff, rebuild
   attempt               INTEGER,
   fails                 INTEGER,
   is_delivered          BOOLEAN,
+  -- a rebuild of the views; its `reason` says why it read every file or not
+  chats_count           INTEGER,            -- chats it was told of
+  sources               MAP(VARCHAR, INTEGER), -- the files that moved, by name: only the server's own names, else 'other'
+  tables_count          INTEGER,            -- tables it published
+  chat_tables_reason    VARCHAR,            -- why all tables made from the chats were made again; NULL: they were not
+  chat_tables_written   VARCHAR,            -- changed_chats: the other chats' rows were copied; all_chats
   segment_id            INTEGER  NOT NULL); -- index_segments: the rows of one segment come and go together
 
 -- Named parts of a work from today's records: pid_walk, agent_links, view_hold, the steps of a delivery. Parts may overlap.
@@ -389,7 +395,7 @@ SEGMENT_TABLES = [t for t in table_names(DDL) if t not in SHARED_TABLES]
 
 # The numbers of a work's slices add up; anything else is what its last slice says.
 _ADDS = re.compile(r"(^|_)ms$|_bytes$|_count$|_rows$")
-_LAST = {"children_open_count", "headers_ms", "dispatch_ms"}
+_LAST = {"children_open_count", "headers_ms", "dispatch_ms", "chats_count", "tables_count"}
 
 
 def works_sql(source: str = "work_events") -> str:
@@ -424,6 +430,19 @@ def versions_sql(works: str = "work_events") -> str:
     """Works with the start and the code version they ran under."""
     return f"""SELECT w.*, s.started_at_us AS start_us, s.code_version FROM {works} w
       ASOF LEFT JOIN ({starts_sql()}) s ON s.server_pid=w.server_pid AND s.started_at_us<=w.ended_at_us"""
+
+
+#: The name rebuilds of the views share: the records of them, and the log line that is all an old segment has.
+REBUILD_KEY = "rebuild:views"
+#: The clock of a record's moment and the one of its length differ by less.
+SAME_REBUILD_US = 1000
+
+
+def recorded_rebuilds_sql(lines: str, records: str, where: str = "true") -> str:
+    """The rows made of the line «views rebuilt» that a rebuild's own record covers: it wrote the line while it ran."""
+    return f"""SELECT l.work_id FROM (SELECT * FROM {lines} WHERE record_kind='log' AND owner_key='{REBUILD_KEY}') l
+      JOIN (SELECT * FROM {records} WHERE record_kind='work' AND owner_key='{REBUILD_KEY}') r ON l.server_pid=r.server_pid
+        AND l.ended_at_us BETWEEN r.ended_at_us-CAST(r.ms*1000 AS BIGINT)-{SAME_REBUILD_US} AND r.ended_at_us+{SAME_REBUILD_US} WHERE {where}"""
 
 
 #: From a process's ``start`` record to «Application startup complete», at the very most.
@@ -465,6 +484,7 @@ FIELDS = {
     "operation": "VARCHAR", "failed": "BOOLEAN",
     "delivered": "BOOLEAN", "reason": "VARCHAR", "attempt": "INTEGER", "stages": "MAP(VARCHAR, DOUBLE)",
     "event": "VARCHAR", "fails": "INTEGER", "held_s": "DOUBLE",
+    "sources": "MAP(VARCHAR, INTEGER)", "tables_count": "INTEGER", "chat_tables_reason": "VARCHAR", "chat_tables_written": "VARCHAR",
     # child programs
     "executable": "VARCHAR", "phase": "VARCHAR", "git_subcommand": "VARCHAR", "git_repo": "VARCHAR",
     "exit_code": "INTEGER", "cpu_user_ms": "DOUBLE",
@@ -518,21 +538,10 @@ MARKS = [
 # The start jobs that say when they are done: the only trace old records have of them.
 _START_JOBS = {mark: "startup:" + mark.removeprefix("start_") for _, mark in MARKS if mark.startswith("start_")}
 
-#: Files the server and git name themselves. Any other name is kept as its kind only.
-KNOWN_FILES = frozenset({
-    *(e.csv for e in ENTITIES.values()), *(name for _, name, _ in LEDGERS), membership_fold.LEDGER,
-    "sp.sqlite", "sp.sqlite-wal", "sp.sqlite-shm", "monitor.sqlite", "monitor.sqlite-wal", "monitor.sqlite-shm",
-    "meta.json", "chat.md", "turns.jsonl", "work.jsonl", "usage.jsonl", "facts.jsonl", "skills.jsonl",
-    "quote-index.jsonl", "quote-spans.jsonl", "limits.jsonl", "log.csv", "state.json", "sudo.json", "sp-mirror.json",
-    "delivery", "task_domain", "capture-stamps", ".message-restore", ".message-restore.gate", ".log.csv.append.tmp",
-    "FETCH_HEAD", "HEAD", "packed-refs", "index", "config", "maintenance",
-})
-#: A chat's lock is named by its agent id; the prefixes are hookshared's, the one table of them.
-_AGENTS = "|".join(re.escape(prefix) for prefix in AGENT_PREFIXES)
 _NAME_KINDS = [
-    (r"^input-t.*\.lock$", "input-t*.lock"), (r"^deliver-t.*\.lock$", "deliver-t*.lock"), (r"^prog-.*\.lock$", "prog-*.lock"),
+    *LOCK_KINDS,
     (r"^\.?claude-code-.*\.tmp$", ".claude-code-*.tmp"), (r"^claude-code-.*\.json$", "claude-code-*.json"),
-    (rf"^({_AGENTS})-.*\.lock$", "chat-*.lock"), (r"^tmp_(pack|obj|idx)_", "tmp_pack_*"), (r"^pack-", "pack-*"),
+    (r"^tmp_(pack|obj|idx)_", "tmp_pack_*"), (r"^pack-", "pack-*"),
 ]
 _SUFFIXES = r"(\.(?:lock|tmp|jsonl|json|csv|md|py|pyc|sqlite|ts|tsx|js|png|svg|log|gz|txt|html|pid|parquet))$"
 _CHANGES = r"IN_(?:MODIFY|CREATE|DELETE|MOVED_TO)(?:\||$)"
@@ -612,7 +621,8 @@ STEPS = [
       {_ref('cause_work')} AS cause_work_id, {_ref('root_work')} AS root_work_id, kind AS record_kind,
       coalesce(work_kind, CASE WHEN kind IN ('request', 'loop') THEN kind END) AS work_kind, owner,
       coalesce(CASE kind WHEN 'request' THEN method || ' ' || route WHEN 'loop' THEN 'loop:' || operation
-        WHEN 'process_table' THEN 'scan:' || operation WHEN 'hook' THEN 'hook:' || tool WHEN 'work' THEN owner END, kind) AS owner_key,
+        WHEN 'process_table' THEN 'scan:' || operation WHEN 'hook' THEN 'hook:' || tool
+        WHEN 'work' THEN CASE WHEN work_kind='rebuild' THEN '{REBUILD_KEY}' ELSE owner END END, kind) AS owner_key,
       thread_kind, result, after_parent AS is_after_parent, children_open_count, folded_tasks_count, $pid AS server_pid,
       CAST(round(started_ts*1e6) AS BIGINT) AS server_started_us, {_AT} AS ended_at_us, mono_ns, schema AS record_schema,
       coalesce(ms, held_s*1000) AS ms, coalesce(cpu_ms, worker.thread_cpu_ms) AS cpu_ms,
@@ -621,7 +631,8 @@ STEPS = [
         THEN round(greatest(0, worker.entered_ms-worker.queued_ms), 3) END) AS pool_queue_ms,
       lock_wait_ms, file_wait_ms, notify_wait_ms, child_wait_ms, child_count, waits_cut_count, {_COUNTERS}, read_calls_count, write_calls_count,
       method, route, operation, status, complete AS is_complete, failed AS is_failed, headers_ms, dispatch_ms, body_bytes, sql_rows,
-      response_rows, known_agents, active_agents_60s, tool, event, reason, attempt, fails, delivered AS is_delivered, $seg AS segment_id
+      response_rows, known_agents, active_agents_60s, tool, event, reason, attempt, fails, delivered AS is_delivered,
+      chats_count, sources, tables_count, chat_tables_reason, chat_tables_written, $seg AS segment_id
     FROM raw WHERE kind IN ('request', 'loop', 'work', 'process_table', 'delivery', 'hook', 'backoff')""",
     # A catalogue version, a rebuild of the views, a start job: old records have only the line that says it is done.
     f"""INSERT INTO work_events BY NAME
@@ -629,8 +640,10 @@ STEPS = [
       CASE logger WHEN 'sp.catalogue' THEN 'task' WHEN 'sp.db' THEN 'rebuild' ELSE 'start' END AS work_kind, job AS owner_key,
       $pid AS server_pid, {_AT} AS ended_at_us, $seg AS segment_id
     FROM (SELECT ts, logger, message, CASE WHEN message='catalogue version written' THEN 'catalogue:write' ELSE
-        map_extract(MAP {{{", ".join(f"'{k}': '{v}'" for k, v in {"views_rebuilt": "rebuild:views", **_START_JOBS}.items())}}}, CASE {_MARK} END)[1] END AS job
+        map_extract(MAP {{{", ".join(f"'{k}': '{v}'" for k, v in {"views_rebuilt": REBUILD_KEY, **_START_JOBS}.items())}}}, CASE {_MARK} END)[1] END AS job
       FROM raw WHERE kind='log' AND level<>'DEBUG' AND logger IN ('sp.catalogue', 'sp.db', 'sp.server')) WHERE job IS NOT NULL""",
+    # A new record of a rebuild and the line are one rebuild. Either can be in the segment that came first.
+    f"DELETE FROM work_events WHERE work_id IN ({recorded_rebuilds_sql('work_events', 'work_events', 'l.segment_id=$seg OR r.segment_id=$seg')})",
     # Old records copy a rebuild stage into every slow request beside it. One row a stage, from the first segment by
     # name that has it, whatever order the segments came in.
     f"""CREATE OR REPLACE TEMP TABLE stage AS

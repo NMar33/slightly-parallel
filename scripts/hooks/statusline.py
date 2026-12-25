@@ -73,6 +73,7 @@ def _shared():
     assert spec is not None and spec.loader is not None, path
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod.mark_locks("hook")      # as in capture.py
     return mod
 
 

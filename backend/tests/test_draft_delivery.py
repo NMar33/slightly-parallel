@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -143,13 +145,15 @@ def test_codex_draft_editor_only_clears_after_exact_export_is_saved(tmp_path):
         assert pending[-1].result() == 1
         assert source.read_bytes() == text.encode()
 
-        # Antigravity verify_keep exits 0 without touching the file so agy keeps
-        # the draft and trailing spaces instead of replacing the composer with an error.
+        # Antigravity needs 0 and an untouched file: it keeps the draft and its trailing spaces
+        # then, and shows an error in its place after any other code. A server from before
+        # "declined" asks for the same by another name.
         trailing = "keep trailing spaces  "
         source.write_bytes(trailing.encode())
         before_stat = source.stat()
-        assert drafteditor.transfer(folder, token, "verify_keep", "", trigger, lambda before: before == trailing)
-        assert pending[-1].result() == 0
+        for operation, more in (("verify", {"declined": 0}), ("verify_keep", {})):
+            assert drafteditor.transfer(folder, token, operation, "", trigger, lambda before: before == trailing, **more)
+            assert pending[-1].result() == 0
         assert source.read_bytes() == trailing.encode()
         assert source.stat().st_mtime_ns == before_stat.st_mtime_ns
 
@@ -201,6 +205,97 @@ def test_codex_retries_exact_verification_without_reinserting_the_draft(tmp_path
     assert operations == ["restore", "verify", "verify", "verify"]
 
 
+@pytest.mark.parametrize("agent,code", [("ag-01234567", 0), ("codex-01234567", 1), ("cc-01234567", 1), ("oc-01234567", 1)])
+@pytest.mark.parametrize("why", ["a marker in the text", "a key of the operator", "no permission in time", "the publish is refused"])
+def test_a_refused_editor_leaves_the_file_and_exits_as_the_tool_needs(tmp_path, monkeypatch, agent, code, why):
+    """Antigravity shows an error over the draft after any code but 0; Codex trims the draft after 0."""
+    folder, source, token = tmp_path / "bridge", tmp_path / "composer", "a" * 32
+    text = b"first [Image #1]\nsecond  \n" if why == "a marker in the text" else b"first\nsecond  \n"
+    source.write_bytes(text)
+    before = source.stat()
+    monkeypatch.setattr(drafteditor, "HANDOFF_TIMEOUT_SECONDS", 0.4)
+    asked = []
+    with ThreadPoolExecutor() as executor:
+        ran = []
+
+        def accept(found):
+            asked.append(found)
+            if why == "no permission in time":
+                time.sleep(0.6)
+            return why != "a key of the operator"
+
+        assert not drafteditor.transfer(
+            folder, token, "stash", "", lambda: ran.append(executor.submit(drafteditor.handoff, folder, source, token)) or True,
+            accept, publish=(lambda _grant: False) if why == "the publish is refused" else None,
+            declined=msgdeliver._editor_declined(agent))
+        assert ran[0].result(timeout=5) == code
+    assert asked == ([] if why == "a marker in the text" else [text.decode()])
+    assert source.read_bytes() == text and source.stat().st_mtime_ns == before.st_mtime_ns
+    # Another launch's editor, or one no longer asked for by this SP, gets no such leave.
+    drafteditor.store(folder / "request.json", {"id": "r", "launch": "b" * 32, "expires": 1e99, "operation": "stash", "declined": 0})
+    assert drafteditor.handoff(folder, source, token) == 1
+
+
+def test_antigravitys_editor_error_is_no_draft_and_no_key_goes_into_it():
+    """The draft is under it, unseen: SP took the error for the draft, and would have cleared what it hides."""
+    error = 'Editor "/tmp/sp-draft-t88ee99ff" failed: exit status 1'
+    by_cell = [(width, [error[at:at + width - 3] for at in range(0, len(error), width - 3)]) for width in range(20, 100)]
+    by_word = [(width, textwrap.wrap(error, width - 3, break_on_hyphens=False)) for width in range(20, 100)]
+    for width, parts in by_cell + by_word:
+        frame = "\n".join(["─" * width, "> " + parts[0], *("  " + part for part in parts[1:]), "─" * width, "  ? for shortcuts"])
+        for column in (2, 2 + len(parts[0])):
+            assert termlib._input_state(frame, "antigravity", cursor_row=1, cursor_column=column) is None, frame
+            assert msgdeliver._screen_draft(frame, "antigravity", 1, column, width) is None
+    said = "\n".join(["─" * 80, "> Editor failed: why?", "─" * 80, "  ? for shortcuts"])
+    assert msgdeliver._screen_draft(said, "antigravity", 1, 21, 80) == ("Editor failed: why?", True)
+
+
+@pytest.mark.parametrize("answer,kept", [(None, True), (False, False)])
+def test_a_stash_in_doubt_keeps_the_exact_copy(tmp_path, monkeypatch, answer, kept):
+    """tmux did not tell whether Ctrl+S went: the draft may have left the field."""
+    pane = {"id": "%1", "session": "$1", "pid": "9", "fg": "claude", "clients": "", "draft_row": "1:2\nall of it"}
+
+    def exported(*_a, **_k):
+        _a[5]("all of it")
+        return True
+
+    monkeypatch.setattr(drafteditor, "transfer", exported)
+    monkeypatch.setattr(msgdeliver, "_pane", lambda *_a: pane)
+    monkeypatch.setattr(msgdeliver, "_draft_check", lambda *_a, **_k: pane)
+    monkeypatch.setattr(msgdeliver, "_claude_stash_present", lambda *_a: False)
+    monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *_a, **_k: answer)
+    assert msgdeliver._move_claude_native_stash(
+        tmp_path, SID, "cc-01234567", pane, draftdelivery.pane_identity(pane), 0, None, (tmp_path, "token")) is None
+    assert ((draftdelivery.saved(tmp_path, SID) or {}).get("text") == "all of it") is kept
+
+
+def test_a_stash_that_surely_did_not_go_opens_no_second_editor(tmp_path, monkeypatch):
+    """Claude Code, many lines: the editor was opened again for the same stash, and its copy then held the tab."""
+    from backend import app_settings
+
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
+    pane = {"id": "%1", "session": "$1", "pid": "9", "fg": "claude", "clients": "", "cursor_x": "2", "cursor_y": "3", "width": "80",
+            "draft_row": "3:2\nfirst"}
+    opened = []
+
+    def exported(*a, **_k):
+        opened.append(a[2])
+        return a[5]("first\nsecond")
+
+    monkeypatch.setattr(drafteditor, "transfer", exported)
+    monkeypatch.setattr(draftdelivery, "observe_editor", lambda *_a: True)
+    monkeypatch.setattr(msgdeliver, "_pane", lambda *_a: pane)
+    monkeypatch.setattr(msgdeliver, "_draft_check", lambda *_a, **_k: pane)
+    monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a: (tmp_path, "token"))
+    monkeypatch.setattr(msgdeliver, "_extract_pane_screen_draft", lambda *_a: ("first\nsecond", False))
+    monkeypatch.setattr(msgdeliver, "_claude_stash_present", lambda *_a: False)
+    monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *_a, **_k: False)
+    monkeypatch.setattr(termlib, "operator_editing", lambda *_a: False)
+    assert msgdeliver._move_draft(tmp_path, SID, "cc-01234567") == (None, None)
+    assert opened == ["verify"]
+    assert draftdelivery.saved(tmp_path, SID) is None, "nothing left the field: no copy holds the tab"
+
+
 def test_codex_editor_does_not_take_attachment_markers(tmp_path):
     folder = tmp_path / "bridge"
     source = tmp_path / "composer"
@@ -210,6 +305,9 @@ def test_codex_editor_does_not_take_attachment_markers(tmp_path):
     assert drafteditor.handoff(folder, source, "token") == 1
     assert source.read_bytes() == b"[Image #1]\n"
     assert not (folder / "prepared.json").exists()
+    # A server from before "declined" needs 0 for Antigravity here too.
+    drafteditor.store(folder / "request.json", {"id": "request", "launch": "token", "expires": 1e99, "operation": "verify_keep"})
+    assert drafteditor.handoff(folder, source, "token") == 0
 
 
 def test_draft_restore_verifies_on_later_frame_without_sending_again(tmp_path, monkeypatch):
@@ -1899,6 +1997,20 @@ def test_only_a_draft_seen_to_leave_the_field_makes_room_for_the_next(tmp_path):
     _keep(tmp_path, "the next draft")
     assert (draftdelivery.saved(tmp_path, SID) or {})["text"] == "the next draft"
     assert set(_listed(tmp_path)) == {"in doubt", "the next draft"}
+
+
+def test_a_copy_of_an_older_sp_makes_room_and_is_kept(tmp_path):
+    """One of 24 December held its tab for good: a space, taken out by a forced delivery."""
+    kept = _keep(tmp_path, " ", method="force", lossy=True)
+    path = draftdelivery._path(tmp_path, SID)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    del record["copy"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert not draftdelivery.holds_tab(tmp_path, SID)
+    _keep(tmp_path, "the next draft")
+    assert {text: bool(row.get("lossy")) for text, row in _listed(tmp_path).items()} == {" ": True, "the next draft": False}
+    assert draftdelivery.holds_tab(tmp_path, SID), "this one is named: it waits until its draft is seen to leave"
+    assert kept.text == " "
 
 
 def test_dismiss_deletes_the_copy_the_operator_saw_and_no_other(tmp_path):

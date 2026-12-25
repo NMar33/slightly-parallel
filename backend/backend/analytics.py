@@ -26,6 +26,7 @@ from .hookshared import pasted_content_patterns
 from . import gitwork, statslib
 from .db import ViewStore
 from .task_refs import task_ids
+from .worklocks import WorkLock
 
 MAX_ROWS = 5000
 MEMORY_LIMIT = "512MB"
@@ -97,7 +98,7 @@ EXAMPLES: list[tuple[str, str]] = [
      "SELECT priority, count(*) AS tasks, round(median(lead_hours), 1) AS median_hours\nFROM tasks\nWHERE lead_hours IS NOT NULL\nGROUP BY priority\nORDER BY median_hours DESC"),
 ]
 
-_lock = threading.Lock()
+_lock = WorkLock("analytics")
 _state: dict[str, Any] = {"key": None, "con": None, "counts": {}}
 
 
@@ -252,6 +253,7 @@ def run(store: ViewStore, sql: str) -> dict[str, Any]:
         raise QueryError(f"Only reading: this is a {kind} statement, and only SELECT runs here.")
     cur = con.cursor()
     timer = threading.Timer(TIMEOUT_S, cur.interrupt)
+    timer.name = "sp-query-limit"
     t0 = time.perf_counter()
     timer.start()
     try:

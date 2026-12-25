@@ -226,12 +226,25 @@ API_REQUEST_TIMEOUT_S = 30
 SPAWN_REQUEST_TIMEOUT_S = 180
 
 
+#: How long a call with the same content still counts as the blind retry of a write that got no answer.
+#: Within it a deliberate repeat needs a request_id of its own: without one it is answered existing: true.
+UNCERTAIN_WRITE_S = 10 * 60
+
+
 class ApiError(RuntimeError):
     """An HTTP call that failed, carrying the server's own explanation."""
+
+    def __init__(self, message: str, status: int = 0) -> None:
+        super().__init__(message)
+        self.status = status        # the answer's HTTP status; 0 when the server gave none
 
 
 class UncertainWrite(ApiError):
     """The server did not answer a write that may already have landed."""
+
+
+class BusyServer(ApiError):
+    """The server refused a write for now (503 with Retry-After): the same request is to be sent again."""
 
 
 def _numbered(reasons: Any) -> str:
@@ -304,7 +317,9 @@ class Api:
                 raise self._transport_error(method, transport, timeout) from None
             except Exception:  # noqa: BLE001 — the body is best-effort
                 detail, reasons = "", None
-            raise ApiError(f"{exc.code}: {_numbered(reasons) or detail or exc.reason}") from None
+            busy = exc.code == 503 and exc.headers.get("Retry-After")
+            raise (BusyServer if busy else ApiError)(
+                f"{exc.code}: {_numbered(reasons) or detail or exc.reason}", exc.code) from None
         except (OSError, http.client.HTTPException) as exc:
             raise self._transport_error(method, exc, timeout) from None
         try:
@@ -575,7 +590,7 @@ class Translator:
         self.client = ""
         self.thread = ""
         self.ag_conversation = ""
-        self._uncertain_writes: dict[tuple[str, str, str, str], tuple[str, dict[str, Any]]] = {}
+        self._uncertain_writes: dict[tuple[str, str, str, str], tuple[str, dict[str, Any], float]] = {}
         try:
             self._load_schema()
         except ApiError:
@@ -679,6 +694,8 @@ class Translator:
 
     def _post_intent(self, path: str, body: dict, who: dict, *, legacy_key: bool = False,
                      preserve_legacy: bool = False) -> Any:
+        import time as _time
+
         supplied = body.get("request_id")
         if "request_id" in body and not mcp_args.valid_request_id(supplied):
             raise ApiError(mcp_args.REQUEST_ID_RULE)
@@ -700,25 +717,36 @@ class Translator:
             digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
             memo = (agent, session, path, digest)
         prior = self._uncertain_writes.get(memo) if memo is not None else None
-        matched = prior if prior is not None and (not supplied or supplied == prior[0]) else None
-        key = supplied or (matched[0] if matched else secrets.token_hex(16))
-        stamps = {k: body[k] for k in ("created_date", "created_time") if k in body}
-        if matched:
-            stamps = matched[1]
+        if memo is not None and prior is not None and (
+                _time.monotonic() - prior[2] > UNCERTAIN_WRITE_S or supplied not in (None, prior[0])):
+            # Too old to be a blind retry, or named as another write.
+            del self._uncertain_writes[memo]
+            prior = None
+        key = supplied or (prior[0] if prior else secrets.token_hex(16))
+        stamps = prior[1] if prior else {k: body[k] for k in ("created_date", "created_time") if k in body}
         posted = {**body, **stamps, "request_id": key}
         if automatic and preserve_legacy:
             posted[mcp_args.AUTOMATIC_REQUEST] = True
         try:
             answer = self.api.post(path, posted)
         except UncertainWrite as exc:
-            if memo is not None and (prior is None or matched is not None):
-                self._uncertain_writes[memo] = key, stamps
+            if memo is not None:
+                self._uncertain_writes[memo] = key, stamps, _time.monotonic()
             raise UncertainWrite(f"{exc} Keep request_id {key!r} when retrying this write.") from None
-        # A later refusal or failed connection cannot establish what happened
-        # to the first request. Retire a remembered key when it answers.
-        if memo is not None and matched is not None:
-            self._uncertain_writes.pop(memo, None)
+        except BusyServer as exc:
+            # Refused for now: nothing new to remember. An earlier uncertain write stays so.
+            raise BusyServer(f"{exc} Keep request_id {key!r} when retrying this write.", exc.status) from None
+        except ApiError as exc:
+            # The server has judged this ID. A failed connection or a 5xx says nothing about the first request.
+            if 400 <= exc.status < 500:
+                self._forget_uncertain(key)
+            raise
+        self._forget_uncertain(key)
         return answer
+
+    def _forget_uncertain(self, key: str) -> None:
+        """The ID has its answer: no later call takes it again by itself, under whatever content it was sent."""
+        self._uncertain_writes = {memo: kept for memo, kept in self._uncertain_writes.items() if kept[0] != key}
 
     def _material_query(self, who: dict, project: str) -> str:
         """The query of a scan's, map's or architecture page's material: the

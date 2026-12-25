@@ -29,6 +29,7 @@ PAUSED_BACKGROUND_WRITERS: dict[tuple[str, str, str], tuple[str, ...]] = {
     # server.py asyncio loops started in _running_app
     ("backend/backend/server.py", "_running_app", "create_task:_backup_loop"): ("BUSY",),
     ("backend/backend/server.py", "_running_app", "create_task:_full_walk_loop"): ("_run_background_write",),
+    ("backend/backend/server.py", "_full_walk_loop.walked", "create_task:asyncio.to_thread"): ("_run_background_write",),
     ("backend/backend/server.py", "_running_app", "create_task:_message_loop"): ("_run_storage_job",),
     ("backend/backend/server.py", "_running_app", "create_task:_ping_loop"): ("_run_storage_job",),
     ("backend/backend/server.py", "_running_app", "create_task:_archive_loop"): ("_run_storage_job", "run_background_write"),

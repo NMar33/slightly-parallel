@@ -31,6 +31,7 @@ ROUTES = {
     "snapshot_p95_ms": "/api/snapshot",
 }
 POLL_S = 0.05
+WARMUP_TIMEOUT_S = 60
 
 
 def scratch_env():
@@ -64,9 +65,9 @@ def log_rows(path, offset=0):
                 yield json.loads(line)
 
 
-async def wait_for_warmup(log):
+async def wait_for_warmup(log, timeout_s=WARMUP_TIMEOUT_S):
     # Health can already serve while the analytics copy is still building.
-    async with asyncio.timeout(60):
+    async with asyncio.timeout(timeout_s):
         while True:
             for row in log_rows(log):
                 if row.get("msg") == "task statistics not warmed":

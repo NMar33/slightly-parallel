@@ -302,7 +302,7 @@ class ConPty:
         held = [pty]
         del pty
         # The list holds the last reference: cleared on the thread, the drop happens there.
-        threading.Thread(target=held.clear, name=f"conpty-close-{self.pid}", daemon=True).start()
+        threading.Thread(target=held.clear, name=f"sp-conpty-close-{self.pid}", daemon=True).start()
 
     def foreground(self, children: dict[int, list[int]] | None = None) -> str:
         from .termlib import foreground_of_pid

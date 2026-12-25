@@ -345,6 +345,7 @@ def tmux_argv(data_root: Path, *args: str) -> list[str]:
                            capture_output=True, timeout=READ_TIMEOUT)
         except (OSError, subprocess.SubprocessError):
             pass
+    # A flag added here must be in ultralog._TMUX_FLAGS_WITH_VALUE too: the Ultra-log finds the command behind them.
     return [tmux_path() or "tmux", "-L", socket_of(data_root), "-f", str(conf), *args]
 
 
@@ -1388,6 +1389,9 @@ _AGY_PANEL_HINTS = ("/tasks", "task(s)", "/agents")
 _AGY_ERROR_RE = re.compile(r"⚠\s+.*?\(code\s+[45]\d{2}\)", re.IGNORECASE)
 _AGY_ERROR_TAIL_LINES = 5
 _AGY_ERROR_MAX_CHARS = 240
+#: Shown in the field over the draft after an external editor failed, until a key is pressed.
+#: Told without its spaces: a narrow window breaks it at a space or inside the path.
+_AGY_EDITOR_ERROR_RE = re.compile(r'Editor".*"failed:')
 _AGY_MODAL_OPT_RE = re.compile(r"^(>)?\s*([1-9])\.\s+(\S.*)$")
 _AGY_BRACKET_OPT_START_RE = re.compile(r"^\[\d\]\s+\S")
 _AGY_BRACKET_OPT_RE = re.compile(r"(?:^|\s)\[(\d)\]\s+")
@@ -2081,6 +2085,9 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
             bottom = _antigravity_bottom_rule(rows, at, width)
         if bottom is None:
             return None
+        if tool == "antigravity" and _AGY_EDITOR_ERROR_RE.match(
+                "".join("".join(_text(r) for r in (rest, *rows[at + 1:bottom])).split())):
+            return None     # the draft is there, unseen: any key would go into it
         if tool == "antigravity" and cursor_column is not None and cursor_column != _INPUT_START_COLUMN:
             return False
         # Claude can fill the first row with a contextual suggestion, in

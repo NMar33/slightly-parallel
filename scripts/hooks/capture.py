@@ -172,6 +172,7 @@ def _backend_module(name: str):
 # What the hooks and the server both need: who is speaking, the skills in a
 # transcript, the end of a growing file (backend/backend/hookshared.py).
 shared = _backend_module("hookshared")
+shared.mark_locks("hook")       # a server that waits for a lock of ours can say so
 # Messages between agents (tk_c1caab80): the ledger the server writes too.
 msgs = _backend_module("msgledger")
 pings = _backend_module("pingstate")

@@ -20,6 +20,7 @@ from typing import Any
 from dataclasses import dataclass, field
 
 from . import membership_fold as _membership_fold
+from .hookshared import ANY_AGENT_PREFIX as _ANY_AGENT_PREFIX
 
 
 @dataclass(frozen=True)
@@ -786,4 +787,20 @@ LEDGERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("note_images_mutual", "note_images.csv", NOTE_IMAGE_COLUMNS),
     ("note_marks_mutual", "note_marks.csv", NOTE_MARK_COLUMNS),
     ("note_comments_mutual", "note_comments.csv", NOTE_COMMENT_COLUMNS),
+)
+
+#: Files the server and git name themselves. Any other name is kept as its kind only.
+KNOWN_FILES = frozenset({
+    *(e.csv for e in ENTITIES.values()), *(name for _, name, _ in LEDGERS), _membership_fold.LEDGER, "scans.csv",
+    "sp.sqlite", "sp.sqlite-wal", "sp.sqlite-shm", "monitor.sqlite", "monitor.sqlite-wal", "monitor.sqlite-shm",
+    "meta.json", "chat.md", "turns.jsonl", "work.jsonl", "usage.jsonl", "facts.jsonl", "skills.jsonl",
+    "quote-index.jsonl", "quote-spans.jsonl", "limits.jsonl", "log.csv", "state.json", "sudo.json", "sp-mirror.json",
+    "delivery", "task_domain", "capture-stamps", ".message-restore", ".message-restore.gate", ".log.csv.append.tmp",
+    "FETCH_HEAD", "HEAD", "packed-refs", "index", "config", "maintenance",
+})
+#: The lock files whose names hold an id, and what they are called without it: of a terminal's input and
+#: deliveries, of a program, and of a chat, which is named by its agent.
+LOCK_KINDS = (
+    (r"^input-t.*\.lock$", "input-t*.lock"), (r"^deliver-t.*\.lock$", "deliver-t*.lock"), (r"^prog-.*\.lock$", "prog-*.lock"),
+    (rf"^({_ANY_AGENT_PREFIX})-.*\.lock$", "chat-*.lock"),
 )

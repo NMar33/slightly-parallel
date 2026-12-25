@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import chatstore
+from . import chatstore, ultralog
 
 from watchdog.events import (
     DirCreatedEvent, DirDeletedEvent, DirModifiedEvent, DirMovedEvent, FileCreatedEvent, FileDeletedEvent,
@@ -80,6 +80,7 @@ if sys.platform.startswith("linux"):
     class _ClosingInotifyBuffer(InotifyBuffer):
         def __init__(self, path: bytes, *, recursive: bool = False, event_mask: int | None = None) -> None:
             BaseThread.__init__(self)
+            self.name = "sp-watch-read"
             self._queue = DelayedQueue[InotifyEvent | tuple[InotifyEvent, InotifyEvent]](self.delay)
             self._inotify = _ClosingInotify(path, recursive=recursive, event_mask=event_mask)
             try:
@@ -90,6 +91,7 @@ if sys.platform.startswith("linux"):
 
     class _ClosingInotifyEmitter(InotifyEmitter):
         def on_thread_start(self) -> None:
+            self.name = "sp-watch-emit"
             path = os.fsencode(self.watch.path)
             event_mask = self.get_event_mask_from_filter()
             self._inotify = _ClosingInotifyBuffer(path, recursive=self.watch.is_recursive, event_mask=event_mask)
@@ -232,8 +234,14 @@ class DebouncedHandler(FileSystemEventHandler):
             if self._timer is not None:
                 self._timer.cancel()
             self._timer = threading.Timer(self._delay, self._fire)
+            self._timer.name = "sp-watch-changed"
             self._timer.daemon = True
             self._timer.start()
+
+    @ultralog.measured("loop", "watch_changed")
+    def _changed(self) -> Any:
+        """One unit of work: what a whole burst of events asks for, once it is quiet, not one event."""
+        return self._on_change()
 
     def _fire(self) -> None:
         # One callback at a time: a burst during a long rebuild marks it to
@@ -250,7 +258,7 @@ class DebouncedHandler(FileSystemEventHandler):
             while True:
                 retry = False
                 try:
-                    retry = self._on_change() == "retry"
+                    retry = self._changed() == "retry"
                 except Exception:  # never let a callback crash the observer thread
                     log.exception("watcher on_change failed")
                 with self._lock:
@@ -263,6 +271,7 @@ class DebouncedHandler(FileSystemEventHandler):
                             if self._timer is not None:
                                 self._timer.cancel()
                             self._timer = threading.Timer(self._delay, self._fire)
+                            self._timer.name = "sp-watch-changed"
                             self._timer.daemon = True
                             self._timer.start()
                         return
@@ -437,6 +446,7 @@ class Watcher:
         started, then re-raise. A failed start leaves no fd, pipe or thread."""
         try:
             obs.schedule(self._handler, str(self.path), recursive=self.recursive, event_filter=CHANGE_EVENTS)
+            obs.name = "sp-watch"
             obs.start()
         except BaseException:
             _stop_quietly(obs)

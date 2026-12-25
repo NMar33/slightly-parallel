@@ -233,7 +233,7 @@ class TabRhythm:
             if self._thread is not None:
                 return
             self._stopped.clear()
-            self._thread = threading.Thread(target=self._work, name="terminal-rhythm", daemon=True)
+            self._thread = threading.Thread(target=self._work, name="sp-terminal-rhythm", daemon=True)
             self._thread.start()
 
     def stop(self) -> None:

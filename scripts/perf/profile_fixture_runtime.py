@@ -14,7 +14,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -295,8 +295,12 @@ def _verify_live_panes(tmux: tuple[str, ...], env: Mapping[str, str], wanted: di
 @contextmanager
 def terminals(work: Path, data: Path, project_dirs: Mapping[str, Path], agents: Mapping[str, str], *,
               env: Mapping[str, str] | None = None,
-              spec: RuntimeSpec = DEFAULT_RUNTIME) -> Iterator[ProfileTerminals]:
-    """Register deterministic synthetic tabs and own all of their live programs."""
+              spec: RuntimeSpec = DEFAULT_RUNTIME, mux: Path | None = None) -> Iterator[ProfileTerminals]:
+    """Register deterministic synthetic tabs and own all of their live programs.
+
+    ``mux`` is an existing folder of the caller's for the private tmux socket; it stays.
+    Without one a temporary folder is made and removed.
+    """
     data = _inside(work, data)
     directories = {code: _inside(work, path) for code, path in project_dirs.items()}
     if not directories or any(project not in directories for project in agents.values()):
@@ -314,9 +318,9 @@ def terminals(work: Path, data: Path, project_dirs: Mapping[str, Path], agents: 
     program_dir.mkdir()
     for _, family in FAMILIES:
         (program_dir / family).symlink_to(sys.executable)
-    with tempfile.TemporaryDirectory(prefix="mux-", dir=work) as mux:
-        private_env["TMUX_TMPDIR"] = mux
-        sockets = Path(mux) / f"tmux-{os.getuid()}"
+    with nullcontext(str(mux)) if mux else tempfile.TemporaryDirectory(prefix="mux-", dir=work) as private:
+        private_env["TMUX_TMPDIR"] = private
+        sockets = Path(private) / f"tmux-{os.getuid()}"
         sockets.mkdir(mode=0o700)
         suffix = hashlib.sha1(str(data).encode(), usedforsecurity=False).hexdigest()[:8]
         socket = sockets / f"{termlib.SOCKET}-{suffix}"

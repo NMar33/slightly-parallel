@@ -518,8 +518,9 @@ The board, its blocks, and everything hung off a task.
   the operator's switches, the card's creator, the status), then the values
   (vocabulary, tags, lengths, shapes).
 - `POST /api/tasks/{task_id}/turn` — the next round of instruction. Body:
-  `text`, `actor`, `created_date`, `created_time`. Answers: `task`, `turn`,
-  `turns`, `description`, `ref`.
+  `text`, `actor`, `created_date`, `created_time`, `request_id` (optional: the
+  same round sent again under it is not written twice). Answers: `task`, `turn`,
+  `turns`, `description`, `ref`, `existing`, `warnings`.
 - `GET /api/tasks/{task_id}/events` — every field change appended by
   `/update`, newest first.
 - `GET /api/tasks/{task_id}/work` — the task's commits and files: the ones

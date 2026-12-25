@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -27,6 +27,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from . import hookshared
 from .hookshared import lock_file, replace_file, try_lock, unlock
 from .logbook import redact
 
@@ -50,6 +51,16 @@ _GIT_GLOBAL_FLAGS = frozenset({
     "--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
     "--no-replace-objects", "--no-lazy-fetch",
 })
+#: The tmux commands the server gives: any other is recorded as unknown.
+_TMUX_COMMANDS = frozenset({
+    "attach-session", "capture-pane", "delete-buffer", "display-message", "has-session", "if-shell", "kill-pane",
+    "kill-session", "list-buffers", "list-clients", "list-panes", "list-sessions", "load-buffer", "new-session",
+    "new-window", "paste-buffer", "refresh-client", "save-buffer", "select-pane", "select-window", "send-keys",
+    "set-option", "show-environment", "source-file",
+})
+#: Every flag with a value that termlib.tmux_argv puts before the command must be here, or its value is
+#: taken for the command and every operation becomes "unknown". (termlib is the layer above: no import.)
+_TMUX_FLAGS_WITH_VALUE = frozenset({"-L", "-S", "-T", "-c", "-f"})
 _GIT_LABEL_DIGEST_BYTES = 8
 _GIT_HISTORY_MEDIUM_COUNT = 100
 _GIT_HISTORY_LARGE_COUNT = 1000
@@ -304,6 +315,8 @@ def read(root: Path, start: float = 0, end: float = math.inf):
 #: Set by request_profile.py: writes the slices of long works, on the writer's own thread.
 #: Called with the recorder, and with True once, when it is about to stop.
 write_slices: Callable[[Recorder, bool], None] | None = None
+#: Set there too: the id of the work this code runs in, for the mark of a lock file it takes.
+work_id: Callable[[], str] | None = None
 
 
 class Recorder:
@@ -347,6 +360,8 @@ class Recorder:
     def close(self) -> None:
         self.stop.set()
         self._worker.join(timeout=_SHUTDOWN_TIMEOUT_S)
+        if _abandoned:      # dropped after the writer's last look
+            _reap_abandoned(self, True)
 
     def __enter__(self) -> Recorder:
         return self
@@ -621,6 +636,7 @@ class Recorder:
                     stopping = self.stop.is_set()
                     if write_slices is not None:
                         write_slices(self, stopping)
+                    _reap_abandoned(self, stopping)
                 more_hooks = False
                 try:
                     if not inflight_recovered:
@@ -757,7 +773,68 @@ def _git_fields(recorder: Recorder, args, cwd) -> dict[str, str]:
     return fields
 
 
+def _tmux_operation(args) -> str:
+    """The command in a tmux call, without its arguments."""
+    words = iter(args[1:])
+    for word in words:
+        arg = os.fsdecode(word)
+        if arg in _TMUX_FLAGS_WITH_VALUE:
+            next(words, None)
+        elif not arg.startswith("-"):
+            return arg if arg in _TMUX_COMMANDS else "unknown"
+    return "unknown"
+
+
+CHILD_SCHEMA = 1
+#: The kernel's account of a process's reads and writes; None where there is none.
+_child_io: str | None = "/proc/{pid}/io" if sys.platform.startswith("linux") else None
+_wait4 = getattr(os, "wait4", None)         # not on Windows
+_CHILD_IO_FIELDS = {
+    "rchar": "read_logical_bytes", "wchar": "write_logical_bytes", "read_bytes": "read_physical_bytes",
+    "write_bytes": "write_physical_bytes", "cancelled_write_bytes": "write_cancelled_bytes",
+}
+#: Children dropped by their caller before they ended. The writer waits for them.
+_abandoned: deque[_MeasuredProcess] = deque()
+
+
+def _open_child_io(pid: int) -> int | None:
+    """The right to read is checked when the file is opened, and only a running child passes: opened
+    now, it can still be read when the child has ended and nobody has waited for it yet."""
+    assert _child_io is not None
+    try:
+        return os.open(_child_io.format(pid=pid), os.O_RDONLY)
+    except OSError:
+        return None
+
+
+def _read_child_io(fd: int) -> dict[str, int]:
+    rows = (line.partition(b": ") for line in os.pread(fd, 1024, 0).splitlines())
+    counted = {key.decode("ascii"): int(value) for key, _, value in rows}
+    return {name: counted[key] for key, name in _CHILD_IO_FIELDS.items()}
+
+
+def _reap_abandoned(recorder: Recorder, last: bool) -> None:
+    """On the writer's thread: the exit records of the children nobody waits for."""
+    for _ in range(len(_abandoned)):
+        try:
+            child = _abandoned.popleft()
+        except IndexError:
+            return
+        if child._sp_recorder is not recorder:
+            _abandoned.append(child)
+        elif child.poll() is None:
+            if last:
+                child._sp_let_go()
+            else:
+                _abandoned.append(child)
+
+
 class _MeasuredProcess(_popen):
+    """A child with a record of its start and one of its end, with what it used: exact for this child,
+    whatever else ends at the same time. It includes the children it waited for itself."""
+    _sp_recorder: Recorder | None = None
+    _sp_io: int | None = None
+
     def __init__(self, args, *pos, **kw):
         self._sp_recorder = _recorder
         self._sp_start = time.perf_counter()
@@ -765,11 +842,11 @@ class _MeasuredProcess(_popen):
         self._sp_ended = False
         executable = kw.get("executable") or (args[0] if isinstance(args, (tuple, list)) and args else "")
         self._sp_name = Path(os.fsdecode(executable)).name if executable else "(shell)"
-        self._sp_fields: dict[str, str] = {}
-        if (self._sp_recorder is not None and not kw.get("shell") and self._sp_name.lower() in ("git", "git.exe")):
+        self._sp_fields: dict[str, Any] = {"schema": CHILD_SCHEMA}
+        self._sp_used: dict[str, Any] = {}
+        if self._sp_recorder is not None:
             try:
-                argv = args if isinstance(args, (tuple, list)) else ()
-                self._sp_fields = _git_fields(self._sp_recorder, argv, kw.get("cwd"))
+                self._sp_fields.update(self._sp_origin(args, kw))
             except Exception:  # noqa: BLE001 — optional metadata must not prevent the child from starting
                 pass
         try:
@@ -780,16 +857,85 @@ class _MeasuredProcess(_popen):
                                        ms=elapsed(self._sp_start), error=type(exc).__name__, **self._sp_fields)
             raise
         if self._sp_recorder is not None:
+            if _child_io is not None:
+                self._sp_io = _open_child_io(self.pid)
+                self._sp_used["io_missed"] = self._sp_io is None
             self._sp_recorder.emit("subprocess", executable=self._sp_name, phase="spawn",
                                    ms=elapsed(self._sp_start), **self._sp_fields)
         self._sp_report(self.returncode)
+
+    def _sp_origin(self, args, kw) -> dict[str, Any]:
+        """Whose work started the child, and which of the known operations it is."""
+        from . import request_profile       # the layer above: it imports this module
+
+        work = request_profile.current()
+        fields: dict[str, Any] = {"work": work.work} if work is not None and work.work else {}
+        name = self._sp_name.lower().removesuffix(".exe")
+        if not kw.get("shell") and self._sp_recorder is not None and name in ("git", "tmux"):
+            argv = args if isinstance(args, (tuple, list)) else ()
+            if name == "tmux":
+                fields["operation"] = _tmux_operation(argv)
+            else:
+                try:
+                    fields.update(_git_fields(self._sp_recorder, argv, kw.get("cwd")))
+                    fields["operation"] = fields["git_subcommand"]
+                except Exception:  # noqa: BLE001 — the work is known without them
+                    pass
+        return fields
+
+    def _sp_take_io(self) -> None:
+        """Read the child's account, if it has ended, and close it."""
+        fd, self._sp_io = self._sp_io, None
+        if fd is None:
+            return
+        try:
+            self._sp_used.update(_read_child_io(fd))
+        except (OSError, KeyError, ValueError):
+            self._sp_used["io_missed"] = True
+        finally:
+            os.close(fd)
+
+    def _try_wait(self, wait_flags):
+        """What wait() and poll() ask the system with; subprocess holds its lock around it."""
+        if self._sp_recorder is None or _wait4 is None:
+            return super()._try_wait(wait_flags)  # pyright: ignore[reportAttributeAccessIssue] — POSIX only
+        try:
+            if self._sp_io is not None:     # ended, and still there to be read
+                if os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | (wait_flags & os.WNOHANG)) is None:
+                    return 0, 0
+                self._sp_take_io()
+            pid, status, used = _wait4(self.pid, wait_flags)
+        except ChildProcessError:           # somebody else waited for it, as in subprocess itself
+            self._sp_take_io()
+            return self.pid, 0
+        if pid == self.pid:
+            self._sp_used.update(
+                cpu_user_ms=round(used.ru_utime * 1000, 3), cpu_system_ms=round(used.ru_stime * 1000, 3),
+                minor_faults_count=used.ru_minflt, major_faults_count=used.ru_majflt,
+                vol_switches_count=used.ru_nvcsw, invol_switches_count=used.ru_nivcsw,
+            )
+        return pid, status
+
+    def _sp_let_go(self) -> None:
+        """Nobody records this child any more: it is subprocess's own again."""
+        self._sp_take_io()
+        self._sp_recorder = None
+        super().__del__()
+
+    def __del__(self):
+        if self._child_created and self.returncode is None and self._sp_recorder is not None:  # pyright: ignore[reportAttributeAccessIssue]
+            if self._sp_recorder is _recorder:
+                _abandoned.append(self)
+                return
+            self._sp_take_io()
+        super().__del__()
 
     def _sp_report(self, status) -> None:
         recorder = self._sp_recorder
         if status is not None and recorder is not None and not self._sp_ended:
             self._sp_ended = True
-            recorder.emit("subprocess", executable=self._sp_name, phase="exit", status=status,
-                          ms=elapsed(self._sp_start), **self._sp_fields,
+            recorder.emit("subprocess", executable=self._sp_name, phase="exit", status=status, exit_code=status,
+                          ms=elapsed(self._sp_start), **self._sp_fields, **self._sp_used,
                           **({"trace": self._sp_trace} if self._sp_trace else {}))
 
     def wait(self, timeout=None):
@@ -798,7 +944,19 @@ class _MeasuredProcess(_popen):
         return status
 
     def poll(self):
-        status = super().poll()
+        if self._sp_recorder is not None and _wait4 is not None:
+            # As subprocess does it, through _try_wait: its own poll() waits without asking what was used.
+            if self.returncode is None and self._waitpid_lock.acquire(False):  # pyright: ignore[reportAttributeAccessIssue]
+                try:
+                    if self.returncode is None:
+                        pid, status = self._try_wait(os.WNOHANG)
+                        if pid == self.pid:
+                            self._handle_exitstatus(status)  # pyright: ignore[reportAttributeAccessIssue]
+                finally:
+                    self._waitpid_lock.release()  # pyright: ignore[reportAttributeAccessIssue]
+            status = self.returncode
+        else:
+            status = super().poll()
         self._sp_report(status)
         return status
 
@@ -811,6 +969,7 @@ def _attach(recorder: Recorder | None) -> None:
         _logger.setLevel(_original_level)
         subprocess.Popen = _popen
     _recorder = recorder
+    hookshared.mark_locks("server" if recorder is not None else None, work_id)
     if recorder is not None:
         _original_level = _logger.level
         _handler = _FullLog(recorder)

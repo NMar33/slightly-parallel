@@ -1029,10 +1029,11 @@ def resource_sample(asyncio_tasks: int) -> dict[str, Any]:
     import psutil
 
     sample = process_memory()
-    prefixes = ("pty", "asyncio", "AnyIO", "Thread", "MainThread", "sysmon", "sp-ultralog")
+    prefixes = ("pty", "asyncio", "AnyIO", "Thread", "MainThread", "sp-sysmon", "sp-ultralog")
     groups = Counter(next((p for p in prefixes if t.name.startswith(p)), "other") for t in threading.enumerate())
-    if "sp-ultralog" in groups:
-        groups["ultra"] = groups.pop("sp-ultralog")
+    for name, shown in (("sp-ultralog", "ultra"), ("sp-sysmon", "sysmon")):
+        if name in groups:
+            groups[shown] = groups.pop(name)
     try:
         children = len(psutil.Process().children())
     except psutil.Error:

@@ -76,7 +76,8 @@ class _GatedApi(mcp.Api):
             detail = r.text
         self.calls.append((method, path.split("?")[0], r.status_code, detail))
         if r.status_code >= 400:
-            raise mcp.ApiError(f"{r.status_code}: {detail}")
+            busy = r.status_code == 503 and r.headers.get("Retry-After")
+            raise (mcp.BusyServer if busy else mcp.ApiError)(f"{r.status_code}: {detail}", r.status_code)
         return r.json()
 
 

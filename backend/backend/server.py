@@ -126,6 +126,7 @@ from .routers import (
 )
 from .turns import migrate_task_docs
 from .watcher import Watcher
+from .worklocks import WorkLock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -232,7 +233,7 @@ STARTUP_QUIET_SHARE = 0.6
 STARTUP_QUIET_SAMPLE_S = 5.0
 STARTUP_QUIET_LIMIT_S = 600.0
 #: One such work at a time.
-_startup_work = threading.Lock()
+_startup_work = WorkLock("startup")
 
 
 def _when_quiet(stop: threading.Event) -> bool:
@@ -261,6 +262,13 @@ def _breather(stop: threading.Event) -> Callable[[], None]:
 
 
 @request_profile.start_job
+def _warm_task_statistics(store: ViewStore) -> None:
+    """A work of its own, so that the wait for ``_startup_work`` is not in it."""
+    from . import analytics
+    analytics.schema(store)
+
+
+@request_profile.start_job
 def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.Event,
                   quiet: Callable[[threading.Event], bool] | None = None) -> None:
     try:
@@ -277,9 +285,8 @@ def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.E
     # requests use, filled once here; a rebuild refills them as before.
     t1 = time.perf_counter()
     try:
-        from . import analytics
         with _startup_work:
-            analytics.schema(store)
+            _warm_task_statistics(store)
     except Exception:  # noqa: BLE001 — a request computes them again
         log.exception("task statistics not warmed")
     log.info("task statistics warm", extra={"ms": int((time.perf_counter() - t1) * 1000)})
@@ -328,6 +335,13 @@ def _backfill_usage(root: Path, rest: Callable[[], None] | None = None) -> None:
 
 
 @request_profile.start_job
+def _backfill_times_and_usage(root: Path, stop: threading.Event | None) -> None:
+    rest = _breather(stop) if stop is not None else None
+    _backfill_turn_times(root, rest)
+    _backfill_usage(root, rest)
+
+
+@request_profile.start_job
 def _backfill_from_logs(root: Path, *, write_gate: Any = None, stop: threading.Event | None = None) -> None:
     """The start's backfills from the tools' own logs, one after the other
     in one thread: the helper chats recorded before the hooks marked them
@@ -343,9 +357,7 @@ def _backfill_from_logs(root: Path, *, write_gate: Any = None, stop: threading.E
         if stop is not None and not _when_quiet(stop):
             return
         with _startup_work:
-            rest = _breather(stop) if stop is not None else None
-            _backfill_turn_times(root, rest)
-            _backfill_usage(root, rest)
+            _backfill_times_and_usage(root, stop)
     finally:
         _BACKFILL_WRITE_GATE.reset(token)
     log.info("start backfills finished", extra={"ms": int((time.perf_counter() - t0) * 1000)})
@@ -493,6 +505,7 @@ def _start_app_watchers(
 BACKUP_TICK_SECONDS = 300
 
 
+@ultralog.measured("loop", "backup")
 def _scheduled_backup(root: Path, dest: Path, every: int) -> tuple[Any, str]:
     """One scheduled turn: (the archive taken or None, why)."""
     # A backup or restore the operator started is running: this turn is
@@ -527,14 +540,20 @@ async def _memory_loop(app: FastAPI) -> None:
 
     history: deque = deque(maxlen=3)
     next_memory = 0.0
+
+    @ultralog.measured("loop", "memory")
+    def record(asyncio_tasks: int) -> None:
+        nonlocal next_memory
+        # The monitor's page shows the sample also when the log does not take it.
+        app.state.server_resources = sample = logbook.resource_sample(asyncio_tasks)
+        logbook.record_resources(history, sample)
+        if time.monotonic() >= next_memory:
+            logbook.note_memory()
+            next_memory = time.monotonic() + logbook.MEMORY_EVERY_S
+
     while True:
         try:
-            sample = await asyncio.to_thread(logbook.resource_sample, len(asyncio.all_tasks()))
-            app.state.server_resources = sample
-            logbook.record_resources(history, sample)
-            if time.monotonic() >= next_memory:
-                logbook.note_memory()
-                next_memory = time.monotonic() + logbook.MEMORY_EVERY_S
+            await asyncio.to_thread(record, len(asyncio.all_tasks()))
         except Exception:
             log.exception("server resources not recorded")
         await asyncio.sleep(logbook.RESOURCE_EVERY_S)
@@ -567,31 +586,76 @@ async def _trim_loop(app: FastAPI) -> None:
 #: (ViewStore.FULL_WALK_EVERY_S): builds the watcher starts read only the
 #: chats they were told about, and this walk catches a change nobody told.
 FULL_WALK_TICK_SECONDS = 15.0
+#: How long a stop of the server gives a full walk under way, in all, from its first moment. sp.py kills a
+#: server 10 s after it asked it to stop (``shutdown`` there): the rest is for the folder's lock and the log.
+WALK_STOP_S = 7.5
 
 
-async def _full_walk_loop(app: FastAPI) -> None:
-    while True:
-        await asyncio.sleep(FULL_WALK_TICK_SECONDS)
+FULL_WALK_FAILED = "full walk of the data root failed"
+
+
+async def _full_walk_loop(app: FastAPI, stop: asyncio.Event, no_more: threading.Event) -> None:
+    """``stop`` ends the schedule. ``no_more`` is for the walk's thread: from then on no step begins, and once
+    ``data_root_swap_lock`` was had after it none writes. This ends, cancelled or not, when the step under way has ended."""
+    task = asyncio.current_task()
+    assert task is not None
+
+    @ultralog.measured("loop", "full_walk")
+    def walk(store: ViewStore) -> None:
+        from .project_admin import resume_published_deletes
+        from .routers.evidence import resume_evidence_writes
+        from .routers.story_release import resume_story_writes
+
+        # Each step is a work inside the walk's: one that is not over when the log ends is named by its last record.
+        def resumed(operation: str, job: Callable[[ViewStore], Any]) -> None:
+            def write(_root: Path) -> None:
+                if not no_more.is_set():        # asked again under the lock
+                    ultralog.measured("loop", operation)(job)(app.state.store)
+            _run_background_write(app, write, blocking=False)
+
+        steps: list[Callable[[], Any]] = [lambda: resumed("walk_published_deletes", resume_published_deletes)]
+        if store.storage_sync is not None:
+            steps.append(ultralog.measured("loop", "walk_storage_refresh")(store.storage_sync.refresh))
+        steps += [lambda: resumed("walk_evidence_writes", resume_evidence_writes),
+                  lambda: resumed("walk_story_writes", resume_story_writes),
+                  ultralog.measured("loop", "walk_rebuild")(store.rebuild)]
+        for step in steps:
+            # A cancel counts from the call, not from when the task next runs.
+            if no_more.is_set() or task.cancelling():
+                raise asyncio.CancelledError("the server stops")      # its record must not say the walk was done
+            step()
+
+    async def walked(store: ViewStore) -> None:
+        # A cancel ends the waiting for a thread, not the thread: so the thread is waited for apart.
+        thread = asyncio.create_task(asyncio.to_thread(walk, store))
+        try:
+            await asyncio.shield(thread)
+        except asyncio.CancelledError:
+            while not thread.done():
+                try:
+                    await asyncio.wait({thread})
+                except asyncio.CancelledError:      # cancelled again: the first one is raised at the end
+                    pass
+            if not thread.cancelled() and (failure := thread.exception()) is not None:
+                log.error(FULL_WALK_FAILED, exc_info=failure)
+            raise
+
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=FULL_WALK_TICK_SECONDS)
+            return
+        except TimeoutError:
+            pass
         store = app.state.store
         try:
-            if store.full_walk_due():
-                from .project_admin import resume_published_deletes
-                await asyncio.to_thread(
-                    _run_background_write, app, lambda _r: resume_published_deletes(app.state.store), blocking=False,
-                )
-                if store.storage_sync is not None:
-                    await asyncio.to_thread(store.storage_sync.refresh)
-                from .routers.evidence import resume_evidence_writes
-                from .routers.story_release import resume_story_writes
-                await asyncio.to_thread(
-                    _run_background_write, app, lambda _r: resume_evidence_writes(app.state.store), blocking=False,
-                )
-                await asyncio.to_thread(
-                    _run_background_write, app, lambda _r: resume_story_writes(app.state.store), blocking=False,
-                )
-                await asyncio.to_thread(store.rebuild)
+            if store.full_walk_due() and not no_more.is_set():
+                await walked(store)
+        except asyncio.CancelledError:
+            if task.cancelling():
+                raise
+            return              # no_more cut the walk short
         except Exception:
-            log.exception("full walk of the data root failed")
+            log.exception(FULL_WALK_FAILED)
 
 
 #: How often a message that waits is tried in its chat's terminal again.
@@ -656,6 +720,16 @@ async def _message_loop(app: FastAPI) -> None:
     again, off the request path."""
     from . import msgdeliver, notesubs
     deadlines: list[float] = []
+
+    @ultralog.measured("loop", "note_deliveries")
+    def deliver_notes(root: Path) -> None:
+        notesubs.flush_due_root(root, deadlines=deadlines)
+
+    @ultralog.measured("loop", "agentops_deliveries")
+    def deliver_agentops(_root: Path) -> None:
+        from .agentops.delivery import retry
+        retry(app.state.store)
+
     while True:
         delay = MESSAGE_TICK_SECONDS
         if deadlines:
@@ -663,10 +737,9 @@ async def _message_loop(app: FastAPI) -> None:
         await asyncio.sleep(delay)
         deadlines.clear()
         try:
-            await asyncio.to_thread(_run_storage_job, app, lambda root: notesubs.flush_due_root(root, deadlines=deadlines))
+            await asyncio.to_thread(_run_storage_job, app, deliver_notes)
             await asyncio.to_thread(_run_storage_job, app, msgdeliver.retry_waiting)
-            from .agentops.delivery import retry
-            await asyncio.to_thread(_run_storage_job, app, lambda _: retry(app.state.store))
+            await asyncio.to_thread(_run_storage_job, app, deliver_agentops)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
@@ -684,6 +757,7 @@ async def _archive_loop(app: FastAPI) -> None:
 
     from .agentops import runtime as agentops_runtime
 
+    archive = ultralog.measured("loop", "archive")       # one work a job: its owner says which
     await asyncio.sleep(ARCHIVE_FIRST_SECONDS)
     while True:
         def reconcile_launches(root):
@@ -697,7 +771,7 @@ async def _archive_loop(app: FastAPI) -> None:
                      agentops_runtime.maintain])
         for job in jobs:
             try:
-                await asyncio.to_thread(_run_storage_job, app, job)
+                await asyncio.to_thread(_run_storage_job, app, archive(job))
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 — each job is independently retryable
@@ -705,7 +779,7 @@ async def _archive_loop(app: FastAPI) -> None:
         try:
             root = app.state.store.data_root
             await asyncio.to_thread(
-                usage_retention.maintain, root, write_gate=app.state.run_background_write,
+                archive(usage_retention.maintain), root, write_gate=app.state.run_background_write,
             )
         except asyncio.CancelledError:
             raise
@@ -767,6 +841,7 @@ async def _usage_units_loop(app: FastAPI, stop: asyncio.Event) -> None:
     from . import usagewarn
     from .usageanalysis import compute_units
 
+    @ultralog.measured("loop", "usage_units")
     def run_current_store() -> None:
         if app.state.data_root_swap_lock.locked():
             return
@@ -797,6 +872,7 @@ async def _usage_units_loop(app: FastAPI, stop: asyncio.Event) -> None:
             continue
 
 
+@request_profile.start_job
 def _clean_backup_leftovers(root: Path) -> None:
     if not backup_engine.BUSY.acquire(blocking=False):
         return
@@ -1926,11 +2002,14 @@ async def _running_app(
         app.state.retention_active = True
         logbook.configure_retention(app_settings.server_log_limit_source(app.state.store.data_root))
     ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
-    request_profile.install_loop_pool(asyncio.get_running_loop())
+    loop = asyncio.get_running_loop()
+    request_profile.install_loop_pool(loop)
+    request_profile.follow_ultra_log(loop)
     # Terminals kept by tmux from before this start wear the scheme in force now.
     from . import termlib
     termlib.apply_scheme_at_start(data_root, start_settings)
     background_stop = asyncio.Event()
+    walk_stop = threading.Event()
     git_warm_stop = threading.Event()
     network_stop = threading.Event()
     git_warm_done = threading.Event()
@@ -1964,7 +2043,7 @@ async def _running_app(
         # Freed heap pages go back to the system once the rebuilds stop
         # (memtrim.py; Linux with glibc only).
         app.state.trim_task = asyncio.create_task(_trim_loop(app))
-        app.state.walk_task = asyncio.create_task(_full_walk_loop(app))
+        app.state.walk_task = asyncio.create_task(_full_walk_loop(app, background_stop, walk_stop))
         # Messages between agents that wait for their chat's terminal
         # (msgdeliver.py): tried again every few seconds.
         app.state.message_task = asyncio.create_task(_message_loop(app))
@@ -1997,12 +2076,13 @@ async def _running_app(
                 target=_backfill_from_logs,
                 args=(app.state.settings.data_root,),
                 kwargs={"write_gate": app.state.run_background_write, "stop": network_stop},
-                daemon=True,
+                name="sp-start-backfill", daemon=True,
             ).start()
             # A folder connected before the status line existed gets it
             # now, beside its hooks: Claude Code's plan limits need it.
             from .routers.setup import ensure_statuslines
-            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
+            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,),
+                             name="sp-start-statuslines", daemon=True).start()
             # The server's own network check (netcheck.py): a tab says «no
             # network» by this measure. The served app only — never a test
             # or a sandbox — and off by its setting. Reads the active root
@@ -2036,11 +2116,15 @@ async def _running_app(
         _keep_git_history(app.state.settings.data_root)
         gitwork.begin_history_discovery(git_warm_stop)
         threading.Thread(
-            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done, _when_quiet), daemon=True,
+            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done, _when_quiet),
+            name="sp-start-warm", daemon=True,
         ).start()
     try:
         yield
     finally:
+        # Before the lock, which somebody else can hold for long; then the lock, so that a step writing now has ended.
+        walk_stop.set()
+        stop_started = time.monotonic()
         with app.state.data_root_swap_lock:
             app.state.retention_active = False
             logbook.configure_retention(None, reason="server stopped")
@@ -2079,6 +2163,13 @@ async def _running_app(
                 await asyncio.to_thread(_final_message_export, app)
             except Exception:
                 log.exception("could not finish project message exports")
+        # After the last writes. The walk writes nothing by now, but a build of it can read on for longer than sp.py waits.
+        walk_task = getattr(app.state, "walk_task", None)
+        if walk_task is not None and not walk_task.done():
+            await asyncio.wait({walk_task}, timeout=max(0.1, WALK_STOP_S - (time.monotonic() - stop_started)))
+            if not walk_task.done():
+                log.info("the full walk goes on alone: its step under way took longer than the stop could wait")
+        if held is not None:
             held.close()
             app.state.root_lock = None
         for name in ("backup_task", "mirror_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
@@ -2087,6 +2178,7 @@ async def _running_app(
             if task is not None:
                 task.cancel()
         await asyncio.to_thread(ultralog.shutdown)
+        request_profile.ultra_log_switched()
 
 def _register_middleware(app: FastAPI, settings: Settings) -> None:
     app.add_middleware(
@@ -2250,6 +2342,7 @@ def _configure_root_switch(
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
+        request_profile.ultra_log_switched()
         app.state.tab_rhythm.reset(new_store)
         _stop_disk_catalogue(app.state.store)
         if getattr(app.state, "message_wal", None) is not None:

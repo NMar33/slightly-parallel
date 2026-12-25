@@ -116,10 +116,11 @@ def test_the_server_killed_mid_write_and_mid_backup_loses_nothing_acknowledged(t
         for archive in backup.list_archives(tmp_path / "backups"):
             assert backup.verify(tmp_path / "backups", archive.name)["ok"], archive.name
     assert len(acked) >= 10, f"too little was written to test anything: {len(acked)}"
-    # The only refusal a writer sent again after is the one the contract names. (That a write during a
+    # The only refusals a writer sent again after are the two the contract names. (That a write during a
     # backup IS refused, and writes nothing, is proved with a backup held on purpose in
     # tests/test_backup_under_load.py; here it happens only when a backup outlasts the server's wait.)
-    assert all("backup or restore is in progress" in text for text in refused), refused[:3]
+    assert all("backup or restore is in progress" in text or "Another task write is still running" in text
+               for text in refused), refused[:3]
 
     # It starts again and takes a write.
     server = Server(root, tmp_path)

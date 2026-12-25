@@ -6,7 +6,7 @@ from datetime import datetime
 from functools import partial
 from typing import NamedTuple
 
-from .. import clocktime, csvio, file_safety
+from .. import clocktime, csvio, file_safety, ultralog
 from . import registry_expiry, registry_timer, scan_notice
 from .contract import ProjectSettings
 from .journal import PROJECTIONS, journal, read_projection
@@ -84,6 +84,7 @@ class Schedule:
             self.plan = _plan(ledger, now)
             self.key = key
 
+        @ultralog.measured("loop", "registry_scans")
         def run():
             try:
                 if key != self.key and guard(check) != "ran":

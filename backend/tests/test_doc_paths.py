@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+from fastapi import Response
 from fastapi.testclient import TestClient
 
 from backend.csvio import read_rows, rewrite_rows
@@ -92,7 +93,7 @@ def test_two_turns_at_once_both_stay(client: TestClient, monkeypatch) -> None:
 
     def add(i: int) -> None:
         try:
-            tasks_add_turn(tid, {"text": f"turn from thread {i}", "actor": "operator"}, store)
+            tasks_add_turn(tid, Response(), {"text": f"turn from thread {i}", "actor": "operator"}, store)
         except BaseException as exc:  # noqa: BLE001 — reported below
             errors.append(exc)
 

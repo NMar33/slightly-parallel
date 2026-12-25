@@ -79,6 +79,7 @@ def update_settings(
             request.app.state.profile_requests = bool(values[request_profile.KEY])
         if ultralog.KEY in updates:
             ultralog.configure(bool(values[ultralog.KEY]), data_root=store.data_root)
+            request_profile.ultra_log_switched()
         if example.SETTING in updates:
             example.apply(request.app, bool(values.get(example.SETTING)))
         # A new colour scheme reaches the open terminals' tmux at once (its

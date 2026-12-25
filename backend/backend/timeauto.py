@@ -715,7 +715,7 @@ class AutoTimer:
                 except Exception:  # noqa: BLE001 — the clock keeps going
                     log.exception("time tick failed")
 
-        self._thread = threading.Thread(target=run, name="timeauto", daemon=True)
+        self._thread = threading.Thread(target=run, name="sp-timeauto", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:

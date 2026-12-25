@@ -17,9 +17,14 @@ from __future__ import annotations
 
 import ast
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-PACKAGE = Path(__file__).resolve().parents[1] / "backend"
+import pytest
+
+from tests.source_scan import Guard, Source, offences, parsed_source, python_files, register
+
+REPO = Path(__file__).resolve().parents[2]
+PACKAGE = REPO / "backend" / "backend"
 ASSEMBLES_THE_APP = {"server.py"}
 ALLOWED: set[tuple[str, str]] = set()
 
@@ -29,12 +34,12 @@ def _is_router(target: list[str]) -> bool:
     return target[:2] in (["backend", "routers"], ["backend", "server"])
 
 
-def _router_imports(path: Path, package: list[str]) -> list[tuple[int, str]]:
+def _router_imports(source: Source, package: list[str]) -> list[tuple[int, str]]:
     """(line, what) for every import of a router in one library — top level
     or inside a function, absolute or relative, or by importlib/__import__.
     ``package`` is the library's own package as dotted parts (["backend"])."""
     out: list[tuple[int, str]] = []
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for node in source.nodes(ast.ImportFrom, ast.Import, ast.Call):
         if isinstance(node, ast.ImportFrom):
             base = package[: len(package) - (node.level - 1)] if node.level else []
             target = base + (node.module.split(".") if node.module else [])
@@ -55,24 +60,30 @@ def _router_imports(path: Path, package: list[str]) -> list[tuple[int, str]]:
     return out
 
 
-def _libraries() -> list[tuple[Path, list[str]]]:
-    """Every library module under backend/backend, with its package."""
-    out = []
-    for p in sorted(PACKAGE.rglob("*.py")):
-        rel = p.relative_to(PACKAGE)
-        if rel.parts[0] == "routers" or (len(rel.parts) == 1 and rel.name in ASSEMBLES_THE_APP):
-            continue
-        out.append((p, ["backend", *rel.parts[:-1]]))
-    return out
+def _package_of(rel: PurePosixPath) -> list[str] | None:
+    """The package of a library module as dotted parts, from its path inside
+    backend/backend; None for a router and for the module that assembles the app."""
+    if rel.parts[0] == "routers" or (len(rel.parts) == 1 and rel.name in ASSEMBLES_THE_APP):
+        return None
+    return ["backend", *rel.parts[:-1]]
 
 
-def test_no_library_imports_a_router() -> None:
-    found = [
-        f"{p.relative_to(PACKAGE)}:{line}: {what}"
-        for p, package in _libraries()
-        for line, what in _router_imports(p, package)
-        if (str(p.relative_to(PACKAGE)), what) not in ALLOWED
-    ]
+def _library(rel: str) -> list[str] | None:
+    """The same, from the path in the repository; None outside the package too."""
+    path = PurePosixPath(rel)
+    return _package_of(path.relative_to("backend/backend")) if path.is_relative_to("backend/backend") else None
+
+
+def _offences(rel: str, source: Source) -> list[str]:
+    return [f"{rel}:{line}: {what}" for line, what in sorted(_router_imports(source, _library(rel) or []))
+            if (rel, what) not in ALLOWED]
+
+
+register(Guard("test_no_library_imports_a_router", __name__, lambda rel: _library(rel) is not None, _offences))
+
+
+def test_no_library_imports_a_router(request: pytest.FixtureRequest) -> None:
+    found = offences("test_no_library_imports_a_router", REPO, request.session)
     assert found == [], "a library imports a router (move the code it needs into a library):\n" + "\n".join(found)
 
 
@@ -81,7 +92,8 @@ def test_importing_every_library_loads_no_router() -> None:
     and no router module is loaded on the way."""
     import subprocess
 
-    names = ["backend." + ".".join(p.relative_to(PACKAGE).with_suffix("").parts) for p, _ in _libraries()]
+    modules = [PurePosixPath(p.relative_to(PACKAGE).as_posix()) for p in python_files(PACKAGE)]
+    names = ["backend." + ".".join(rel.with_suffix("").parts) for rel in modules if _package_of(rel) is not None]
     code = ("import importlib, sys\n"
             f"for n in {names!r}: importlib.import_module(n)\n"
             "print(sorted(m for m in sys.modules if m.startswith('backend.routers') or m == 'backend.server'))")
@@ -91,9 +103,8 @@ def test_importing_every_library_loads_no_router() -> None:
     assert done.stdout.strip() == "[]", done.stdout
 
 
-def test_the_check_sees_every_spelling(tmp_path: Path) -> None:
-    sample = tmp_path / "lib.py"
-    sample.write_text(
+def test_the_check_sees_every_spelling() -> None:
+    sample = parsed_source(
         "from .routers.deps import a\n"                 # 1
         "from . import routers\n"                       # 2
         "import backend.routers.lenses\n"               # 3
@@ -103,20 +114,57 @@ def test_the_check_sees_every_spelling(tmp_path: Path) -> None:
         "import importlib\nimportlib.import_module('backend.routers.x')\n"   # 9
         "__import__('backend.server')\n"                # 10
         "from .viewrows import attach_agent\n"          # fine
-        "from backend import viewrows\n", encoding="utf-8")
+        "from backend import viewrows\n")
     assert sorted(line for line, _ in _router_imports(sample, ["backend"])) == [1, 2, 3, 5, 6, 7, 9, 10]
     # One package down, `..routers` is the routers package; `.routers` is not.
-    nested = tmp_path / "deep.py"
-    nested.write_text("from ..routers.deps import a\nfrom .routers import b\n", encoding="utf-8")
+    nested = parsed_source("from ..routers.deps import a\nfrom .routers import b\n")
     assert [line for line, _ in _router_imports(nested, ["backend", "sub"])] == [1]
+
+
+def test_an_import_alone_in_its_file_is_seen() -> None:
+    """Each spelling in a source of its own: no other line helps it to be found."""
+    for spelling in ("from . import server", "from .server import create_app", "import backend.server",
+                     "import os, backend . server as s", "from backend import (  # the app\n    db,  # rows\n    server)",
+                     "from backend import db, \\\n    server", "from . import routers", "from backend import \uff53erver",
+                     "from backend import db as x\u0301, server", "from . import a\u00b7, server",
+                     "from . import (db, # rows\r    server)",
+                     "import importlib\nimportlib.import_module('backend.\\x73erver')", "__import__('backend.server')"):
+        assert len(_router_imports(parsed_source(spelling + "\n"), ["backend"])) == 1, spelling
+
+
+def test_the_text_filters_end_on_a_long_text(request, tmp_path: Path) -> None:
+    """Sources on which the text filters the guards once had ran for seconds
+    or never ended. There is no filter now: the scan ends on each of them, and
+    still finds the import after them."""
+    package = tmp_path / "backend" / "backend"
+    package.mkdir(parents=True)
+    hostile = {
+        "comments": "#c\n" * 16000 + 'x = "!s"\n',
+        "imports": "import os\n" * 5500,
+        "names in comments": "# Path\n" * 7000 + "f()\n",
+        "prefixes": "x = (" + 'b"" ' * 1200 + ")\ny = (" + 'u"" f"" r"" ' * 400 + ")\n",
+        "russian": '"""import ' + "\u0436" * 5000 + ' ! server"""\n',
+        "line ends": "# c\r\n" * 2000 + "# c\r" * 2000 + "x = 1\n",
+    }
+    for number, source in enumerate(hostile.values()):
+        (package / f"m{number}.py").write_bytes((source + "from . import server\n").encode())
+    found = offences("test_no_library_imports_a_router", tmp_path, request.session)
+    assert [line.split(":")[0] for line in found] == [f"backend/backend/m{n}.py" for n in range(len(hostile))]
+
+
+def test_a_file_saved_with_a_byte_order_mark_is_scanned(request, tmp_path: Path, monkeypatch) -> None:
+    package = tmp_path / "backend" / "backend"
+    package.mkdir(parents=True)
+    (package / "lib.py").write_text("def f():\n    from . import routers\n", encoding="utf-8-sig")
+    monkeypatch.setattr("tests.test_layers.REPO", tmp_path)
+    with pytest.raises(AssertionError, match="lib.py:2: from . import routers"):
+        test_no_library_imports_a_router(request)
 
 
 def test_the_refusals_libraries_raise_keep_their_sentences() -> None:
     """integration_text and story_images refuse with ValueError (answered as
     422 with the sentence); the sentences are the ones the routes gave."""
     import base64
-
-    import pytest
 
     from backend import integration_text as it
     from backend import limits, story_images

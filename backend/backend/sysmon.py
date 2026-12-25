@@ -441,7 +441,7 @@ class Monitor:
 
     def start(self) -> None:
         if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="sysmon", daemon=True)
+            self._thread = threading.Thread(target=self._run, name="sp-sysmon", daemon=True)
             self._thread.start()
 
     def stop(self, wait: float = 5.0) -> None:
@@ -491,6 +491,7 @@ class Monitor:
             self._stop.wait(max(0.2, self.interval() - (time.time() - now)))
 
     # ------------------------------------------------------------------ tick
+    @ultralog.measured("loop", "system_monitor")
     def tick(self, now: float) -> dict[str, Any]:
         # CPU this thread spent, not wall time: waiting on the ping costs nothing.
         t0 = time.thread_time()
