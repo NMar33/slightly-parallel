@@ -24,7 +24,7 @@ def test_the_report_from_the_files_alone_says_what_happened_and_holds_no_chat_te
     (data_root / ".capture").mkdir(exist_ok=True)
     (data_root / ".capture" / "errors.jsonl").write_text(json.dumps(
         {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "project": "alpha", "agent_id": "cc-x", "tool": "claude-code",
-         "error": "turn times not kept: OSError"}) + "\n", encoding="utf-8")
+         "error": "turn times not kept: OSError", "text": "the lost prompt: zebra-quartz-17"}) + "\n", encoding="utf-8")
     log = tmp_path / "sp.log"
     _log(log,
          {"ts": now - 600, "level": "INFO", "logger": "sp.memory", "msg": "memory 210 MB, peak 230 MB"},
@@ -42,10 +42,21 @@ def test_the_report_from_the_files_alone_says_what_happened_and_holds_no_chat_te
     assert str(Path.home()) not in text or str(Path.home()) == "/"
 
 
-def test_the_endpoint_sends_it_as_a_file(client: TestClient) -> None:
+def test_a_logs_lines_end_where_they_were_written_to_end(tmp_path: Path) -> None:
+    log = tmp_path / "server.log"
+    log.write_bytes("one\r\ntwo\u2028still two\r\n".encode())
+    assert diagnostics._tail(log, 10) == ["one", "two\u2028still two"]
+
+
+def test_the_endpoint_sends_it_as_a_file(client: TestClient, data_root: Path) -> None:
+    (data_root / ".capture").mkdir(exist_ok=True)
+    (data_root / ".capture" / "errors.jsonl").write_text(json.dumps(
+        {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "project": "alpha", "agent_id": "cc-x", "tool": "claude-code",
+         "error": "Stop: TimeoutError", "text": "the lost answer:\u2028zebra-quartz-17"}, ensure_ascii=False) + "\n", encoding="utf-8")
     r = client.get("/api/diagnostics/report")
     assert r.status_code == 200
     assert r.headers["content-disposition"].startswith('attachment; filename="slightly-parallel-report-')
+    assert "Stop: TimeoutError" in r.text and "zebra-quartz-17" not in r.text, "a lost turn's text stays on the machine"
     assert "## Server now" in r.text and "peak" in r.text and "## The running server's summary" in r.text
 
 

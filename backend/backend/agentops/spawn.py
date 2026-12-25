@@ -962,7 +962,7 @@ def run(view_store, actor, body, *, hub, api_url: str = ""):
 
 
 def item_result(item):
-    result = c.public(item) | saved_reason(item)
+    result = c.public(item) | saved_reason(item) | spawn_reconcile.advice(item)
     if item.error == c.ErrorCode.VERSION_CONFLICT and "fields" in item.parameters:
         result["fields"] = item.parameters["fields"]
     return result

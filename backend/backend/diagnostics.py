@@ -99,7 +99,8 @@ def _tail(path: Path, lines: int, max_bytes: int = 2_000_000) -> list[str]:
             data = fh.read().decode("utf-8", "replace")
     except OSError:
         return []
-    out = data.splitlines()
+    # Not splitlines: a line may hold U+2028.
+    out = [line.removesuffix("\r") for line in data.removesuffix("\n").split("\n")] if data else []
     if size > max_bytes and out:
         out = out[1:]       # the first one is cut
     return out[-lines:]

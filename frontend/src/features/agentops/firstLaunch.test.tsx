@@ -80,6 +80,20 @@ it('shows on the card of a failed launch why it failed and what can be done', ()
   expect(within(card).getByRole('button', { name: 'Check launch · Sirius' })).toBeVisible()
 })
 
+it('says what to do next when the server knows it, and once', () => {
+  const item = { failure: 'identity_unconfirmed', reason: 'No confirmed SP identity', reason_code: 'no_confirmed_sp_identity', session_id: 't0000001', version: 4 }
+  const next = 'Open the existing terminal to check the CLI'
+  const both = (view: ProjectView) => <>{actions(view)}{graph(view)}</>
+  show(both, { ...item, next_step: next, next_step_code: 'open_existing_terminal_check' }, ['reconcile', 'open_terminal'])
+  const card = () => screen.getAllByText(/Launch failed$/).at(-1)!.parentElement!
+  expect(card()).toHaveTextContent('No confirmed SP identity · ' + next)
+  fireEvent.click(screen.getByText(/Launch failed 1/))
+  expect(screen.getAllByText(new RegExp(next))).toHaveLength(2)
+  cleanup()
+  show(both, item, ['reconcile', 'open_terminal'])
+  expect(screen.queryByText(new RegExp(next))).toBeNull()
+})
+
 it('starts a launch again with another CLI when the first one was not available', async () => {
   const calls = show(graph, { failure: 'cli_unavailable', failed_step: 'preflight', reason: 'CLI unavailable', version: 3,
     parameters: { key: 's', name: 'Sirius', cli: 'claude', cli_source: 'direct', model: 'Astra', reasoning: 'high' } }, ['retry'])

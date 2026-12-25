@@ -9,7 +9,7 @@ import { showTerminal } from '../../lib/terminal'
 import { useCommand, type LaunchItem } from './commands'
 import { agentName } from './graphData'
 import { FreeChoice, ModelResult } from './ModelFields'
-import { namedText, reasonText } from './reasons'
+import { namedText, nextStep, reasonText } from './reasons'
 import { plain } from './RoleFields'
 import { counts } from './projection'
 import type { ProjectView, TeamView, Values } from './view'
@@ -97,7 +97,7 @@ export function ItemResult({ item }: { item: LaunchItem }) {
       {t('Settings changed after preview. Review again.')} {(item.fields ?? (Array.isArray(item.parameters?.fields) ? item.parameters.fields : [])).map(field => known(field) ?? field).join(', ')}
     </p>}
     <p>{[...new Set([...[item.stage, item.failed_step, item.error || item.failure].filter(Boolean).map(label),
-      namedText(item, 'reconciliation'), reason])].filter(Boolean).join(' · ')}</p>
+      namedText(item, 'reconciliation'), reason, nextStep(item)])].filter(Boolean).join(' · ')}</p>
     {item.start && <p>{tc('ops', 'Start')} · {item.start === 'go' ? t('Start now') : t('Wait')}
       {item.delivery_status && ' · ' + t('Brief') + ' · ' + label(item.delivery_status)}
       {item.delivery_error && ' · ' + label(item.delivery_error)}

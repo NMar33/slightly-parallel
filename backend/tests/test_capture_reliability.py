@@ -219,6 +219,221 @@ def test_a_turn_with_activity_times_is_deferred_and_replayed(tmp_path: Path, end
     assert turn["turn"] == 1 and "active_sec" in turn, "the times were measured as they are without a wait"
 
 
+def _busy_chat(tmp_path: Path) -> tuple[Path, Path, dict]:
+    """A Claude Code chat with one open turn, whose answer is in the session file."""
+    root = tmp_path / "data"
+    root.mkdir()
+    messagedb.initialize(root)
+    session_id = "88889999-3333-4444-5555-666677778888"
+    transcript = tmp_path / f"{session_id}.jsonl"
+    event = {"session_id": session_id, "cwd": str(tmp_path), "transcript_path": str(transcript)}
+    transcript.write_text("", encoding="utf-8")
+    _run_hook(root, "DEMO", {**event, "hook_event_name": "UserPromptSubmit", "prompt": "The first prompt"})
+    now = datetime.now()
+    transcript.write_text(_said("user", now, "The first prompt")
+                          + _said("assistant", now, [{"type": "text", "text": "The first answer"}]), encoding="utf-8")
+    return root, _chat_folder(root, "DEMO", session_id), event
+
+
+def test_a_stop_is_deferred_when_the_chat_file_is_busy_all_along(tmp_path: Path):
+    """The hook failed at a step before the turn's end: the answer waited for the next prompt to come."""
+    root, folder, event = _busy_chat(tmp_path)
+    stop = {**event, "hook_event_name": "Stop", "last_assistant_message": "The first answer"}
+    with hookshared.locked(folder / "meta.json", timeout_s=1.0) as held:
+        assert held
+        began = time.monotonic()
+        said = _run_hook(root, "DEMO", stop)
+        took = time.monotonic() - began
+    assert "capture failed" not in said.stdout + said.stderr
+    assert took < 2 * hookshared.HOOK_STOP_LOCK_TIMEOUT_S, "it waits for the file once, not at each step"
+    logged = (root / ".capture" / "errors.jsonl").read_text(encoding="utf-8")
+    assert "transcript position not kept" in logged and "chat title" not in logged, "there was no title to keep"
+    assert "The first answer" not in (folder / "chat.md").read_text(encoding="utf-8")
+    assert msgdeliver.drain_capture_spools(root) == 1
+    assert (folder / "chat.md").read_text(encoding="utf-8").count("The first answer") == 1
+    assert json.loads((folder / "meta.json").read_text(encoding="utf-8")).get("pending_turn") is None
+
+
+@pytest.mark.parametrize("working", [True, False], ids=["the agent works", "between turns"])
+def test_usage_is_answered_and_recorded_when_the_chat_file_is_busy(tmp_path: Path, working: bool):
+    """The hook failed: the command went to the model, and neither it nor its answer was in the chat."""
+    root, folder, event = _busy_chat(tmp_path)
+    stop = {**event, "hook_event_name": "Stop", "last_assistant_message": "The first answer"}
+    if not working:
+        _run_hook(root, "DEMO", stop)
+    with hookshared.locked(folder / "meta.json", timeout_s=1.0) as held:
+        assert held
+        said = _run_hook(root, "DEMO", {**event, "hook_event_name": "UserPromptSubmit", "prompt": "#usage-off"})
+    answer = json.loads(said.stdout)
+    assert answer["decision"] == "block" and answer["reason"]
+    assert msgdeliver.drain_capture_spools(root) == 1
+    if working:
+        assert "#usage-off" not in (folder / "chat.md").read_text(encoding="utf-8")
+        _run_hook(root, "DEMO", stop)
+    chat = (folder / "chat.md").read_text(encoding="utf-8")
+    assert chat.index("The first answer") < chat.index("#usage-off") and chat.count("#usage-off") == 1
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    assert meta["usage_show"] is False and meta["message_count"] == 2 and meta.get("pending_turn") is None
+
+
+def test_a_stop_waits_once_though_the_turns_end_is_busy_too(tmp_path: Path):
+    """The server replays what is deferred: it holds the turn's end while it waits for the chat's file itself."""
+    root, folder, event = _busy_chat(tmp_path)
+    with (hookshared.locked(folder / "meta.json", timeout_s=1.0) as held,
+          hookshared.locked(folder / "capture-stamps", timeout_s=1.0) as also):
+        assert held and also
+        began = time.monotonic()
+        said = _run_hook(root, "DEMO", {**event, "hook_event_name": "Stop", "last_assistant_message": "The first answer"})
+        took = time.monotonic() - began
+    assert "capture failed" not in said.stdout + said.stderr and took < 2 * hookshared.HOOK_STOP_LOCK_TIMEOUT_S
+    assert msgdeliver.drain_capture_spools(root) == 1
+    assert (folder / "chat.md").read_text(encoding="utf-8").count("The first answer") == 1
+
+
+def test_opencodes_answer_is_deferred_when_the_chat_file_is_busy(tmp_path: Path):
+    """Its origin is noted first, and that failed: the answer was nowhere."""
+    root = tmp_path / "data"
+    root.mkdir()
+    messagedb.initialize(root)
+    cap = capture.TurnCapture(root, "DEMO", "oc-aabbccdd")
+    cap.open_turn("The prompt", snapshot_work=False)
+    with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        subprocess.run([sys.executable, str(HOOK_SCRIPT.with_name("capture-cli.py")), "--phase", "complete", "--project", "DEMO",
+                        "--data-root", str(root), "--agent", "oc-aabbccdd", "--tool", "opencode", "--session", "ses_1",
+                        "--cwd", str(tmp_path), "--text", "The answer"], check=True, capture_output=True, timeout=60)
+    assert msgdeliver.drain_capture_spools(root) == 1
+    assert "The answer" in cap.chat_path.read_text(encoding="utf-8")
+    assert json.loads(cap.meta_path.read_text(encoding="utf-8"))["tool"] == "opencode", "the origin came along"
+    assert not (root / ".capture" / "errors.jsonl").exists()
+
+
+def test_a_helpers_first_prompt_is_a_helpers_though_the_chat_file_is_busy(tmp_path: Path):
+    """meta.json does not say it yet: its #usage would have been answered as the operator's."""
+    root = tmp_path / "data"
+    root.mkdir()
+    messagedb.initialize(root)
+    cap = capture.TurnCapture(root, "DEMO", "cc-dd44eebb", lock_timeout_s=0.05)
+    cap._ensure_folder()
+    cap.meta_path.write_text(json.dumps({"agent_id": "cc-dd44eebb", "project": "DEMO", "message_count": 0}), encoding="utf-8")
+    with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        cap.note_origin("claude-code", "s1", str(tmp_path), helper_kind="claude-print", prompt_hook=True)
+        assert cap.is_helper()
+        cap.open_turn("The task", snapshot_work=False)
+        assert cap.is_helper()
+    cap.drain_spool()
+    assert json.loads(cap.meta_path.read_text(encoding="utf-8"))["helper"]
+
+
+@pytest.mark.parametrize("first", ["capture-stamps", "meta.json"])
+def test_the_later_steps_of_a_hook_wait_shortly_after_one_whole_wait(tmp_path: Path, first: str):
+    """A server that replays lets go of one lock and holds the other: the hook waited three seconds for each."""
+    cap = capture.TurnCapture(tmp_path, "DEMO", "cc-dd44eecc", lock_timeout_s=0.4)
+    cap._ensure_folder()
+    with hookshared.locked(cap.folder / first, timeout_s=1.0) as busy:
+        assert busy
+        if first == "meta.json":
+            with pytest.raises(TimeoutError), cap._meta_lock():
+                pass
+        else:
+            with cap._turn_end_lock() as held:
+                assert not held
+    with cap._turn_end_lock() as held, cap._meta_lock():
+        assert held
+    assert cap._turn_wait() == hookshared.HOOK_PROMPT_LOCK_TIMEOUT_S
+
+
+def test_a_lost_answer_is_not_pushed_out_by_its_long_prompt(tmp_path: Path):
+    said = capture.lost_text("p" * 40_000, "the answer")
+    assert said.endswith("the answer") and len(said) <= capture._LOST_TEXT_MAX
+    assert capture.lost_text(" ", "") == ""
+
+
+def test_a_line_longer_than_the_log_keeps_does_not_empty_it(tmp_path: Path):
+    log = tmp_path / ".capture" / "errors.jsonl"
+    log.parent.mkdir()
+    log.write_text(json.dumps({"error": "old", "text": "y" * 300_000}) + "\n", encoding="utf-8")
+    capture.record_failure(tmp_path, "DEMO", "cc-" + "a" * 140_000, "cli", "the newest")
+    [kept] = log.read_text(encoding="utf-8").splitlines()
+    assert json.loads(kept)["error"] == "the newest"
+
+
+@pytest.mark.parametrize("second", ["a prompt", "#usage"])
+def test_a_new_chats_later_turns_are_recorded_behind_its_first_that_waits(tmp_path: Path, second: str):
+    """What waited said that the chat was still empty: the second turn was taken for a damaged file, and left out."""
+    root = tmp_path / "data"
+    root.mkdir()
+    messagedb.initialize(root)
+    cap = capture.TurnCapture(root, "DEMO", "cc-dd44eedd", lock_timeout_s=0.05)
+    cap._ensure_folder()
+    cap.meta_path.write_text(json.dumps({"agent_id": "cc-dd44eedd", "project": "DEMO", "message_count": 0}), encoding="utf-8")
+    with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        cap.note_origin("claude-code", "s1", str(tmp_path), prompt_hook=True)
+        cap.open_turn("PROMPT 1", snapshot_work=False)
+        cap.complete_turn("ANSWER 1")
+        cap = capture.TurnCapture(root, "DEMO", "cc-dd44eedd", lock_timeout_s=0.05)
+        cap.note_origin("claude-code", "s1", str(tmp_path), prompt_hook=True)
+        if second == "#usage":
+            cap.answer_usage("#usage")
+        else:
+            cap.open_turn("PROMPT 2", snapshot_work=False)
+            cap.complete_turn("ANSWER 2")
+    cap.drain_spool()
+    chat = cap.chat_path.read_text(encoding="utf-8")
+    words = ["PROMPT 1", "ANSWER 1", *(["#usage"] if second == "#usage" else ["PROMPT 2", "ANSWER 2"])]
+    assert [word in chat for word in words] == [True] * len(words)
+    meta = json.loads(cap.meta_path.read_text(encoding="utf-8"))
+    assert meta["chat_bytes"] == cap.chat_path.stat().st_size and meta["message_count"] == 2
+    log = root / ".capture" / "errors.jsonl"
+    assert not log.exists() or "chat.md" not in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("then", ["the turn's end", "#usage in the turn"])
+def test_the_origin_is_kept_when_the_chat_file_is_free_again_a_moment_later(tmp_path: Path, then: str):
+    root = tmp_path / "data"
+    root.mkdir()
+    messagedb.initialize(root)
+    cap = capture.TurnCapture(root, "DEMO", "oc-dd44eeee", lock_timeout_s=0.05)
+    cap.open_turn("PROMPT 1", snapshot_work=False)
+    with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        cap.note_origin("opencode", "s1", str(tmp_path))
+    if then == "the turn's end":
+        cap.complete_turn("ANSWER 1")
+    else:
+        cap.answer_usage("#usage")
+    meta = json.loads(cap.meta_path.read_text(encoding="utf-8"))
+    assert (meta["tool"], meta["session_ref"], meta["cwd"]) == ("opencode", "s1", str(tmp_path))
+
+
+@pytest.mark.parametrize("ping", [True, False])
+def test_the_deferred_end_of_a_turn_says_whether_it_was_a_ping(tmp_path: Path, ping: bool):
+    cap = capture.TurnCapture(tmp_path, "DEMO", "cc-dd44eeff", lock_timeout_s=0.05)
+    cap.open_turn("PROMPT 1", snapshot_work=False)
+    meta = json.loads(cap.meta_path.read_text(encoding="utf-8"))
+    cap.meta_path.write_text(json.dumps({**meta, "pending_ping": ping}), encoding="utf-8")
+    with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        assert cap.complete_turn("ANSWER 1") is ping
+        assert cap.complete_turn("OF THE NEXT TURN") is False, "of a turn behind it, it is not known"
+
+
+@pytest.mark.parametrize("lost", [
+    {"hook_event_name": "UserPromptSubmit", "prompt": "The lost prompt"},
+    {"hook_event_name": "Stop"}], ids=["prompt", "an answer that is in the session file only"])
+def test_a_turn_that_could_not_even_be_deferred_is_in_the_log(tmp_path: Path, lost: dict):
+    root, folder, event = _busy_chat(tmp_path)
+    with (hookshared.locked(folder / "meta.json", timeout_s=1.0) as held,
+          hookshared.locked(folder / hookshared.PENDING_CAPTURE_DIR, timeout_s=1.0) as also):
+        assert held and also
+        said = _run_hook(root, "DEMO", {**event, **lost})
+    assert "capture failed" in said.stdout + said.stderr
+    logged = [json.loads(line) for line in (root / ".capture" / "errors.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [line["text"] for line in logged if "text" in line] == [lost.get("prompt", "The first answer")]
+
+
 def test_a_deferred_turn_keeps_its_text_whatever_else_is_in_it(tmp_path: Path):
     root = tmp_path / "data"
     root.mkdir()
@@ -618,8 +833,9 @@ def test_a_deferred_event_that_cannot_be_replayed_never_holds_the_chat(tmp_path:
     assert kept.name in error
 
 
+@pytest.mark.parametrize("damaged", ["{not-json", '{"kind": "open", "payload": []}'], ids=["no json", "no payload"])
 @pytest.mark.parametrize("before_it", ["closed", "open"])
-def test_an_answer_does_not_go_to_another_turn_when_its_prompt_is_set_aside(tmp_path: Path, before_it: str):
+def test_an_answer_does_not_go_to_another_turn_when_its_prompt_is_set_aside(tmp_path: Path, before_it: str, damaged: str):
     root = tmp_path / "data"
     root.mkdir()
     messagedb.initialize(root)
@@ -630,15 +846,49 @@ def test_an_answer_does_not_go_to_another_turn_when_its_prompt_is_set_aside(tmp_
     with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
         assert held
         cap.open_turn("PROMPT 2", snapshot_work=False)
+        cap._spool_event("of a later version", {})      # these two are no prompts, and do not make the answer another's
+        cap.answer_usage("#usage-off")
         cap.complete_turn("ANSWER 2", close_if_missing=True)
         cap.open_turn("PROMPT 3", snapshot_work=False)
         cap.complete_turn("ANSWER 3", close_if_missing=True)
-    hookshared.pending_spool_files(cap.folder)[0].write_text("{not-json", encoding="utf-8")
+    hookshared.pending_spool_files(cap.folder)[0].write_text(damaged, encoding="utf-8")
     cap.drain_spool()
     chat = cap.chat_path.read_text(encoding="utf-8")
     kept = [path.read_text(encoding="utf-8") for path in (cap.folder / hookshared.PENDING_CAPTURE_DIR).glob("*.unreadable-*")]
-    assert "ANSWER 2" not in chat and sum("ANSWER 2" in text for text in kept) == 1 and len(kept) == 2
+    assert "ANSWER 2" not in chat and sum("ANSWER 2" in text for text in kept) == 1 and len(kept) == 3
     assert chat.index("PROMPT 1") < chat.index("PROMPT 3") < chat.index("ANSWER 3")
+
+
+def test_a_turn_half_finished_before_is_finished_behind_an_event_set_aside(tmp_path: Path, monkeypatch):
+    """Its answer is in the chat already: only the rest of its end was missing."""
+    root = tmp_path / "data"
+    root.mkdir()
+    messagedb.initialize(root)
+    cap = capture.TurnCapture(root, "DEMO", "cc-dd44eeaa", lock_timeout_s=0.05)
+    cap.open_turn("PROMPT 1", snapshot_work=False)
+    with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        cap.complete_turn("ANSWER 1")
+
+    def full_disk(*_a, **_k):
+        raise OSError("no space")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cap, "_finish_closed_turn", full_disk)
+        assert cap.drain_spool() == 0
+    assert "ANSWER 1" in cap.chat_path.read_text(encoding="utf-8")
+    bad = cap.folder / hookshared.PENDING_CAPTURE_DIR / "00000000000000000001-bad.json"
+    bad.write_text("{not-json", encoding="utf-8")
+    assert cap.drain_spool() == 1
+    assert not hookshared.pending_spool_files(cap.folder)
+    assert [json.loads(line)["turn"] for line in (cap.folder / "turns.jsonl").read_text(encoding="utf-8").splitlines()] == [1]
+    assert cap.chat_path.read_text(encoding="utf-8").count("ANSWER 1") == 1
+
+
+@pytest.mark.parametrize("values", [None, "", {}, ["no time"], [1]])
+def test_activity_times_that_do_not_read_are_none(values):
+    """None, not []: they are then read from the transcript."""
+    assert capture._spooled_times(values) is None
 
 
 def test_an_answer_behind_an_event_of_a_later_version_is_recorded(tmp_path: Path):

@@ -785,6 +785,7 @@ def main() -> int:
         tell(f"[slightly-parallel] capture failed: the data root {args.data_root} does not exist — tell the user.")
         return 0
 
+    lost = ""       # the answer, once it is read
     try:
         lock_timeout_s = (
             shared.HOOK_PROMPT_LOCK_TIMEOUT_S
@@ -888,7 +889,7 @@ def main() -> int:
                 )
             if args.tool == "codex" and not other_thread and not kind and shared.codex_daemon_above():
                 # After the turn is recorded: the mark's line is this answer's.
-                line = cap.tab_mark()
+                line = cap.beside("tab mark not shown", cap.tab_mark)
                 if line:
                     tab_line.append(line)
             role_ctx = ""
@@ -943,21 +944,22 @@ def main() -> int:
                 lines, limits = codex_usage(payload, session_id, cap.codex_read_at())
                 shared.capture_limits(args.data_root, limits)
                 turn, _ = cap.record_usage(lines)
-                if not cap.usage_failed:
-                    cap.note_codex_read(lines)
+                if lines and not cap.usage_failed:
+                    cap.beside("read position not kept", cap.note_codex_read, lines)
             else:
                 turn, _ = cap.record_usage(
                     seg.usage_lines() + (helpers.usage if helpers else []),
                     {**seg.starts, **(helpers.starts if helpers else {})}, compacts=seg.compacts,
                     whole=bool(transcript_path) and (seg.from_top or bool(helpers and helpers.replay)))
             if args.tool == "claude-code" and seg.boundaries:
-                cap.note_compacts([], keys=seg.boundaries, session=session_id, path=transcript_path)
+                cap.beside("compactions not noted", cap.note_compacts, [],
+                           keys=seg.boundaries, session=session_id, path=transcript_path)
             if not stop:
                 return 0
             kept = not cap.usage_failed
             if helpers is not None and kept:
                 helpers.save()
-            text = given or seg.text
+            text = lost = given or seg.text
             # What this build hands us on Stop — keys only, never values — so
             # a gap can be diagnosed from meta.json instead of guessed at.
             keys = sorted(str(k) for k in payload)
@@ -967,9 +969,9 @@ def main() -> int:
                 # Publish its diagnostics with the confirmed Markdown boundary.
                 observation = describe_stop(keys, True)
             else:
-                cap.note_stop(keys, found_text=bool(text),
-                              transcript=(transcript_path, seg.end) if transcript_path and kept else None)
-            cap.record_skills(seg.skills)
+                cap.beside("transcript position not kept", cap.note_stop, keys, found_text=bool(text),
+                           transcript=(transcript_path, seg.end) if transcript_path and kept else None)
+            cap.beside("skill uses not kept", cap.record_skills, seg.skills)
             helper_paths = helpers.touched if helpers else []
             ping = cap.complete_turn(text, close_if_missing=True, transcript=transcript_path or None,
                               continuation=seg.woken,
@@ -981,7 +983,8 @@ def main() -> int:
                               commit_calls=seg.calls.finish(shared.local_iso(datetime.now().astimezone().isoformat()))
                               if transcript_path else None, stop_observation=observation)
             if not ping:
-                cap.note_chat_title(seg.title)
+                if seg.title:
+                    cap.beside("chat title not kept", cap.note_chat_title, seg.title)
                 if args.tool == "claude-code" and not cap.is_helper():
                     cap.report_stop_bypass_reads(
                         turn_number=turn or cap.last_turn_number(),
@@ -998,9 +1001,9 @@ def main() -> int:
                 # the turn (stop_hook_active) shows each once.
                 if cap.usage_shown():
                     line = cap.usage_line(turn)
-                    if line and cap.line_due(turn):
+                    if line and cap.beside("usage line not shown", cap.line_due, turn):
                         parts.append(line)
-                warned = cap.usage_warning(turn) if cap.usage_warned() else None
+                warned = cap.beside("usage warning not shown", cap.usage_warning, turn) if turn and cap.usage_warned() else None
                 if warned:
                     parts.append(warned[1])
                 facts = seg.facts
@@ -1047,7 +1050,8 @@ def main() -> int:
         # (stdout on a prompt, stderr on Stop), so the loss is named instead
         # of silent — and it is kept for the dashboard's warning.
         tell(f"[slightly-parallel] capture failed: {type(exc).__name__}: {exc} — this turn was not recorded; tell the user.")
-        record_failure(args.data_root, args.project, agent, args.tool, f"{event}: {type(exc).__name__}: {exc}")
+        record_failure(args.data_root, args.project, agent, args.tool, f"{event}: {type(exc).__name__}: {exc}",
+                       text=lost or str(payload.get("prompt") or payload.get("last_assistant_message") or ""))
         return 0
     return 0
 

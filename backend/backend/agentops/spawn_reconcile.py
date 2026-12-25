@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from .. import hookshared, tablink, termlib
-from . import contract as c
+from . import contract as c, reasons
 from .spawn_terminal import Unconfirmed
 from .store import Store, refuse
 from .workspace import InvalidWorkspace, Occupied
@@ -18,6 +18,15 @@ def candidate(item: c.Item) -> bool:
     return bool(item.stage == "failed" and item.failed_step == "identity"
                 and item.error == c.ErrorCode.RECONCILIATION_REQUIRED and item.session_id
                 and not item.agent_id and not item.participation_id and not item.reconciliation)
+
+
+def advice(item: c.Item) -> dict[str, object]:
+    """What to do when no agent answered and nothing says why: the terminal may show a question that
+    Slightly Parallel does not know. Any other reason says the step itself."""
+    if not candidate(item) or item.reason != reasons.text("no_confirmed_sp_identity"):
+        return {}
+    step = reasons.text("open_existing_terminal_check")
+    return {"next_step": step, **reasons.named("next_step", step)}
 
 
 def terminals(root, hub, project, items, objects, actions):
@@ -39,6 +48,7 @@ def terminals(root, hub, project, items, objects, actions):
         if (row.get("project") == project and row.get("cwd") and row["cwd"] == place.get("directory")
                 and row.get("state") in ("working", "waiting", "running", "shell") and original(item, row)):
             actions[item.id].allowed.append("open_terminal")
+            obj.update(advice(item))
         else:
             obj.pop("session_id", None)
 

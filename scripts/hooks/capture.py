@@ -116,6 +116,15 @@ def _timed_hook(main, tool: str):
             print(f"[slightly-parallel] ultra-log hook timing could not be written: {exc}", file=sys.stderr)
 
 
+_LOST_TEXT_MAX = 16_000
+
+
+def lost_text(*parts: str) -> str:
+    """A prompt and its answer for the log of failures, none pushed out by the other."""
+    said = [part for part in parts if part.strip()]
+    return "\n\n".join(part[:_LOST_TEXT_MAX // len(said) - 2] for part in said)
+
+
 def _plain(value: Any) -> Any:
     """What JSON has no form for, in the form its reader takes. Not ``str`` of
     anything else: the reader would take that text for the value itself."""
@@ -151,7 +160,8 @@ def _spooled_times(values: Any) -> list[datetime] | None:
         return None
 
 
-def record_failure(data_root: str | Path, project: str, agent: str, tool: str, error: str, *, gap: bool = False) -> None:
+def record_failure(data_root: str | Path, project: str, agent: str, tool: str, error: str, *,
+                   gap: bool = False, text: str = "") -> None:
     """Keep a hook's failure where the dashboard reads it (backend
     capturewatch.py): <data root>/.capture/errors.jsonl, one line each, the
     older half dropped past 256 KB. Never raises: this runs because
@@ -161,6 +171,8 @@ def record_failure(data_root: str | Path, project: str, agent: str, tool: str, e
         path.parent.mkdir(parents=True, exist_ok=True)
         row = {"at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "project": project,
                "agent_id": agent, "tool": tool, "error": error[:500]}
+        if text:
+            row["text"] = text[:_LOST_TEXT_MAX]     # the prompt or the answer, which may be in no chat
         if gap:
             row["kind"] = "capture_gap"
             # The chat meta lock serializes retries. A diagnostic may
@@ -180,7 +192,14 @@ def record_failure(data_root: str | Path, project: str, agent: str, tool: str, e
         if path.stat().st_size > 256 * 1024:
             # At the newline only: an error text may hold U+2028 unescaped.
             lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").split("\n") if ln]
-            path.write_text("\n".join(lines[len(lines) // 2:]) + "\n", encoding="utf-8")
+            # By size, not by number: the text of a lost turn is as long as a hundred short lines.
+            kept, size = [], 0
+            for line in reversed(lines):
+                size += len(line.encode("utf-8")) + 1
+                if kept and size > 128 * 1024:
+                    break
+                kept.append(line)
+            path.write_text("\n".join(reversed(kept)) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
 
@@ -1058,6 +1077,8 @@ class TurnCapture:
         self._replaying: Path | None = None     # the spooled event drain_spool is at
         self._replaying_kind = ""               # and its kind, "" while it is not read
         self._after_aside = False               # a prompt before it was set aside, or what may be one
+        self._meta_busy = False
+        self._told_helper = False               # note_origin knows it, meta.json does not yet
         self._last_restore_mode: str = ""
         self._guide_pending = False
         self._carry_ack: tuple[list[dict], dict] | None = None
@@ -1152,16 +1173,40 @@ class TurnCapture:
     def _lock_timeout(self) -> float:
         return max(0.0, self._lock_timeout_s)
 
+    def _turn_wait(self) -> float:
+        """The wait for the chat's file and for the turn's end. Once the file
+        was busy for a whole wait the later ones are short: a hook has many
+        steps, and the user waits for it."""
+        wait_s = self._lock_timeout()
+        return min(wait_s, shared.HOOK_PROMPT_LOCK_TIMEOUT_S) if self._meta_busy else wait_s
+
     @contextmanager
     def _meta_lock(self, timeout_s: float | None = None):
         if not self.folder.is_dir():
             yield
             return
-        wait_s = self._lock_timeout() if timeout_s is None else min(timeout_s, self._lock_timeout())
+        wait_s = self._turn_wait() if timeout_s is None else min(timeout_s, self._turn_wait())
         with shared.locked(self.meta_path, wait_s) as held:
             if not held:
+                self._meta_busy = self._meta_busy or timeout_s is None
                 raise TimeoutError("capture could not lock meta.json")
             yield
+
+    def beside(self, what: str, step, *args, **kwargs):
+        """A step beside the turn itself. A busy chat file costs that step
+        (None), named in the log, and never the turn."""
+        try:
+            return step(*args, **kwargs)
+        except TimeoutError as exc:
+            self._lost(what, exc)
+            return None
+
+    @contextmanager
+    def _turn_end_lock(self):
+        """The lock of a turn's end, outside that of meta.json; yields whether it is held."""
+        with shared.locked(self.folder / "capture-stamps", self._turn_wait()) as held:
+            self._meta_busy = self._meta_busy or not held
+            yield held
 
     def _load_meta(self) -> dict:
         try:
@@ -1534,6 +1579,8 @@ class TurnCapture:
         and FIFO order is preserved even on coarse clocks.
         """
         self._ensure_folder()
+        if self._pending_origin:
+            payload = {**payload, "origin": self._pending_origin}
         spool_lock = self.folder / shared.PENDING_CAPTURE_DIR
         with shared.locked(spool_lock, timeout_s=shared.HOOK_PROMPT_LOCK_TIMEOUT_S, shared=True) as held:
             if not held:
@@ -1563,6 +1610,7 @@ class TurnCapture:
                 shared.sync_directory(spool_dir)
             finally:
                 Path(tmp).unlink(missing_ok=True)
+            self._pending_origin = None
             for name, exc in left_out.items():
                 self._lost(f"deferred turn {kind} kept without {name}", exc)
             return final
@@ -1743,7 +1791,7 @@ class TurnCapture:
             return
         if not files:
             return
-        with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
+        with self._turn_end_lock() as held:
             if not held:
                 return
             try:
@@ -1777,10 +1825,10 @@ class TurnCapture:
                         if already and key in finishing_map and isinstance(finishing_map[key], dict):
                             finishing_state = dict(finishing_map[key])
                         elif not already:
+                            origin = payload.get("origin")
+                            if isinstance(origin, dict) and origin:
+                                meta.update(origin)
                             if kind == "open":
-                                origin = payload.get("origin")
-                                if isinstance(origin, dict) and origin:
-                                    meta.update(origin)
                                 mk = str(payload.get("marker_kind") or "")
                                 if not bool(payload.get("quiet")) and mk in ("in", "stray") and self._is_open_operator_turn(meta):
                                     turn = int(meta["pending_turn"])
@@ -1834,6 +1882,11 @@ class TurnCapture:
                                 elif key and key not in (meta.get("spooled_keys") or []):
                                     self._remember_spool_key(meta, key)
                                     _atomic_write_json(self.meta_path, meta)
+                            elif kind == "usage":
+                                _apply_usage(meta, [str(c) for c in payload.get("commands") or []])
+                                self._remember_spool_key(meta, key)
+                                self._add_usage(meta, dict(payload["exchange"]))
+                                _atomic_write_json(self.meta_path, meta)
                             else:
                                 raise ValueError(f"unknown kind {kind!r}")
                 except (OSError, TimeoutError) as exc:
@@ -1908,7 +1961,8 @@ class TurnCapture:
                         self._lost("spooled turn finalization deferred", exc)
                         break
                 path.unlink(missing_ok=True)
-                self._after_aside = False
+                if kind != "usage":     # it opens no turn: the answer behind it is as before
+                    self._after_aside = False
                 self._drained += 1
 
     def close_open_turn(
@@ -2130,8 +2184,6 @@ class TurnCapture:
 
         def _spool_open() -> tuple[dict[str, Any], bool, bool, bool]:
             started_stamp = _parse_stamp(started_at)[0] or now_iso()
-            origin = self._pending_origin
-            self._pending_origin = None
             event_path = self._spool_event("open", {
                 "user_text": user_text,
                 "quiet": quiet,
@@ -2141,7 +2193,6 @@ class TurnCapture:
                 "marker_kind": marker_kind,
                 "marker_row": marker_row,
                 "transformed_text": transformed_text,
-                **({"origin": origin} if origin else {}),
                 **({"spawn_sid": spawn_sid} if spawn_sid else {}),
                 **({"spawn_ref": spawn_ref} if spawn_sid and spawn_ref else {}),
             })
@@ -2682,11 +2733,13 @@ class TurnCapture:
 
         target_turn = expected_turn
         target_started = expected_started
+        ping = False        # of a turn that is itself deferred it is not known
         if target_turn is None and not synthetic_reason and shared.has_pending_spool(self.folder) is False:
             snap = self._load_meta()
             if snap.get("pending_turn") is not None:
                 target_turn = int(snap["pending_turn"])
                 target_started = str(snap.get("pending_started") or "")
+                ping = bool(snap.get("pending_ping"))
 
         def _spool_close() -> bool:
             if not allow_spool:
@@ -2712,12 +2765,12 @@ class TurnCapture:
                 "expected_started": target_started,
             })
             self._last_turn_closed = True
-            return False
+            return ping
 
         if self._has_pending_spool():
             return _spool_close()
 
-        with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
+        with self._turn_end_lock() as held:
             if not held:
                 return _spool_close()
             if self._has_pending_spool():
@@ -3018,7 +3071,8 @@ class TurnCapture:
         if self._has_pending_spool():
             raise TimeoutError("older spooled capture events are still pending")
         meta = self._load_meta()
-        return self._close_turn_locked(
+        meta.update(self._pending_origin or {})
+        closed = self._close_turn_locked(
             meta, agent_text,
             close_if_missing=close_if_missing, continuation=continuation,
             codex_turn_id=codex_turn_id, transcript=transcript,
@@ -3029,6 +3083,9 @@ class TurnCapture:
             expected_started=expected_started,
             synthetic_reason=synthetic_reason,
         )
+        if closed is not None:      # meta.json is written
+            self._pending_origin = None
+        return closed
 
     def _close_turn_locked(self, meta: dict, agent_text: str, *, close_if_missing: bool,
                            continuation: bool = False, codex_turn_id: str | None = None,
@@ -4503,11 +4560,13 @@ class TurnCapture:
                     return
                 meta.update(updates)
                 _atomic_write_json(self.meta_path, meta)
-        except TimeoutError:
-            if prompt_hook:
-                self._pending_origin = dict(preview)
-                return
-            raise
+        except TimeoutError as exc:
+            # What this hook records next takes it along. Not the size of the chat: turns that
+            # wait may be written before it, and _apply_open_locked gives a new chat its own.
+            self._pending_origin = {key: value for key, value in preview.items() if key != "chat_bytes"}
+            self._told_helper = bool(preview.get("helper"))
+            if session_start:       # this hook records nothing more
+                self._lost("chat origin not kept", exc)
 
     @_with_meta_lock
     def tab_mark(self, *, new_start: bool = False) -> str:
@@ -4575,6 +4634,8 @@ class TurnCapture:
     def is_helper(self) -> bool:
         """This chat is a helper run (note_origin marked it): nothing in its
         messages acts."""
+        if self._told_helper:
+            return True
         try:
             return bool(json.loads(self.meta_path.read_text(encoding="utf-8")).get("helper"))
         except (OSError, ValueError, AttributeError):
@@ -4835,16 +4896,34 @@ class TurnCapture:
         """A message of only #usage commands, answered by the hook: the turn
         is recorded with the answer as the reply, and nothing else is told.
         While a turn is still open (interrupted, or the agent still working)
-        no turn is opened or closed: the exchange is written after it."""
+        no turn is opened or closed: the exchange is written after it. While
+        the chat's file is busy the exchange is spooled as one event."""
         commands = usage_only(user_text)
-        tool = self._defer_usage(commands)
-        if tool is None:
-            answer = str(self.open_turn(user_text, quiet=True, session_ref=session_ref).get("usage_answer") or "")
-            self.complete_turn(answer, close_if_missing=True)
+        self.drain_spool()
+        try:
+            if self._has_pending_spool():
+                raise TimeoutError("older spooled capture events are still pending")
+            tool = self._defer_usage(commands)
+            if tool is not None:
+                answer = self.usage_answer(commands, tool)
+                self._keep_deferred(user_text, answer, session_ref.strip())
+                return answer
+        except TimeoutError:
+            answer = self.usage_answer(commands, str(self._load_meta().get("tool") or ""))
+            self._spool_event("usage", {"commands": commands,
+                                        "exchange": self._usage_exchange(user_text, answer, session_ref.strip())})
             return answer
-        answer = self.usage_answer(commands, tool)
-        self._keep_deferred(user_text, answer, session_ref.strip())
+        opened = self.open_turn(user_text, quiet=True, session_ref=session_ref)
+        answer = str(opened.get("usage_answer") or "")
+        if opened.get("spooled"):
+            answer = self.usage_answer(commands, str(self._load_meta().get("tool") or ""))
+        self.complete_turn(answer, close_if_missing=True)
         return answer
+
+    @staticmethod
+    def _usage_exchange(user_text: str, answer: str, session_ref: str) -> dict[str, Any]:
+        return {"user": user_text, "answer": answer, "at": now_iso(),
+                "t": round(shared.now_epoch(), 3), "session_ref": session_ref}
 
     @_with_meta_lock
     def _defer_usage(self, commands: list[str]) -> str | None:
@@ -4855,20 +4934,25 @@ class TurnCapture:
         meta = self._load_meta()
         if meta.get("pending_turn") is None:
             return None
+        meta.update(self._pending_origin or {})
         _apply_usage(meta, commands)
         _atomic_write_json(self.meta_path, meta)
+        self._pending_origin = None
         return str(meta.get("tool") or "")
 
     @_with_meta_lock
     def _keep_deferred(self, user_text: str, answer: str, session_ref: str) -> None:
         meta = self._load_meta()
-        kept = [d for d in meta.get("usage_deferred") or [] if isinstance(d, dict)]
-        kept.append({"user": user_text, "answer": answer, "at": now_iso(),
-                     "t": round(shared.now_epoch(), 3), "session_ref": session_ref})
-        meta["usage_deferred"] = kept[-10:]
-        if meta.get("pending_turn") is None:
-            self._flush_deferred(meta)     # the turn closed meanwhile
+        self._add_usage(meta, self._usage_exchange(user_text, answer, session_ref))
         _atomic_write_json(self.meta_path, meta)
+
+    def _add_usage(self, meta: dict, exchange: dict[str, Any]) -> None:
+        """Queue an answered #usage behind the open turn, or write it when none
+        is open (the caller holds the lock and saves meta)."""
+        kept = [d for d in meta.get("usage_deferred") or [] if isinstance(d, dict)]
+        meta["usage_deferred"] = [*kept, exchange][-10:]
+        if meta.get("pending_turn") is None:
+            self._flush_deferred(meta)
 
     def usage_answer(self, commands: list[str], tool: str = "") -> str:
         """The hook's answer to #usage, #usage-on, #usage-off,

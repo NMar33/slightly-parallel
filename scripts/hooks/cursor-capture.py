@@ -170,10 +170,12 @@ def handle(payload: dict, data_root: Path, project: str) -> dict:
     if event == "stop":
         # A build that hands the reply here instead would still be recorded.
         text = first_text(payload, "text", "response", "last_assistant_message")
-        pending = cap.meta_path.exists() and cap._load_meta().get("pending_turn") is not None
+        # A prompt or a reply that waits for the chat's file is not in meta.json yet.
+        cap.drain_spool()
+        pending = cap._has_pending_spool() or cap.meta_path.exists() and cap._load_meta().get("pending_turn") is not None
         # Diagnostics in meta.json: which keys this build sends on stop, and
         # whether the turn had its reply (from the response event, or here).
-        cap.note_stop(sorted(str(k) for k in payload), found_text=bool(text) or not pending)
+        cap.beside("stop not noted", cap.note_stop, sorted(str(k) for k in payload), found_text=bool(text) or not pending)
         if pending:
             cap.complete_turn(text, close_if_missing=True)
         return NOTHING
@@ -217,7 +219,9 @@ def main() -> int:
         print(f"[slightly-parallel] capture failed: {type(exc).__name__}: {exc} — this turn was not recorded.",
               file=sys.stderr)
         if data_root.is_dir():  # the failure file never founds a data root either
-            record_failure(data_root, project or "?", agent, TOOL, f"{event}: {type(exc).__name__}: {exc}")
+            record_failure(data_root, project or "?", agent, TOOL, f"{event}: {type(exc).__name__}: {exc}",
+                           text=first_text(payload, "prompt", "text", "response", "message", "last_assistant_message")
+                           if project else "")      # a folder that is no project is none of ours
     answer(reply)
     return 0
 

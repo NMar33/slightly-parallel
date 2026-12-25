@@ -77,9 +77,11 @@ def test_hook_errors_of_the_last_day(tmp_path: Path) -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     st, claude = _setup(tmp_path)
-    mod.record_failure(st.data_root, "alpha", "cc-dddddddd", "claude-code", "Stop: OSError: disk full")
+    mod.record_failure(st.data_root, "alpha", "cc-dddddddd", "claude-code", "Stop: OSError: disk full", text="the lost answer")
     out = capturewatch.check(st, claude_root=claude)
     assert not out["ok"] and out["errors_n"] == 1 and "disk full" in out["errors"][0]["error"]
+    assert "the lost answer" not in json.dumps(out)
+    assert "the lost answer" in (st.data_root / ".capture" / "errors.jsonl").read_text(encoding="utf-8")
 
 
 def _rollout(root: Path, session: str, cwd: str, prompt_at: float) -> None:

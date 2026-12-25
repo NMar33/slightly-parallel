@@ -10,7 +10,7 @@ export interface Edit {
   body: Record<string, unknown>
 }
 
-export interface LaunchItem extends Reasoned {
+export interface LaunchItem extends Reasoned, Advised {
   id?: string
   key: string
   version?: number

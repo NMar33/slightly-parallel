@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from backend import termlib
-from backend.agentops import contract as c, mode, spawn_reconcile as reconcile
+from backend.agentops import contract as c, mode, spawn, spawn_reconcile as reconcile
 from backend.agentops.spawn_terminal import Unconfirmed
 from backend.agentops.store import Store
 from backend.terminal_hub import TerminalHub
@@ -191,6 +191,26 @@ def test_resume(setup, monkeypatch):  # noqa: F811
         e.run(**retry(item, "Sol"))
     assert exc.value.detail["code"] == "version_conflict"
     assert len(e.cli.briefs) == len(e.cli.opened) == len(e.records(c.Assignment)) == 1
+
+
+@pytest.mark.parametrize(("reason", "project", "told"), [
+    ("No confirmed SP identity", "app", True), ("No confirmed SP identity", "Sol", False),  # Sol: not its terminal now.
+    ("Codex asks whether to trust this folder or its hooks. Open the terminal, answer, then reconcile the launch", "app", False),
+    ("CLI stopped or failed", "app", False)])
+def test_a_launch_without_an_answer_says_to_look_at_its_terminal(setup, monkeypatch, reason, project, told):  # noqa: F811
+    from backend.agentops import snapshot
+
+    e = setup
+    item = failed(e).model_copy(update={"reason": reason})
+    linked(e, item, monkeypatch)["project"] = project
+    place, = e.records(c.Workspace)
+    actions, objects = {item.id: c.Actions(allowed=["reconcile"])}, [snapshot.wire(item), snapshot.wire(place)]
+    reconcile.terminals(e.root, e.cli.hub, place.project, [item], objects, actions)
+    step = {"next_step": "Open the existing terminal to check the CLI", "next_step_code": "open_existing_terminal_check"}
+    assert {k: v for k, v in objects[0].items() if k.startswith("next_step")} == (step if told else {})
+    assert objects[0]["reason"] == reason and ("open_terminal" in actions[item.id].allowed) == (project == "app")
+    answer = {k: v for k, v in spawn.item_result(item).items() if k.startswith("next_step")}
+    assert answer == (step if reason == "No confirmed SP identity" else {})
 
 
 def test_ended_then_retry(setup, monkeypatch):  # noqa: F811

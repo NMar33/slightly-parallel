@@ -124,6 +124,7 @@ def errors_since(data_root: Path, since: float) -> list[dict[str, Any]]:
                 continue  # valid JSON, not a record: a hand edit or a torn line
             at = _local(str(e.get("at") or ""))
             if at is not None and at >= since:
+                e.pop("text", None)     # a turn that is in no chat: it stays in the file, no page shows it
                 out.append({**e, "ts": at})
     return out
 

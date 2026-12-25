@@ -30,7 +30,7 @@ export function Intake({ member, seat, team, view, named }: Context & { seat: Se
 /** Whether a participant takes requests, how many it has, and the switch for it. */
 export function Availability({ member, team, view }: Context) {
   return <div className="flex flex-col gap-4 text-12">
-    <p>{label(member.availability)} · {t('Busy slots')} · {member.busy ?? t('Unknown')} / {member.capacity ?? '—'}</p>
+    <p>{member.availability && member.availability !== 'unknown' ? label(member.availability) : t('Whether it takes requests is unknown')} · {t('Busy slots')} · {member.busy ?? t('Unknown')} / {member.capacity ?? '—'}</p>
     {member.seat && view.permission(team.id, 'ops_graph').allowed && <Intake {...{ member, team, view }} seat={member.seat} />}
   </div>
 }

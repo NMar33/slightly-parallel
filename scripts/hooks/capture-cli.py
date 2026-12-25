@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture import TurnCapture, format_signals, record_failure, shared  # noqa: E402
+from capture import TurnCapture, format_signals, lost_text, record_failure, shared  # noqa: E402
 
 
 def _write_breadcrumb(data_root: str, project: str, agent_id: str, session: str, cwd: str, tool: str) -> None:
@@ -149,7 +149,8 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 — capture must never break the host tool
         # Kept for the dashboard's warning, like the other adapters' failures.
         record_failure(args.data_root, args.project, args.agent, args.tool or "cli",
-                       f"{args.phase}: {type(exc).__name__}: {exc}")
+                       f"{args.phase}: {type(exc).__name__}: {exc}",
+                       text=lost_text(args.text, args.agent_text))
         return 0
     return 0
 

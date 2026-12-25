@@ -8,6 +8,7 @@ afterAgentResponse and ``status`` + ``loop_count`` on stop.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import setup_commands
+from backend import hookshared, setup_commands
 from backend.integration_text import CURSOR_EVENTS
 from backend.routers import setup as setup_router
 from backend.server import create_app
@@ -118,6 +119,24 @@ def test_stop_closes_a_turn_whose_reply_never_came_as_a_gap(root: Path, project_
     _run(root, json.dumps(_event("stop", project_dir, text="Here.")), "--project", "my-app")
     chat = (folder / "chat.md").read_text(encoding="utf-8")
     assert "**User**: again?\n**Agent**: Here." in chat
+
+
+@pytest.mark.parametrize("busy", ["beforeSubmitPrompt", "afterAgentResponse"])
+def test_a_turn_is_whole_though_the_chat_file_was_busy(root: Path, project_dir: Path, busy: str) -> None:
+    """stop asks meta.json whether a turn is open, and what waits for that file is not in it yet."""
+    folder = root / "projects" / "my-app" / "chats" / _AGENT
+    _run(root, json.dumps(_event("beforeSubmitPrompt", project_dir, prompt="first?")), "--project", "my-app")
+    _run(root, json.dumps(_event("stop", project_dir, text="First.")), "--project", "my-app")
+    steps = [("beforeSubmitPrompt", {"prompt": "again?"}), ("afterAgentResponse", {"text": "Here."})]
+    for name, said in steps[:1] if busy == "beforeSubmitPrompt" else steps:
+        with hookshared.locked(folder / "meta.json", timeout_s=1.0) if name == busy else contextlib.nullcontext():
+            _run(root, json.dumps(_event(name, project_dir, **said)), "--project", "my-app")
+    assert len(hookshared.pending_spool_files(folder)) == 1
+    _run(root, json.dumps(_event("stop", project_dir, **({"text": "Here."} if busy == "beforeSubmitPrompt" else {}))),
+         "--project", "my-app")
+    assert "**User**: again?\n**Agent**: Here." in (folder / "chat.md").read_text(encoding="utf-8")
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    assert "pending_turn" not in meta and meta["last_stop"]["found_text"] is True
 
 
 def test_a_reply_with_no_turn_behind_it_is_dropped(root: Path, project_dir: Path) -> None:

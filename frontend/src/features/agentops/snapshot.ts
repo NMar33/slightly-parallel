@@ -113,7 +113,7 @@ export function projectView(data: Snapshot): ProjectView {
     return rows('Hub').filter(h => h.team_id === team).map(h => {
       const id = String(h.id)
       const failures = rows('Item').filter(i => i.hub_id === id && i.stage === 'failed' && !i.later_ready).map(i => ({
-        id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || reasonText(i) || word(i.error) || word(i.failure) || '—',
+        id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || [reasonText(i), nextStep(i)].filter(Boolean).join(' · ') || word(i.error) || word(i.failure) || '—',
       }))
       return {
         id, name: String(h.name), purpose: String(h.purpose), inbound: Array.isArray(h.inbound) ? h.inbound.map(String) : [], manager: word(h.manager_id),
