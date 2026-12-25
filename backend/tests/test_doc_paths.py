@@ -7,6 +7,8 @@ data root; writes took it as it was, so ``../../x`` in a row wrote outside.
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 import threading
 from pathlib import Path
 
@@ -39,7 +41,25 @@ def _point(csv: Path, eid: str, ref: str) -> None:
 
 
 def _outside(data_root: Path) -> list[Path]:
-    return [p for p in data_root.parent.parent.rglob("x*.md") if data_root not in p.parents]
+    """The x*.md files these tests' rows could have written outside the data
+    root: in the test's own folder, or straight in the one above it, where
+    ``../../`` ends. The folders beside the test's own are other tests'."""
+    own = data_root.parent
+    return [*(p for p in own.rglob("x*.md") if data_root not in p.parents), *own.parent.glob("x*.md")]
+
+
+def test_a_neighbours_file_is_not_taken_for_one_written_outside(data_root: Path) -> None:
+    shared = data_root.parent.parent
+    neighbour = Path(tempfile.mkdtemp(prefix="neighbour-", dir=shared))
+    escaped = shared / "x-escaped.md"
+    try:
+        (neighbour / "x-1.md").write_text("another test's file", encoding="utf-8")
+        assert _outside(data_root) == []
+        escaped.write_text("where ../../ ends", encoding="utf-8")
+        assert _outside(data_root) == [escaped]
+    finally:
+        shutil.rmtree(neighbour)
+        escaped.unlink(missing_ok=True)
 
 
 def test_a_task_row_pointing_outside_never_writes_there(client: TestClient, data_root: Path) -> None:

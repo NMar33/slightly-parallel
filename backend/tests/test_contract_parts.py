@@ -185,12 +185,12 @@ def test_every_md_takes_in_files_not_named_as_parts(tmp_path: Path) -> None:
     folder = tmp_path / "prompts" / "contract"
     named = [p.name for p in part_files(tmp_path)]
     assert [p.name for p in part_files(tmp_path, every_md=True)] == named
-    for name in ("notes.md", "30_low.md", "40-Big.md", "x-1.md", "50-other.txt"):
+    for name in ("notes.md", "30_low.md", "40-Big.md", "b-1.md", "50-other.txt"):
         (folder / name).write_text("---\nkey: odd\n---\n\nOdd.\n", encoding="utf-8")
     (folder / "60-folder.md").mkdir()       # named as a part, and not a file
     assert [p.name for p in part_files(tmp_path)] == [*named, "60-folder.md"]
     assert {p.name for p in part_files(tmp_path, every_md=True)} - set(named) == {
-        "notes.md", "30_low.md", "40-Big.md", "x-1.md", "60-folder.md"}
+        "notes.md", "30_low.md", "40-Big.md", "b-1.md", "60-folder.md"}
     assert [part.filename for part in load_parts(tmp_path)] == named
     assert read_parts(tmp_path) == [(name, (folder / name).read_bytes()) for name in named]
     assert part_files(tmp_path / "nowhere") == read_parts(tmp_path / "nowhere", every_md=True) == []

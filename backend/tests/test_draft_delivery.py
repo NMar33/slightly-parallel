@@ -343,7 +343,7 @@ def test_a_draft_read_whole_is_never_cut_to_the_screen_in_the_same_round(tmp_pat
     app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": True, "agent.draft_force_minutes": 1})
     field = editor_field(agent, when)
     whole = "\n".join(f"row {n}" for n in range(200)) + "\n"
-    field.source.write_text(whole, encoding="utf-8")
+    field.source.write_bytes(whole.encode())
     cleared = []
     monkeypatch.setattr(draftdelivery, "observe_editor", lambda *_a: True)
     monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a: (field.folder, field.token))
@@ -351,7 +351,7 @@ def test_a_draft_read_whole_is_never_cut_to_the_screen_in_the_same_round(tmp_pat
     monkeypatch.setattr(msgdeliver, "_clear_composer_force", lambda *_a: cleared.append(1) or field.pane)
     monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *a, **_k: cleared.append(a[3]) or False)
     assert msgdeliver._move_draft(tmp_path, SID, agent) == (None, None)
-    assert field.codes() and field.source.read_text(encoding="utf-8") == whole
+    assert field.codes() and field.source.read_bytes() == whole.encode()
     assert cleared == [] and draftdelivery.recoveries(tmp_path) == []
     # A draft that stands still is told to be stuck, one the operator goes on with is not.
     stuck = stall.draft_stuck_for(tmp_path, SID)
