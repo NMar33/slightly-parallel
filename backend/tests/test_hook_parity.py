@@ -18,6 +18,7 @@ from backend import app_settings, sessions, standuplib
 from backend.entities import ENTITIES
 from backend.integration_text import CLAUDE_EVENTS, CODEX_EVENTS, CURSOR_EVENTS
 from backend.task_refs import task_ids
+from tests.test_hook_python import imported_modules, named_modules
 
 _REPO = Path(__file__).resolve().parents[2]
 _HOOKS = _REPO / "scripts" / "hooks"
@@ -245,7 +246,6 @@ def test_the_shared_module_needs_nothing_but_python() -> None:
     chat folder's path is built; membership_fold, the one reading of an
     agent's projects)."""
     import ast
-    import re
     import subprocess
 
     # Discover path loads in every hook and the standalone bootstrap scripts
@@ -257,11 +257,8 @@ def test_the_shared_module_needs_nothing_but_python() -> None:
         for name in ("ci/server_address.py", "fresh_user/common.py", "fresh_user/core_mcp.py")
     ]
     hooks = sorted(_HOOKS.rglob("*.py"))
-    loaded = set()
-    for script in [*hooks, *bootstrap]:
-        text = script.read_text(encoding="utf-8")
-        loaded |= set(re.findall(r'_backend_module\("([a-z_]+)"\)', text))
-        loaded |= set(re.findall(r'"backend" / "backend" / "([a-z_]+)\.py"', text))
+    loaded = {path.stem for script in [*hooks, *bootstrap]
+              for path in named_modules(ast.parse(script.read_text(encoding="utf-8")))}
     assert {"hookshared", "chatstore", "membership_fold", "mcp_args"} <= loaded, loaded
     for name in sorted(loaded):
         path = repo / "backend" / "backend" / f"{name}.py"
@@ -284,17 +281,8 @@ def test_the_shared_module_needs_nothing_but_python() -> None:
     # Hooks also import package modules inside event handlers. Walk the
     # full syntax tree so imports in functions are included, then let Python
     # load the transitive runtime dependencies with site-packages disabled.
-    packaged = set()
-    for hook in hooks:
-        for node in ast.walk(ast.parse(hook.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                packaged.update(alias.name for alias in node.names if alias.name.startswith("backend."))
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module == "backend":
-                    packaged.update(f"backend.{alias.name}" for alias in node.names)
-                elif node.module.startswith("backend."):
-                    packaged.add(node.module)
-    assert "backend.agent_roles" in packaged
+    packaged = imported_modules()
+    assert {"backend.agent_roles", "backend.agentops.message_gate"} <= packaged
     code = "import importlib, sys; sys.path.insert(0, sys.argv[1]); importlib.import_module(sys.argv[2])"
     for name in sorted(packaged):
         got = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(repo / "backend"), name],

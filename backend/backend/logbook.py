@@ -135,8 +135,8 @@ class RingHandler(logging.Handler):
         with self._lock_:
             rows = list(self.records)
         # An unknown level name counts as 0: getLevelName answers it with a string.
-        levels = logging.getLevelNamesMapping()
-        out = [r for r in rows if levels.get(str(r["level"]), 0) >= floor]
+        levels = {name: logging.getLevelName(name) for name in {str(r["level"]) for r in rows}}
+        out = [r for r in rows if (at if isinstance(at := levels[str(r["level"])], int) else 0) >= floor]
         return out[-limit:]
 
     def snapshot(self) -> list[dict[str, Any]]:

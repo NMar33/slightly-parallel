@@ -44,7 +44,7 @@ def _row_time(row: dict) -> str | None:
         return None
     text = raw.strip()
     try:
-        datetime.fromisoformat(text.replace("Z", "+00:00"))
+        shared.parse_iso_z(text)
     except ValueError:
         return None
     return text

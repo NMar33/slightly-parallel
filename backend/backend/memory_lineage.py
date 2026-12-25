@@ -1049,7 +1049,7 @@ def iso_to_epoch_ns(raw_at: Any) -> int:
     if not s:
         return 0
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        dt = hookshared.parse_iso_z(s)
     except ValueError:
         return 0
     return int(dt.timestamp() * 1_000_000_000)

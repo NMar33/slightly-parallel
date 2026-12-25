@@ -10,12 +10,15 @@ sees. Each is one thing now, and each line below is the proof.
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import file_safety, frontmatter, limits
+from backend import file_safety, frontmatter, hookshared, limits, membership_fold, turntimes
 from backend.server import create_app
 
 
@@ -383,3 +386,25 @@ def test_a_slightly_parallel_date_is_read_in_one_place() -> None:
     assert date_utils.iso_of("2609-21") == "2026-09-21"
     assert date_utils.day_before("2609-01") == "2608-31"
     assert date_utils.day_of("not a day") == "" and date_utils.iso_of("") == ""
+
+
+# ---------------------------------------------------------------------------
+# A time that ends in Z
+# ---------------------------------------------------------------------------
+
+
+def test_a_time_that_ends_in_z_is_read_in_one_place() -> None:
+    """``hookshared.parse_iso_z``. Two files stand alone where a hook loads them
+    and have the same line of their own; what they read is the same moment."""
+    repo = Path(__file__).resolve().parents[2]
+    files = [*(repo / "backend" / "backend").rglob("*.py"), *(repo / "scripts" / "hooks").glob("*.py")]
+    own = Counter(path.name for path in files
+                  for _ in re.finditer(r"""\.replace\(\s*["']Z["'],\s*["']\+00:00["']""", path.read_text(encoding="utf-8")))
+    assert own == {"hookshared.py": 1, "membership_fold.py": 1, "turntimes.py": 1}
+    for said in ("2026-12-26T05:08:30Z", "2026-12-26T05:08:30.125Z", "2026-12-26T05:08:30+11:00", "2026-12-26T05:08:30",
+                 "2026-12-26T05:08:30.5Z", "2026-12-26T05:08:30.12Z", "2026-12-26T05:08:30.1250004Z", "2026-12-26T05:08:30.123456789Z"):
+        moment = hookshared.parse_iso_z(said).timestamp()
+        assert membership_fold._when(said).timestamp() == turntimes._parse(said).timestamp() == moment
+    assert hookshared.parse_iso_z("2026-12-26T05:08:30Z") == datetime(2026, 12, 26, 5, 8, 30, tzinfo=timezone.utc)
+    with pytest.raises(ValueError):
+        hookshared.parse_iso_z("no time")

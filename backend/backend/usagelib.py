@@ -294,7 +294,7 @@ def _moment(value: Any) -> datetime | None:
         except (OverflowError, OSError, ValueError):
             return None
     try:
-        d = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        d = hookshared.parse_iso_z(str(value).strip())
     except ValueError:
         return None
     try:

@@ -40,7 +40,7 @@ from typing import Any, Iterator
 from . import chatstore
 from .csvio import read_rows
 from .db import ViewStore
-from .hookshared import codex_home, is_claude_transcript_prompt, prompt_record, session_key, tool_wrote
+from .hookshared import codex_home, is_claude_transcript_prompt, parse_iso_z, prompt_record, session_key, tool_wrote
 
 ERRORS = Path(".capture") / "errors.jsonl"
 IGNORED = Path(".capture") / "ignored.json"
@@ -57,7 +57,7 @@ def folder_slug(path: str) -> str:
 
 def _utc(ts: str) -> float | None:
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        return parse_iso_z(ts).timestamp()
     except (ValueError, AttributeError):
         return None
 

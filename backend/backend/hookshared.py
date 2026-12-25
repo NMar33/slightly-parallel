@@ -931,10 +931,18 @@ def yymm_dd(d: datetime) -> str:
     return f"{d.year % 100:02d}{d.month:02d}-{d.day:02d}"
 
 
+def parse_iso_z(text: str) -> datetime:
+    """An ISO time that may end in ``Z``, which Python 3.9 of the hooks does not
+    read by itself. ValueError when it is none; naive when it names no zone.
+    3.9 reads a fraction of a second of three or six digits only: Claude Code,
+    Codex and Antigravity write three (69 000 times of theirs, 26 December)."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
 def local_iso(ts: Any) -> str:
     """A transcript's timestamp as local, naive ``YYYY-MM-DDTHH:MM:SS`` ("" if it is none)."""
     try:
-        d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        d = parse_iso_z(str(ts))
     except ValueError:
         return ""
     if d.tzinfo is not None:
@@ -3402,7 +3410,7 @@ def epoch_of(ts: Any) -> float | None:
     if not isinstance(ts, str) or not ts:
         return None
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        return parse_iso_z(ts).timestamp()
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -3413,7 +3421,7 @@ def _fixed_now() -> datetime | None:
     if not fixed:
         return None
     try:
-        return datetime.fromisoformat(fixed.replace("Z", "+00:00"))
+        return parse_iso_z(fixed)
     except ValueError:
         return None
 

@@ -21,6 +21,8 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Optional, Union
 
+from .hookshared import parse_iso_z
+
 __all__ = [
     "parse_yymm_dd",
     "day_of",
@@ -357,7 +359,7 @@ def as_local(value: Union[str, datetime, None]) -> Optional[datetime]:
         d = value
     else:
         try:
-            d = datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
+            d = parse_iso_z(str(value or "").strip())
         except ValueError:
             return None
     return d.astimezone().replace(tzinfo=None) if d.tzinfo is not None else d

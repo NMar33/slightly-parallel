@@ -31,7 +31,6 @@ import re
 import threading
 import time
 from collections import Counter
-from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -40,6 +39,7 @@ from .date_utils import format_yymm_dd
 from .db import ViewStore
 from .docs_md import read_detail
 from .entities import ENTITIES
+from .hookshared import parse_iso_z
 from . import chatstore, repomap
 from .viewrows import rows_or_empty
 
@@ -115,7 +115,7 @@ _build_lock = threading.Lock()
 def _day(iso: str) -> str:
     """'2026-08-20T21:04:27' → '2608-20', the shape every other row uses."""
     try:
-        return format_yymm_dd(datetime.fromisoformat(iso.replace("Z", "+00:00")).date())
+        return format_yymm_dd(parse_iso_z(iso).date())
     except (ValueError, TypeError):
         return ""
 

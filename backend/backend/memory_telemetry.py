@@ -187,7 +187,7 @@ def _parse_ts_epoch(raw_ts: Any, fallback_epoch: Any = None) -> float | None:
     if not s:
         return None
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        return hookshared.parse_iso_z(s).timestamp()
     except ValueError:
         return None
 

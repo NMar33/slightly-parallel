@@ -5363,7 +5363,7 @@ def _parse_stamp(raw: str | None) -> tuple[str, datetime | None, float | None]:
     if not raw or not isinstance(raw, str) or not raw.strip():
         return "", None, None
     try:
-        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        dt = shared.parse_iso_z(raw.strip())
     except ValueError:
         return "", None, None
     epoch = dt.timestamp()
@@ -5377,7 +5377,7 @@ def _epoch(iso: str | None) -> float:
         return 0.0
     text = str(iso).strip()
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        return shared.parse_iso_z(text).timestamp()
     except ValueError:
         try:
             return datetime.fromisoformat(text[:19]).timestamp()

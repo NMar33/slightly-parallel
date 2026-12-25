@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import os
 import shutil
 import sqlite3
+import sys
 import threading
 from collections.abc import Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 
 NAME = "sp.sqlite"
 RESTORE_LOCK = ".message-restore.lock"
@@ -232,23 +235,118 @@ def restoring(root):
 
 
 
+#: SQLite's result codes, with its own words for each: Python names the codes,
+#: and tells the one of an error, from 3.11 on, and a hook may run under 3.9.
+_BUSY, _LOCKED, _READONLY, _IOERR, _CORRUPT, _FULL, _CANTOPEN, _NOTADB = 5, 6, 8, 10, 11, 13, 14, 26
+_WORDS = {
+    "database is locked": _BUSY, "database table is locked": _LOCKED, "attempt to write a readonly database": _READONLY,
+    "disk i/o error": _IOERR, "database disk image is malformed": _CORRUPT, "database or disk is full": _FULL,
+    "unable to open database file": _CANTOPEN, "file is not a database": _NOTADB,
+    "malformed database schema": _CORRUPT, "database schema is locked": _LOCKED, "unable to close due to": _BUSY,
+}
+
+
+def _code_of(exc: sqlite3.Error) -> int:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 255
+    said = str(exc).lower()
+    return next((code for words, code in _WORDS.items() if said.startswith(words)), 0)
+
+
+@functools.lru_cache(maxsize=None)
+def shared_files() -> Any:
+    """hookshared, for a base that a hook loaded by path: once per process,
+    and the one msgledger uses."""
+    try:
+        from . import hookshared
+        return hookshared
+    except ImportError:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sp_hookshared_for_base", Path(__file__).with_name("hookshared.py"))
+        assert spec is not None and spec.loader is not None
+        found = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(found)
+        return found
+
+
+@contextmanager
+def restore_lock(root: Path, timeout: float | None, exclusive: bool = False) -> Iterator[None]:
+    """Readers together, or a backup restore alone (``exclusive``).
+
+    A reader passes the gate, takes the lock and lets the gate go. A restore
+    takes the gate first, so that no new reader enters and starves it, then
+    waits for the readers inside. A thread that is inside already goes on: at
+    the gate it would wait for the restore that waits for it, or for itself.
+    """
+    files, key = shared_files(), os.path.realpath(root)
+    inside = _local.__dict__.setdefault("inside", [])
+    if key in inside and not exclusive:
+        yield
+        return
+    alone = exclusive or files.fcntl is None
+    with ExitStack() as held, ExitStack() as gate:
+        if files.fcntl is not None:     # Windows has only locks for one: the lock alone, for each in turn
+            _, passed = gate.enter_context(files.lock_file(root / RESTORE_GATE_LOCK, timeout_s=timeout, shared=not alone))
+            if not passed:
+                raise LedgerBusy("the message ledger is busy")
+        _, taken = held.enter_context(files.lock_file(root / RESTORE_LOCK, timeout_s=timeout, shared=not alone))
+        if not taken:
+            raise LedgerBusy("the message ledger is busy")
+        if not exclusive:
+            gate.close()
+        inside.append(key)
+        held.callback(inside.remove, key)
+        yield
+
+
+@contextmanager
+def _opened(path: Path, write: bool, timeout: float) -> Iterator[sqlite3.Connection]:
+    """The base, to write or only to read. The SQLite of macOS, which the
+    system's own Python uses, does not read a base in WAL mode that no other
+    program has open unless it may write: there it may, and is told not to.
+    Files then come and go beside the base, which a restore must not meet."""
+    uri = path.resolve().as_uri()
+    if write or sys.platform != "darwin":
+        with closing(sqlite3.connect(uri + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=timeout)) as db:
+            yield db
+        return
+    with closing(sqlite3.connect(uri + "?mode=ro", uri=True, timeout=timeout)) as db:
+        try:
+            db.execute("PRAGMA schema_version").fetchone()
+            readable = True
+        except sqlite3.OperationalError as exc:
+            if _code_of(exc) not in (_CANTOPEN, _READONLY):
+                raise
+            readable = False
+        if readable:
+            yield db
+            return
+    # Without the lock's file nothing restores here yet, and a new one would
+    # tell the hooks that a restore is over. A folder closed to writes has none.
+    lockable = (path.parent / RESTORE_LOCK).exists() and os.access(path.parent, os.W_OK)
+    with (restore_lock(path.parent, timeout) if lockable else nullcontext(),
+          closing(sqlite3.connect(uri + "?mode=rw", uri=True, timeout=timeout)) as db):
+        db.execute("PRAGMA query_only=ON")
+        yield db
+
+
 @contextmanager
 def connection(root, *, write=False, timeout: float = LOCK_TIMEOUT_S):
     path = Path(root) / NAME
-    uri = path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro")
     try:
-        with access(), closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db, db:
+        with access(), _opened(path, write, timeout) as db, db:
             db.row_factory = sqlite3.Row
             if write:
                 db.execute("BEGIN IMMEDIATE")
             yield db
     except sqlite3.DatabaseError as exc:
-        code = getattr(exc, "sqlite_errorcode", 0) & 255
-        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        code = _code_of(exc)
+        if code in (_BUSY, _LOCKED):
             raise LedgerBusy("the message ledger is busy") from exc
-        if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        if code in (_CORRUPT, _NOTADB):
             raise LedgerDamaged(f"{NAME} is damaged. Restore it from a backup.") from exc
-        if code in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_FULL):
+        if code in (_IOERR, _CANTOPEN, _READONLY, _FULL):
             raise LedgerReadUnavailable(f"{NAME} cannot be accessed. Try again.") from exc
         raise
 

@@ -118,7 +118,8 @@ def _when(at: Any) -> datetime | None:
         moment = at
     else:
         try:
-            moment = datetime.fromisoformat(str(at or "").strip())
+            # A copy of hookshared.parse_iso_z, held equal by test_one_of_each.py.
+            moment = datetime.fromisoformat(str(at or "").strip().replace("Z", "+00:00"))
         except ValueError:
             return None
     return moment if moment.tzinfo else moment.astimezone()

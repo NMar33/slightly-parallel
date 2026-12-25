@@ -54,14 +54,11 @@ try:
     from . import hookshared as _shared, messagedb
 except ImportError:  # loaded by path (the capture hook): no package
     import importlib.util as _ilu
-    _spec = _ilu.spec_from_file_location("sp_hookshared_for_msgledger", Path(__file__).resolve().parent / "hookshared.py")
-    _shared = _ilu.module_from_spec(_spec)  # type: ignore[arg-type]
-    _spec.loader.exec_module(_shared)  # type: ignore[union-attr]
-
     _dbspec = _ilu.spec_from_file_location("sp_messagedb", Path(__file__).with_name("messagedb.py"))
     assert _dbspec is not None and _dbspec.loader is not None
     messagedb = _ilu.module_from_spec(_dbspec)
     _dbspec.loader.exec_module(messagedb)
+    _shared = messagedb.shared_files()
 
 log = logging.getLogger(__name__)
 
@@ -662,42 +659,9 @@ def wake_text(row: dict[str, str], root: Any = None) -> str:
     return f"{marker(row['from_agent'], row['id'], name)} {_WAKE_INSTRUCTION}"
 
 
-@contextmanager
 def hook_restore_lock(root, *, timeout, exclusive: bool = False):
-    """Coordinate hook observations against backup restore without starving restore.
-
-    Hooks take a shared lock on the gate lock, immediately take a shared lock
-    on ``.message-restore.lock``, then release the gate lock so concurrent
-    hooks run in parallel. Backup restore takes an exclusive lock on the gate
-    first (blocking new hooks from entering) and then an exclusive lock on
-    ``.message-restore.lock`` (waiting only for already-in-flight hooks).
-    """
-    gate = Path(root) / messagedb.RESTORE_GATE_LOCK
-    lock = Path(root) / messagedb.RESTORE_LOCK
-    if _shared.fcntl is None:
-        # Windows msvcrt has only exclusive byte locks: serialize directly on RESTORE_LOCK.
-        with _shared.lock_file(lock, timeout_s=timeout, shared=False) as (_, held):
-            if not held:
-                raise LedgerBusy("the message ledger is busy")
-            yield
-        return
-    if exclusive:
-        with _shared.lock_file(gate, timeout_s=timeout, shared=False) as (_, g_held):
-            if not g_held:
-                raise LedgerBusy("the message ledger is busy")
-            with _shared.lock_file(lock, timeout_s=timeout, shared=False) as (_, held):
-                if not held:
-                    raise LedgerBusy("the message ledger is busy")
-                yield
-        return
-    with contextlib.ExitStack() as stack:
-        with _shared.lock_file(gate, timeout_s=timeout, shared=True) as (_, g_held):
-            if not g_held:
-                raise LedgerBusy("the message ledger is busy")
-            _, held = stack.enter_context(_shared.lock_file(lock, timeout_s=timeout, shared=True))
-        if not held:
-            raise LedgerBusy("the message ledger is busy")
-        yield
+    """Hook observations against a backup restore: see messagedb.restore_lock."""
+    return messagedb.restore_lock(Path(root), timeout, exclusive)
 
 
 @contextmanager

@@ -52,6 +52,7 @@ ACTIVE_GAP_SEC = 20 * 60
 
 def _parse(ts: Any) -> datetime | None:
     try:
+        # A copy of hookshared.parse_iso_z, held equal by test_one_of_each.py.
         d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
     except ValueError:
         return None
