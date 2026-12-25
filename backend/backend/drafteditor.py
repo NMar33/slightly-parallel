@@ -78,9 +78,6 @@ def handoff(folder: Path, path: Path, launch_token: str) -> int:
     # in place of the draft after any other code, Codex trims it after 0.
     declined = 0 if request.get("declined") == 0 else 1
     mode = request.get("operation")
-    if mode == "verify_keep":
-        # A server started before "declined" existed says it so. To be removed in the release after this one.
-        mode, declined = "verify", 0
     if time.monotonic() >= expiry:
         return declined
     try:

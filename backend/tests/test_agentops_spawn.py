@@ -316,7 +316,44 @@ def test_executable_returns_after_update(setup, monkeypatch):
     assert retry(missing, "Nova") == ready and len(e.cli.opened) == 1
 
 
-def test_a_launch_without_its_cli_can_take_another(setup, monkeypatch):
+def test_a_page_never_searches_the_path_itself(monkeypatch):
+    """On Windows a search is some 3000 file calls, and beside a busy server each waits a turn."""
+    import threading
+
+    from backend.agentops import spawn_terminal
+
+    searched, go = [], threading.Event()
+
+    def launchable(cli):
+        searched.append(threading.get_ident())
+        assert go.wait(5)
+        return cli in here
+
+    here, now = {"codex"}, [1000.0]
+    monkeypatch.setattr(spawn_terminal, "_found", spawn_terminal.Found())
+    monkeypatch.setattr(spawn_terminal, "launchable", launchable)
+    monkeypatch.setattr(spawn_terminal.time, "monotonic", lambda: now[0])
+
+    def settled():
+        go.set()
+        spawn_terminal._found.searching.join(5)
+        go.clear()
+
+    assert spawn_terminal.clis() == list(termlib.TOOL_EXECUTABLE)  # Not known yet: a launch looks for itself.
+    assert spawn_terminal.clis() == list(termlib.TOOL_EXECUTABLE)  # And one search at a time.
+    settled()
+    assert spawn_terminal.clis() == ["codex"] and len(searched) == 4
+    here.add("claude-code")
+    now[0] += 61
+    assert spawn_terminal.clis() == ["codex"]  # The minute is over: the page still does not wait.
+    settled()
+    assert spawn_terminal.clis() == ["claude-code", "codex"]
+    assert threading.get_ident() not in searched and len(searched) == 8
+
+
+@pytest.mark.parametrize("absent", ["cursor", "opencode"])  # Unknown, and known but not on this computer.
+def test_a_launch_without_its_cli_can_take_another(setup, monkeypatch, absent):
+    """The form may offer an absent one for the first seconds of the server. The launch itself refuses it."""
     from backend.agentops import spawn_terminal
 
     e = setup
@@ -325,8 +362,8 @@ def test_a_launch_without_its_cli_can_take_another(setup, monkeypatch):
     program = e.repo / ("codex.exe" if os.name == "nt" else "codex")
     program.write_bytes(b"Vega")
     program.chmod(0o700)
-    assert spawn_terminal.clis() == ["codex"]
-    e.spec["cli"] = "cursor"
+    assert list(filter(spawn_terminal.launchable, termlib.TOOL_EXECUTABLE)) == ["codex"]
+    e.spec["cli"] = absent
     failed = e.run()
     assert failed["reason_code"] == "cli_unavailable" and failed["retry"]
 

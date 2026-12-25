@@ -116,6 +116,41 @@ def _timed_hook(main, tool: str):
             print(f"[slightly-parallel] ultra-log hook timing could not be written: {exc}", file=sys.stderr)
 
 
+def _plain(value: Any) -> Any:
+    """What JSON has no form for, in the form its reader takes. Not ``str`` of
+    anything else: the reader would take that text for the value itself."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    raise TypeError(type(value).__name__)
+
+
+def _spool_text(head: dict, payload: dict) -> tuple[str, dict[str, Exception]]:
+    """The JSON of a deferred turn event, whatever its payload holds, and what
+    had to be left out: one bad value must not cost the turn's text."""
+    kept: dict[str, Any] = {}
+    left_out: dict[str, Exception] = {}
+    for key, value in payload.items():
+        try:
+            kept[key] = json.loads(json.dumps(value, default=_plain, allow_nan=False))
+        except Exception as exc:  # noqa: BLE001 — any value, any failure
+            # Its kind only: the text of the failure may hold the value, or fail itself.
+            left_out[key] = TypeError(f"{type(exc).__name__} in {type(value).__name__}")
+    return json.dumps({**head, "payload": kept}, ensure_ascii=False), left_out
+
+
+def _spooled_times(values: Any) -> list[datetime] | None:
+    """The activity times of a deferred event, as the hook had them. None: it
+    had none, and they are read from the transcript."""
+    if not isinstance(values, list):
+        return None
+    try:
+        return [datetime.fromisoformat(value) for value in values]
+    except (TypeError, ValueError):
+        return None
+
+
 def record_failure(data_root: str | Path, project: str, agent: str, tool: str, error: str, *, gap: bool = False) -> None:
     """Keep a hook's failure where the dashboard reads it (backend
     capturewatch.py): <data root>/.capture/errors.jsonl, one line each, the
@@ -137,7 +172,7 @@ def record_failure(data_root: str | Path, project: str, agent: str, tool: str, e
                     continue
                 if isinstance(old, dict) and all(old.get(k) == v for k, v in row.items() if k != "at"):
                     return
-        with open(path, "a", encoding="utf-8") as fh:
+        with open(path, "a", encoding="utf-8", errors="replace") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
             if gap:
                 fh.flush()
@@ -1019,6 +1054,10 @@ class TurnCapture:
         # caller then keeps its read positions, so the next one reads again).
         self.usage_failed = False
         self._last_closed_markup: tuple[int, str, str, bool, bool, bool] | None = None
+        self._drained = 0
+        self._replaying: Path | None = None     # the spooled event drain_spool is at
+        self._replaying_kind = ""               # and its kind, "" while it is not read
+        self._after_aside = False               # a prompt before it was set aside, or what may be one
         self._last_restore_mode: str = ""
         self._guide_pending = False
         self._carry_ack: tuple[list[dict], dict] | None = None
@@ -1091,8 +1130,12 @@ class TurnCapture:
     def _lost(self, what: str, exc: BaseException) -> None:
         """A part of the turn not kept: the turn goes on, and the failure
         lands where the dashboard reads hook errors."""
+        try:
+            said = str(exc)
+        except Exception:  # noqa: BLE001 — its text is made by what failed
+            said = "no text"
         record_failure(self.data_root, self.project, self.agent_name, "capture",
-                       f"{what}: {type(exc).__name__}: {exc}")
+                       f"{what}: {type(exc).__name__}: {said}")
 
     # -- meta ---------------------------------------------------------------
 
@@ -1508,18 +1551,20 @@ class TurnCapture:
             stamp_ns = max(time.time_ns(), last_ns + 1)
             nonce = secrets.token_hex(6)
             event_id = f"ev_{stamp_ns:020d}_{nonce}"
-            record = {"v": 1, "kind": kind, "key": event_id, "at": now_iso(), "payload": payload}
+            text, left_out = _spool_text({"v": 1, "kind": kind, "key": event_id, "at": now_iso()}, payload)
             final = spool_dir / f"{stamp_ns:020d}-{nonce}.json"
             fd, tmp = tempfile.mkstemp(dir=spool_dir, suffix=".tmp")
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(record, fh, ensure_ascii=False)
+                with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+                    fh.write(text)
                     fh.flush()
                     os.fsync(fh.fileno())
                 _replace(tmp, final)
                 shared.sync_directory(spool_dir)
             finally:
                 Path(tmp).unlink(missing_ok=True)
+            for name, exc in left_out.items():
+                self._lost(f"deferred turn {kind} kept without {name}", exc)
             return final
 
     def _journal_has_event(self, name: str, spool_key: str | None) -> bool:
@@ -1652,6 +1697,37 @@ class TurnCapture:
         return "", None, prompt
 
     def drain_spool(self) -> int:
+        """Replay the spooled turn starts and ends: how many are recorded.
+
+        One that cannot be replayed never holds the chat: it is kept beside
+        them as ``.unreadable-<time>``, with its text, and the next ones go on.
+        """
+        self._drained, self._after_aside = 0, False
+        while True:
+            self._replaying = None
+            try:
+                self._replay_spool()
+                return self._drained
+            except OSError as exc:      # the disk or a busy file, not the event: it is tried again
+                self._lost("spooled capture replay interrupted", exc)
+                return self._drained
+            except Exception as exc:  # noqa: BLE001 — whatever is wrong with one event
+                bad = self._replaying
+                if bad is None:
+                    raise
+                # Named as file_safety._set_aside names one. No two events have the same name (_spool_event).
+                kept = bad.with_name(f"{bad.name}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}")
+                try:
+                    _replace(bad, kept)
+                except FileNotFoundError:
+                    continue        # another hook had the same trouble with it
+                except OSError as busy:
+                    self._lost(f"deferred turn {bad.name} cannot be replayed or set aside", busy)
+                    return self._drained
+                self._after_aside = self._after_aside or self._replaying_kind in ("", "open")
+                self._lost(f"deferred turn not replayed in full, kept in {kept}", exc)
+
+    def _replay_spool(self) -> None:
         """Replay spooled turn starts and ends in strict FIFO order, idempotently.
 
         Uses the global lock order (``capture-stamps.lock`` outer,
@@ -1664,32 +1740,33 @@ class TurnCapture:
             files = shared.pending_spool_files(self.folder)
         except OSError as exc:
             self._lost("spooled capture directory unreadable", exc)
-            return 0
+            return
         if not files:
-            return 0
-        drained = 0
+            return
         with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
             if not held:
-                return 0
+                return
             try:
                 files = shared.pending_spool_files(self.folder)
             except OSError as exc:
                 self._lost("spooled capture directory unreadable", exc)
-                return 0
+                return
             for path in files:
+                self._replaying, self._replaying_kind = path, ""
                 try:
                     record = json.loads(path.read_text(encoding="utf-8"))
                 except FileNotFoundError:
                     continue
-                except (OSError, ValueError) as exc:
+                except OSError as exc:
                     self._lost("spooled capture event unreadable", exc)
                     break
                 if not isinstance(record, dict):
-                    self._lost("spooled capture event invalid", ValueError("not a JSON object"))
-                    break
-                kind = str(record.get("kind") or "")
+                    raise ValueError("not a JSON object")
+                kind = self._replaying_kind = str(record.get("kind") or "")
                 key = str(record.get("key") or path.stem)
-                payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+                payload = record.get("payload")
+                if not isinstance(payload, dict):
+                    raise ValueError("no payload")
                 finishing_state: dict[str, Any] | None = None
                 try:
                     with self._meta_lock():
@@ -1727,6 +1804,10 @@ class TurnCapture:
                                         spool_key=key,
                                     )
                             elif kind == "close":
+                                if self._after_aside:
+                                    # Its prompt may be the one set aside: the answer would go
+                                    # to the turn before, or nowhere.
+                                    raise ValueError("the event before it is not in the chat")
                                 self._last_closed_markup = None
                                 closed = self._close_turn_locked(
                                     meta,
@@ -1754,8 +1835,7 @@ class TurnCapture:
                                     self._remember_spool_key(meta, key)
                                     _atomic_write_json(self.meta_path, meta)
                             else:
-                                self._lost("spooled capture event unknown kind", ValueError(kind))
-                                break
+                                raise ValueError(f"unknown kind {kind!r}")
                 except (OSError, TimeoutError) as exc:
                     if isinstance(exc, OSError):
                         self._lost("spooled capture event meta write failed", exc)
@@ -1801,7 +1881,7 @@ class TurnCapture:
                             closed_tuple,
                             transcript=payload.get("transcript"),
                             times=payload.get("times"),
-                            points=payload.get("points"),
+                            points=_spooled_times(payload.get("points")),
                             touched=payload.get("touched"),
                             committed=payload.get("committed"),
                             commit_calls=payload.get("commit_calls"),
@@ -1828,8 +1908,8 @@ class TurnCapture:
                         self._lost("spooled turn finalization deferred", exc)
                         break
                 path.unlink(missing_ok=True)
-                drained += 1
-        return drained
+                self._after_aside = False
+                self._drained += 1
 
     def close_open_turn(
         self,

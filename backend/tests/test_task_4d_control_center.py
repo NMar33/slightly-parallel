@@ -2549,6 +2549,7 @@ def tagged_chats(tmp_path: Path) -> Any:
         store.rebuild()
         store.command_tag_cache.clear()
         store.command_tags_known = False
+        store.chat_sessions.clear()
         yield client, store, root, think, queued
 
 
@@ -2849,6 +2850,604 @@ def test_an_older_think_found_late_does_not_undo_the_newer_one(
     assert bool(_row_of(root, task)["think_at"]) is stays_on
     late = [r["result"] for r in read_rows(root / thinklib.THINK_CSV) if r["agent_id"] == "cc-older"]
     assert late == ["skipped_older"]
+
+
+def _capture_order(root: Path, agent: str, order: int) -> None:
+    """The place in the capture order, as the hook writes it under the header of a turn with #think or #easy.
+    A turn with a queue tag alone has none."""
+    from backend.hookshared import EASY_ORDER_MARKER
+
+    path = root / "projects" / "ALPHA" / "chats" / agent / "chat.md"
+    head, sep, rest = path.read_text(encoding="utf-8").partition("\n**User**")
+    path.write_text(f"{head}\n<!-- {EASY_ORDER_MARKER}={order} -->{sep}{rest}", encoding="utf-8")
+
+
+@pytest.mark.parametrize("tags", [("#think", "#think-off"), ("#think-off", "#think"), ("#p1", "#p3"), ("#p3", "#p1")])
+@pytest.mark.parametrize("ordered", [True, False], ids=["order known", "order unknown"])
+def test_of_two_tags_in_one_second_the_later_captured_wins_when_the_other_is_found_late(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch, tags: tuple[str, str], ordered: bool,
+) -> None:
+    from backend import sessions
+
+    client, store, root, _think, _queued = tagged_chats
+    task = make_task(client, "Synthetic task tagged twice in a second", project="ALPHA", status="todo")
+    for agent, tag, order in (("cc-older", tags[0], 100), ("cc-newer", tags[1], 101)):
+        beside = f"\n#easy {task}" if ordered and "#p" in tag else ""
+        make_chat(root, "ALPHA", agent, [("2026-12-10T12:00:00", f"{tag} {task}{beside}", "seen")])
+        if ordered:
+            _capture_order(root, agent, order)
+    real = sessions.chat_command_tags
+
+    def refuses(path: Path, project: str, agent: str) -> Any:
+        if agent == "cc-older":
+            raise OSError(errno.EMFILE, "too many open files")
+        return real(path, project, agent)
+
+    def write(n: int) -> None:
+        body = {**AGENT, "complexity": "simple", "comment": "again", "request_id": f"a-{n}"}
+        assert client.post(f"/api/tasks/{task}/assess", json=body).status_code == 200
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sessions, "chat_command_tags", refuses)
+        write(1)
+    wins = tags[1] if ordered else tags[0]
+    store.rebuild()
+    if "think" in tags[0]:
+        marked_now = bool(_row_of(root, task)["think_at"])
+        assert thinklib.pending_marks(store).get(task, marked_now) is (wins == "#think")
+    write(2)
+    row = _row_of(root, task)
+    assert (bool(row["think_at"]) is (wins == "#think")) if "think" in tags[0] else (row["priority"] == wins[1:])
+
+
+def _two_tags_in_one_second(client: TestClient, store: ViewStore, root: Path, older: str, newer: str) -> tuple[str, Any]:
+    """The older tag is published and not applied; the newer one of the same second is only on disk. Also
+    returns a write that applies tags while the older one's chat cannot be read."""
+    from backend import sessions
+
+    task = make_task(client, "Synthetic task tagged twice in a second", project="ALPHA", status="todo")
+    other = make_task(client, "Synthetic task written to", project="ALPHA", status="todo")
+
+    def chat(agent: str, tag: str, order: int) -> None:
+        beside = f"\n#easy {task}" if "#p" in tag else ""
+        make_chat(root, "ALPHA", agent, [("2026-12-10T12:00:00", f"{tag} {task}{beside}", "seen")])
+        _capture_order(root, agent, order)
+
+    make_chat(root, "ALPHA", "cc-newer", [("2026-12-10T11:00:00", "hello", "hello")])
+    chat("cc-older", older, 100)
+    store.rebuild()
+    real = sessions.chat_command_tags
+
+    def write(patch: pytest.MonkeyPatch, unreadable: str = "cc-older") -> None:
+        def refuses(path: Path, project: str, agent: str) -> Any:
+            if agent == unreadable:
+                raise OSError(errno.EMFILE, "too many open files")
+            return real(path, project, agent)
+
+        chat("cc-newer", newer, 101)
+        store.command_tag_cache.clear()
+        with patch.context() as only_here:
+            only_here.setattr(sessions, "chat_command_tags", refuses)
+            body = {**AGENT, "complexity": "simple", "request_id": f"w-{unreadable}"}
+            assert client.post(f"/api/tasks/{other}/assess", json=body).status_code == 200
+
+    return task, write
+
+
+@pytest.mark.parametrize("older,newer", [("#think", "#think-off"), ("#think-off", "#think")])
+def test_a_list_read_does_not_apply_a_published_think_over_a_newer_unpublished_one(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch, older: str, newer: str,
+) -> None:
+    client, store, root, _think, _queued = tagged_chats
+    task, write = _two_tags_in_one_second(client, store, root, older, newer)
+    write(monkeypatch)
+    on = newer == "#think"
+    assert bool(_row_of(root, task)["think_at"]) is on
+    assert thinklib.pending_marks(store).get(task, on) is on
+    store.__dict__.pop("_adopted_on", None)
+    assert client.get("/api/tasks?project=ALPHA").status_code == 200
+    assert bool(_row_of(root, task)["think_at"]) is on
+    results = {r["agent_id"]: r["result"] for r in read_rows(root / thinklib.THINK_CSV) if r["task_id"] == task}
+    assert results["cc-older"] == "skipped_older"
+
+
+@pytest.mark.parametrize("older,newer", [("#p1", "#p3"), ("#p3", "#p1")])
+def test_a_list_read_sees_a_queue_tag_applied_while_it_waited_for_the_lock(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch, older: str, newer: str,
+) -> None:
+    client, store, root, _think, _queued = tagged_chats
+    task, write = _two_tags_in_one_second(client, store, root, older, newer)
+    real, calls = taskreview.acquire_task_domain_lock, []
+
+    def then_locked(data_root: Path) -> Any:
+        if not calls and threading.current_thread() is main:
+            calls.append(1)
+            thread = threading.Thread(target=write, args=(monkeypatch,))
+            thread.start()
+            thread.join(4 * LOCK_WAIT_TIMEOUT_S)
+            assert _row_of(root, task)["priority"] == newer[1:]
+        return real(data_root)
+
+    main = threading.current_thread()
+    monkeypatch.setattr(taskreview, "acquire_task_domain_lock", then_locked)
+    taskreview.adopt_priority_tags(store, from_write=False)
+    assert calls and _row_of(root, task)["priority"] == newer[1:]
+
+
+def test_a_restore_that_begins_after_the_think_check_took_its_lock_is_no_missing_mark(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, store, root, think, _queued = tagged_chats
+    assert _refused_for_its_mark(_report(client, think))
+    real, away, back = thinklib.read_task_row, threading.Event(), threading.Event()
+
+    def restore() -> None:
+        with backup.BUSY:
+            (root / "tasks.csv").rename(root / "tasks.csv.aside")
+            away.set()
+            back.wait(LOCK_WAIT_TIMEOUT_S)
+            (root / "tasks.csv.aside").rename(root / "tasks.csv")
+
+    thread = threading.Thread(target=restore)
+
+    def just_then(data_root: Path, task_id: str) -> Any:
+        if not away.is_set():
+            thread.start()
+            assert away.wait(LOCK_WAIT_TIMEOUT_S)
+        return real(data_root, task_id)
+
+    monkeypatch.setattr(thinklib, "read_task_row", just_then)
+    try:
+        with pytest.raises(Exception, match="backup or restore"):
+            thinklib.reason(store, think, "cc-worker1", "archiving it")
+    finally:
+        back.set()
+        thread.join(LOCK_WAIT_TIMEOUT_S)
+
+
+@pytest.mark.parametrize("write", ["report", "archive", "update", "agent-move"])
+def test_a_think_the_board_left_waiting_stops_the_next_write_of_an_agent(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch, write: str,
+) -> None:
+    """The newest applied tag's chat could not be read as the board was opened; then it can, and no file moved."""
+    from backend import sessions
+
+    client, store, root, _think, _queued = tagged_chats
+    task = make_task(client, "Synthetic task tagged twice in a second", project="ALPHA", status="todo")
+
+    def board(unreadable: str = "") -> None:
+        real = sessions.chat_command_tags
+
+        def refuses(path: Path, project: str, agent: str) -> Any:
+            if agent == unreadable:
+                raise OSError(errno.EMFILE, "too many open files")
+            return real(path, project, agent)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sessions, "chat_command_tags", refuses)
+            assert client.get("/api/tasks?project=ALPHA").status_code == 200
+
+    for agent, tag, order in (("cc-off", "#think-off", 100), ("cc-on", "#think", 101)):
+        make_chat(root, "ALPHA", agent, [("2026-12-10T12:00:00", f"{tag} {task}", "seen")])
+        _capture_order(root, agent, order)
+        store.rebuild()
+        store.command_tag_cache.clear()
+        board("cc-off" if agent == "cc-on" else "")
+    applied = [r["agent_id"] for r in read_rows(root / thinklib.THINK_CSV) if r["task_id"] == task]
+    assert applied == ["cc-off"] and not _row_of(root, task)["think_at"], "the #think waits"
+    body = {"report": {"summary": "ready"}, "archive": {}, "update": {"status": "doing"},
+            "agent-move": {"agent_status": "doing", "agent_substage": "working", "reason": "taken", "request_id": "m-1"}}[write]
+    answer = client.post(f"/api/tasks/{task}/{write}", json={**AGENT, **body})
+    assert _refused_for_its_mark(answer), answer.text
+    assert _row_of(root, task)["think_at"]
+
+
+def test_a_restore_that_has_the_files_away_is_no_missing_mark(tagged_chats: Any) -> None:
+    client, store, root, think, _queued = tagged_chats
+    assert _refused_for_its_mark(_report(client, think))
+    away, back = threading.Event(), threading.Event()
+
+    def restore() -> None:
+        with backup.BUSY:
+            for name in ("tasks.csv", thinklib.STATE):
+                (root / name).rename(root / f"{name}.aside")
+            away.set()
+            back.wait(LOCK_WAIT_TIMEOUT_S)
+            for name in ("tasks.csv", thinklib.STATE):
+                (root / f"{name}.aside").rename(root / name)
+
+    thread = threading.Thread(target=restore)
+    thread.start()
+    assert away.wait(LOCK_WAIT_TIMEOUT_S)
+    try:
+        with pytest.raises(Exception, match="backup or restore"):
+            thinklib.reason(store, think, "cc-worker1", "archiving it")
+    finally:
+        back.set()
+        thread.join(LOCK_WAIT_TIMEOUT_S)
+    assert thinklib.reason(store, think, "cc-worker1", "archiving it") is not None
+
+
+def test_a_list_read_after_a_start_reads_the_chats_before_the_lock(tagged_chats: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import sessions
+
+    client, store, root, think, _queued = tagged_chats
+    depths: list[int] = []
+    real = sessions.chat_command_tags
+
+    def reads(path: Path, project: str, agent: str) -> Any:
+        depths.append(taskreview.task_domain_depth(root))
+        return real(path, project, agent)
+
+    monkeypatch.setattr(sessions, "chat_command_tags", reads)
+    store.__dict__.pop("_adopted_on", None)
+    assert client.get("/api/tasks?project=ALPHA").status_code == 200
+    assert _row_of(root, think)["think_at"] and len(depths) >= 3 and set(depths) == {0}
+
+
+@pytest.mark.parametrize("damage", [
+    "cannot be opened", "cannot be opened once", "is no JSON", "is no description", "is gone with its chat",
+    "is in a folder that cannot be opened", "is in projects that cannot be listed",
+])
+def test_a_chat_whose_description_cannot_be_read_is_not_taken_for_gone(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch, damage: str,
+) -> None:
+    client, store, root, _think, _queued = tagged_chats
+    task, write = _two_tags_in_one_second(client, store, root, "#think-off", "#think")
+    write(monkeypatch)
+    assert _row_of(root, task)["think_at"]
+    other = make_task(client, "Synthetic task written to later", project="ALPHA", status="todo")
+    beside = make_task(client, "Synthetic task marked in another chat", project="ALPHA", status="todo")
+    make_chat(root, "ALPHA", "cc-beside", [("2026-12-10T12:30:00", f"#think {beside}", "seen")])
+    chat = root / "projects" / "ALPHA" / "chats" / "cc-newer"
+    described, real = (chat / "meta.json").read_bytes(), Path.read_text
+
+    def later(n: int) -> None:
+        body = {**AGENT, "complexity": "simple", "comment": "again", "request_id": f"l-{n}"}
+        assert client.post(f"/api/tasks/{other}/assess", json=body).status_code == 200
+
+    def refuses(path: Path, *args: Any, **kw: Any) -> str:
+        if path == chat / "meta.json":
+            raise OSError(errno.EMFILE, "too many open files")
+        return real(path, *args, **kw)
+
+    real_open, real_list = open, store.captured_agents
+    with monkeypatch.context() as patch:
+        if damage == "cannot be opened":
+            patch.setattr(Path, "read_text", refuses)
+            patch.setattr("builtins.open", lambda f, *a, **k: refuses(Path(f)) if f == chat / "meta.json" else real_open(f, *a, **k))
+        elif damage == "cannot be opened once":   # as the list is made; a moment later it could be
+            patch.setattr(store, "captured_agents", lambda *a: [m for m in real_list(*a) if m["agent_id"] != "cc-newer"])
+        elif damage.startswith("is in "):
+            patch.setattr(store, "captured_agents", lambda *a: [m for m in real_list(*a) if m["agent_id"] != "cc-newer"])
+            if "folder" in damage:
+                real_stat = Path.stat
+
+                def no_right(path: Path, **kw: Any) -> os.stat_result:
+                    if path.parent == chat:
+                        raise PermissionError(errno.EACCES, "no right to this folder")
+                    return real_stat(path, **kw)
+
+                patch.setattr(Path, "stat", no_right)
+            else:
+                listed: list[bool] = []
+
+                def lists(*args: Any) -> Any:
+                    found = [m for m in real_list(*args) if m["agent_id"] != "cc-newer"]
+                    listed.extend([True] * (not args))
+                    return found
+
+                def full_once(path: Any, real: Any) -> Any:
+                    if listed and Path(path) == root / "projects":
+                        listed.clear()   # just after the list of chats was made, and only then
+                        raise OSError(errno.EMFILE, "too many open files")
+                    return real(path)
+
+                patch.setattr(store, "captured_agents", lists)
+                for name in ("listdir", "scandir"):
+                    patch.setattr(os, name, lambda path=".", real=getattr(os, name): full_once(path, real))
+        elif damage == "is no JSON":
+            (chat / "meta.json").write_bytes(b"{")
+        elif damage == "is no description":
+            (chat / "meta.json").write_bytes(b"[]")
+        else:
+            chat.rename(root / "moved-away")
+        later(1)
+    assert _row_of(root, beside)["think_at"], "the tags of other chats do not wait"
+    if damage == "is gone with its chat":
+        assert not _row_of(root, task)["think_at"], "as before: a chat that is gone has no order"
+        return
+    assert _row_of(root, task)["think_at"], "the older #think-off took the mark away"
+    (chat / "meta.json").write_bytes(described)
+    later(2)
+    assert _row_of(root, task)["think_at"]
+    assert [r["result"] for r in read_rows(root / thinklib.THINK_CSV) if r["agent_id"] == "cc-older"] == ["skipped_older"]
+
+
+def test_a_tag_waits_with_all_its_tasks_while_the_order_cannot_be_told(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, store, root, _think, _queued = tagged_chats
+    task, write = _two_tags_in_one_second(client, store, root, "#think", "#think-off")
+    beside = make_task(client, "Synthetic task named in the same message", project="ALPHA", status="todo")
+    make_chat(root, "ALPHA", "cc-older", [("2026-12-10T12:00:00", f"#think {task} {beside}", "seen")])
+    _capture_order(root, "cc-older", 100)
+    write(monkeypatch)
+    write(monkeypatch, "cc-newer")   # now the older one is read, and the applied one's chat is not
+    assert not _row_of(root, task)["think_at"] and not _row_of(root, beside)["think_at"]
+    assert not [r for r in read_rows(root / thinklib.THINK_CSV) if r["agent_id"] == "cc-older"]
+    body = {**AGENT, "complexity": "simple", "comment": "again", "request_id": "w-3"}
+    assert client.post(f"/api/tasks/{beside}/assess", json=body).status_code == 200
+    assert not _row_of(root, task)["think_at"] and _row_of(root, beside)["think_at"]
+
+
+def test_a_chat_kept_while_an_older_list_of_chats_is_finished_stays_kept(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import sessions
+
+    _client, store, root, _think, _queued = tagged_chats
+    real, listed = store.captured_agents, []
+
+    def then_a_new_chat() -> Any:
+        captured = real()
+        if not listed:
+            listed.append(1)
+            make_chat(root, "ALPHA", "cc-new", [("2026-12-10T12:00:00", "hello", "hello")])
+            (meta,) = [a for a in real() if a["agent_id"] == "cc-new"]
+            assert sessions.stored_command_tags(store, meta) is not None
+        return captured
+
+    monkeypatch.setattr(store, "captured_agents", then_a_new_chat)
+    sessions.command_tags_of_chats(store)
+    assert root / "projects" / "ALPHA" / "chats" / "cc-new" / "chat.md" in store.command_tag_cache
+
+
+@pytest.mark.parametrize("write", ["assess", "report"])
+def test_new_tags_of_both_kinds_in_one_chat_read_its_times_once(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch, write: str,
+) -> None:
+    from backend import turntimes
+
+    client, _store, root, think, queued = tagged_chats
+    timed: list[str] = []
+    real = turntimes.times
+    monkeypatch.setattr(turntimes, "times", lambda chat, **kw: timed.append(chat.name) or real(chat, **kw))
+    other = make_task(client, "Synthetic task written to", project="ALPHA", status="todo")
+    timed.clear()
+    body = {"complexity": "simple"} if write == "assess" else {"summary": "ready"}
+    assert client.post(f"/api/tasks/{other}/{write}", json={**AGENT, **body, "request_id": "a-1"}).status_code == 200
+    assert _row_of(root, think)["think_at"] and _row_of(root, queued)["priority"] == "p1"
+    assert timed.count("cc-tags") == 1
+
+
+def test_where_an_open_file_stops_a_restore_the_early_read_takes_turns_with_it(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The switch is on by itself on Windows only."""
+    from backend import sessions
+
+    client, store, _root, think, _queued = tagged_chats
+    monkeypatch.setattr(taskreview, "OPEN_FILES_STOP_A_RESTORE", True)
+    free: list[bool] = []
+
+    def restore_could_run() -> bool:
+        got: list[bool] = []
+
+        def tries() -> None:
+            if backup.BUSY.acquire(blocking=False):
+                got.append(True)
+                backup.BUSY.release()
+
+        thread = threading.Thread(target=tries)
+        thread.start()
+        thread.join(LOCK_WAIT_TIMEOUT_S)
+        return bool(got)
+
+    for owner, name in ((ViewStore, "captured_agents"), (sessions, "chat_command_tags")):
+        def opens(*args: Any, real: Any = getattr(owner, name), **kw: Any) -> Any:
+            # The server's check of who is asking reads that one agent's description: not part of this.
+            if not (real.__name__ == "captured_agents" and (args[1:] or kw)):
+                free.append(restore_could_run())
+            return real(*args, **kw)
+        monkeypatch.setattr(owner, name, opens)
+    taskreview.read_command_tags(store)
+    assert store.command_tags_known and len(free) > 3 and not any(free) and restore_could_run()
+
+    store.command_tags_known = False
+    store.command_tag_cache.clear()
+    free.clear()
+    running, done = threading.Event(), threading.Event()
+
+    def restore() -> None:
+        with backup.BUSY:
+            running.set()
+            done.wait(LOCK_WAIT_TIMEOUT_S)
+
+    thread = threading.Thread(target=restore)
+    thread.start()
+    assert running.wait(LOCK_WAIT_TIMEOUT_S)
+    taskreview.read_command_tags(store)
+    assert not free and not store.command_tags_known, "a file was opened beside a restore"
+    for path, body in (("report", {"summary": "ready"}), ("update", {"status": "doing"}), ("archive", {})):
+        answer = client.post(f"/api/tasks/{think}/{path}", json={**AGENT, **body})
+        assert answer.status_code == 503 and "backup or restore" in answer.text, (path, answer.text)
+    assert not free, "a file was opened beside a restore"
+    done.set()
+    thread.join(LOCK_WAIT_TIMEOUT_S)
+    assert _refused_for_its_mark(_report(client, think))
+
+
+def test_a_writer_does_not_wait_for_the_whole_early_read_where_it_takes_turns(
+    tagged_chats: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import sessions
+
+    _client, store, root, _think, _queued = tagged_chats
+    for n in range(12):
+        make_chat(root, "ALPHA", f"cc-many-{n}", [("2026-12-10T12:00:00", "hello", "hello")])
+    monkeypatch.setattr(taskreview, "OPEN_FILES_STOP_A_RESTORE", True)
+    monkeypatch.setattr(taskreview, "EARLY_READ_GIVES_WAY_S", LOCK_WAIT_TIMEOUT_S)
+    read: list[str] = []
+    begun, waits = threading.Event(), threading.Event()
+    real = sessions.chat_command_tags
+
+    def reads(path: Path, project: str, agent: str) -> Any:
+        read.append(agent)
+        begun.set()
+        assert waits.wait(LOCK_WAIT_TIMEOUT_S)
+        return real(path, project, agent)
+
+    monkeypatch.setattr(sessions, "chat_command_tags", reads)
+    reader = threading.Thread(target=taskreview.read_command_tags, args=(store,))
+    reader.start()
+    assert begun.wait(LOCK_WAIT_TIMEOUT_S)
+    seen: list[int] = []
+
+    def writes() -> None:
+        with taskreview.task_write_guard(root):
+            seen.append(len(read))
+
+    writer = threading.Thread(target=writes)
+    writer.start()
+    deadline = time.monotonic() + LOCK_WAIT_TIMEOUT_S
+    while not taskreview._task_busy_waiting and time.monotonic() < deadline:
+        time.sleep(0.001)
+    waits.set()
+    for thread in (writer, reader):
+        thread.join(LOCK_WAIT_TIMEOUT_S)
+    assert seen == [1], "the writer goes in after the chat being read"
+    assert len(read) > 12 and store.command_tags_known and taskreview._task_busy_waiting == 0
+
+
+def test_work_that_gives_way_is_not_kept_longer_by_a_backup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(taskreview, "TASK_BACKUP_BUSY_TIMEOUT_S", LOCK_WAIT_TIMEOUT_S)
+
+    def refused_after(**how: float) -> float:
+        begun = time.monotonic()
+        with pytest.raises(Exception, match="backup or restore"):
+            with taskreview.acquire_backup_busy_for_task(**how):
+                pass
+        return time.monotonic() - begun
+
+    took: list[float] = []
+
+    def write() -> None:
+        try:
+            with taskreview.task_write_guard(tmp_path):
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    writer = threading.Thread(target=write)
+    with backup.BUSY:
+        writer.start()
+        deadline = time.monotonic() + LOCK_WAIT_TIMEOUT_S
+        while not taskreview._task_busy_waiting and time.monotonic() < deadline:
+            time.sleep(0.001)
+        for how in ({"timeout_s": 0.0, "gives_way_s": 3.0}, {"gives_way_s": 0.05}):
+            other = threading.Thread(target=lambda h=how: took.append(refused_after(**h)))
+            other.start()
+            other.join(LOCK_WAIT_TIMEOUT_S)
+    writer.join(LOCK_WAIT_TIMEOUT_S)
+    assert len(took) == 2 and max(took) < 1.5, took
+
+
+def test_a_full_read_by_a_write_ends_the_early_reads(tagged_chats: Any) -> None:
+    _client, store, _root, _think, _queued = tagged_chats
+    with taskreview.task_write_guard(store):
+        taskreview._adopt_pending_chat_marks(store)
+    assert store.command_tags_known
+
+
+def test_a_second_early_read_returns_when_every_chat_is_read(tagged_chats: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Where the read takes turns with a restore. One that gave up would leave the rest to its write, under the lock."""
+    _client, store, _root, _think, _queued = tagged_chats
+    monkeypatch.setattr(taskreview, "OPEN_FILES_STOP_A_RESTORE", True)
+    monkeypatch.setattr(taskreview, "EARLY_READ_GIVES_WAY_S", 0.01)
+    listed: list[int] = []
+    begun, second_waits = threading.Event(), threading.Event()
+    real = store.captured_agents
+
+    def lists() -> Any:
+        listed.append(1)
+        begun.set()
+        assert second_waits.wait(LOCK_WAIT_TIMEOUT_S)
+        return real()
+
+    class Turn:
+        """The lock of the early read, telling when the second one is at it."""
+        lock = store.early_read_lock
+
+        def __enter__(self) -> None:
+            if begun.is_set():
+                second_waits.set()
+            self.lock.acquire()
+
+        def __exit__(self, *_exc: Any) -> None:
+            self.lock.release()
+
+    monkeypatch.setattr(store, "captured_agents", lists)
+    monkeypatch.setattr(store, "early_read_lock", Turn())
+    known: list[bool] = []
+
+    def second() -> None:
+        taskreview.read_command_tags(store)
+        known.append(store.command_tags_known)
+        second_waits.set()   # without the lock it gives up and comes here first
+
+    threads = [threading.Thread(target=taskreview.read_command_tags, args=(store,)), threading.Thread(target=second)]
+    threads[0].start()
+    assert begun.wait(LOCK_WAIT_TIMEOUT_S)
+    threads[1].start()
+    for thread in threads:
+        thread.join(2 * LOCK_WAIT_TIMEOUT_S)
+    assert known == [True] and len(listed) == 1
+
+
+def test_work_that_gives_way_neither_waits_for_itself_nor_sleeps_past_a_refused_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def gives_way() -> float:
+        begun = time.monotonic()
+        with taskreview.acquire_backup_busy_for_task(timeout_s=LOCK_WAIT_TIMEOUT_S, gives_way_s=LOCK_WAIT_TIMEOUT_S):
+            return time.monotonic() - begun
+
+    def waiting(n: int) -> None:
+        deadline = time.monotonic() + LOCK_WAIT_TIMEOUT_S
+        while taskreview._task_busy_waiting != n and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert taskreview._task_busy_waiting == n
+
+    def writes() -> None:
+        try:
+            with taskreview.task_write_guard(tmp_path):
+                pass
+        except Exception as exc:  # noqa: BLE001
+            refused.append(exc)
+
+    refused: list[Exception] = []
+    # Longer than this thread needs to see the writer wait, on a busy machine too.
+    monkeypatch.setattr(taskreview, "TASK_BACKUP_BUSY_TIMEOUT_S", 1.5)
+    writer = threading.Thread(target=writes)
+    with taskreview.acquire_backup_busy_for_task():
+        writer.start()
+        waiting(1)
+        assert gives_way() < LOCK_WAIT_TIMEOUT_S / 2, "it holds the lock the writer waits for"
+    writer.join(LOCK_WAIT_TIMEOUT_S)
+    assert not refused
+
+    writer = threading.Thread(target=writes)
+    took: list[float] = []
+    other = threading.Thread(target=lambda: took.append(gives_way()))
+    with backup.BUSY:   # a backup: the writer is refused after a moment
+        writer.start()
+        waiting(1)
+        other.start()
+        writer.join(LOCK_WAIT_TIMEOUT_S)
+    other.join(2 * LOCK_WAIT_TIMEOUT_S)
+    assert len(refused) == 1 and took and took[0] < LOCK_WAIT_TIMEOUT_S / 2
+    assert taskreview._task_busy_waiting == 0
 
 
 def test_two_writers_after_a_start_share_one_read(tagged_chats: Any, monkeypatch: pytest.MonkeyPatch) -> None:

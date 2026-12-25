@@ -20,6 +20,7 @@ import pytest
 import uvicorn
 from packaging.version import Version
 
+from backend.hookshared import _stop_git_process          # stops a process and all it started
 from backend.routers.schema_api import breadcrumb_path
 from backend.server import create_app
 
@@ -60,17 +61,88 @@ def live_api(tmp_path: Path):
     thread.join(timeout=5)
 
 
-class Stdio:
+#: A process of its own group, so that everything it started can be stopped with it.
+OWN_GROUP: dict = {"start_new_session": os.name != "nt",
+                   "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+
+
+class Lines:
+    """A process that answers each line on stdin with one on stdout. No wait on it is without an end."""
+
+    def __init__(self, args: list[str], *, cwd: Path, env: dict[str, str], hang_s: float = 60):
+        self.hang_s = hang_s          # silent for longer: it is stopped, with all it started
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     cwd=str(cwd), env=env, text=True, encoding="utf-8", errors="replace",
+                                     **OWN_GROUP)
+        self._stderr: list[str] = []
+        # Read all along: a full stderr pipe would stop the process.
+        self._drain = threading.Thread(target=self._read_stderr, daemon=True)
+        self._drain.start()
+
+    def _read_stderr(self) -> None:
+        assert self.proc.stderr
+        try:
+            self._stderr.extend(self.proc.stderr)
+        except (OSError, ValueError) as gone:
+            self._stderr.append(f"(stderr is read no further: {gone})")
+
+    def errors(self) -> str:
+        self._drain.join(timeout=5)
+        return "".join(self._stderr)[-3000:]
+
+    def exchange(self, line: str, what: str) -> str:
+        assert self.proc.stdin and self.proc.stdout
+        watchdog = threading.Timer(self.hang_s, _stop_git_process, [self.proc])
+        watchdog.start()
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+            answer = self.proc.stdout.readline()
+        except OSError:
+            answer = ""               # it ended before it read the line
+        finally:
+            watchdog.cancel()
+        assert answer, f"no answer to {what}: the process ended, or was stopped after {self.hang_s} s: {self.errors()}"
+        return answer
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except OSError:
+            pass                      # already dead: there is nobody to tell
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _stop_git_process(self.proc)        # never an orphan behind a red test
+            self.proc.wait(timeout=5)
+            raise
+        finally:
+            self._drain.join(timeout=5)
+            for pipe in (self.proc.stdout, self.proc.stderr):
+                if pipe and not self._drain.is_alive():
+                    pipe.close()
+
+
+def test_a_process_that_floods_stderr_with_bad_bytes_still_answers(tmp_path: Path) -> None:
+    """One byte that is not UTF-8 ended the stderr reader, and the process then stood at the full pipe."""
+    flood = ("import sys\n"
+             "for line in sys.stdin.buffer:\n"
+             "    sys.stderr.buffer.write(b'\\xff\\xfe' + b'x' * 200_000 + b'last words'); sys.stderr.buffer.flush()\n"
+             "    sys.stdout.buffer.write(b'ok \\xff\\n'); sys.stdout.buffer.flush()\n")
+    client = Lines([sys.executable, "-c", flood], cwd=tmp_path, env=dict(os.environ), hang_s=20)
+    answers = [client.exchange("go on", "a line") for _ in range(3)]
+    client.close()
+    assert answers == ["ok \ufffd\n"] * 3
+    assert client.errors().endswith("last words")
+
+
+class Stdio(Lines):
     """Drive the translator subprocess over its real transport."""
 
-    def __init__(self, base_url: str, cwd: Path):
-        env = {**os.environ, "SP_API": base_url,
-               "PYTHONPATH": str(REPO / "backend")}
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "backend.mcp"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, cwd=str(cwd), env=env, text=True, encoding="utf-8",
-        )
+    def __init__(self, base_url: str, cwd: Path, *, hang_s: float = 60):
+        super().__init__([sys.executable, "-m", "backend.mcp"], cwd=cwd, hang_s=hang_s,
+                         env={**os.environ, "SP_API": base_url, "PYTHONPATH": str(REPO / "backend")})
         self._id = 0
 
     def request(self, method: str, params: dict | None = None) -> dict:
@@ -78,17 +150,7 @@ class Stdio:
         msg = {"jsonrpc": "2.0", "id": self._id, "method": method}
         if params is not None:
             msg["params"] = params
-        assert self.proc.stdin and self.proc.stdout
-        self.proc.stdin.write(json.dumps(msg) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        assert line, f"translator died: {self.proc.stderr.read() if self.proc.stderr else ''}"
-        return json.loads(line)
-
-    def close(self) -> None:
-        if self.proc.stdin:
-            self.proc.stdin.close()
-        self.proc.wait(timeout=5)
+        return json.loads(self.exchange(json.dumps(msg), method))
 
 
 @pytest.fixture()

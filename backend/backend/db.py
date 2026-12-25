@@ -605,6 +605,9 @@ class ViewStore:
         # after a start is done (taskreview.read_command_tags).
         self.command_tag_cache: dict[Path, tuple[tuple, tuple[list[dict[str, Any]], list[dict[str, Any]]]]] = {}
         self.command_tags_known = False
+        # chat path → its stamps and the session of each turn, for chats with new tags (sessions.with_session_ids).
+        self.chat_sessions: dict[Path, tuple[tuple, dict[tuple[int, str], str]]] = {}
+        self.early_read_lock = threading.Lock()   # one early read at a time, where it takes turns with a restore
         self.command_tags_lock = threading.Lock()
         # file path → the area its change is felt in; see _collect_stamps.
         self._area_memo: dict[str, str] = {}

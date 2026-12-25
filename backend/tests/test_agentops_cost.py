@@ -18,7 +18,7 @@ from fastapi import HTTPException
 
 from backend import app_settings, memberships, termlib
 from backend.agent_roles import SETTING
-from backend.agentops import access, commands, contract as c, delivery, mirrors, restore_active, snapshot, store as journal_store
+from backend.agentops import access, commands, contract as c, delivery, mirrors, restore_active, snapshot, spawn_terminal, store as journal_store
 from backend.agentops.store import Store
 from backend.server import create_app
 
@@ -253,7 +253,9 @@ def settled(view, recent):
 
 
 def look_again(monkeypatch):
-    """What is known of the terminals lives three seconds. They have passed."""
+    """What is known of the terminals lives three seconds, and of the CLIs a minute. They have passed: the
+    minute ended inside a counted page once in sixty runs, and on Windows that page made 3939 calls."""
+    monkeypatch.setattr(spawn_terminal._found, "at", float("-inf"))
     for name in ("_link_cache", "_link_recent_cache"):
         root, at, links = getattr(termlib, name)
         monkeypatch.setattr(termlib, name, (root, at - 5, links))

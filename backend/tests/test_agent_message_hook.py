@@ -19,6 +19,21 @@ from backend import msgledger
 from backend.sessions import parse_turns
 
 _HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
+#: OpenCode's shell template ($`…`) for a Node harness that runs the real plugin outside OpenCode.
+OPENCODE_SHELL = r"""
+import { execFileSync } from 'node:child_process'
+const shell = (strings, ...values) => ({
+  quiet: async () => {
+    const words = []
+    for (let i = 0; i < values.length - 1; i++) {
+      words.push(...strings[i].trim().split(/\s+/).filter(Boolean), ...[values[i]].flat())
+    }
+    const [exe, ...args] = words
+    const out = execFileSync(exe, args, { input: await values.at(-1).text(), encoding: 'utf8' })
+    return { text: () => out }
+  }
+})
+"""
 COORD = "cc-c00rd001"
 WORKER = "cc-w0rker01"
 CODEX = "codex-0c0dex01"
@@ -590,22 +605,10 @@ def test_adapter_capture_preserves_an_indented_notice_quote(root, tmp_path, monk
         plugin.write_text(setup_commands.compose_opencode_plugin("alpha", root), encoding="utf-8")
         # The real plugin invokes the real capture CLI. Stand in for the
         # host's shell template and unused session metadata API.
-        harness = r"""
-import { execFileSync } from 'node:child_process'
+        harness = OPENCODE_SHELL + r"""
 import { pathToFileURL } from 'node:url'
 const [plugin, directory, text] = process.argv.slice(1)
 const { SlightlyParallelCapture } = await import(pathToFileURL(plugin))
-const shell = (strings, ...values) => ({
-  quiet: async () => {
-    const words = []
-    for (let i = 0; i < values.length - 1; i++) {
-      words.push(...strings[i].trim().split(/\s+/).filter(Boolean), ...[values[i]].flat())
-    }
-    const [exe, ...args] = words
-    const out = execFileSync(exe, args, { input: await values.at(-1).text(), encoding: 'utf8' })
-    return { text: () => out }
-  }
-})
 const hooks = await SlightlyParallelCapture({ client: { session: {} }, directory, $: shell })
 await hooks['chat.message']({ sessionID: 'ses_cafef00d' }, { parts: [{ type: 'text', text }] })
 process.exit(0)

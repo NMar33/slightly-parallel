@@ -1,10 +1,9 @@
 """Terminal and message adapters for Spawn. The prompt contains no assignment."""
 from __future__ import annotations
 
-import os
 import shutil
+import threading
 import time
-from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -15,6 +14,7 @@ from .contract import Agent
 
 IDENTITY_TIMEOUT_S = 30
 IDENTITY_POLL_S = 0.5
+SEARCH_EVERY_S = 60
 
 
 class Unavailable(Exception):
@@ -39,15 +39,30 @@ def launchable(cli: str) -> bool:
     return cli in termlib.TOOL_EXECUTABLE and bool(shutil.which(termlib.TOOL_EXECUTABLE[cli]))
 
 
+class Found:
+    """What the last search of PATH found, and the search that goes on now."""
+
+    def __init__(self) -> None:
+        self.at, self.clis = float("-inf"), tuple(termlib.TOOL_EXECUTABLE)
+        self.searching: threading.Thread | None = None
+
+    def search(self) -> None:
+        self.clis = tuple(filter(launchable, termlib.TOOL_EXECUTABLE))
+        self.at = time.monotonic()
+
+
+_found, _found_lock = Found(), threading.Lock()
+
+
 def clis() -> list[str]:
-    """What a launch accepts here, for the page's choice. The page reads often, so PATH is searched once a
-    minute; a launch looks again for itself."""
-    return list(_clis(os.environ.get("PATH"), int(time.monotonic() // 60)))
-
-
-@lru_cache(maxsize=1)
-def _clis(_path: str | None, _minute: int) -> tuple[str, ...]:
-    return tuple(filter(launchable, termlib.TOOL_EXECUTABLE))
+    """What a launch accepts here, for the page's choice: every known CLI until the first search ends. The page
+    never searches itself. On Windows that is some 3000 file calls, each waiting its turn beside a busy server.
+    A launch looks again for itself."""
+    with _found_lock:
+        if time.monotonic() - _found.at > SEARCH_EVERY_S and not (_found.searching and _found.searching.is_alive()):
+            _found.searching = threading.Thread(target=_found.search, name="sp-agentops-clis", daemon=True)
+            _found.searching.start()
+    return list(_found.clis)
 
 
 class Terminal:

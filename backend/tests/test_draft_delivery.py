@@ -146,14 +146,12 @@ def test_codex_draft_editor_only_clears_after_exact_export_is_saved(tmp_path):
         assert source.read_bytes() == text.encode()
 
         # Antigravity needs 0 and an untouched file: it keeps the draft and its trailing spaces
-        # then, and shows an error in its place after any other code. A server from before
-        # "declined" asks for the same by another name.
+        # then, and shows an error in its place after any other code.
         trailing = "keep trailing spaces  "
         source.write_bytes(trailing.encode())
         before_stat = source.stat()
-        for operation, more in (("verify", {"declined": 0}), ("verify_keep", {})):
-            assert drafteditor.transfer(folder, token, operation, "", trigger, lambda before: before == trailing, **more)
-            assert pending[-1].result() == 0
+        assert drafteditor.transfer(folder, token, "verify", "", trigger, lambda before: before == trailing, declined=0)
+        assert pending[-1].result() == 0
         assert source.read_bytes() == trailing.encode()
         assert source.stat().st_mtime_ns == before_stat.st_mtime_ns
 
@@ -535,8 +533,8 @@ def test_codex_editor_does_not_take_attachment_markers(tmp_path):
     assert drafteditor.handoff(folder, source, "token") == 1
     assert source.read_bytes() == b"[Image #1]\n"
     assert drafteditor.load(folder / "prepared.json") == {"id": "request", "refused": True}, "the text goes nowhere"
-    # A server from before "declined" needs 0 for Antigravity here too.
-    drafteditor.store(folder / "request.json", {"id": "request", "launch": "token", "expires": 1e99, "operation": "verify_keep"})
+    # Antigravity needs 0 here too.
+    drafteditor.store(folder / "request.json", {"id": "request", "launch": "token", "expires": 1e99, "operation": "verify", "declined": 0})
     assert drafteditor.handoff(folder, source, "token") == 0
 
 

@@ -33,14 +33,15 @@ import math
 import operator
 import re
 from bisect import bisect_left
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Callable, ContextManager, Iterable, Iterator, NamedTuple, Sequence
 
 from . import msgledger, spquotes
 from .hookshared import pasted_content_patterns
-from .file_safety import given_path
+from .file_safety import file_stamp, given_path
 from .hookshared import (
     EASY_ORDER_MARKER, MESSAGE_MARK_RE, NOT_OPERATOR, command_text, message_mark_kinds,
     parse_turn_session, pick_task_hit, plain_text, yymm_dd as _yymm_dd,
@@ -1145,6 +1146,10 @@ def derive_sessions(
 _COMMAND_TAG_RE = re.compile(r"#(?:think|p[123])", re.IGNORECASE)
 
 
+#: (turn number, its time) → session ID. By both: a chat that was started again can hold one number twice.
+ChatSessions = dict[tuple[int, str], str]
+
+
 def chat_command_tags(path: Path, project: str, agent: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The #think tags and the #p1 / #p2 / #p3 tags of one chat, from one read of it. Without their
     session IDs: with_session_ids gives those to the few that are applied. A file with the chat's quotes
@@ -1175,33 +1180,55 @@ def chat_command_tags(path: Path, project: str, agent: str) -> tuple[list[dict[s
 def with_session_ids(store: Any, tags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The tags with the session IDs the store gives them. Where a session starts depends on the times of
     the chat's answers, whose file is by far its largest: it is read here, for tags about to be applied,
-    and for no others. The tags of a chat that cannot be read whole are left out: they wait."""
+    and for no others, and kept while its files stay as they are: one write asks twice. The tags of a chat
+    that cannot be read whole are left out: they wait."""
     if not tags:
         return []
     from . import app_settings
 
     gap = int(app_settings.load(store.data_root).get("sessions.gap_minutes", 30))
-    # By number and time: a chat that was started again can hold one number twice.
-    ids: dict[Path, dict[tuple[int, str], str]] = {}
+    ids: dict[Path, ChatSessions] = {}
     for tag in tags:
-        path = tag["chat"]
-        if path in ids:
-            continue
-        ids[path] = {}
-        try:
-            turns, total = _parse_chat_text(path.read_text(encoding="utf-8", errors="replace"))
-            _fill_turn_times(path, turns, strict=True)
-        except OSError as exc:
-            log.warning("the command tags of %s wait for the next write: %s", path, exc)
-            continue
-        for block, _, _, _ in _session_blocks(turns, gap, total):
-            sid = _session_id(str(tag["project"]), str(tag["agent_id"]), block[0].at)
-            ids[path].update(((t.number, t.at.strftime("%Y-%m-%dT%H:%M:%S")), sid) for t in block)
+        if (path := tag["chat"]) not in ids:
+            try:
+                ids[path] = _sessions_of_chat(store, path, str(tag["project"]), str(tag["agent_id"]), gap)
+            except OSError as exc:
+                log.warning("the command tags of %s wait for the next write: %s", path, exc)
+                ids[path] = {}
     return [{**tag, "session_id": sid} for tag in tags if (sid := ids[tag["chat"]].get((tag["turn"], tag["at_ts"])))]
+
+
+def _sessions_of_chat(store: Any, path: Path, project: str, agent: str, gap: int) -> ChatSessions:
+    from . import turntimes
+
+    sig = (*file_stamp(path), project, agent, gap, turntimes.signature(path.parent))
+    kept = store.chat_sessions.get(path)
+    if kept is not None and kept[0] == sig:
+        return kept[1]
+    turns, total = _parse_chat_text(path.read_text(encoding="utf-8", errors="replace"))
+    _fill_turn_times(path, turns, strict=True)
+    found: ChatSessions = {}
+    for block, _, _, _ in _session_blocks(turns, gap, total):
+        sid = _session_id(project, agent, block[0].at)
+        found.update(((t.number, t.at.strftime("%Y-%m-%dT%H:%M:%S")), sid) for t in block)
+    if len(store.chat_sessions) >= 200:   # only chats with new tags come here
+        store.chat_sessions.clear()
+    store.chat_sessions[path] = (sig, found)
+    return found
 
 
 #: A chat's description, and its #think and its #p1 / #p2 / #p3 tags.
 ChatTags = tuple[dict[str, Any], tuple[list[dict[str, Any]], list[dict[str, Any]]]]
+
+
+class ReadChats(NamedTuple):
+    """One walk of the chats, for all a task write applies from it."""
+    tags: list[ChatTags]
+    unread: set[str]   # agent IDs of chats that are there and could not be read
+    listed: set[str]   # agent IDs of all chats in the list it went through, helpers too
+
+    def every_tag(self) -> list[dict[str, Any]]:
+        return [tag for _meta, kinds in self.tags for found in kinds for tag in found]
 
 
 def stored_command_tags(
@@ -1215,8 +1242,7 @@ def stored_command_tags(
     path, agent, project = Path(meta["_chat_path"]), str(meta["agent_id"]), str(meta.get("project") or "")
     with store.command_tags_lock:
         try:
-            st = path.stat()
-            sig = (st.st_ino, st.st_mtime_ns, st.st_size, agent, project, spquotes.signature(path.parent))
+            sig = (*file_stamp(path), agent, project, spquotes.signature(path.parent))
             kept = store.command_tag_cache.get(path)
             if kept is None or kept[0] != sig:
                 kept = store.command_tag_cache[path] = (sig, chat_command_tags(path, project, agent))
@@ -1228,23 +1254,52 @@ def stored_command_tags(
             return None
 
 
-def command_tags_of_chats(store: Any) -> list[ChatTags]:
+def command_tags_of_chats(store: Any, hold: Callable[[], ContextManager[Any]] = nullcontext) -> ReadChats:
     """Every operator's chat on disk with its command tags, compared with the files now: one walk of the
-    chats, whichever kind of tag the caller is after."""
-    captured = store.captured_agents()
+    chats, whichever kind of tag the caller is after. ``hold`` is entered around each opening of files."""
+    kept = kept_chats(store)
+    with hold():
+        captured = store.captured_agents()
     helpers = {str(a["agent_id"]) for a in captured if is_helper(a)}
-    out = [(meta, found) for meta in captured if str(meta["agent_id"]) not in helpers
-           and (found := stored_command_tags(store, meta)) is not None]
-    forget_absent_chats(store, captured)
-    return out
+    out: list[ChatTags] = []
+    unread: set[str] = set()
+    for meta in captured:
+        if str(meta["agent_id"]) in helpers:
+            continue
+        with hold():
+            found = stored_command_tags(store, meta)
+        if found is not None:
+            out.append((meta, found))
+        elif maybe_there(Path(meta["_chat_path"])):
+            unread.add(str(meta["agent_id"]))
+    forget_absent_chats(store, kept, captured)
+    store.command_tags_known = True
+    return ReadChats(out, unread, {str(a["agent_id"]) for a in captured})
 
 
-def forget_absent_chats(store: Any, captured: list[dict[str, Any]]) -> None:
-    """Drop the kept tags of chats that are no longer on disk; ``captured``: every chat there is."""
-    present = {Path(meta["_chat_path"]) for meta in captured}
+def maybe_there(path: Path) -> bool:
+    """Whether a file is there. One that cannot be looked at now (no right, too many open files) is."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def kept_chats(store: Any) -> set[Path]:
     with store.command_tags_lock:
-        for gone in [path for path in store.command_tag_cache if path not in present]:
-            del store.command_tag_cache[gone]
+        return set(store.command_tag_cache)
+
+
+def forget_absent_chats(store: Any, kept: set[Path], captured: list[dict[str, Any]]) -> None:
+    """Drop the kept tags of chats that are no longer on disk. ``captured``: every chat there is; ``kept``:
+    what was kept before that list was made, since a chat kept later may be newer than the list."""
+    gone = kept - {Path(meta["_chat_path"]) for meta in captured}
+    with store.command_tags_lock:
+        for path in gone:
+            store.command_tag_cache.pop(path, None)
 
 
 def first_operator_turn(agent: dict[str, Any]) -> float:

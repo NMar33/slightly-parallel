@@ -4,16 +4,17 @@ agent/assessment/handover ledgers, read-side enrichment, and operator verdicts."
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import secrets
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeGuard
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Iterator, TypeGuard
 
 from fastapi import HTTPException
 
@@ -41,7 +42,7 @@ from .file_safety import FileSafetyError, acquire_flock, atomic_write, atomic_wr
 
 if TYPE_CHECKING:  # pragma: no cover
     from .db import ViewStore
-    from .sessions import ChatTags
+    from .sessions import ReadChats
 
 log = logging.getLogger("sp.taskreview")
 
@@ -269,6 +270,7 @@ _priority_lock = threading.Lock()
 _task_busy = threading.Condition()
 _task_busy_owner: int | None = None
 _task_busy_depth = 0
+_task_busy_waiting = 0    # writers waiting for BUSY now
 
 
 def _held_roots() -> dict[Path, int]:
@@ -312,26 +314,42 @@ def _busy(what: str) -> HTTPException:
 
 
 @contextmanager
-def acquire_backup_busy_for_task(*, timeout_s: float | None = None) -> Iterator[None]:
-    """Hold backup.BUSY for one task write: a short wait for a backup or restore, a longer one for another task writer."""
-    global _task_busy_owner, _task_busy_depth
+def acquire_backup_busy_for_task(*, timeout_s: float | None = None, gives_way_s: float | None = None) -> Iterator[None]:
+    """Hold backup.BUSY for one task write: a short wait for a backup or restore, a longer one for another task writer.
+    ``gives_way_s``: for work that is no write itself. The writers that wait go first, and it waits this long at most."""
+    global _task_busy_owner, _task_busy_depth, _task_busy_waiting
     wait_s = TASK_BACKUP_BUSY_TIMEOUT_S if timeout_s is None else timeout_s
     me = threading.get_ident()
-    deadline = time.monotonic() + TASK_WRITER_LOCK_TIMEOUT_S
+    deadline = time.monotonic() + (TASK_WRITER_LOCK_TIMEOUT_S if gives_way_s is None else gives_way_s)
     backup_since: float | None = None
+    counted = False
     with _task_busy:
-        while not backup.BUSY.acquire(blocking=False):
-            now = time.monotonic()
-            if _task_busy_owner is not None:
-                backup_since = None
-                if now >= deadline:
-                    raise _busy("Another task write is still running")
-                _task_busy.wait(deadline - now)
-                continue
-            backup_since = now if backup_since is None else backup_since
-            if now - backup_since >= wait_s:
-                raise _busy("A backup or restore is in progress")
-            _task_busy.wait(TASK_BACKUP_BUSY_POLL_S)    # a backup gives the lock back without a word here
+        try:
+            while True:
+                writer_first = _task_busy_owner is not None
+                if backup.BUSY.acquire(blocking=False):
+                    writer_first = gives_way_s is not None and _task_busy_waiting > 0 and _task_busy_owner != me
+                    if not writer_first:
+                        break
+                    backup.BUSY.release()    # free, and a writer waits for it
+                now = time.monotonic()
+                if gives_way_s is None and not counted:
+                    counted = True
+                    _task_busy_waiting += 1
+                if writer_first:
+                    backup_since = None
+                    if now >= deadline:
+                        raise _busy("Another task write is still running")
+                    _task_busy.wait(deadline - now)
+                    continue
+                backup_since = now if backup_since is None else backup_since
+                if now - backup_since >= wait_s or (gives_way_s is not None and now >= deadline):
+                    raise _busy("A backup or restore is in progress")
+                _task_busy.wait(TASK_BACKUP_BUSY_POLL_S)    # a backup gives the lock back without a word here
+        finally:
+            if counted:
+                _task_busy_waiting -= 1
+                _task_busy.notify_all()    # refused or let in: work that gives way looks again
         if _task_busy_owner in (None, me):
             _task_busy_owner = me
             _task_busy_depth += 1
@@ -403,7 +421,7 @@ def _priority_tag_id(agent_id: str, turn_n: int, kind: str, task_id: str) -> str
 
 
 def _source_priority_tags(
-    store: "ViewStore", start: str, *, from_disk: bool = True, chats: list[ChatTags] | None = None,
+    store: "ViewStore", start: str, *, from_disk: bool = True, chats: ReadChats | None = None,
 ) -> list[dict[str, Any]]:
     """The #p1 / #p2 / #p3 tags of the chats since ``start``.
 
@@ -418,13 +436,14 @@ def _source_priority_tags(
     ``chats``: already read under the writer's lock (sessions.command_tags_of_chats). Then every chat is
     there and none is skipped; without it, old chats that no table knows a tag of are passed by unread.
     """
-    from .sessions import first_operator_turn, forget_absent_chats, is_helper, stored_command_tags
+    from .sessions import first_operator_turn, forget_absent_chats, is_helper, kept_chats, stored_command_tags
 
     if chats is not None:
-        first_turns = {str(meta["agent_id"]): first for meta, _tags in chats if (first := first_operator_turn(meta))}
-        known = [t for meta, found in chats for t in found[1]
+        first_turns = {str(meta["agent_id"]): first for meta, _tags in chats.tags if (first := first_operator_turn(meta))}
+        known = [t for meta, found in chats.tags for t in found[1]
                  if t["at_ts"] >= start and t["turn"] >= first_turns.get(str(meta["agent_id"]), 0)]
         return sorted(known, key=lambda t: (t["at_ts"], t["capture_order"], t["agent_id"], t["turn"]))
+    kept = kept_chats(store)
     captured = store.captured_agents() if from_disk else store.agent_snapshot()
     helpers = {str(a["agent_id"]) for a in captured if is_helper(a)}
     floors = {str(a["agent_id"]): first for a in captured if (first := first_operator_turn(a))}
@@ -440,8 +459,6 @@ def _source_priority_tags(
         }
     except Exception:  # noqa: BLE001 — fall back to full file check if derived tables are unavailable
         candidate_agents = None
-    with store.command_tags_lock:
-        kept = set(store.command_tag_cache)
     # What the tables know of the chats: the chats of the last publication, up to the time it read them.
     # Not view_mtime: a task write moves that without looking at one chat.
     published = {str(a["_chat_path"]) for a in store.agents()}   # the same publication as the two others
@@ -471,15 +488,16 @@ def _source_priority_tags(
         floor = floors.get(agent, 0)
         tags.extend(t for t in found[1] if t["at_ts"] >= start and t["turn"] >= floor)
     if from_disk:
-        forget_absent_chats(store, captured)
+        forget_absent_chats(store, kept, captured)
     return sorted(tags, key=lambda t: (t["at_ts"], t["capture_order"], t["agent_id"], t["turn"]))
 
 
 def adopt_priority_tags(
-    store: "ViewStore", *, from_write: bool = False, chats: list[ChatTags] | None = None,
+    store: "ViewStore", *, from_write: bool = False, chats: ReadChats | None = None,
 ) -> list[dict[str, str]]:
     """Apply #p1 / #p2 / #p3 tk_… chat tags while scanning chats strictly outside task_domain.lock."""
     from .sessions import with_session_ids
+    from .thinklib import came_before, decidable, tag_key
 
     state_path = store.data_root / PRIORITY_STATE
     if from_write and not state_path.exists():
@@ -493,11 +511,8 @@ def adopt_priority_tags(
         tags = _source_priority_tags(store, start, from_disk=from_write, chats=chats)
         if not tags:
             return []
-        settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in read_rows(ledger_path)}
-        pending_initial = [
-            tag for tag in tags
-            if (str(tag["agent_id"] or ""), as_int(tag["turn"]), str(tag["kind"] or "")) not in settled
-        ]
+        settled = {tag_key(r) for r in read_rows(ledger_path)}
+        pending_initial = [tag for tag in tags if tag_key(tag) not in settled]
         if not pending_initial:
             return []
         if not from_write:
@@ -505,34 +520,22 @@ def adopt_priority_tags(
             # the folders hold: a chat not published yet may carry a tag older or newer than these, and
             # applied later on its own it would stand over a newer one.
             tags = _source_priority_tags(store, start, from_disk=True)
-            pending_initial = [
-                tag for tag in tags
-                if (str(tag["agent_id"] or ""), as_int(tag["turn"]), str(tag["kind"] or "")) not in settled
-            ]
+            pending_initial = [tag for tag in tags if tag_key(tag) not in settled]
             if not pending_initial:
                 return []
         if not (pending_initial := with_session_ids(store, pending_initial)):
             return []
 
     with acquire_task_domain_lock(store.data_root), _priority_lock:
-        settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in read_rows(ledger_path)}
-        pending = [
-            tag for tag in pending_initial
-            if (str(tag["agent_id"] or ""), as_int(tag["turn"]), str(tag["kind"] or "")) not in settled
-        ]
+        ledger = read_rows(ledger_path)
+        settled = {tag_key(r) for r in ledger}
+        # The tags were read before this lock: another write may have applied a newer one since.
+        pending, applied = decidable(store, ledger, tags, [t for t in pending_initial if tag_key(t) not in settled], chats)
         if not pending:
             return []
         resume_task_ops_if_pending(store)
         ent = ENTITIES["task"]
         known = {str(r.get("id") or "") for r in read_rows(store.data_root / ent.csv)}
-        # The moment of the newest tag already applied to each task: a tag found late (its chat was
-        # published after a newer tag was applied) is recorded and does not stand over the newer one.
-        applied_at: dict[str, str] = {}
-        for r in read_rows(ledger_path):
-            if r.get("result") in ("set", "already"):
-                r_tid, r_at = str(r.get("task_id") or ""), str(r.get("at") or "")
-                if r_at > applied_at.get(r_tid, ""):
-                    applied_at[r_tid] = r_at
         added: list[dict[str, str]] = []
         final: dict[str, list[tuple[str, dict[str, str]]]] = {}
         for tag in pending:
@@ -542,7 +545,7 @@ def adopt_priority_tags(
             ids = [x for x in str(tag["tasks"] or "").split(",") if x]
             for tid in ids:
                 rid = _priority_tag_id(agent, turn_n, kind, tid)
-                if tid in known and str(tag["at_ts"] or "") < applied_at.get(tid, ""):
+                if tid in known and came_before(tag, applied.get(tid)):
                     added.append({
                         "id": rid, "task_id": tid, "kind": kind, "project": str(tag["project"] or ""),
                         "agent_id": agent, "session_id": str(tag["session_id"] or ""), "turn": str(turn_n),
@@ -2101,6 +2104,11 @@ def _clean_optional_str(body: dict[str, Any], field: str, *, max_len: int) -> st
     return stripped
 
 
+#: Windows does not rename a folder with an open file in it, as a restore must.
+OPEN_FILES_STOP_A_RESTORE = os.name == "nt"
+EARLY_READ_GIVES_WAY_S = 1.0
+
+
 def read_command_tags(store: "ViewStore") -> None:
     """Read the chats' #think and #p1 / #p2 / #p3 tags once after a start, outside the task lock.
 
@@ -2110,13 +2118,21 @@ def read_command_tags(store: "ViewStore") -> None:
     from . import thinklib
     from .sessions import command_tags_of_chats
 
+    def hold() -> ContextManager[Any]:
+        return acquire_backup_busy_for_task(gives_way_s=EARLY_READ_GIVES_WAY_S) if OPEN_FILES_STOP_A_RESTORE else nullcontext()
+
     if task_domain_depth(store.data_root):
         return
     try:
         if store.command_tags_known or not (store.data_root / thinklib.STATE).exists():
             return
-        command_tags_of_chats(store)
-        store.command_tags_known = True
+        # Taking turns, a second reader would give up and read the rest under the task lock.
+        with store.early_read_lock if OPEN_FILES_STOP_A_RESTORE else nullcontext():
+            if store.command_tags_known:
+                return
+            command_tags_of_chats(store, hold)
+    except HTTPException as exc:
+        log.info("the chats' command tags are read by the write itself: %s", exc.detail)
     except Exception:  # noqa: BLE001
         log.warning("reading the chats' command tags before the task lock failed", exc_info=True)
 
@@ -2133,7 +2149,7 @@ def _adopt_pending_chat_marks(store: "ViewStore") -> None:
     from . import thinklib
     from .sessions import command_tags_of_chats
 
-    chats: list[ChatTags] | None = None
+    chats: ReadChats | None = None
     try:
         if (store.data_root / thinklib.STATE).exists():
             chats = command_tags_of_chats(store)

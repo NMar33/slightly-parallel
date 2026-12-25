@@ -32,8 +32,9 @@ import csv
 import hashlib
 import json
 import logging
+import os
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
 
 from .csvio import as_int, read_rows, read_task_row, rewrite_rows
 from .date_utils import as_local, now_iso
@@ -41,7 +42,7 @@ from .hookshared import THINK_OFF_TAG_RE, THINK_TAG_RE  # noqa: F401 — one cop
 
 if TYPE_CHECKING:  # pragma: no cover
     from .db import ViewStore
-    from .sessions import ChatTags
+    from .sessions import ReadChats
 
 THINK_CSV = "think.csv"
 STATE = "think.json"
@@ -107,20 +108,31 @@ def reason(store: "ViewStore", task_id: str, actor: str, what: str,
     # Without the since-stamp no list was ever read here: every tag would be
     # history (the stamp would be made now), so there is nothing to apply,
     # and an agent's write must not be the read that writes it.
-    try:
-        if (store.data_root / STATE).exists():
-            from . import taskreview
+    from . import taskreview
 
-            taskreview.read_command_tags(store)
-            with taskreview.acquire_task_domain_lock(store.data_root), _lock:
-                _adopt_locked(store, from_files=True)
-    except Exception:  # noqa: BLE001 — as deps.adopt_when_changed
-        log.warning("the #think adoption failed; the mark on the row decides", exc_info=True)
-    try:
-        row = read_task_row(store.data_root, task_id)
-    except (OSError, ValueError, csv.Error):
-        row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
+    taskreview.read_command_tags(store)
+    # Busy with a backup, a restore or another write is an answer to the agent: it sends its write again. Let
+    # through, that write could pass a mark nobody has looked for. The ledger is looked for inside: a restore
+    # moves the files away for a moment.
+    with taskreview.task_write_guard(store):
+        try:
+            if (store.data_root / STATE).exists():
+                with _lock:
+                    _adopt_locked(store, from_files=True)
+        except Exception:  # noqa: BLE001 — as deps.adopt_when_changed
+            log.warning("the #think adoption failed; the mark on the row decides", exc_info=True)
+    if (row := _row_now(store, task_id)) is None:
+        # No such task, or a restore began just now and has tasks.csv away: then this is refused as busy.
+        with taskreview.task_write_guard(store):
+            row = _row_now(store, task_id)
     return marked_reason(task_id, row, what, asked)
+
+
+def _row_now(store: "ViewStore", task_id: str) -> dict[str, Any] | None:
+    try:
+        return read_task_row(store.data_root, task_id)
+    except (OSError, ValueError, csv.Error):
+        return store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
 
 
 def marked_reason(task_id: str, row: dict[str, Any] | None, what: str,
@@ -158,55 +170,134 @@ def _id(agent_id: str, turn: int, kind: str, task_id: str) -> str:
 
 
 def adopt(store: "ViewStore", *, from_files: bool = False,
-          chats: list[ChatTags] | None = None) -> list[dict[str, str]]:
+          chats: ReadChats | None = None) -> list[dict[str, str]]:
     """Apply every #think / #think-off not applied yet. Idempotent. ``from_files``: read from the chats
     themselves, for a write that must not pass a mark typed a moment ago; ``chats``: already read under this
     lock (sessions.command_tags_of_chats)."""
     from . import taskreview
 
+    if not from_files:
+        # Every read of the task list comes here. Only when the tables show a new tag are the chats read, and
+        # after a start all of them: before the lock, as for a write.
+        start = since(store)
+        if start is None or not _not_settled(_published_tags(store, start), rows(store)):
+            return []
+        taskreview.read_command_tags(store)
     with taskreview.acquire_task_domain_lock(store.data_root), _lock:
         return _adopt_locked(store, from_files=from_files, chats=chats)
 
 
-def _source_tags(store: "ViewStore", start: str, chats: list[ChatTags] | None = None) -> list[dict[str, Any]]:
-    from .sessions import command_tags_of_chats, first_operator_turn
+def _source_tags(start: str, chats: ReadChats) -> list[dict[str, Any]]:
+    from .sessions import first_operator_turn
 
-    chats = command_tags_of_chats(store) if chats is None else chats
-    floors = {str(meta["agent_id"]): first for meta, _tags in chats if (first := first_operator_turn(meta))}
-    tags = [t for meta, found in chats for t in found[0]
+    floors = {str(meta["agent_id"]): first for meta, _tags in chats.tags if (first := first_operator_turn(meta))}
+    tags = [t for meta, found in chats.tags for t in found[0]
             if t["at_ts"] >= start and t["turn"] >= floors.get(str(meta["agent_id"]), 0)]
     return sorted(tags, key=lambda t: (t["at_ts"], t["capture_order"], t["agent_id"], t["turn"]))
 
 
-def _applied_at(store: "ViewStore") -> dict[str, str]:
-    """The moment of the newest tag already applied to each task: an older one no longer counts."""
-    newest: dict[str, str] = {}
-    for r in rows(store):
-        if r.get("result") in ("set", "cleared", "already"):
-            task_id = str(r.get("task_id") or "")
-            newest[task_id] = max(newest.get(task_id, ""), str(r.get("at") or ""))
+def tag_key(tag: Mapping[str, Any]) -> tuple[str, int, str]:
+    """What a tag and its row in a ledger have in common."""
+    return str(tag.get("agent_id") or ""), as_int(tag.get("turn")), str(tag.get("kind") or "")
+
+
+class Applied(NamedTuple):
+    """The newest tag already applied to a task. The ledgers keep whole seconds; the order within one comes
+    from the chats: 0 when the message has none, None when its chat was not among those looked at."""
+    at: str
+    order: int | None
+
+
+def newest_applied(ledger: list[dict[str, str]], tags: list[dict[str, Any]],
+                   unread: set[str] | None = None) -> dict[str, Applied]:
+    """Task → its newest applied tag, from a ledger of tags (think.csv, p_queue.csv) and the chats' tags.
+    ``unread``: ``tags`` are all there are but for these agents' chats, so a tag found in neither is of a
+    chat that is gone, and has no order any more."""
+    orders = {tag_key(tag): as_int(tag.get("capture_order")) for tag in tags}
+    newest: dict[str, Applied] = {}
+    for r in ledger:
+        if r.get("result") not in ("set", "cleared", "already"):
+            continue
+        key, at, task_id = tag_key(r), str(r.get("at") or ""), str(r.get("task_id") or "")
+        order = orders.get(key, None if unread is None or key[0] in unread else 0)
+        was = newest.get(task_id)
+        if was is not None and was.at == at:
+            order = None if order is None or was.order is None else max(order, was.order)
+        if was is None or was.at <= at:
+            newest[task_id] = Applied(at, order)
     return newest
 
 
-def _pending_tags(store: "ViewStore", start: str, *, from_files: bool = False,
-                  chats: list[ChatTags] | None = None) -> list[dict[str, Any]]:
-    from .sessions import helper_ids, with_session_ids
+def came_before(tag: Mapping[str, Any], applied: Applied | None) -> bool | None:
+    """Whether a tag found now is older than the newest one applied: recorded, not applied. None: they are of
+    one second and the order of the applied one is not known; nothing may be done with the tag yet."""
+    if applied is None or (at := str(tag["at_ts"] or "")) > applied.at:
+        return False
+    if at < applied.at:
+        return True
+    order = as_int(tag.get("capture_order"))
+    if not order:
+        return False
+    return None if applied.order is None else order < applied.order
 
-    if from_files:
-        tags = _source_tags(store, start, chats)
-    else:
-        # The shared Easy capture marker orders turns within a second.
-        helpers = helper_ids(store)
-        tags = [tag for tag in store.query(
-            "SELECT kind, project, agent_id, session_id, turn, at_ts, tasks, creates FROM think_tags "
-            "WHERE at_ts >= ? ORDER BY at_ts, capture_order, agent_id, turn", (start,))
-            if str(tag["agent_id"] or "") not in helpers]
-    if not tags:
-        return []
-    settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in rows(store)}
-    pending = [tag for tag in tags
-               if (str(tag["agent_id"] or ""), as_int(tag["turn"]), str(tag["kind"] or "")) not in settled]
-    return with_session_ids(store, pending) if from_files else pending
+
+def decidable(
+    store: "ViewStore", ledger: list[dict[str, str]], tags: list[dict[str, Any]], pending: list[dict[str, Any]],
+    chats: ReadChats | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Applied]]:
+    """The ``pending`` tags that can be applied or skipped now, and ``newest_applied``; under the lock the
+    ledger was read under. Where the ``tags`` at hand do not tell an order, the chats themselves are asked.
+    A tag for which even they do not (a chat that cannot be read) waits, with all the tasks it names."""
+    from .sessions import command_tags_of_chats
+
+    def ready(tag: dict[str, Any]) -> bool:
+        return all(came_before(tag, applied.get(tid)) is not None for tid in str(tag["tasks"] or "").split(","))
+
+    applied = newest_applied(ledger, tags)
+    if chats is None and all(map(ready, pending)):
+        return pending, applied
+    chats = command_tags_of_chats(store) if chats is None else chats
+    every = chats.every_tag()
+    unread = chats.unread | _not_listed(store, ledger, chats.listed, {str(tag["at_ts"] or "") for tag in pending})
+    applied = newest_applied(ledger, every, unread)
+    return [tag for tag in pending if ready(tag)], applied
+
+
+def _not_listed(store: "ViewStore", ledger: list[dict[str, str]], listed: set[str], moments: set[str]) -> set[str]:
+    """The agents with an applied tag of one of these moments whose chat is on disk and was missing in the
+    list of chats just read: its description could not be read, and the chat is not gone. The description is
+    not read again here: that it can be read now does not say what the list was made from."""
+    from . import chatstore
+    from .sessions import maybe_there
+
+    missing = {tag_key(r)[0] for r in ledger if str(r.get("at") or "") in moments} - listed
+    if not missing:
+        return set()
+    try:
+        projects = os.listdir(store.data_root / chatstore.PROJECTS)
+    except OSError:
+        return missing   # nothing can be said of any chat now
+    return {agent for agent in missing if any(
+        maybe_there(chat / "chat.md") and maybe_there(chat / "meta.json")
+        for chat in (chatstore.folder(store.data_root, project, agent) for project in projects)
+    )}
+
+
+def _published_tags(store: "ViewStore", start: str) -> list[dict[str, Any]]:
+    """The tags of the last publication of the chats: enough to see whether there is anything new."""
+    from .sessions import helper_ids
+
+    # The shared Easy capture marker orders turns within a second.
+    helpers = helper_ids(store)
+    return [tag for tag in store.query(
+        "SELECT kind, project, agent_id, session_id, turn, at_ts, tasks, creates, capture_order FROM think_tags "
+        "WHERE at_ts >= ? ORDER BY at_ts, capture_order, agent_id, turn", (start,))
+        if str(tag["agent_id"] or "") not in helpers]
+
+
+def _not_settled(tags: list[dict[str, Any]], ledger: list[dict[str, str]]) -> list[dict[str, Any]]:
+    settled = {tag_key(r) for r in ledger}
+    return [tag for tag in tags if tag_key(tag) not in settled]
 
 
 def pending_marks(store: "ViewStore") -> dict[str, bool]:
@@ -217,23 +308,31 @@ def pending_marks(store: "ViewStore") -> dict[str, bool]:
             start = state.get("since") if isinstance(state, dict) else None
             if not isinstance(start, str) or as_local(start) is None:
                 return {}
-            tags = _pending_tags(store, start)
-            applied_at = _applied_at(store) if tags else {}
+            published = _published_tags(store, start)
+            ledger = rows(store) if published else []
+            tags, applied = _not_settled(published, ledger), newest_applied(ledger, published)
         except (OSError, ValueError, csv.Error):
             # A missing projection leaves the persisted task marks in charge.
             return {}
         return {task_id: tag["kind"] == "think"
                 for tag in tags for task_id in str(tag["tasks"] or "").split(",")
-                if task_id and str(tag["at_ts"] or "") >= applied_at.get(task_id, "")}
+                if task_id and came_before(tag, applied.get(task_id)) is False}
 
 
 def _adopt_locked(store: "ViewStore", *, from_files: bool = False,
-                  chats: list[ChatTags] | None = None) -> list[dict[str, str]]:
+                  chats: ReadChats | None = None) -> list[dict[str, str]]:
     start = since(store)
     if start is None:
         return []
-    tags = _pending_tags(store, start, from_files=from_files, chats=chats)
-    if not tags:
+    if not from_files and not _not_settled(_published_tags(store, start), rows(store)):
+        return []
+    # What is applied is always what the folders hold: a chat not published yet may carry a newer tag.
+    from .sessions import command_tags_of_chats, with_session_ids
+
+    chats = command_tags_of_chats(store) if chats is None else chats
+    ledger = rows(store)
+    tags, applied = decidable(store, ledger, [], _not_settled(_source_tags(start, chats), ledger), chats)
+    if not (tags := with_session_ids(store, tags)):
         return []
     from . import taskreview
 
@@ -246,9 +345,6 @@ def _adopt_locked(store: "ViewStore", *, from_files: bool = False,
 
     ent = ENTITIES["task"]
     known = {str(r.get("id") or "") for r in read_rows(store.data_root / ent.csv)}
-    # The moment of the newest tag already applied to each task: a tag found late (its chat could not be
-    # read before) is recorded and does not stand over the newer one, as in taskreview.adopt_priority_tags.
-    applied_at = _applied_at(store)
     added: list[dict[str, str]] = []
     # task → each mark asked for it, in the order the tags were typed.
     final: dict[str, list[tuple[bool, dict]]] = {}
@@ -266,7 +362,8 @@ def _adopt_locked(store: "ViewStore", *, from_files: bool = False,
             if tid not in known:
                 added.append(_row(_id(agent, turn, kind, tid), tid, tag, "unknown"))
                 continue
-            if str(tag["at_ts"] or "") < applied_at.get(tid, ""):
+            if came_before(tag, applied.get(tid)):
+                # Found late: its chat could not be read before.
                 added.append(_row(_id(agent, turn, kind, tid), tid, tag, "skipped_older"))
                 continue
             row = _row(_id(agent, turn, kind, tid), tid, tag, "")
