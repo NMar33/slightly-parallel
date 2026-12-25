@@ -60,15 +60,15 @@ def _parse(ts: Any) -> datetime | None:
     return d
 
 
-def _lines(path: Path, *, strict: bool = False) -> Iterator[dict[str, Any]]:
+def _lines(path: Path, *, strict: bool = False, missing_ok: bool = False) -> Iterator[dict[str, Any]]:
     """Each JSON object of a JSON-lines file, read one line at a time. A
     Claude Code transcript runs to hundreds of MB: read whole and parsed into
     one list it took the server from 200 MB to 2.5 GB at every start, and
     glibc kept most of it after (docs/running.md)."""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
-    except OSError:
-        if strict:
+    except OSError as exc:
+        if strict and not (missing_ok and isinstance(exc, FileNotFoundError)):
             raise
         return
     with fh:
@@ -90,14 +90,15 @@ class Timed:
         self.end, self.active_sec, self.busy, self.helper_sec = end, active_sec, busy, helper_sec
 
 
-def times(chat_dir: Path) -> dict[int, Timed]:
-    """turn → what is known of its answer, from the best source there is."""
+def times(chat_dir: Path, *, strict: bool = False) -> dict[int, Timed]:
+    """turn → what is known of its answer, from the best source there is.
+    ``strict``: a file that is there and cannot be opened raises."""
     out: dict[int, Timed] = {}
-    for rec in _lines(chat_dir / "work.jsonl"):
+    for rec in _lines(chat_dir / "work.jsonl", strict=strict, missing_ok=True):
         at = _parse(rec.get("at"))
         if at is not None and isinstance(rec.get("turn"), int):
             out[rec["turn"]] = Timed(at)
-    for rec in _lines(chat_dir / FILE):   # the hook's own stamp wins
+    for rec in _lines(chat_dir / FILE, strict=strict, missing_ok=True):   # the hook's own stamp wins
         if rec.get("ping"):
             n = rec.get("turn")
             if isinstance(n, int):

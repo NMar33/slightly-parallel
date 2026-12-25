@@ -41,6 +41,7 @@ from .file_safety import FileSafetyError, acquire_flock, atomic_write, atomic_wr
 
 if TYPE_CHECKING:  # pragma: no cover
     from .db import ViewStore
+    from .sessions import ChatTags
 
 log = logging.getLogger("sp.taskreview")
 
@@ -401,7 +402,9 @@ def _priority_tag_id(agent_id: str, turn_n: int, kind: str, task_id: str) -> str
     return "pq_" + hashlib.sha256(seed).hexdigest()[:8]
 
 
-def _source_priority_tags(store: "ViewStore", start: str, *, from_disk: bool = True) -> list[dict[str, Any]]:
+def _source_priority_tags(
+    store: "ViewStore", start: str, *, from_disk: bool = True, chats: list[ChatTags] | None = None,
+) -> list[dict[str, Any]]:
     """The #p1 / #p2 / #p3 tags of the chats since ``start``.
 
     ``from_disk`` (every task write): the chats are listed from their
@@ -411,15 +414,20 @@ def _source_priority_tags(store: "ViewStore", start: str, *, from_disk: bool = T
     publication, or by the first task write, whichever comes first. Reading
     every chat's description from disk on each list cost the first list
     after a start more than a second.
-    """
-    from . import app_settings, turntimes
-    from .sessions import chat_priority_tags, first_operator_turn, is_helper
 
-    gap = int(app_settings.load(store.data_root).get("sessions.gap_minutes", 30))
+    ``chats``: already read under the writer's lock (sessions.command_tags_of_chats). Then every chat is
+    there and none is skipped; without it, old chats that no table knows a tag of are passed by unread.
+    """
+    from .sessions import first_operator_turn, forget_absent_chats, is_helper, stored_command_tags
+
+    if chats is not None:
+        first_turns = {str(meta["agent_id"]): first for meta, _tags in chats if (first := first_operator_turn(meta))}
+        known = [t for meta, found in chats for t in found[1]
+                 if t["at_ts"] >= start and t["turn"] >= first_turns.get(str(meta["agent_id"]), 0)]
+        return sorted(known, key=lambda t: (t["at_ts"], t["capture_order"], t["agent_id"], t["turn"]))
     captured = store.captured_agents() if from_disk else store.agent_snapshot()
     helpers = {str(a["agent_id"]) for a in captured if is_helper(a)}
     floors = {str(a["agent_id"]): first for a in captured if (first := first_operator_turn(a))}
-    cache: dict[Path, Any] = store.__dict__.setdefault("_priority_source_cache", {})
     candidate_agents: set[str] | None = None
     try:
         candidate_agents = {
@@ -432,8 +440,12 @@ def _source_priority_tags(store: "ViewStore", start: str, *, from_disk: bool = T
         }
     except Exception:  # noqa: BLE001 — fall back to full file check if derived tables are unavailable
         candidate_agents = None
-    fresh_cutoff_ns = max(int((float(getattr(store, "view_mtime", 0.0)) - 60.0) * 1_000_000_000), 0)
-    kept: dict[Path, Any] = {}
+    with store.command_tags_lock:
+        kept = set(store.command_tag_cache)
+    # What the tables know of the chats: the chats of the last publication, up to the time it read them.
+    # Not view_mtime: a task write moves that without looking at one chat.
+    published = {str(a["_chat_path"]) for a in store.agents()}   # the same publication as the two others
+    fresh_cutoff_ns = max(int((store.stamps.get("chats", 0.0) - 60.0) * 1_000_000_000), 0)
     tags: list[dict[str, Any]] = []
     for meta in captured:
         agent = str(meta["agent_id"])
@@ -443,42 +455,42 @@ def _source_priority_tags(store: "ViewStore", start: str, *, from_disk: bool = T
         try:
             st = path.stat()
         except OSError:
+            with store.command_tags_lock:
+                store.command_tag_cache.pop(path, None)
             continue
         if (
             candidate_agents is not None
             and agent not in candidate_agents
-            and (fresh_cutoff_ns > 0 and st.st_mtime_ns < fresh_cutoff_ns)
+            and str(path) in published
+            and st.st_mtime_ns < fresh_cutoff_ns
+            and path not in kept
         ):
-            if path in cache:
-                kept[path] = cache[path]
             continue
-        project = str(meta.get("project") or "")
-        sig = (st.st_ino, st.st_mtime_ns, st.st_size, agent, project, gap, turntimes.signature(path.parent))
-        archived = cache.get(path)
-        if archived is None or archived[0] != sig:
-            try:
-                archived = (sig, chat_priority_tags(path, project, agent, gap))
-            except OSError as exc:
-                log.warning("cannot read #p1/#p2/#p3 in %s: %s", path, exc)
-                continue
-        kept[path] = archived
+        if (found := stored_command_tags(store, meta)) is None:
+            continue
         floor = floors.get(agent, 0)
-        tags.extend(t for t in archived[1] if t["at_ts"] >= start and t["turn"] >= floor)
-    store.__dict__["_priority_source_cache"] = kept
+        tags.extend(t for t in found[1] if t["at_ts"] >= start and t["turn"] >= floor)
+    if from_disk:
+        forget_absent_chats(store, captured)
     return sorted(tags, key=lambda t: (t["at_ts"], t["capture_order"], t["agent_id"], t["turn"]))
 
 
-def adopt_priority_tags(store: "ViewStore", *, from_write: bool = False) -> list[dict[str, str]]:
+def adopt_priority_tags(
+    store: "ViewStore", *, from_write: bool = False, chats: list[ChatTags] | None = None,
+) -> list[dict[str, str]]:
     """Apply #p1 / #p2 / #p3 tk_… chat tags while scanning chats strictly outside task_domain.lock."""
+    from .sessions import with_session_ids
+
     state_path = store.data_root / PRIORITY_STATE
     if from_write and not state_path.exists():
         return []
+    # Its result skipped_older was written as "superseded" before; those rows stay and mean the same.
     ledger_path = store.data_root / PRIORITY_CSV
     with _priority_lock:
         start = nowlib.since_stamp(state_path, "#p1")
         if start is None:
             return []
-        tags = _source_priority_tags(store, start, from_disk=from_write)
+        tags = _source_priority_tags(store, start, from_disk=from_write, chats=chats)
         if not tags:
             return []
         settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in read_rows(ledger_path)}
@@ -499,6 +511,8 @@ def adopt_priority_tags(store: "ViewStore", *, from_write: bool = False) -> list
             ]
             if not pending_initial:
                 return []
+        if not (pending_initial := with_session_ids(store, pending_initial)):
+            return []
 
     with acquire_task_domain_lock(store.data_root), _priority_lock:
         settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in read_rows(ledger_path)}
@@ -532,7 +546,7 @@ def adopt_priority_tags(store: "ViewStore", *, from_write: bool = False) -> list
                     added.append({
                         "id": rid, "task_id": tid, "kind": kind, "project": str(tag["project"] or ""),
                         "agent_id": agent, "session_id": str(tag["session_id"] or ""), "turn": str(turn_n),
-                        "at": str(tag["at_ts"] or ""), "applied_at": now_iso(), "result": "superseded",
+                        "at": str(tag["at_ts"] or ""), "applied_at": now_iso(), "result": "skipped_older",
                     })
                     continue
                 row = {
@@ -2087,16 +2101,47 @@ def _clean_optional_str(body: dict[str, Any], field: str, *, max_len: int) -> st
     return stripped
 
 
+def read_command_tags(store: "ViewStore") -> None:
+    """Read the chats' #think and #p1 / #p2 / #p3 tags once after a start, outside the task lock.
+
+    Only a head start, through the reader the writer itself uses: under the lock it compares every
+    chat's stamps again, so a tag typed meanwhile counts, and what could not be read here is read there.
+    Without the #think ledger (made at the server's start) there is no long read to spare."""
+    from . import thinklib
+    from .sessions import command_tags_of_chats
+
+    if task_domain_depth(store.data_root):
+        return
+    try:
+        if store.command_tags_known or not (store.data_root / thinklib.STATE).exists():
+            return
+        command_tags_of_chats(store)
+        store.command_tags_known = True
+    except Exception:  # noqa: BLE001
+        log.warning("reading the chats' command tags before the task lock failed", exc_info=True)
+
+
+@contextmanager
+def _marks_write_guard(store: "ViewStore") -> Iterator[None]:
+    """``task_write_guard`` for a writer that applies the chats' tags first (_adopt_pending_chat_marks)."""
+    read_command_tags(store)
+    with task_write_guard(store):
+        yield
+
+
 def _adopt_pending_chat_marks(store: "ViewStore") -> None:
     from . import thinklib
+    from .sessions import command_tags_of_chats
 
+    chats: list[ChatTags] | None = None
     try:
         if (store.data_root / thinklib.STATE).exists():
-            thinklib.adopt(store)
+            chats = command_tags_of_chats(store)
+            thinklib.adopt(store, from_files=True, chats=chats)
     except Exception:  # noqa: BLE001
         log.warning("think adoption inside task lock failed", exc_info=True)
     try:
-        adopt_priority_tags(store, from_write=True)
+        adopt_priority_tags(store, from_write=True, chats=chats)
     except Exception:  # noqa: BLE001
         log.warning("priority tag adoption inside task lock failed", exc_info=True)
 
@@ -2358,7 +2403,7 @@ def agent_move_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> d
     payload_hash = writekeys.digest(canonical)
 
     probed_git = _probe_task_git_outside_lock(store, task_id) if is_agent(actor) else None
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store, task_id)
         _adopt_pending_chat_marks(store)
         prior = _read_existing_op(store.data_root, task_id, op_id, payload_hash)
@@ -2605,7 +2650,7 @@ def takeover_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> dic
     payload_hash = writekeys.digest(canonical)
 
     probed_git = _probe_task_git_outside_lock(store, task_id) if is_agent(actor) else None
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store, task_id)
         _adopt_pending_chat_marks(store)
         prior = _read_existing_op(store.data_root, task_id, op_id, payload_hash)
@@ -2818,7 +2863,7 @@ def assess_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> dict[
     payload_hash = writekeys.digest(canonical)
 
     probed_git = _probe_task_git_outside_lock(store, task_id) if is_agent(actor) else None
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store, task_id)
         _adopt_pending_chat_marks(store)
         prior = _read_existing_op(store.data_root, task_id, op_id, payload_hash)
@@ -2942,7 +2987,7 @@ def report_task_staged(
     })
 
     probed_git = _probe_task_git_outside_lock(store, task_id)
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store, task_id)
         _adopt_pending_chat_marks(store)
         ctx = _load_task_disk_context(store, task_id, probed_git=probed_git)
@@ -4215,7 +4260,7 @@ def verdict_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> dict
     parsed = _validate_verdict_item(body)
     payload_hash = writekeys.digest({"op": "verdict", "task_id": task_id, **parsed})
 
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store, task_id)
         _adopt_pending_chat_marks(store)
         prior = _read_existing_op(store.data_root, task_id, op_id, payload_hash)
@@ -4273,7 +4318,7 @@ def batch_verdict_tasks(store: "ViewStore", body: dict[str, Any]) -> dict[str, A
     batch_receipt_path = task_ops_root(store.data_root) / "_batches" / f"{batch_op_id}.json"
 
     committed_tids: list[str] = []
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store)
         _adopt_pending_chat_marks(store)
         if batch_receipt_path.is_file():
@@ -5697,7 +5742,7 @@ def write_task_entry(store: "ViewStore", task_id: str, body: dict[str, Any]) -> 
     payload_hash = writekeys.digest(canonical)
 
     probed_git = _probe_task_git_outside_lock(store, task_id) if (is_agent(actor) and entry_class == "decision") else None
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store, task_id)
         _adopt_pending_chat_marks(store)
         prior = _read_existing_op(store.data_root, task_id, op_id, payload_hash)
@@ -5996,7 +6041,7 @@ def comment_task_items(store: "ViewStore", task_id: str, body: dict[str, Any]) -
         "comments": cleaned_comments,
     })
 
-    with task_write_guard(store):
+    with _marks_write_guard(store):
         resume_task_ops(store, task_id)
         _adopt_pending_chat_marks(store)
         prior = _read_existing_op(store.data_root, task_id, op_id, payload_hash)

@@ -600,7 +600,12 @@ class ViewStore:
         self._sig_entries: dict[str, tuple[tuple, tuple[str, float, int]]] = {}
         self._last_stamps: dict[str, float] | None = None
         self._uses_cache: dict[str, tuple[Any, Any, list[tuple]]] = {}
-        self.think_source_cache: dict[Path, tuple[tuple, list[dict[str, Any]]]] = {}
+        # chat path → its stamps, its #think tags and its #p1 / #p2 / #p3 tags (sessions.stored_command_tags);
+        # read and changed only under command_tags_lock. command_tags_known: the early read
+        # after a start is done (taskreview.read_command_tags).
+        self.command_tag_cache: dict[Path, tuple[tuple, tuple[list[dict[str, Any]], list[dict[str, Any]]]]] = {}
+        self.command_tags_known = False
+        self.command_tags_lock = threading.Lock()
         # file path → the area its change is felt in; see _collect_stamps.
         self._area_memo: dict[str, str] = {}
         # The tables the build under way made (the ``__n`` copies the swap

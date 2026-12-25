@@ -41,6 +41,7 @@ from .hookshared import THINK_OFF_TAG_RE, THINK_TAG_RE  # noqa: F401 — one cop
 
 if TYPE_CHECKING:  # pragma: no cover
     from .db import ViewStore
+    from .sessions import ChatTags
 
 THINK_CSV = "think.csv"
 STATE = "think.json"
@@ -48,7 +49,8 @@ THINK_COLUMNS: tuple[str, ...] = (
     "id", "task_id", "kind", "project", "agent_id", "session_id", "turn", "at", "applied_at", "result",
 )
 # result: set · cleared · already (the mark was as asked) · unknown (no such
-# task) · unnamed (no task named and no task made by the message)
+# task) · unnamed (no task named and no task made by the message) ·
+# skipped_older (an older tag, found after a newer one of the same task was applied)
 
 #: What the operator sees in a refusal and in the task's history.
 MARK = "think"
@@ -109,6 +111,7 @@ def reason(store: "ViewStore", task_id: str, actor: str, what: str,
         if (store.data_root / STATE).exists():
             from . import taskreview
 
+            taskreview.read_command_tags(store)
             with taskreview.acquire_task_domain_lock(store.data_root), _lock:
                 _adopt_locked(store, from_files=True)
     except Exception:  # noqa: BLE001 — as deps.adopt_when_changed
@@ -154,57 +157,43 @@ def _id(agent_id: str, turn: int, kind: str, task_id: str) -> str:
     return "th_" + hashlib.sha256(f"{agent_id}|{turn}|{kind}|{task_id}".encode()).hexdigest()[:8]
 
 
-def adopt(store: "ViewStore") -> list[dict[str, str]]:
-    """Apply every #think / #think-off not applied yet. Idempotent."""
+def adopt(store: "ViewStore", *, from_files: bool = False,
+          chats: list[ChatTags] | None = None) -> list[dict[str, str]]:
+    """Apply every #think / #think-off not applied yet. Idempotent. ``from_files``: read from the chats
+    themselves, for a write that must not pass a mark typed a moment ago; ``chats``: already read under this
+    lock (sessions.command_tags_of_chats)."""
     from . import taskreview
 
     with taskreview.acquire_task_domain_lock(store.data_root), _lock:
-        return _adopt_locked(store)
+        return _adopt_locked(store, from_files=from_files, chats=chats)
 
 
-def _source_tags(store: "ViewStore", start: str) -> list[dict[str, Any]]:
-    from pathlib import Path
+def _source_tags(store: "ViewStore", start: str, chats: list[ChatTags] | None = None) -> list[dict[str, Any]]:
+    from .sessions import command_tags_of_chats, first_operator_turn
 
-    from . import app_settings, turntimes
-    from .sessions import chat_think_tags, first_operator_turn, is_helper
-
-    gap = int(app_settings.load(store.data_root).get("sessions.gap_minutes", 30))
-    captured = store.captured_agents()
-    helpers = {str(a["agent_id"]) for a in captured if is_helper(a)}
-    floors = {str(a["agent_id"]): first for a in captured if (first := first_operator_turn(a))}
-    cache = store.think_source_cache
-    kept = {}
-    tags = []
-    for meta in captured:
-        agent = str(meta["agent_id"])
-        if agent in helpers:
-            continue
-        path = Path(meta["_chat_path"])
-        try:
-            stamp = path.stat()
-        except OSError:
-            continue
-        project = str(meta.get("project") or "")
-        sig = (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size, agent, project, gap, turntimes.signature(path.parent))
-        archived = cache.get(path)
-        if archived is None or archived[0] != sig:
-            try:
-                archived = (sig, chat_think_tags(path, project, agent, gap))
-            except OSError as exc:
-                log.warning("cannot read #think in %s: %s", path, exc)
-                continue
-        kept[path] = archived
-        floor = floors.get(agent, 0)
-        tags.extend(t for t in archived[1] if t["at_ts"] >= start and t["turn"] >= floor)
-    store.think_source_cache = kept
+    chats = command_tags_of_chats(store) if chats is None else chats
+    floors = {str(meta["agent_id"]): first for meta, _tags in chats if (first := first_operator_turn(meta))}
+    tags = [t for meta, found in chats for t in found[0]
+            if t["at_ts"] >= start and t["turn"] >= floors.get(str(meta["agent_id"]), 0)]
     return sorted(tags, key=lambda t: (t["at_ts"], t["capture_order"], t["agent_id"], t["turn"]))
 
 
-def _pending_tags(store: "ViewStore", start: str, *, from_files: bool = False) -> list[dict[str, Any]]:
-    from .sessions import helper_ids
+def _applied_at(store: "ViewStore") -> dict[str, str]:
+    """The moment of the newest tag already applied to each task: an older one no longer counts."""
+    newest: dict[str, str] = {}
+    for r in rows(store):
+        if r.get("result") in ("set", "cleared", "already"):
+            task_id = str(r.get("task_id") or "")
+            newest[task_id] = max(newest.get(task_id, ""), str(r.get("at") or ""))
+    return newest
+
+
+def _pending_tags(store: "ViewStore", start: str, *, from_files: bool = False,
+                  chats: list[ChatTags] | None = None) -> list[dict[str, Any]]:
+    from .sessions import helper_ids, with_session_ids
 
     if from_files:
-        tags = _source_tags(store, start)
+        tags = _source_tags(store, start, chats)
     else:
         # The shared Easy capture marker orders turns within a second.
         helpers = helper_ids(store)
@@ -215,8 +204,9 @@ def _pending_tags(store: "ViewStore", start: str, *, from_files: bool = False) -
     if not tags:
         return []
     settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in rows(store)}
-    return [tag for tag in tags
-            if (str(tag["agent_id"] or ""), as_int(tag["turn"]), str(tag["kind"] or "")) not in settled]
+    pending = [tag for tag in tags
+               if (str(tag["agent_id"] or ""), as_int(tag["turn"]), str(tag["kind"] or "")) not in settled]
+    return with_session_ids(store, pending) if from_files else pending
 
 
 def pending_marks(store: "ViewStore") -> dict[str, bool]:
@@ -228,18 +218,21 @@ def pending_marks(store: "ViewStore") -> dict[str, bool]:
             if not isinstance(start, str) or as_local(start) is None:
                 return {}
             tags = _pending_tags(store, start)
+            applied_at = _applied_at(store) if tags else {}
         except (OSError, ValueError, csv.Error):
             # A missing projection leaves the persisted task marks in charge.
             return {}
         return {task_id: tag["kind"] == "think"
-                for tag in tags for task_id in str(tag["tasks"] or "").split(",") if task_id}
+                for tag in tags for task_id in str(tag["tasks"] or "").split(",")
+                if task_id and str(tag["at_ts"] or "") >= applied_at.get(task_id, "")}
 
 
-def _adopt_locked(store: "ViewStore", *, from_files: bool = False) -> list[dict[str, str]]:
+def _adopt_locked(store: "ViewStore", *, from_files: bool = False,
+                  chats: list[ChatTags] | None = None) -> list[dict[str, str]]:
     start = since(store)
     if start is None:
         return []
-    tags = _pending_tags(store, start, from_files=from_files)
+    tags = _pending_tags(store, start, from_files=from_files, chats=chats)
     if not tags:
         return []
     from . import taskreview
@@ -253,6 +246,9 @@ def _adopt_locked(store: "ViewStore", *, from_files: bool = False) -> list[dict[
 
     ent = ENTITIES["task"]
     known = {str(r.get("id") or "") for r in read_rows(store.data_root / ent.csv)}
+    # The moment of the newest tag already applied to each task: a tag found late (its chat could not be
+    # read before) is recorded and does not stand over the newer one, as in taskreview.adopt_priority_tags.
+    applied_at = _applied_at(store)
     added: list[dict[str, str]] = []
     # task → each mark asked for it, in the order the tags were typed.
     final: dict[str, list[tuple[bool, dict]]] = {}
@@ -269,6 +265,9 @@ def _adopt_locked(store: "ViewStore", *, from_files: bool = False) -> list[dict[
         for tid in ids:
             if tid not in known:
                 added.append(_row(_id(agent, turn, kind, tid), tid, tag, "unknown"))
+                continue
+            if str(tag["at_ts"] or "") < applied_at.get(tid, ""):
+                added.append(_row(_id(agent, turn, kind, tid), tid, tag, "skipped_older"))
                 continue
             row = _row(_id(agent, turn, kind, tid), tid, tag, "")
             added.append(row)

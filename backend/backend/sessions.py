@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import operator
 import re
@@ -46,6 +47,8 @@ from .hookshared import (
 )
 from .pingstate import HEADER_SUFFIX
 from .task_refs import TASK_REF_RE, task_ids
+
+log = logging.getLogger("sp.sessions")
 
 _TURN_RE = re.compile(r"^## Turn (\d+) · (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 # Quoted structure inside captured content is escaped at write time.
@@ -1101,10 +1104,10 @@ def _session_id(project: str, agent_id: str, at: datetime) -> str:
     return "ses_" + hashlib.sha256(seed.encode()).hexdigest()[:8]
 
 
-def _fill_quote_spans(path: Path, turns: list[Turn]) -> None:
+def _fill_quote_spans(path: Path, turns: list[Turn], *, strict: bool = False) -> None:
     if not turns:
         return
-    table = spquotes.read_quote_detections(path.parent)
+    table = spquotes.read_quote_detections(path.parent, strict=strict)
     if not table:
         return
     for turn in turns:
@@ -1114,10 +1117,10 @@ def _fill_quote_spans(path: Path, turns: list[Turn]) -> None:
                 turn.quote_spans = spquotes.spans_for_text(None, turn.number, text, cache=table)
 
 
-def _fill_turn_times(path: Path, turns: list[Turn]) -> None:
+def _fill_turn_times(path: Path, turns: list[Turn], *, strict: bool = False) -> None:
     from . import turntimes
 
-    known = turntimes.times(path.parent)
+    known = turntimes.times(path.parent, strict=strict)
     for turn in turns:
         got = known.get(turn.number)
         if got is not None:
@@ -1138,57 +1141,110 @@ def derive_sessions(
     return out
 
 
-def chat_think_tags(path: Path, project: str, agent: str, gap: int) -> list[dict[str, Any]]:
-    """Read #think tags from one chat with the same session IDs as the store."""
+#: What a chat, and a message in it, must hold to be looked at for these tags at all.
+_COMMAND_TAG_RE = re.compile(r"#(?:think|p[123])", re.IGNORECASE)
+
+
+def chat_command_tags(path: Path, project: str, agent: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The #think tags and the #p1 / #p2 / #p3 tags of one chat, from one read of it. Without their
+    session IDs: with_session_ids gives those to the few that are applied. A file with the chat's quotes
+    that is there and cannot be read raises: a tag is applied once and for good."""
+    from .hookshared import priority_targets
+
     text = path.read_text(encoding="utf-8", errors="replace")
-    if "#think" not in text.lower():
+    if not _COMMAND_TAG_RE.search(text):
+        return [], []
+    turns, _total = _parse_chat_text(text)
+    _fill_quote_spans(path, turns, strict=True)
+    think_tags: list[dict[str, Any]] = []
+    priority_tags: list[dict[str, Any]] = []
+    for t in turns:
+        if not _COMMAND_TAG_RE.search(operator_text(t)):
+            continue
+        at = t.at.strftime("%Y-%m-%dT%H:%M:%S")
+        for tag in _thinks_of("", project, agent, [t]):
+            del tag["at"]
+            think_tags.append({**tag, "at_ts": at, "chat": path})
+        priority_tags.extend({
+            "kind": level, "project": project, "agent_id": agent, "session_id": "", "turn": t.number,
+            "at_ts": at, "tasks": ",".join(ids), "capture_order": t.easy_order, "chat": path,
+        } for level, ids in priority_targets(turn_command_text(t)).items() if ids)
+    return think_tags, priority_tags
+
+
+def with_session_ids(store: Any, tags: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The tags with the session IDs the store gives them. Where a session starts depends on the times of
+    the chat's answers, whose file is by far its largest: it is read here, for tags about to be applied,
+    and for no others. The tags of a chat that cannot be read whole are left out: they wait."""
+    if not tags:
         return []
-    turns, total = _parse_chat_text(text)
-    if not turns:
-        return []
-    _fill_quote_spans(path, turns)
-    _fill_turn_times(path, turns)
-    out = []
-    for block, _, _, _ in _session_blocks(turns, gap, total):
-        for tag in _thinks_of(_session_id(project, agent, block[0].at), project, agent, block):
-            tag["at_ts"] = tag.pop("at")
-            out.append(tag)
+    from . import app_settings
+
+    gap = int(app_settings.load(store.data_root).get("sessions.gap_minutes", 30))
+    # By number and time: a chat that was started again can hold one number twice.
+    ids: dict[Path, dict[tuple[int, str], str]] = {}
+    for tag in tags:
+        path = tag["chat"]
+        if path in ids:
+            continue
+        ids[path] = {}
+        try:
+            turns, total = _parse_chat_text(path.read_text(encoding="utf-8", errors="replace"))
+            _fill_turn_times(path, turns, strict=True)
+        except OSError as exc:
+            log.warning("the command tags of %s wait for the next write: %s", path, exc)
+            continue
+        for block, _, _, _ in _session_blocks(turns, gap, total):
+            sid = _session_id(str(tag["project"]), str(tag["agent_id"]), block[0].at)
+            ids[path].update(((t.number, t.at.strftime("%Y-%m-%dT%H:%M:%S")), sid) for t in block)
+    return [{**tag, "session_id": sid} for tag in tags if (sid := ids[tag["chat"]].get((tag["turn"], tag["at_ts"])))]
+
+
+#: A chat's description, and its #think and its #p1 / #p2 / #p3 tags.
+ChatTags = tuple[dict[str, Any], tuple[list[dict[str, Any]], list[dict[str, Any]]]]
+
+
+def stored_command_tags(
+    store: Any, meta: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """``chat_command_tags`` of a captured chat, kept until a file behind it changes. None: the chat or its
+    quotes cannot be read; nothing of it is applied now, and the next writer reads it again.
+
+    One lock for the cache, held for one chat at a time: two readers never read the same state of a chat
+    twice, and an older state never replaces a newer one."""
+    path, agent, project = Path(meta["_chat_path"]), str(meta["agent_id"]), str(meta.get("project") or "")
+    with store.command_tags_lock:
+        try:
+            st = path.stat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size, agent, project, spquotes.signature(path.parent))
+            kept = store.command_tag_cache.get(path)
+            if kept is None or kept[0] != sig:
+                kept = store.command_tag_cache[path] = (sig, chat_command_tags(path, project, agent))
+            return kept[1]
+        except OSError as exc:
+            store.command_tag_cache.pop(path, None)
+            if not isinstance(exc, FileNotFoundError):
+                log.warning("the command tags of %s wait for the next write: %s", path, exc)
+            return None
+
+
+def command_tags_of_chats(store: Any) -> list[ChatTags]:
+    """Every operator's chat on disk with its command tags, compared with the files now: one walk of the
+    chats, whichever kind of tag the caller is after."""
+    captured = store.captured_agents()
+    helpers = {str(a["agent_id"]) for a in captured if is_helper(a)}
+    out = [(meta, found) for meta in captured if str(meta["agent_id"]) not in helpers
+           and (found := stored_command_tags(store, meta)) is not None]
+    forget_absent_chats(store, captured)
     return out
 
 
-def chat_priority_tags(path: Path, project: str, agent: str, gap: int) -> list[dict[str, Any]]:
-    """Read #p1 / #p2 / #p3 task tags from one chat with session IDs and capture order."""
-    from .hookshared import priority_targets
-
-    raw_text = path.read_text(encoding="utf-8", errors="replace")
-    lowered = raw_text.lower()
-    if "#p1" not in lowered and "#p2" not in lowered and "#p3" not in lowered:
-        return []
-    parsed_turns, line_total = _parse_chat_text(raw_text)
-    if not parsed_turns:
-        return []
-    _fill_quote_spans(path, parsed_turns)
-    _fill_turn_times(path, parsed_turns)
-    found_tags: list[dict[str, Any]] = []
-    for block, _, _, _ in _session_blocks(parsed_turns, gap, line_total):
-        sid = _session_id(project, agent, block[0].at)
-        for turn_obj in block:
-            prompt = operator_text(turn_obj)
-            if not prompt:
-                continue
-            for level, ids in priority_targets(turn_command_text(turn_obj)).items():
-                if ids:
-                    found_tags.append({
-                        "kind": level,
-                        "project": project,
-                        "agent_id": agent,
-                        "session_id": sid,
-                        "turn": turn_obj.number,
-                        "at_ts": turn_obj.at.strftime("%Y-%m-%dT%H:%M:%S"),
-                        "tasks": ",".join(ids),
-                        "capture_order": turn_obj.easy_order,
-                    })
-    return found_tags
+def forget_absent_chats(store: Any, captured: list[dict[str, Any]]) -> None:
+    """Drop the kept tags of chats that are no longer on disk; ``captured``: every chat there is."""
+    present = {Path(meta["_chat_path"]) for meta in captured}
+    with store.command_tags_lock:
+        for gone in [path for path in store.command_tag_cache if path not in present]:
+            del store.command_tag_cache[gone]
 
 
 def first_operator_turn(agent: dict[str, Any]) -> float:

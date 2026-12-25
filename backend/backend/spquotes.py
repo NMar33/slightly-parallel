@@ -309,12 +309,28 @@ def append_quote_spans(
     return True
 
 
-def read_quote_detections(chat_folder: Path) -> dict[int, tuple[str, tuple[QuoteSpan, ...], bool]]:
-    """Read ``quote-spans.jsonl`` into ``{turn: (sha, (QuoteSpan, ...), whole_agent)}``."""
+def signature(chat_folder: Path) -> tuple[int, int, int] | None:
+    """Changes when a chat's detected quotes do — part of a cache key, as turntimes.signature."""
+    try:
+        st = os.stat(os.path.join(chat_folder, QUOTE_SPANS_FILE))
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
+def read_quote_detections(
+    chat_folder: Path, *, strict: bool = False,
+) -> dict[int, tuple[str, tuple[QuoteSpan, ...], bool]]:
+    """Read ``quote-spans.jsonl`` into ``{turn: (sha, (QuoteSpan, ...), whole_agent)}``.
+    ``strict``: a file that is there and cannot be read raises."""
     target = Path(chat_folder) / QUOTE_SPANS_FILE
     try:
         raw = target.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return {}
     except OSError:
+        if strict:
+            raise
         return {}
     out: dict[int, tuple[str, tuple[QuoteSpan, ...], bool]] = {}
     for line in raw.splitlines():
