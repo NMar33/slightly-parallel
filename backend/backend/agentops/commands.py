@@ -251,12 +251,13 @@ def review_records(store, project, hubs, works, actor=None):
         if visible and (rule.id in types or rule.project == project):
             yield visible
     from . import pool
+    tried = pool.attempts_by_request(store)
     for request in pool.in_order(store):
         if request.work_id not in works:
             continue
         if not hubs.intersection((request.from_hub, request.to_hub, request.rules.escalation_hub_id)):
             continue
-        attempts = [a for a in store.all(c.Attempt) if a.request_id == request.id]
+        attempts = tried.get(request.id, [])
         if (actor and request.from_hub not in hubs and request.rules.escalation_hub_id not in hubs
                 and not any(a.executor == actor for a in attempts)):
             continue

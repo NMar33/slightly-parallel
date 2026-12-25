@@ -276,8 +276,9 @@ def obligations(store, old, new, data):
         for request in store.all(c.Request):
             if request.assignment_id == job.id and request.status in ("queued", "assigned", "handover", "escalated"):
                 store.edit(request, "handover", assignment_id=successor.id)
+    tried = pool.attempts_by_request(store)
     for request in store.all(c.Request):
-        attempt = pool.active(store, request)
+        attempt = pool.active(store, request, tried)
         if request.to_hub == old.hub_id and attempt and attempt.executor == old.agent_id:
             pool.close(store, attempt, "handover", outcome="transferred")
             store.edit(request, "handover", status="queued")

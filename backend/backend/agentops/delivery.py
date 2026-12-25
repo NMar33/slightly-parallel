@@ -205,9 +205,7 @@ def responses(store, project):
 
     root = store.view_store.data_root
     done = {e.operation for e in store.all(c.Effect) if e.status == "done"}
-    attempts_by_request = {}
-    for attempt in store.all(c.Attempt):
-        attempts_by_request.setdefault(attempt.request_id, []).append(attempt)
+    attempts_by_request = pool.attempts_by_request(store)
     created = {}
     finished = {}
     for idx, (_, key, version, _, _, reason) in enumerate(store._state.events):

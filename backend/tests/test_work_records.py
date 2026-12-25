@@ -446,3 +446,25 @@ def test_nothing_of_it_runs_while_the_ultra_log_is_off(monkeypatch):
     turn()
     assert given == [(scope, None, send, None, "")], "the app is called as it came, with nothing around it"
     assert not calls and set(threading.enumerate()) <= before and not request_profile._long
+
+
+def test_a_function_s_name_is_found_under_partials_and_ends_on_anything():
+    """A test double answers any name with another double: the search for the function under it must end."""
+    from functools import partial, wraps
+    from unittest.mock import Mock
+
+    def job() -> None:
+        pass
+
+    @wraps(job)
+    def wrapped() -> None:
+        pass
+
+    own = ultralog.function_name(job)
+    assert own.endswith(":test_a_function_s_name_is_found_under_partials_and_ends_on_anything.<locals>.job")
+    assert ultralog.function_name(partial(partial(wrapped, 1), 2)) == own
+    found: list[str] = []
+    thread = threading.Thread(target=lambda: found.append(ultralog.function_name(Mock(__name__="maintain"))), daemon=True)
+    thread.start()
+    thread.join(5)
+    assert found == ["unittest.mock:Mock"], "the name of its type, and at once"

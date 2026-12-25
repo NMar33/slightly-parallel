@@ -45,8 +45,19 @@ def sender(store, project, work_id, origin, assignment=None):
     refuse(c.ErrorCode.FORBIDDEN, "A current assignment in the sending hub is required")
 
 
-def active(store, request):
-    return next((a for a in store.all(c.Attempt) if a.request_id == request.id and a.status != "closed"), None)
+def attempts_by_request(store):
+    """Each request's attempts, in one look at them all. Whoever goes through the requests asks this once: asked
+    for each of them, a page grew with the square of the work a team had done."""
+    found = {}
+    for attempt in store.all(c.Attempt):
+        found.setdefault(attempt.request_id, []).append(attempt)
+    return found
+
+
+def active(store, request, tried=None):
+    """The open attempt. ``tried``: attempts_by_request, for a caller that goes through many requests."""
+    attempts = (attempts_by_request(store) if tried is None else tried).get(request.id, ())
+    return next((a for a in attempts if a.status != "closed"), None)
 
 
 def coordinating_hubs(store):
@@ -166,10 +177,11 @@ def in_order(store):
 
 def dispatch(store, project):
     # Releasing an executor in one project can make a place free in another.
+    tried = attempts_by_request(store)
     for request in store.all(c.Request):
         if request.status != "assigned":
             continue
-        attempt = active(store, request)
+        attempt = active(store, request, tried)
         work = store.get(c.Work, request.work_id)
         target = store.get(c.Hub, request.to_hub)
         if attempt and not eligible(store, work.project, target, attempt.executor):

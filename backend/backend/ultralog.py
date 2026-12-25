@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 
@@ -101,8 +101,8 @@ def elapsed(start: float) -> float:
 
 def function_name(fn: Any) -> str:
     """``module:qualname`` of the function itself, under any decorators."""
-    while (inner := getattr(fn, "func", None)) is not None and not hasattr(fn, "__qualname__"):
-        fn = inner      # functools.partial
+    while isinstance(fn, partial):      # only the real thing: an object that answers any name never ends
+        fn = fn.func
     fn = inspect.unwrap(fn)
     if not hasattr(fn, "__qualname__"):
         fn = type(fn)
