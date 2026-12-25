@@ -744,3 +744,25 @@ def test_the_label_of_a_lock_file_is_a_name_of_the_server_s_own():
     assert [label(name) for name in ("input-t0a1.lock", "deliver-t0a1.lock", "prog-invented.lock")] == ["input", "deliver", "prog"]
     for name in ("An invented title.md", "invented-title.csv", "tasks.csv.invented title", "my chat.md", "input title.md", "invented"):
         assert label(name + ".lock") == "other", name
+
+
+def test_a_lock_is_made_with_no_arguments():
+    """``threading.RLock`` given an argument is an error from Python 3.15 and a warning, which the tests refuse, from 3.13.
+    A plain function kept in the class would be called as a method: with the lock itself."""
+    import inspect
+
+    given: list[tuple] = []
+
+    class Seen(WorkRLock):
+        __slots__ = ()
+        _make = inspect.getattr_static(WorkRLock, "_make")
+
+    for kind in (WorkLock, WorkRLock, Seen):
+        made = inspect.getattr_static(kind, "_make")
+        assert isinstance(made, staticmethod), f"{kind.__name__}._make would be given the lock"
+        real = made.__func__
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(kind, "_make", staticmethod(lambda *args, real=real: given.append(args) or real()))
+            with kind("made"):
+                pass
+    assert given == [(), (), ()]

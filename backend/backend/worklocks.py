@@ -31,7 +31,8 @@ _Holder = tuple[str, str] | None
 class WorkLock:
     """``threading.Lock``: taken once, by one thread at a time."""
     __slots__ = ("resource", "_inner", "_holder", "_waiting", "_past")
-    _make: Any = threading.Lock
+    #: Made with no arguments. A plain function here would be a method, and be given the lock itself.
+    _make: Any = staticmethod(threading.Lock)
 
     def __init__(self, resource: str) -> None:
         self.resource = resource
@@ -121,7 +122,7 @@ class WorkLock:
 class WorkRLock(WorkLock):
     """``threading.RLock``: the thread that holds it may take it again. Good for a ``Condition``."""
     __slots__ = ("_depth",)
-    _make = threading.RLock
+    _make = staticmethod(threading.RLock)
 
     def __init__(self, resource: str) -> None:
         super().__init__(resource)
