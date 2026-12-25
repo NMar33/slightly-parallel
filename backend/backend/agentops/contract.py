@@ -150,7 +150,7 @@ def frozen(value):
         for name in type(value).model_fields:
             old = getattr(value, name)
             if (new := frozen(old)) is not old:
-                value.__dict__[name] = new
+                object.__setattr__(value, name, new)      # Past pydantic's own refusal: nobody has the record yet.
         return value
     if isinstance(value, list):
         return FrozenList(map(frozen, value))
