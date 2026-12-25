@@ -332,7 +332,13 @@ def test_a_project_closed_after_a_change_was_told_does_not_stop_the_build(data_r
 
 
 @needs_closed_folders
-def test_a_build_after_another_chats_change_sees_a_project_close_and_open(data_root: Path) -> None:
+@pytest.mark.parametrize("exists", ["as this Python answers", "as Python 3.14 answers"])
+def test_a_build_after_another_chats_change_sees_a_project_close_and_open(
+    data_root: Path, monkeypatch: pytest.MonkeyPatch, exists: str,
+) -> None:
+    if "3.14" in exists:   # what cannot be looked at is not there, and nothing is raised
+        monkeypatch.setattr(Path, "exists", lambda path, **_: os.path.exists(path))
+        monkeypatch.setattr(Path, "is_dir", lambda path, **_: os.path.isdir(path))
     alpha = chatstore.folder(data_root, "ALPHA", "cc-00000001")
     make_chat(data_root, "ALPHA", alpha.name, _turns(random.Random(1), 2))
     make_chat(data_root, "BETA", "cc-00000002", _turns(random.Random(1), 2))

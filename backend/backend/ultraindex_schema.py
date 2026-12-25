@@ -709,18 +709,20 @@ STEPS = [
     UNION ALL SELECT id, stage, part_ms, $seg FROM (
       SELECT {_ID} AS id, unnest(map_keys(stages)) AS stage, unnest(map_values(stages)) AS part_ms FROM raw WHERE kind='delivery')
       WHERE part_ms IS NOT NULL""",
-    # A child has two lines, when it is spawned and when it ends, and its start in both joins them. Older lines have only
-    # their moment and the time since the start: moment - ms, the same to a few microseconds unless the machine was busy.
+    # A child has two lines, when it is spawned and when it ends, and its start in both joins them: the same number, so
+    # two children started within a millisecond stay two. Older lines have only their moment and the time since the
+    # start: moment - ms, the same to a few microseconds unless the machine was busy, and only they are joined loosely.
     f"""CREATE OR REPLACE TEMP TABLE child AS
-    SELECT row_number() OVER () AS n, coalesce(work, trace) AS w, ts, coalesce(spawned_ts, ts-ms/1000) AS began, tool, executable, operation, git_subcommand,
+    SELECT row_number() OVER () AS n, coalesce(work, trace) AS w, ts, coalesce(spawned_ts, ts-ms/1000) AS began,
+      CASE WHEN spawned_ts IS NULL THEN {SAME_START_S} ELSE 0 END AS loose_s, tool, executable, operation, git_subcommand,
       CASE WHEN git_repo IS NOT NULL THEN md5_number_lower(git_repo) END AS target_key, ms, coalesce(exit_code, status) AS exit_code, phase,
       cpu_user_ms, cpu_system_ms, {_COUNTERS}, io_missed
     FROM raw WHERE kind='subprocess' AND executable IS NOT NULL AND phase IN ('spawn', 'exit')""",
-    f"""CREATE OR REPLACE TEMP TABLE pair AS
+    """CREATE OR REPLACE TEMP TABLE pair AS
     SELECT s.n AS spawn_n, e.n AS exit_n, s.ms AS spawn_ms FROM (SELECT * FROM child WHERE phase='spawn') s
     ASOF JOIN (SELECT * FROM child WHERE phase='exit' AND tool IS NULL) e
-      ON coalesce(s.w, '')=coalesce(e.w, '') AND s.executable=e.executable AND s.began<=e.began+{SAME_START_S}
-    WHERE abs(s.began-e.began)<={SAME_START_S} QUALIFY row_number() OVER (PARTITION BY e.n ORDER BY abs(s.began-e.began), s.n)=1""",
+      ON coalesce(s.w, '')=coalesce(e.w, '') AND s.executable=e.executable AND s.began<=e.began+e.loose_s
+    WHERE abs(s.began-e.began)<=e.loose_s QUALIFY row_number() OVER (PARTITION BY e.n ORDER BY abs(s.began-e.began), s.n)=1""",
     f"""INSERT INTO child_runs BY NAME
     WITH command AS (SELECT c.n, t.operation FROM (SELECT n, coalesce(w, '') AS w, ts FROM child WHERE phase='exit' AND executable='tmux' AND tool IS NULL) c
       ASOF JOIN (SELECT coalesce(trace, '') AS w, ts, operation FROM raw WHERE kind='tmux') t ON c.w=t.w AND c.ts<=t.ts WHERE t.ts-c.ts<{TMUX_LINE_AFTER_S})

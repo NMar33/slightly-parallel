@@ -346,6 +346,8 @@ class ProjectFolder:
         def _if_exists(p: Path) -> Path | None:
             return p if p.exists() else None
 
+        # Raises for a folder that cannot be entered. From Python 3.14 on Path.exists only says no then.
+        os.stat(os.path.join(path, "."))
         return cls(
             code=path.name,
             path=path,
@@ -697,6 +699,8 @@ class ViewStore:
                 if not p.is_dir():
                     continue
                 out.append(ProjectFolder.discover(p))
+            except FileNotFoundError:
+                continue   # gone since the folders were listed
             except PermissionError as exc:
                 # One closed folder must not stop the others. The project stays, with nothing in it to read.
                 out.append(ProjectFolder(p.name, p, None, None, None, None, None, closed=True))

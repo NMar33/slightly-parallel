@@ -202,7 +202,8 @@ def test_the_account_is_opened_before_anything_else_has_a_turn(rows, monkeypatch
 
 
 @pytest.mark.skipif(not LINUX, reason="reads /proc, and only Linux opens a file per child")
-def test_a_program_that_cannot_be_started_leaves_no_account_open(rows, monkeypatch):
+@pytest.mark.parametrize("way", ["/", None], ids=["forked", "as this Python starts it"])
+def test_a_program_that_cannot_be_started_leaves_no_account_open(rows, monkeypatch, way):
     opened, plain = [], ultralog._open_child_io
 
     def opens(pid):
@@ -211,11 +212,14 @@ def test_a_program_that_cannot_be_started_leaves_no_account_open(rows, monkeypat
     null = os.open(os.devnull, os.O_RDONLY)
     monkeypatch.setattr(ultralog, "_open_child_io", opens)
     with pytest.raises(FileNotFoundError):
-        subprocess.Popen(["/nowhere/invented"])
+        subprocess.Popen(["/nowhere/invented"], cwd=way)
     os.close(null)
-    fd, = opened
-    with pytest.raises(OSError):
-        os.fstat(fd)
+    # With a folder to start in, subprocess forks first and learns of the failure from the child: there was a process.
+    # Without one a newer Python asks the system to start the program in one call, and no process was ever there.
+    assert len(opened) == 1 if way else len(opened) <= 1
+    for fd in opened:
+        with pytest.raises(OSError):
+            os.fstat(fd)
     row, = rows
     assert (row["phase"], row["error"]) == ("spawn", "FileNotFoundError") and "io_missed" not in row
 
@@ -306,6 +310,34 @@ def test_the_two_records_of_a_child_are_one_run_however_long_the_thread_was_stop
     ultraindex.update(logs, path)
     with ultraindex.reader(path) as db:
         assert db.execute("SELECT spawn_ms, ms, exit_code FROM child_runs").fetchall() == [(*taken, 3)]
+
+
+def test_two_children_started_within_a_millisecond_are_two_runs(tmp_path, monkeypatch):
+    """The same program twice from the same work, as a fast machine does it: the second starts well within a millisecond
+    of the first. The clock is asked for each record's moment too, so a start is three steps after the one before."""
+    from backend import ultraindex
+
+    class Near:
+        now = time.time()
+
+        def time(self) -> float:
+            self.now += 0.0002
+            return self.now
+
+        def __getattr__(self, name: str):
+            return getattr(time, name)
+
+    logs, path = tmp_path / "log", tmp_path / "analytics/index.duckdb"
+    with ultralog.Recorder(logs) as recorder, ultralog.configured(recorder):
+        monkeypatch.setattr(ultralog, "time", Near())
+        for code in (3, 4):
+            subprocess.run(python(f"raise SystemExit({code})"))
+        monkeypatch.undo()
+    starts = sorted(row["spawned_ts"] for row in ultralog.read(logs) if row.get("phase") == "spawn")
+    assert 0 < starts[1] - starts[0] < ultraindex.schema.SAME_START_S, "the test's own: nearer than old lines are joined"
+    ultraindex.update(logs, path)
+    with ultraindex.reader(path) as db:
+        assert db.execute("SELECT exit_code, spawn_ms IS NOT NULL FROM child_runs ORDER BY ended_at_us").fetchall() == [(3, True), (4, True)]
 
 
 @pytest.mark.parametrize("fold_below_ms", [0, 3_600_000])
