@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import gc
+import itertools
 import json
 import os
 import sys
@@ -24,6 +25,8 @@ from tests.test_ultramarts import ask, index
 
 ME = __name__
 TRIES = 1200
+#: So many looks of one weight tell a share of two thirds to within 0.12, with room.
+LOOKS_WANTED = 150
 #: How the stacks are weighed: by each thread's clock where there is one, else by what moved.
 MODES = ["cpu", "count"] if cpuprofile.has_thread_clocks() else ["count"]
 SECRET = "an invented secret"
@@ -71,10 +74,25 @@ def one_third() -> None:
     spend(50)
 
 
+#: Whether the sampler has looked often enough for the shares to be told: a test says so, the load asks after each round.
+LOAD = SimpleNamespace(enough=lambda: True)
+ROUNDS_MAX = 6
+_turns = itertools.count()
+
+
+def between() -> None:
+    """Of another length each time, so that a sampler that wakes at a steady pace does not always land in the same part."""
+    spend(7 + 31 * next(_turns) % 97)
+
+
 def known_load() -> None:
-    for _ in range(10):
-        two_thirds()
-        one_third()
+    for _round in range(ROUNDS_MAX):
+        for _ in range(10):
+            two_thirds()
+            one_third()
+        if LOAD.enough():
+            return
+        between()
 
 
 def sleeper() -> None:
@@ -110,30 +128,55 @@ def servers_interval():
 
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("where, owner, kind", [(in_pool, "known_load", "pool"), (on_loop, "step", "loop")])
-def test_a_known_load_has_the_known_shares(rows, servers_interval, mode, where, owner, kind):
+def test_a_known_load_has_the_known_shares(rows, servers_interval, monkeypatch, mode, where, owner, kind):
+    """By a thread's clock one round of the load is enough. By what moved, a look puts all that was used since the
+    look before it where it finds the thread, so a share is as good as the looks are many and alike: on a busy machine
+    the sampler is woken seldom and unevenly. There the load goes on until the looks tell enough, and the shares are
+    held to what they can tell."""
     held = sampler(by_clock=mode == "cpu")
+    given: list[float] = []         # what each look had to put somewhere
+
+    def told() -> float:
+        """As many looks of one weight as these are worth."""
+        return sum(given) ** 2 / (sum(ms * ms for ms in given) or 1.0)
+
+    if mode == "count":
+        plain = held._look
+
+        def look(used_ms: float | None) -> None:
+            given.append(used_ms or 0.0)
+            plain(used_ms)
+
+        monkeypatch.setattr(held, "_look", look)
+        monkeypatch.setattr(LOAD, "enough", lambda: told() >= LOOKS_WANTED)
     held.start()
     where()
     held.stop()
-    [record] = of(rows, "cpu")
+    records = of(rows, "cpu")       # one, unless the load went on for longer than a record is
+    assert records and (mode == "count" or len(records) == 1)
+    looks = sum(record["samples_count"] for record in records)
     parts: Counter[str] = Counter()
     works = set()
-    for stack in record["stacks"]:
-        names = [record["frames"][str(number)] for number in stack["frames"]]
+    for frames, stack in ((record["frames"], stack) for record in records for stack in record["stacks"]):
+        names = [frames[str(number)] for number in stack["frames"]]
         if stack.get("owner") == f"{ME}:{owner}":
             works.add(stack["work"])
             assert stack["thread_kind"] == kind
-            parts["two" if f"{ME}:two_thirds" in names else "one" if f"{ME}:one_third" in names else "rest"] += stack["weight_ms"]
+            part = "two" if f"{ME}:two_thirds" in names else "one" if f"{ME}:one_third" in names else "between" if f"{ME}:between" in names else "rest"
+            parts[part] += stack["weight_ms"]
         elif stack.get("owner") == f"{ME}:sleeper":
             parts["sleeper"] += stack["weight_ms"]
     whole = parts["two"] + parts["one"] + parts["rest"]
-    assert abs(parts["two"] / whole - 2 / 3) < 0.12 and abs(parts["one"] / whole - 1 / 3) < 0.12
+    # By the clock 0.12, as it always was. By what moved: three deviations of a share of 2/3 told by so many looks,
+    # and never more exact than that 0.12, which it is from 139 looks on.
+    near = 0.12 if mode == "cpu" else max(0.12, 3 * (2 / 9 / max(1.0, told())) ** 0.5)
+    assert abs(parts["two"] / whole - 2 / 3) < near and abs(parts["one"] / whole - 1 / 3) < near, (looks, told(), near)
     # Without clocks a thread that wakes from its sleep gets a share of one look, once or twice.
     assert parts["sleeper"] < (5 if mode == "cpu" else 0.1 * whole)
-    assert len(works) == 1 and record["mode"] == mode and record["switch_interval_ms"] == 0.5
+    assert len(works) == 1 and all(record["mode"] == mode and record["switch_interval_ms"] == 0.5 for record in records)
     if mode == "cpu":
         assert 1200 < whole < 1550, "it burned 1500 ms, less what came before the first look"
-        assert record["samples_count"] >= 20
+        assert looks >= 20
     own, = [row for row in rows if row["kind"] == "work" and row["owner"] == f"{ME}:{owner}"] or [None]
     if own is not None:         # a task of no work is written by the writer's thread, which is not here
         assert works == {own["work"]}
