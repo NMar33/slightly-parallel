@@ -702,7 +702,11 @@ class Recorder:
                             orphan_marker.unlink(missing_ok=True)
                             _cleanup_dead_lock(_marker_lock_path(orphan_marker), orphan_marker)
                         self._orphan_markers = []
-                    if self._path is not None and (self._path.stat().st_size >= self.segment_bytes or self.stop.is_set()):
+                    # At the stop the file is closed by the round that knew of the stop when it began and has emptied the
+                    # queue. A stop that comes while a round is writing would close the file with records still waiting,
+                    # and they would begin another one.
+                    done = stopping and self.events.empty() and not more_hooks
+                    if self._path is not None and (self._path.stat().st_size >= self.segment_bytes or done):
                         self._seal()
                     if self._old_segments:
                         orphan = self._old_segments[0]
@@ -1064,6 +1068,17 @@ def refresh_git_projects(data_root: Path) -> None:
             _recorder.git_projects = _git_projects(data_root)
 
 
+def _profile(recorder: Recorder | None, timeout_s: float = _SHUTDOWN_TIMEOUT_S) -> None:
+    """Look for what is slow inside the works, and what is read again, until this is called with None: that waits
+    ``timeout_s`` at most."""
+    from . import cpuprofile        # the layer above: it imports this module
+
+    if recorder is None:
+        cpuprofile.stop(timeout_s)
+    else:
+        cpuprofile.start(recorder)
+
+
 def configure(on: bool, *, data_root: Path | None = None) -> None:
     global _config_error
     with _config_lock:
@@ -1075,6 +1090,7 @@ def configure(on: bool, *, data_root: Path | None = None) -> None:
                 (recorder.root / "hook-spool").mkdir(mode=0o700, exist_ok=True)
                 (recorder.root / "enabled").touch(mode=0o600)
                 _attach(recorder)
+                _profile(recorder)
                 _config_error = ""
             except OSError as exc:
                 _config_error = str(exc)
@@ -1098,8 +1114,10 @@ def shutdown(timeout_s: float = _SHUTDOWN_TIMEOUT_S) -> None:
     with _config_lock:
         old = _recorder
         if old is not None:
+            began = time.monotonic()
             _attach(None)
-            old.close(timeout_s)
+            _profile(None, timeout_s)       # its last records are for the writer, which ends after it
+            old.close(max(0.1, timeout_s - (time.monotonic() - began)))
             if switched is not None:
                 switched()
 

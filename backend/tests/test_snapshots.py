@@ -239,7 +239,7 @@ def test_a_step_still_going_on_is_counted_so_far(tmp_path, rows):
 
 @linux
 def test_every_thread_has_its_own_row_and_the_log_pays_for_itself(tmp_path, rows):
-    go, done, end = threading.Event(), threading.Barrier(3), threading.Event()
+    go, done, end = threading.Event(), threading.Barrier(4), threading.Event()
     burned = {}
 
     def busy(name: str, ms: float) -> None:
@@ -249,7 +249,7 @@ def test_every_thread_has_its_own_row_and_the_log_pays_for_itself(tmp_path, rows
         end.wait(30)
 
     others = [threading.Thread(target=busy, args=(name, ms), name=name, daemon=True)
-              for name, ms in ((snapshots.OBSERVER, 40), ("sp-invented-7 of somebody", 80))]
+              for name, ms in (("sp-ultralog", 40), ("sp-cpuprofile", 100), ("sp-invented-7 of somebody", 80))]
     idle = threading.Thread(target=end.wait, args=(30,), name="sp-idle", daemon=True)
     gone = threading.Thread(target=burn, args=(30,), name="sp-gone", daemon=True)
     for thread in (*others, idle):
@@ -269,7 +269,9 @@ def test_every_thread_has_its_own_row_and_the_log_pays_for_itself(tmp_path, rows
     assert "sp-idle" not in found and "sp-gone" not in found
     assert found["sp-invented"]["in_work_cpu_ms"] == 0 and "thread_kind" not in found["sp-invented"], "no work was ever in it"
     assert burned["sp-invented-7 of somebody"] <= found["sp-invented"]["cpu_ms"] + 0.01 <= burned["sp-invented-7 of somebody"] + SLACK_MS
-    assert burned[snapshots.OBSERVER] < row["observer_cpu_ms"] <= burned[snapshots.OBSERVER] + SLACK_MS, "and the snapshot's own"
+    observers = burned["sp-ultralog"] + burned["sp-cpuprofile"]
+    assert snapshots.OBSERVERS == {"sp-ultralog", "sp-cpuprofile"}
+    assert observers < row["observer_cpu_ms"] <= observers + SLACK_MS, "and the snapshot's own"
 
 
 @linux

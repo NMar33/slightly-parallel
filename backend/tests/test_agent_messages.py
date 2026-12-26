@@ -915,11 +915,12 @@ def _fake_cmd(root: Path, work: Path, agent: str, typed: str = "") -> tuple[str,
     breadcrumb its capture hook would (the processes above it)."""
     log = work / f"{agent}.log"
     env = f"SP_FAKE_CRUMB={shlex.quote(str(_crumb(root, agent)))} SP_FAKE_AGENT={agent} "
-    return env + " ".join(shlex.quote(x) for x in (sys.executable, str(FAKE), str(log), "claude-code", typed)), log
+    tool = "codex" if agent.startswith("codex-") else "claude-code"
+    return env + " ".join(shlex.quote(x) for x in (sys.executable, str(FAKE), str(log), tool, typed)), log
 
 
 def _ready(root: Path, sid: str, agent: str = "") -> None:
-    deadline = time.time() + 10
+    deadline = time.time() + 60  # only a hang: a loaded machine starts Python in seconds
     while time.time() < deadline:
         if "fake agent ready" in termlib.capture(root, sid)["text"] and (not agent or _crumb(root, agent).exists()):
             return

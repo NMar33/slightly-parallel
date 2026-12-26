@@ -53,6 +53,7 @@ ALLOWED: list[tuple[str, set[str]]] = [
     (r"fcntl\.flock is POSIX only", {WIN}),
     # test_ultraindex.py kills a build inside a segment; its other tests run on Windows.
     (r"no SIGKILL on Windows", {WIN}),
+    (r"no fork on Windows", {WIN}),  # test_rereads.py: a forked child opens files while a thread of its parent holds the lock
     (r"POSIX process-group kill", {WIN}),  # release publisher cancellation uses SIGKILL on a Bash process group
     # Windows has no POSIX zombie state; exited processes with open handles are
     # covered on Windows by WaitForSingleObject tests in tests/test_tablink.py.

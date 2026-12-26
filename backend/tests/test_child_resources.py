@@ -312,32 +312,24 @@ def test_the_two_records_of_a_child_are_one_run_however_long_the_thread_was_stop
         assert db.execute("SELECT spawn_ms, ms, exit_code FROM child_runs").fetchall() == [(*taken, 3)]
 
 
-def test_two_children_started_within_a_millisecond_are_two_runs(tmp_path, monkeypatch):
-    """The same program twice from the same work, as a fast machine does it: the second starts well within a millisecond
-    of the first. The clock is asked for each record's moment too, so a start is three steps after the one before."""
+def test_two_children_started_within_a_millisecond_are_two_runs(tmp_path):
+    """The same program twice from the same work, as a fast machine does it: the second starts 0.6 ms after the first.
+    The records are written as a child's own are, with the moments the test chose: no machine starts two real
+    children so near on demand, and a coarse clock would give all four records one moment."""
     from backend import ultraindex
 
-    class Near:
-        now = time.time()
-
-        def time(self) -> float:
-            self.now += 0.0002
-            return self.now
-
-        def __getattr__(self, name: str):
-            return getattr(time, name)
-
+    first = round(time.time(), 6)
+    second = round(first + 0.0006, 6)
+    assert second - first < ultraindex.schema.SAME_START_S, "the test's own: nearer than old lines are joined"
     logs, path = tmp_path / "log", tmp_path / "analytics/index.duckdb"
-    with ultralog.Recorder(logs) as recorder, ultralog.configured(recorder):
-        monkeypatch.setattr(ultralog, "time", Near())
-        for code in (3, 4):
-            subprocess.run(python(f"raise SystemExit({code})"))
-        monkeypatch.undo()
-    starts = sorted(row["spawned_ts"] for row in ultralog.read(logs) if row.get("phase") == "spawn")
-    assert 0 < starts[1] - starts[0] < ultraindex.schema.SAME_START_S, "the test's own: nearer than old lines are joined"
+    with ultralog.Recorder(logs) as recorder:
+        for start, code in ((first, 3), (second, 4)):
+            told = {"executable": "invented", "schema": ultralog.CHILD_SCHEMA, "spawned_ts": start}
+            recorder.emit("subprocess", phase="spawn", ms=0.2, ts=start + 0.0002, **told)
+            recorder.emit("subprocess", phase="exit", ms=0.5, ts=start + 0.0005, status=code, exit_code=code, **told)
     ultraindex.update(logs, path)
     with ultraindex.reader(path) as db:
-        assert db.execute("SELECT exit_code, spawn_ms IS NOT NULL FROM child_runs ORDER BY ended_at_us").fetchall() == [(3, True), (4, True)]
+        assert db.execute("SELECT exit_code, spawn_ms FROM child_runs ORDER BY ended_at_us").fetchall() == [(3, 0.2), (4, 0.2)]
 
 
 @pytest.mark.parametrize("fold_below_ms", [0, 3_600_000])

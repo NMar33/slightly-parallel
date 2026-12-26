@@ -307,6 +307,35 @@ def test_a_change_is_told_without_the_monitors_own_file_in_the_segment(tmp_path)
         ("ledgers", "tasks.csv", True), ("other", "other*.jsonl", False), ("other", "tasks.csv", False)]
 
 
+def test_a_file_has_one_name_in_the_index_and_in_the_records():
+    secret = "an invented secret"
+    suffixes = schema._SUFFIXES.partition("(?:")[2].partition(")")[0].split("|")
+    kinds = {
+        "input-t0000aaaa.lock": "input-t*.lock", "deliver-t0000aaaa.lock": "deliver-t*.lock", f"prog-{secret}.lock": "prog-*.lock",
+        "cc-0000aaaa.lock": "chat-*.lock", f".claude-code-{secret}.tmp": ".claude-code-*.tmp", f"claude-code-{secret}.json": "claude-code-*.json",
+        "tmp_pack_0aB": "tmp_pack_*", "tmp_obj_0aB": "tmp_pack_*", "tmp_idx_0aB": "tmp_pack_*", f"pack-{secret}.idx": "pack-*",
+    }
+    theirs = {
+        "": "(folder)", "manifest.json": "manifest.json", "manifest.json.lock": "other*.lock", "tasks.csv.lock.lock": "other*.lock",
+        secret: "other*", f"x.{secret}": "other*", f"{secret}.CSV": "other*", "TASKS.CSV": "other*", f"{secret}.csv\n": "other*",
+        "tasks.csv\n": "other*", f"input-t{secret}\nx.lock": "other*.lock", f"{secret} chat.md": "other*.md", ".csv": "other*.csv",
+    }
+    expected = {
+        **{name: name for known in schema.KNOWN_FILES for name in (known, known + ".lock")}, **kinds, **theirs,
+        **{f"{secret}.{suffix}": f"other*.{suffix}" for suffix in suffixes},
+    }
+    every = {label for _, label in schema._NAME_KINDS} | {f"other*.{suffix}" for suffix in suffixes} | schema.KNOWN_FILES
+    assert len(suffixes) > 9 and every | {"(folder)", "manifest.json", "other*"} <= set(expected.values()), "no branch is left out"
+    with duckdb.connect() as db:
+        for area in ("", "other", "catalogue"):
+            told = dict(db.execute(f"SELECT base, {schema._name_sql()} FROM (SELECT unnest($names) AS base, $area AS area)",
+                                   {"names": list(expected), "area": area}).fetchall())
+            assert told == {name: schema.name_told(name, area) for name in expected}
+            if area != "catalogue":     # its tables are files that only DuckDB opens, named by the server
+                assert told == expected
+    assert schema.name_told("sessions.parquet", "catalogue") == "sessions.parquet"
+
+
 def zone_forms(hours: int) -> str:
     return rf"(?<![\d.]){hours * 3600}(?:000|000000)?(?![\d.])|\b{hours}\s*\*\s*3_?600\b|[+-]{hours:02d}:?00\b"
 

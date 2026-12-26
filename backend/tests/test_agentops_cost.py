@@ -16,35 +16,21 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 
-from backend import app_settings, memberships, termlib
+from backend import app_settings, file_safety, memberships, termlib
 from backend.agent_roles import SETTING
 from backend.agentops import access, commands, contract as c, delivery, mirrors, restore_active, snapshot, spawn_terminal, store as journal_store
 from backend.agentops.store import Store
 from backend.server import create_app
+from tests.work_count import counted
 
 CHATS, TABS, SEATS = 350, 60, 6
-_counted: list[Counter] = []
-
-
-def _count(event, args):
-    # An audit hook cannot be removed. It counts only between reads.start and its end.
-    if _counted and event == "open" and isinstance(args[0], str):
-        _counted[-1][Path(args[0]).name] += 1
-    elif _counted and event == "sqlite3.connect":
-        _counted[-1]["sqlite"] += 1
-    elif _counted and event == "subprocess.Popen":
-        _counted[-1]["process"] += 1
-
-
-sys.addaudithook(_count)
 
 
 def reads(run):
-    _counted.append(Counter())
-    try:
-        run()
-    finally:
-        found = _counted.pop()
+    """The names of the files a call opened, and how many databases and programs."""
+    work = counted(run)
+    found = Counter(Path(path).name for path in work.paths("open"))
+    found.update(sqlite=len(work.paths("sqlite")), process=work.starts())
     return found
 
 
@@ -218,17 +204,18 @@ AWAY = {"posix", "nt", "_io", "_sqlite3", "sqlite3", "fcntl", "msvcrt", "_winapi
 ONLY_TEXT = {"fspath", "getpid", "_path_normpath", "_path_splitroot", "_path_splitroot_ex"}
 
 
-def calls(run):
-    """How often ``run`` gives the interpreter away, as Python sees it: ``stat`` too, which no audit event names.
-    What a library does inside one call (SQLite, a buffered read) is one call. Threads begun by ``run`` count too,
+@contextmanager
+def counting():
+    """How often the code inside gives the interpreter away, as Python sees it: ``stat`` too, which no audit event names.
+    What a library does inside one call (SQLite, a buffered read) is one call. Threads it begins count too,
     but for the search for the CLIs: nobody waits for it, and how far it gets in the meantime is chance.
-    ``reads`` above counts files by name instead. One counter for both comes with tests/work_count.py."""
+    ``reads`` above counts files by name instead."""
     found = Counter()
 
     def seen(_frame, event, function):
         # At its end, answered or failed: DuckDB does not tell of a call's beginning.
         if (event in ("c_return", "c_exception") and function.__name__ not in ONLY_TEXT
-                and threading.current_thread().name != "sp-agentops-clis"):
+                and threading.current_thread() is not spawn_terminal._found.searching):
             module = getattr(function, "__module__", None) or type(function.__self__).__module__
             if module in AWAY or "_psutil_" in module or function is time.sleep:
                 found[function.__name__] += 1
@@ -236,10 +223,15 @@ def calls(run):
     threading.setprofile(seen)
     sys.setprofile(seen)
     try:
-        run()
+        yield found
     finally:
         sys.setprofile(None)
         threading.setprofile(None)
+
+
+def calls(run):
+    with counting() as found:
+        run()
     return found
 
 
@@ -304,6 +296,22 @@ def test_the_price_of_a_page_does_not_grow_with_the_chats(tmp_path, monkeypatch,
     assert prices[0] == prices[1]
 
 
+def test_the_price_of_a_search_for_the_clis(tmp_path, monkeypatch):
+    """The page does not wait for it (test_a_page_never_searches_the_path_itself, with its once a minute), but it is
+    paid: at most a look or two at each spelling of each CLI in each folder of PATH. It opens no file."""
+    folders = [tmp_path / f"bin{i}" for i in range(20)]
+    for folder in folders:
+        folder.mkdir()
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, folders)))
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    search = spawn_terminal.Found()
+    opened = reads(lambda: None)
+    found = calls(lambda: opened.update(reads(search.search)))
+    spellings = 5 if os.name == "nt" else 1  # As written, and with each extension.
+    assert search.clis == () and not opened
+    assert 20 * len(termlib.TOOL_EXECUTABLE) <= sum(found.values()) <= 2 * 21 * spellings * len(termlib.TOOL_EXECUTABLE), found
+
+
 #: Two pages are 2 x N calls (N: test_the_price_of_a_page), and each waits one turn of the busy thread. A turn is
 #: 15.6 ms on Windows, by its clock, and the test sets it everywhere: 2 x 96 x 15.6 ms = 3.0 s when both pages look
 #: at the terminals. On Windows other processes add to it: a full run took 1.8 to 3.9 s on the same code. So the
@@ -340,8 +348,23 @@ def test_two_pages_do_not_wait_for_a_busy_server(big, monkeypatch, record_proper
     assert waited < seconds
 
 
-def test_the_journal_is_not_locked_while_files_are_read(big, monkeypatch):
-    """Every command waits for that lock, and one page for another."""
+def own(view, agent=1):
+    return commands.read_own(view, f"cc-{agent:08x}", {"project": "app", "session_id": f"s{agent}"})
+
+
+def with_registry_only(view):
+    with Store.open(view.data_root, "operator", view, write=True) as store:
+        store.add(c.ProjectSettings, "settings", project="app", registry=True)
+    app_settings.save(view.data_root, {SETTING: False})
+    assert not own(view)["team_mode"]
+
+
+@pytest.mark.parametrize("read", [lambda view: snapshot.read(view, "app"), own, with_registry_only],
+                         ids=["a page", "an agent", "an agent, the mode off"])
+def test_the_journal_is_not_locked_while_files_are_read(tmp_path, monkeypatch, read):
+    """Every command waits for that lock, and one page for another. An agent's read opened 871 files of 435 chats
+    under it: half a second alone, 15 s beside a rebuild of the tables, and the others got «storage unavailable»."""
+    big = world(tmp_path, CHATS, TABS, True)
     locked, inside = [], []
     watched = journal_store.watched
 
@@ -358,8 +381,70 @@ def test_the_journal_is_not_locked_while_files_are_read(big, monkeypatch):
     for name in ("chats_in", "fold_disk"):
         real = getattr(memberships, name)
         monkeypatch.setattr(memberships, name, lambda *a, real=real, **k: (inside.append(bool(locked)), real(*a, **k))[1])
-    snapshot.read(big, "app")
+    real_open = file_safety.read_changed
+    monkeypatch.setattr(file_safety, "read_changed",
+                        lambda path, *a: (inside.append(bool(locked) and "chats" in Path(path).parts), real_open(path, *a))[1])
+    read(big)
     assert inside and not any(inside)
+
+
+def test_the_price_of_an_agents_read_under_the_lock(tmp_path, monkeypatch, record_property):
+    """In calls, which are the same on every machine and tell what the lock waits for: 179 here before, and on the
+    stand's 500 chats some 17 000 and half a second. The 24 now are the settings, the role cards and the mark the
+    journal leaves of its last write: none of them grows with the chats."""
+    prices = []
+    for chats in (35, CHATS):
+        view, under = world(tmp_path / str(chats), chats, 30, True), []
+        watched = journal_store.watched
+
+        @contextmanager
+        def counted(*args, real=watched, under=under):
+            with real(*args), counting() as found:
+                yield
+            under.append(found)
+
+        own(view)
+        with monkeypatch.context() as now:
+            now.setattr(journal_store, "watched", counted)
+            own(view)
+        prices.append(sum(sum(found.values()) for found in under))
+    record_property("calls", prices[1])
+    assert prices[0] == prices[1] <= 30, prices
+
+
+def test_an_agent_removed_during_its_read_gets_that_answer_and_no_more(tmp_path, monkeypatch):
+    """The files are read before the lock, so one answer may be a moment old. A command asks the disk again."""
+    view = world(tmp_path, 8, 0, True)
+    ahead = access.OneReading.ahead
+
+    def leaves(self, members):
+        ahead(self, members)
+        path = tmp_path / "projects/app/chats/cc-00000001/meta.json"
+        path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")) | {"project": "site"}), encoding="utf-8")
+
+    monkeypatch.setattr(access.OneReading, "ahead", leaves)
+    assert own(view)["agents"]
+    monkeypatch.setattr(access.OneReading, "ahead", ahead)
+    with pytest.raises(HTTPException) as refused:
+        commands.run(view, "cc-00000001", "ops_intent", {"project": "app", "session_id": "s1", "request_id": "late",
+                                                         "work": "aow_00000001", "purpose": "delta", "role": "critic", "round": 1})
+    assert refused.value.detail["code"] == "no_membership"
+    with pytest.raises(HTTPException) as refused:
+        own(view)
+    assert refused.value.detail["code"] == "no_membership"
+
+
+def test_an_unreadable_chat_is_said_as_before_the_reading_moved(tmp_path, monkeypatch):
+    """Under the lock it was «storage unavailable», 503; read ahead of the lock it must not become a server error."""
+    view = world(tmp_path, 8, 0, True)
+
+    def refuses(*args, **kwargs):
+        raise PermissionError("closed folder")
+
+    monkeypatch.setattr(memberships, "agent_view", refuses)
+    with pytest.raises(HTTPException) as refused:
+        own(view)
+    assert refused.value.status_code == 503 and "storage unavailable" in str(refused.value.detail)
 
 
 def test_a_member_whose_folder_moved_is_found_where_it_is(tmp_path):

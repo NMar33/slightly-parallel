@@ -657,7 +657,10 @@ def acquire_flock(
 
 class _FileHolders:
     """Who held a lock file while a work waited for it, one after the other. Told before each sleep."""
-    #: Between taking a lock and marking it: not told as a holder nobody knows.
+    #: Between taking a lock and marking it: not told as a holder nobody knows. By time, unlike the end of a wait
+    #: (``parts``): this gap ends when the holder's mark says that it began, not when the waiter wakes up and looks, so
+    #: a long sleep does not lengthen it. A holder that was itself stopped for longer between the two is told as nobody
+    #: first: a name is missing there, and none is wrong for more than this time.
     TO_MARK_S = 0.001
 
     def __init__(self, started: float) -> None:

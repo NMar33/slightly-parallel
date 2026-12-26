@@ -539,7 +539,7 @@ def test_the_stop_in_the_middle_of_a_build_longer_than_it_can_wait(tmp_path, mon
 
 @pytest.mark.parametrize("past, left, for_the_log", [(1.0, 6.5, 8.0), (6.5, 1.0, 2.5), (9.0, 0.1, 0.1)])
 def test_the_stop_waits_for_what_is_left_of_one_limit(tmp_path, monkeypatch, resumed, past, left, for_the_log):
-    """The catalogue's own waiting for the same build counts in it, and in the time of the log's writer."""
+    """The catalogue's own waiting for the same build counts in it, and in the time of the ultra-log."""
     monkeypatch.setattr(disk_catalogue, "STOP_BUILD_S", 0.05)
     served, now = Served(tmp_path, monkeypatch), [1000.0]
     served.hold_a_build()
@@ -550,11 +550,11 @@ def test_the_stop_waits_for_what_is_left_of_one_limit(tmp_path, monkeypatch, res
     served.stopping = lambda: monkeypatch.setattr(server, "time", SimpleNamespace(**{**vars(server.time), "monotonic": lambda: now[0]}))
     served.after(server, "_stop_disk_catalogue", passes)
     served.at_close = served.over.set
-    close, writer = ultralog.Recorder.close, []
-    monkeypatch.setattr(ultralog.Recorder, "close", lambda self, timeout_s: (writer.append(timeout_s), close(self))[1])
+    shutdown, log = ultralog.shutdown, []       # which divides it between the CPU profile and the writer
+    monkeypatch.setattr(ultralog, "shutdown", lambda timeout_s: (log.append(timeout_s), shutdown())[1])
     served.run()
     assert served.waits == [pytest.approx(left)]
-    assert writer == [pytest.approx(for_the_log)]
+    assert log == [pytest.approx(for_the_log)]
 
 
 def test_a_build_that_ends_in_time_has_its_record_before_the_log_ends(tmp_path, monkeypatch, resumed):

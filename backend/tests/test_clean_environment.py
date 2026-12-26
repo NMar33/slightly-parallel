@@ -51,6 +51,7 @@ LEAKY_SHELL = {
     "CODEX_THREAD_ID": "leaked-thread",
     "TMUX": "/tmp/tmux-0/default,1,0",
     "TMUX_PANE": "%0",
+    "TMUX_TMPDIR": "/nonexistent/operator-sockets",
     "NO_COLOR": "1",
     "FORCE_COLOR": "0",
     "CLICOLOR": "0",

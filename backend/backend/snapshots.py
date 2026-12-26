@@ -28,7 +28,8 @@ SCHEMA = 1
 _STATUS: Path | None = Path("/proc/self/status") if sys.platform.startswith("linux") else None
 _PRESSURE: Path | None = Path("/proc/pressure") if sys.platform.startswith("linux") else None
 _THREAD_CLOCKS = sys.platform.startswith("linux")
-OBSERVER = "sp-ultralog"
+#: The threads of the ultra-log itself: its writer and the CPU profile.
+OBSERVERS = frozenset({"sp-ultralog", "sp-cpuprofile"})
 
 
 def code_version() -> str:
@@ -144,7 +145,7 @@ class Snapshots:
             cpu_ms, in_work_ms = round(cpu - cpu_before, 3), round(in_work - in_work_before, 3)
             if thread is self.loop_thread:
                 found.update(loop_cpu_ms=cpu_ms, loop_named_cpu_ms=in_work_ms)
-            if thread.name == OBSERVER:
+            if thread.name in OBSERVERS:
                 observer_ms += cpu_ms
             if cpu_ms:
                 kind = {"thread_kind": kinds[thread]} if thread in kinds else {}

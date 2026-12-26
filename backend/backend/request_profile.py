@@ -37,6 +37,8 @@ record: what it used and waited for goes back to the work around it, to the last
 A work is in the log when it ends. One that does not end is told of meanwhile, in the
 ``open_works`` records of the ultra-log's writer (``write_open_works``). The connection of a
 terminal (``_Connection``) is a work too, with ``ws`` records of its own.
+
+Which work each thread is in can be asked from another one (``measured_threads``): cpuprofile.py does.
 """
 from __future__ import annotations
 
@@ -106,8 +108,10 @@ def thread_cpu_ms(tid: int) -> float | None:
     ``pthread_getcpuclockid`` must not be asked for it: with a thread that has ended it reads freed memory, and only
     the thread itself (``_Thread``) can be sure it has not. The kernel makes the clock's id of the number, as glibc
     does, and refuses one that is gone."""
+    if _read_clock is None:     # a system without such clocks, whatever sys.platform says at this moment
+        return None
     try:
-        return 1000 * time.clock_gettime(~tid << 3 | 6)
+        return 1000 * _read_clock(~tid << 3 | 6)
     except OSError:
         return None
 
@@ -274,6 +278,11 @@ class _Thread:
                     used[name] = used.get(name, 0) + value
         return used
 
+    def work_since(self) -> tuple[Counts | None, float | None]:
+        """From any thread: the work it is in, and what its CPU clock showed when it went into that one."""
+        with self.lock:
+            return self.work, self.last.values.get("cpu_ms") if self.last is not None else None
+
     def in_work(self, cpu_ms: float) -> float:
         """From any thread, at this reading of the thread's CPU clock: how much of it was spent in works."""
         with self.lock:
@@ -282,7 +291,8 @@ class _Thread:
 
 
 _threads = threading.local()
-#: What every thread that was in a work is measured with: for the snapshot of the server (snapshots.py).
+#: What every thread that was in a work is measured with: for the server's snapshot (snapshots.py) and
+#: the CPU profile (cpuprofile.py).
 _measured: weakref.WeakValueDictionary[int, _Thread | _LoopThread] = weakref.WeakValueDictionary()
 
 
@@ -321,6 +331,12 @@ class _LoopThread:
             was.used["cpu_ms"] += spent
             self.in_work_ms += spent        # after ``since``: whoever reads both beside us never has a step twice
         return was
+
+    def work_since(self) -> tuple[Counts | None, float]:
+        """As ``_Thread.work_since``, without a lock: ``switch`` puts both in one statement, and this takes both in
+        one. The interpreter changes threads at calls and at the turns of a loop, not inside these."""
+        work, since = self.work, self.since
+        return work, 1000 * since
 
     def in_work(self, cpu_ms: float) -> float:
         """As ``_Thread.in_work``, without a lock: a step that ends meanwhile can be missing, until the next look."""
@@ -672,6 +688,13 @@ def innermost(context: Context | None = None) -> Counts | None:
     return work.standing() if work is not None else None
 
 
+def owner_now(work: Counts) -> str:
+    """``owner``, and of an open request the function that answers it as soon as that is found."""
+    scope = work.scope          # gone as soon as the request is over, and this can be another thread
+    handler = scope.get("endpoint") if scope is not None else None
+    return work.owner if handler is None else ultralog.function_name(handler)
+
+
 def named(work: Counts | None) -> tuple[str, str] | None:
     """How another work's record names this one, which from now on has to have a record itself."""
     if work is None or not work.work:
@@ -682,9 +705,7 @@ def named(work: Counts | None) -> tuple[str, str] | None:
                 work.named = True
                 break
         work = work.standing()
-    scope = work.scope          # gone as soon as the request is over, and this can be another thread
-    handler = scope.get("endpoint") if scope is not None else None
-    return work.work, work.owner if handler is None else ultralog.function_name(handler)
+    return work.work, owner_now(work)
 
 
 #: The works that took a lock file, by their id: a mark in the table of the locks holds no more than that.

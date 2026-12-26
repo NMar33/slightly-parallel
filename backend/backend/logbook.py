@@ -73,6 +73,19 @@ SLOW_REQUEST_MS = 300
 SLOW_REBUILD_MS = 2000
 
 STARTED_AT = time.time()
+#: The same trouble is said again after so long.
+WARN_AGAIN_S = 60.0
+_warned_at: dict[tuple[str, str], float] = {}
+
+
+def warn_rarely(log: logging.Logger, message: str, *, exc_info: bool = False) -> None:
+    """For what can fail many times a second: each message of a logger at most once a minute."""
+    now, key = time.monotonic(), (log.name, message)
+    if now - _warned_at.get(key, float("-inf")) >= WARN_AGAIN_S:
+        _warned_at[key] = now       # first: what the logging itself does may come back here
+        log.warning(message, exc_info=exc_info)
+
+
 EXTRA_FIELDS = ("method", "path", "status", "ms", "etag", "client", "why",
                 "rss_mb", "peak_mb", "threads", "open_files", "profile", "python_threads", "child_processes", "asyncio_tasks", "growing",
                 # «views rebuilt»: whether the build walked every file or only the chats it was told about.

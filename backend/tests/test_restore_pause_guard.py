@@ -122,6 +122,10 @@ NON_DATA_ROOT_EXEMPT: dict[tuple[str, str, str], tuple[str, str | None]] = {
         "writes telemetry segments only under log_dir outside data_root",
         None,
     ),
+    ("backend/backend/cpuprofile.py", "Sampler.__init__", "Thread:self._run"): (
+        "looks at the threads' stacks and hands records to the ultra-log, no disk writes",
+        None,
+    ),
     ("backend/backend/agentops/spawn_terminal.py", "clis", "Thread:_found.search"): (
         "searches PATH for the CLIs and keeps the names in memory, no disk writes",
         None,

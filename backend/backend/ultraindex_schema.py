@@ -577,6 +577,9 @@ _NAME_KINDS = [
     (r"^tmp_(pack|obj|idx)_", "tmp_pack_*"), (r"^pack-", "pack-*"),
 ]
 _SUFFIXES = r"(\.(?:lock|tmp|jsonl|json|csv|md|py|pyc|sqlite|ts|tsx|js|png|svg|log|gz|txt|html|pid|parquet))$"
+# For Python, whose ``$`` is also found before a line break at the end.
+_NAME_FORMS = [(re.compile(rx.replace("$", r"\Z")), label) for rx, label in _NAME_KINDS]
+_SUFFIX_FORM = re.compile(_SUFFIXES.replace("$", r"\Z"))
 _CHANGES = r"IN_(?:MODIFY|CREATE|DELETE|MOVED_TO)(?:\||$)"
 _IGNORED = DebouncedHandler.IGNORED_DIRS | {GIT_BACKUP_FOLDER, DATA_BACKUP_FOLDER}
 
@@ -607,7 +610,24 @@ _FRAMES = "list_transform(s.frames, x -> coalesce(map_extract(frames, x)[1], x))
 _STACK_ID = f"md5_number_lower(array_to_string({_FRAMES}, chr(10)))"
 
 
+def name_told(base: str, area: str = "") -> str:
+    """What a file is called in the log and in the index: its name if the server or git gave it, else its kind only.
+    The same answer as ``_name_sql`` has for the watcher's lines, for a record that names a file itself."""
+    if base in KNOWN_FILES or base == "manifest.json" or base.removesuffix(".lock") in KNOWN_FILES:
+        return base
+    if not base:
+        return "(folder)"
+    if area == "catalogue" and base.endswith(".parquet"):
+        return base         # a table of the server's own; anywhere else the name can be anybody's
+    for form, label in _NAME_FORMS:
+        if form.search(base):
+            return label
+    kind = _SUFFIX_FORM.search(base)
+    return "other*" + (kind[1] if kind is not None else "")
+
+
 def _name_sql() -> str:
+    """``name_told``, of the columns ``base`` and ``area``."""
     kinds = " ".join(f"WHEN regexp_matches(base, '{rx}') THEN '{label}'" for rx, label in _NAME_KINDS)
     return (f"CASE WHEN base='' THEN '(folder)' WHEN area='catalogue' AND base LIKE '%.parquet' THEN base "
             f"WHEN base='manifest.json' OR regexp_replace(base, '\\.lock$', '') IN {quoted(KNOWN_FILES)} THEN base {kinds} "

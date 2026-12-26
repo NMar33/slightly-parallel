@@ -23,6 +23,15 @@ R = TypeVar("R", bound=c.Record)
 LONG_HOLD_S = 1.0
 
 
+UNREADABLE = (sqlite3.Error, csvio.DamagedFile, OSError)
+
+
+def unavailable(exc) -> NoReturn:
+    """A file that cannot be read is said in one way, before the journal is locked and under the lock."""
+    log.warning("AgentOps storage unavailable: %s: %s", type(exc).__name__, exc)
+    refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "AgentOps storage unavailable", 503)
+
+
 @contextmanager
 def watched(ledger, caller):
     """Say who kept every other command waiting: readers take the same exclusive lock.
@@ -122,9 +131,8 @@ class Store:
                 if interrupted:
                     refuse(c.ErrorCode.RECONCILIATION_REQUIRED,
                            "Operator input during replacement. Confirm the writer stop again.", 409)
-        except (sqlite3.Error, csvio.DamagedFile, OSError) as exc:
-            log.warning("AgentOps storage unavailable: %s: %s", type(exc).__name__, exc)
-            refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "AgentOps storage unavailable", 503)
+        except UNREADABLE as exc:
+            unavailable(exc)
 
     @classmethod
     def _record_input(cls, ledger, state, db, seat_id):

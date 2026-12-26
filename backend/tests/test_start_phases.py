@@ -272,6 +272,26 @@ def test_a_reading_leaves_out_all_that_was_read_for_it():
         assert now.since(was) == {"cpu_ms": 0, "read_calls_count": 7, "read_logical_bytes": 1000}
 
 
+def test_on_a_system_without_thread_clocks_the_other_threads_have_no_cpu(monkeypatch):
+    """Windows has no clock_gettime. A test that calls the platform Linux there must not make the start ask for it."""
+    import threading
+
+    from backend import request_profile, startphases
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(request_profile, "_read_clock", None)
+    stay = threading.Event()
+    other = threading.Thread(target=stay.wait, args=(10,))
+    other.start()
+    try:
+        found = startphases._others()
+        assert other.native_id in found and set(found.values()) == {None}
+        assert request_profile.thread_cpu_ms(threading.get_native_id()) is None
+    finally:
+        stay.set()
+        other.join()
+
+
 def test_the_start_of_the_process_is_read_in_the_one_place(fresh, monkeypatch):
     asked = []
     monkeypatch.setattr(hookshared, "process_age_s", lambda pid: asked.append(pid) or 1_000_000.0)

@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from .. import mcp_args, memberships
 from . import access, connections, graph, lifecycle, mode, naming, observations, permissions, preview, replacement, requests, roles, work
 from . import contract as c
-from .store import Store, refuse
+from .store import UNREADABLE, Store, refuse, unavailable
 
 
 def config(store, body):
@@ -171,11 +171,22 @@ def execute(view, actor, operation, body, *, hub=None):
 
 
 def read_own(view, actor, body):
-    from .snapshot import summarize, wire, with_membership
+    from .snapshot import seated, summarize, wire, with_membership
     from .overview import Overview, coordinated_teams
     project, team = body["project"], body.get("team_id")
     facts = None
+    # Files and tables before the lock, as the page reads them: every command waits for that lock. On 500 chats
+    # this read held it for half a second, and for 15 s beside a rebuild of the tables.
+    disk, view = view, access.OneReading(view)
+    team_mode = mode.shown(view.data_root)
+    try:
+        binding = memberships.agent_view(disk, actor, for_write=True) if team_mode else None
+        view.ahead(seated(view.data_root) | {actor})
+    except UNREADABLE as exc:
+        unavailable(exc)
     with Store.open(view.data_root, actor, view) as store:
+        store.team_mode(lambda: team_mode)
+        view.settle(frozenset(p.agent_id for p in store.all(c.Participation) if not p.left_at) | {actor})
         check_actor(store, body)
         enabled, registry = mode.flags(view.data_root, project, store=store)
         if not enabled and not registry:
@@ -184,7 +195,6 @@ def read_own(view, actor, body):
         actions = {}
         agents = []
         if enabled:
-            binding = memberships.agent_view(view, actor, for_write=True)
             if not binding or project not in binding.members:
                 refuse(c.ErrorCode.NO_MEMBERSHIP, "Current project member required")
             current = c.Agent(agent_id=actor, session_ref=body["session_id"], home=binding.home)

@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from backend import ultralog
+from backend import cpuprofile, ultralog
 
 
 def test_opt_in_preserves_earlier_segments_and_reports_request_percentiles(tmp_path):
@@ -66,6 +66,30 @@ def test_settings_switch_and_diagnostics_keep_request_breakdowns(tmp_path, monke
         request = next(row for row in report["slowest"] if row["route"] == "/api/logs/text")
         assert request["trace"] and request["dispatch_ms"] >= 0
         assert request["view_hold_ms"] >= 0 and request["file_lock_wait_ms"] >= 0
+
+
+def test_what_is_told_while_the_first_lines_are_written_is_in_the_same_file(tmp_path, monkeypatch):
+    """The stop comes while the writer is busy with its first lines, and more wait in the queue: one file holds them all."""
+    from threading import Event
+
+    written, go_on, plain = Event(), Event(), ultralog.Recorder._append
+
+    def held(self, batch, payload):
+        plain(self, batch, payload)
+        if not written.is_set():
+            written.set()
+            assert go_on.wait(10)
+    monkeypatch.setattr(ultralog.Recorder, "_append", held)
+    recorder = ultralog.Recorder(tmp_path)
+    recorder.emit("log", n=1)
+    assert written.wait(10)
+    recorder.emit("log", n=2)
+    recorder.emit("log", n=3)
+    recorder.stop.set()
+    go_on.set()
+    recorder.close()
+    assert [row["n"] for row in ultralog.read(tmp_path)] == [1, 2, 3]
+    assert len([path for path in tmp_path.rglob("segment-*") if not path.name.endswith(".lock")]) == 1
 
 
 def test_hook_spool_is_flushed_into_archive(tmp_path):
@@ -664,7 +688,23 @@ def test_a_stop_waits_for_the_writer_as_long_as_it_was_told(tmp_path, monkeypatc
     recorder, waited = ultralog.Recorder(tmp_path), []
     writer = recorder._worker
     monkeypatch.setattr(recorder, "_worker", SimpleNamespace(join=lambda timeout: waited.append(timeout)))
-    with ultralog.configured(recorder):
-        ultralog.shutdown(1.5)
+    clock = SimpleNamespace(s=100.0)
+
+    def profile_ends(timeout_s: float) -> None:
+        waited.append(timeout_s)
+        clock.s += 0.5
+
+    class Time:
+        """The clock of the stop stands still but for what the profile takes."""
+        monotonic = staticmethod(lambda: clock.s)
+
+        def __getattr__(self, name: str):
+            return getattr(time, name)
+
+    monkeypatch.setattr(cpuprofile, "stop", profile_ends)
+    monkeypatch.setattr(ultralog, "time", Time())
+    for given in (1.5, 0.3):
+        with ultralog.configured(recorder):
+            ultralog.shutdown(given)
     writer.join(30)
-    assert waited == [1.5] and not writer.is_alive()
+    assert waited == [1.5, 1.0, 0.3, 0.1] and not writer.is_alive(), "the profile, then the writer with what is left"

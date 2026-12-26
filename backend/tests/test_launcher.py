@@ -757,7 +757,9 @@ signal.signal(signal.SIGTERM, ask)
 note("started")
 (folder / "serving").touch()
 while time.monotonic() < (asked[0] + takes if asked else born + 60):
-    (folder / f"{name}.beat").write_text(str(time.monotonic()), encoding="utf-8")
+    # Whole or not at all: the test kills this program, and a file cut off between its emptying and its writing reads as nothing.
+    (folder / f"{name}.beat.part").write_text(str(time.monotonic()), encoding="utf-8")
+    os.replace(folder / f"{name}.beat.part", folder / f"{name}.beat")
     time.sleep(0.02)
 (folder / "serving").unlink(missing_ok=True)
 note("ended")

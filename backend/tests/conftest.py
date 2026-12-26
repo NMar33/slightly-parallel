@@ -42,7 +42,7 @@ LEAKED_NAMES = frozenset({
     "PORT", "HOST", "RELOAD", "VITE_PORT",
     # an agent's session and its terminal (hookshared, termlib)
     "CLAUDECODE", "CLAUDE_PID", "CLAUDE_CONFIG_DIR", "CODEX_THREAD_ID",
-    "CODEX_HOME", "TMUX", "TMUX_PANE",
+    "CODEX_HOME", "TMUX", "TMUX_PANE", "TMUX_TMPDIR",
     # A new tmux server inherits pytest color overrides before new-session -e.
     "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "NODE_DISABLE_COLORS",
 })
@@ -87,11 +87,14 @@ os.environ.setdefault("SP_FSYNC", "0")
 os.environ.setdefault("SP_EXAMPLE", "0")
 
 import json
+import subprocess
+import time
 from typing import Iterator, NoReturn
 
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import termlib
 from backend.server import create_app
 
 @contextmanager
@@ -343,6 +346,70 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+#: Only a hang: a tmux server ends at once, on a loaded machine in seconds.
+TMUX_END_S = 45.0
+TMUX_ASK_S = 5.0
+# As they are before any test: a test may put its own in their place, and the clean-up must still reach tmux.
+_TMUX, _run, _sleep, _clock = termlib.tmux_path(), subprocess.run, time.sleep, time.monotonic
+_socket_of, _tmux_user_dir = termlib.socket_of, termlib._tmux_user_dir
+
+
+def _tmux_answers(socket: Path, command: str) -> bool:
+    """The server behind this socket took the command; one that is slow to answer is there too."""
+    try:
+        return _run([_TMUX, "-S", str(socket), command], capture_output=True, timeout=TMUX_ASK_S).returncode == 0
+    except subprocess.TimeoutExpired:
+        return True
+
+
+def _end_tmux(socket: Path) -> None:
+    """End the server behind this socket and remove the socket's file, also when the server does not end."""
+    deadline = _clock() + TMUX_END_S
+    try:
+        while _TMUX is not None and _tmux_answers(socket, "kill-server"):
+            if _clock() >= deadline:    # the last one may have ended it, only late
+                assert not _tmux_answers(socket, "list-sessions"), f"the test's tmux server is still there: {socket}"
+                return
+            _sleep(0.05)
+    finally:
+        socket.unlink(missing_ok=True)
+
+
+@contextmanager
+def own_tmux(data_root: Path) -> Iterator[None]:
+    """The tmux server of this data root ends with the block, whatever failed inside, and so does its socket file,
+    which tmux leaves in /tmp. Both are named by the data root: no other server is touched. A test may set
+    TMUX_TMPDIR for a while inside: every folder the product looked for a socket in is remembered and cleaned.
+    What failed inside is what the test reports: a clean-up that fails after it is a note on that error."""
+    folders = {_tmux_user_dir("/tmp")}
+    before = termlib._tmux_user_dir
+
+    def remembered(fallback: str) -> Path:
+        folder = before(fallback)
+        folders.add(folder)
+        return folder
+
+    termlib._tmux_user_dir = remembered         # each tmux command asks it for its socket's name
+    failed: BaseException | None = None
+    try:
+        yield
+    except BaseException as exc:
+        failed = exc
+    if termlib._tmux_user_dir is remembered:    # else a test has its own there, and puts this one back later
+        termlib._tmux_user_dir = before
+    name = _socket_of(data_root)
+    for folder in sorted({*folders, _tmux_user_dir("/tmp")}):
+        try:
+            _end_tmux(folder / name)
+        except Exception as exc:  # noqa: BLE001 — the first error is the one to tell, and the other places come too
+            if failed is None:
+                failed = exc
+            else:
+                failed.add_note(f"and the clean-up failed: {exc!r}")
+    if failed is not None:
+        raise failed
 
 
 _RACE_PROLOGUE = """
