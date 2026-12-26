@@ -16,13 +16,10 @@ LAUNCHER = Path(__file__).resolve().parents[2] / "sp.py"
 
 
 @pytest.fixture()
-def launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    spec = importlib.util.spec_from_file_location("sp_launcher", LAUNCHER)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    monkeypatch.setattr(mod, "ENV_FILE", tmp_path / ".env")
-    monkeypatch.setattr(mod, "STATE", tmp_path)
-    return mod
+def launcher(sp_py, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(sp_py, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(sp_py, "STATE", tmp_path)
+    return sp_py
 
 
 def test_env_lines_read_as_bash_read_them(launcher, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -913,6 +910,33 @@ def test_two_servers_left_behind_share_one_deadline(standin, monkeypatch) -> Non
     assert 3.0 <= took(standin.launcher.stop_children) < 3.0 + TOLERANCE_S
     assert [proc.wait(5) for proc in servers] == [0, -signal.SIGKILL]
     assert standin.lived_after_asked("stuck") > 2.0, "killed before its time"
+
+
+@process_groups
+def test_a_stop_tells_the_next_start_its_moments_through_the_environment(standin) -> None:
+    standin.up(takes=0.2)
+    standin.launcher.cmd_down()
+    assert {standin.launcher.STOP_AT, standin.launcher.LAUNCH_AT} <= os.environ.keys()
+
+
+def test_what_a_stop_left_in_the_environment_is_gone_after_the_test() -> None:
+    """The launcher is loaded as every test here loads it, with a ``monkeypatch`` of this test's own, undone by hand:
+    the one pytest gives is undone after the test, where no test can look."""
+    from tests.conftest import load_sp_py
+
+    names = ("SP_SUPERVISOR_STOP_AT", "SP_SUPERVISOR_LAUNCH_AT")
+    before = {name: os.environ.get(name) for name in names}
+    own = pytest.MonkeyPatch()
+    try:
+        launcher = load_sp_py(own)
+        assert (launcher.STOP_AT, launcher.LAUNCH_AT) == names
+        os.environ.update({launcher.STOP_AT: "1.5", launcher.LAUNCH_AT: "2.5"})       # as cmd_down does
+        own.undo()
+        assert {name: os.environ.get(name) for name in names} == before
+    finally:
+        own.undo()
+        for name, value in before.items():      # whatever the outcome, this test leaves nothing itself
+            os.environ.pop(name, None) if value is None else os.environ.__setitem__(name, value)
 
 
 @process_groups

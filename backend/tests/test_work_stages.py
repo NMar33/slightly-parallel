@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 import time
 from collections import Counter
 from contextvars import copy_context
+from functools import wraps
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
-from backend import request_profile, ultraindex, ultralog
+from backend import request_profile, taskreview, thinklib, ultraindex, ultralog
 from backend.request_profile import FOLD_BELOW_MS, WAITS_MAX, WorkPool, stage, staged, start_job
 from backend.worklocks import WorkLock
 from tests.test_pool_counters import CPU_SLACK_MS, burn, in_thread, linux, write
@@ -437,3 +442,151 @@ def test_the_writer_and_the_index_know_a_stage(tmp_path, monkeypatch):
     with ultraindex.reader(path) as db:
         assert db.execute("SELECT s.record_kind, s.owner_key, s.thread_kind, p.work_kind, s.root_work_id=p.work_id FROM work_events s "
                           "JOIN work_events p ON s.parent_work_id=p.work_id WHERE s.work_kind='stage'").fetchall() == [("work", f"{ME}:reads", "own", "start", True)]
+
+
+# ---------------------------------------------------------------- the stages of a task report
+
+SLOW_MS = FOLD_BELOW_MS + 10
+#: Each stage of a report, and what is made slow to make that step slow and no other.
+REPORT_STAGES = {
+    "backend.taskreview:read_command_tags": (taskreview, "task_domain_depth"),
+    "backend.taskreview:acquire_backup_busy_for_task": (taskreview.backup, "BUSY"),
+    "backend.thinklib:_adopt_locked": (thinklib, "_adopt_locked"),
+    "backend.taskreview:_probe_task_git_outside_lock": (taskreview, "read_task_row"),
+    "backend.taskreview:resume_task_ops": (taskreview, "resume_task_ops_root"),
+    "backend.taskreview:_adopt_pending_chat_marks": (taskreview, "adopt_priority_tags"),
+    "backend.taskreview:_load_task_disk_context": (taskreview, "compute_effective_origin"),
+    "backend.file_safety:atomic_write_json": (taskreview, "atomic_write_json"),
+    "backend.taskreview:_apply_op_projections": (taskreview, "_project_event_rows"),
+}
+PRIVATE = "A private title"
+numbers = count(1)
+
+
+class SlowLock:
+    """The lock itself, but it takes its time."""
+
+    def __init__(self, lock, pause) -> None:
+        self.lock, self.pause, self.release = lock, pause, lock.release
+
+    def acquire(self, *args, **kwargs) -> bool:
+        self.pause()
+        return self.lock.acquire(*args, **kwargs)
+
+
+def make_slow(monkeypatch, clock, stage_name: str) -> None:  # noqa: F811
+    owner, name = REPORT_STAGES[stage_name]
+    real = getattr(owner, name)
+    if name == "BUSY":
+        monkeypatch.setattr(taskreview, "OPEN_FILES_STOP_A_RESTORE", False)     # on Windows the reading before the lock takes it too
+        monkeypatch.setattr(owner, name, SlowLock(real, lambda: clock.pass_ms(SLOW_MS)))
+        return
+
+    @wraps(real)
+    def slow(*args, **kwargs):
+        # Two are called again inside another step: the record is written anew, the marks are applied with the chats at hand.
+        again = args[1].get("stage") != "committed_intent" if name == "atomic_write_json" else kwargs.get("chats") is not None
+        if not again or name == "adopt_priority_tags":
+            clock.pass_ms(SLOW_MS)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(owner, name, slow)
+
+
+def new_task(client) -> str:
+    made = client.post("/api/tasks", json={
+        "created_date": "2608-31", "created_time": "12:00", "project": "ALPHA", "agent_id": "operator",
+        "title": f"{PRIVATE} {next(numbers)}", "status": "doing", "auto_manage": "yes"})
+    made.raise_for_status()
+    return made.json()["metadata"]["id"]
+
+
+def report(client, task_id: str):
+    return client.post(f"/api/tasks/{task_id}/report", json={
+        "agent_id": "cc-test", "summary": "A private summary", "handover": {"done": "A private text"}, "questions": ["A private question"]})
+
+
+def told(answer) -> tuple[int, str]:
+    """An answer without what differs between two tasks: ids and moments."""
+    return answer.status_code, re.sub(r"\b[a-z]+(_[a-z]+)*_[0-9a-f]{8,}\b|\d{4}-\d\d-\d\dT[\d:]+", "…", answer.text)
+
+
+def of_the_report(rows: list[dict]) -> tuple[dict, dict, list[dict]]:  # noqa: F811
+    """The request, its pool job and all the other works inside it."""
+    asked, = [row for row in rows if row["kind"] == "request" and row["route"].endswith("/report")]
+    inside = [row for row in rows if row.get("root_work") == asked["work"]]
+    job, = [row for row in inside if row["parent_work"] == asked["work"] and row["owner"] == "backend.routers.evidence:task_report"]
+    return asked, job, [row for row in inside if row["work_kind"] in ("stage", "rebuild")]
+
+
+@pytest.fixture
+def seen(data_root, client, clock):  # noqa: F811
+    """The records of a server in use, until it stops. Somebody has used #think there: then the chats are read for
+    a mark typed a moment ago."""
+    (data_root / thinklib.STATE).write_text('{"since": "2026-09-01T00:00:00"}', encoding="utf-8")
+    kept: list[dict] = []
+    with pytest.MonkeyPatch.context() as log:
+        log.setattr(ultralog, "_recorder", SimpleNamespace(emit=lambda kind, **fields: kept.append({**fields, "kind": kind})))
+        yield kept
+
+
+@pytest.mark.parametrize("name", REPORT_STAGES)
+def test_a_slow_step_of_a_report_has_a_record_with_its_name(client, seen, clock, monkeypatch, name):  # noqa: F811
+    with monkeypatch.context() as off:
+        off.setattr(ultralog, "_recorder", None)
+        plain = told(report(client, new_task(client)))
+    task = new_task(client)
+    seen.clear()
+    make_slow(monkeypatch, clock, name)
+    assert told(report(client, task)) == plain and plain[0] == 200
+    asked, job, inside = of_the_report(seen)
+    named = stages(inside)
+    assert {row["owner"] for row in named} == {name}
+    assert all(row["ms"] >= SLOW_MS and row["result"] == "ok" and not row["after_parent"] for row in named)
+    assert {row["parent_work"] for row in named} == {job["work"]} and job["root_work"] == asked["work"]
+
+
+def test_a_fast_report_has_no_record_of_a_stage(client, seen):
+    task = new_task(client)
+    seen.clear()
+    assert report(client, task).status_code == 200
+    _asked, _job, inside = of_the_report(seen)
+    assert {row["work_kind"] for row in inside} == {"rebuild"}
+
+
+def test_a_report_with_every_step_slow_names_them_all_and_the_rebuild_once(client, seen, clock, monkeypatch):  # noqa: F811
+    task = new_task(client)
+    seen.clear()
+    for name in REPORT_STAGES:
+        make_slow(monkeypatch, clock, name)
+    assert report(client, task).status_code == 200
+    _asked, job, inside = of_the_report(seen)
+    named = stages(inside)
+    assert {row["owner"] for row in named} == set(REPORT_STAGES)
+    builds = [row for row in inside if row["work_kind"] == "rebuild"]
+    assert builds and {row["parent_work"] for row in builds} == {job["work"]}, "a build is a work of its own, in no stage"
+    # The names, and numbers: nothing of the task.
+    told_of = json.dumps(named, default=str)
+    assert "private" not in told_of and task not in told_of and "/report" not in told_of
+    assert all(row.keys() <= job.keys() for row in named), "no field that other works do not have"
+
+
+def test_a_report_refused_in_a_step_leaves_the_name_of_the_step_only(client, seen, monkeypatch):
+    task = new_task(client)
+    seen.clear()
+
+    def refuses(*_args):
+        raise HTTPException(status_code=409, detail=f"{task}: {PRIVATE}")
+    monkeypatch.setattr(taskreview, "compute_effective_origin", refuses)
+    answer = report(client, task)
+    assert (answer.status_code, answer.json()["detail"]) == (409, f"{task}: {PRIVATE}")
+    _asked, _job, inside = of_the_report(seen)
+    failed, = stages(inside)
+    assert (failed["owner"], failed["result"]) == ("backend.taskreview:_load_task_disk_context", "error")
+    assert "private" not in json.dumps(failed, default=str) and task not in json.dumps(failed, default=str)
+
+
+def test_with_the_log_off_a_report_makes_no_work(client, monkeypatch):
+    begun = []
+    monkeypatch.setattr(request_profile.Counts, "begin", lambda *args, **_fields: begun.append(args))
+    assert not ultralog.enabled()
+    assert report(client, new_task(client)).status_code == 200 and begun == []

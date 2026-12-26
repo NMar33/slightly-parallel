@@ -1,7 +1,6 @@
 """One start of the server as a record of the ultra-log, with its phases (backend/startphases.py), and what sp.py tells it."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -323,20 +322,14 @@ def test_without_that_clock_the_age_is_by_the_moment_of_the_start(monkeypatch):
 
 
 @pytest.fixture
-def launcher(tmp_path, monkeypatch):
+def launcher(sp_py, tmp_path, monkeypatch):
     """sp.py with its state in a folder of the test's."""
-    spec = importlib.util.spec_from_file_location("sp_launcher", LAUNCHER)
-    assert spec is not None and spec.loader is not None
-    sp = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sp)
+    sp = sp_py
     for name, value in {"ENV_FILE": ".env", "STATE": ".", "PID_FILE": "supervisor.pid", "MODE_FILE": "mode", "LOG_FILE": "server.log",
                         "CHILDREN": "children", "ROOT": "."}.items():
         monkeypatch.setattr(sp, name, tmp_path / value)
     monkeypatch.setattr(sp, "preflight", lambda dev: None)
     monkeypatch.setattr(sp, "record_launcher_python", lambda: None)
-    for name in (sp.STOP_AT, sp.LAUNCH_AT):
-        monkeypatch.setenv(name, "")        # so that whatever the test leaves there is taken away after it
-        monkeypatch.delenv(name)
     return sp
 
 

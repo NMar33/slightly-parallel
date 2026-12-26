@@ -2379,7 +2379,6 @@ def _configure_root_switch(
             except OSError as exc:
                 log.warning("git backup choices migration skipped on swap: %s", exc)
         cfg = app_settings.load(new_root)
-        app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
         app.state.tab_rhythm.reset(new_store)
         _stop_disk_catalogue(app.state.store)
@@ -2607,7 +2606,6 @@ def create_app(
     from .rhythm import TabRhythm
 
     app.state.store = store
-    app.state.profile_requests = bool(app_settings.load(store.data_root)[request_profile.KEY])
     app.state.tab_rhythm = TabRhythm(store)
     app.state.settings = settings
     app.state.operator_token = load_operator_token(settings.data_root)

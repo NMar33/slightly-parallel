@@ -509,23 +509,22 @@ def test_with_the_log_off_nothing_is_asked_or_kept(monkeypatch):
     assert condition._own._holder is None and not condition._own._past
 
 
-def test_the_old_profile_counts_the_waits_for_views_without_the_log(monkeypatch, clock):
-    """``monitor.request_profile`` without the ultra-log: a request's plain counters."""
-    monkeypatch.setattr(ultralog, "_recorder", None)
-    lock, asked = WorkRLock("view"), request_profile.Counts()
+def test_a_request_s_record_has_its_own_wait_for_the_views_and_how_long_it_held_them(rows, clock):
+    lock = WorkRLock("view")
     lock.acquire()
 
-    def reads():
-        request_profile.counts.set(asked)
+    async def reads():
         with request_profile.view_lock(lock):
             clock.pass_ms(3)
-    reader = threading.Thread(target=reads, daemon=True)
+    reader = threading.Thread(target=lambda: asyncio.run(request(reads)), daemon=True)
     reader.start()
     until(lambda: lock._waiting)
     clock.pass_ms(9)
     lock.release()
     reader.join(10)
-    assert (asked.view_wait_ms, asked.view_hold_ms, asked.waits) == (pytest.approx(9), pytest.approx(3), [])
+    asked, = [row for row in rows if row["kind"] == "request"]
+    assert (asked["view_wait_ms"], asked["view_hold_ms"], asked["file_lock_wait_ms"]) == (9, 3, 0)
+    assert asked["waits"] == [edge("lock", "view", None, 0, 9)]
 
 
 def test_no_record_is_written_by_a_lock(rows, clock):

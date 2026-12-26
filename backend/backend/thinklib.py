@@ -35,6 +35,7 @@ import logging
 import threading
 from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
 
+from . import request_profile
 from .csvio import as_int, read_rows, read_task_row, rewrite_rows
 from .date_utils import as_local, now_iso
 from .hookshared import THINK_OFF_TAG_RE, THINK_TAG_RE  # noqa: F401 — one copy, the hook reads it too
@@ -116,7 +117,7 @@ def reason(store: "ViewStore", task_id: str, actor: str, what: str,
     with taskreview.task_write_guard(store):
         try:
             if (store.data_root / STATE).exists():
-                with _lock:
+                with _lock, request_profile.stage(_adopt_locked):
                     _adopt_locked(store, from_files=True)
         except Exception:  # noqa: BLE001 — as deps.adopt_when_changed
             log.warning("the #think adoption failed; the mark on the row decides", exc_info=True)

@@ -45,7 +45,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
-import logging
 import os
 import threading
 import time
@@ -79,7 +78,6 @@ if TYPE_CHECKING:
 
     P = ParamSpec("P")
 
-KEY = "monitor.request_profile"
 NO_HANDLER = "(no handler)"
 #: How often a long work writes what it used since its last record.
 SLICE_EVERY_S = 60.0
@@ -134,7 +132,6 @@ OPEN_WORKS_SCHEMA = 1
 WS_SCHEMA = 1
 WorkKind = Literal["request", "loop", "pool", "task", "rebuild", "start", "stage"]
 Result = Literal["ok", "error", "cancelled"]
-log = logging.getLogger("sp.profile")
 T = TypeVar("T")
 
 
@@ -404,7 +401,7 @@ class _Wait:
 @dataclass(eq=False)
 class Counts:
     """One unit of work, with what it used itself: a work inside it has its own counters. ``work`` is
-    empty while the ultra-log is off: then these are a request's plain counters."""
+    its name in the log. While the ultra-log is off nothing is counted, and there is none."""
     sql_rows: int = 0
     response_rows: int | None = None
     started: float = 0
@@ -462,7 +459,7 @@ class Counts:
         work.slices = _Slices(recorder, "loop" if kind == "loop" else "work", fields, now,
                               charged_at=now if until_silent else None)
         parent = innermost(context) if outlived is None else None
-        if parent is not None and parent.work:      # none: a request that began before the ultra-log was switched on
+        if parent is not None and parent.work:
             with parent.lock:
                 if parent.sealed:
                     outlived = _Origin.of(parent)
@@ -1336,19 +1333,17 @@ def _over_steps(work: Counts):
     """Run code that awaits in this work: its CPU is that of the steps it takes on the event loop. The writer's
     thread knows the work meanwhile."""
     token = counts.set(work)
-    steps, before = _loop_thread() if work.work else None, None
+    steps, before = _loop_thread(), None
     if steps is not None and steps.stepping:        # else its task was made before the ultra-log was switched on
         steps.will_count(work, steps=1)         # the one it begins in
         before = steps.switch(work)
-    if work.work:
-        with _long_lock:
-            _long[work.work] = work
+    with _long_lock:
+        _long[work.work] = work
     try:
         yield
     finally:
-        if work.work:
-            with _long_lock:
-                _long.pop(work.work, None)
+        with _long_lock:
+            _long.pop(work.work, None)
         counts.reset(token)
         if steps is not None and steps.work is work:
             steps.switch(before)
@@ -1462,21 +1457,21 @@ class RequestProfile:
         return self.agents
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        detailed = self.owner.state.profile_requests
-        archive = ultralog.enabled()
-        if scope["type"] == "websocket" and (recorder := ultralog.current_recorder()) is not None:
+        recorder = ultralog.current_recorder()
+        if recorder is None:
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
             measure_anyio_jobs()        # a page's connections can come before its first request
             await _Connection(recorder, scope, receive, send).run(self.app)
             return
-        if scope["type"] != "http" or not (detailed or archive):
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         start = time.perf_counter()
-        count = Counts(started=start)
-        if archive:
-            count.work, count.scope = uuid.uuid4().hex, scope
-            measure_anyio_jobs()
-        trace = ultralog.trace_id.set(count.work) if archive else None
+        count = Counts(started=start, work=uuid.uuid4().hex, scope=scope)
+        measure_anyio_jobs()
+        trace = ultralog.trace_id.set(count.work)
         result: Result = "ok"
         status, size, complete = 500, 0, False
         first = None
@@ -1502,12 +1497,10 @@ class RequestProfile:
             result = _result_of(exc)
             raise
         finally:
-            identity = {}
-            if trace is not None:
-                if (handler := scope.get("endpoint")) is not None:
-                    count.owner = ultralog.function_name(handler)
-                count.scope = None
-                identity = count.seal("error" if result == "ok" and status >= 500 else result)
+            if (handler := scope.get("endpoint")) is not None:
+                count.owner = ultralog.function_name(handler)
+            count.scope = None
+            identity = count.seal("error" if result == "ok" and status >= 500 else result)
             finished = end or time.perf_counter()
             elapsed = finished - start
             agents, active = self.agent_counts(store)
@@ -1521,10 +1514,7 @@ class RequestProfile:
                 "dispatch_ms": count.dispatch_ms, "view_wait_ms": round(count.view_wait_ms, 3),
                 "view_hold_ms": round(count.view_hold_ms, 3), "file_lock_wait_ms": round(count.file_lock_wait_ms, 3),
             }
-            if detailed:
-                log.info("request profile", extra={"profile": profile})
-            if trace is not None:
-                try:
-                    ultralog.emit("request", **profile, **identity, **count.measured())
-                finally:
-                    ultralog.trace_id.reset(trace)
+            try:
+                ultralog.emit("request", **profile, **identity, **count.measured())
+            finally:
+                ultralog.trace_id.reset(trace)

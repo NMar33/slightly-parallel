@@ -98,7 +98,7 @@ async def request(body, *, status: int = 200) -> None:
         pass
 
     store = SimpleNamespace(agent_snapshot=lambda: [])
-    owner = SimpleNamespace(state=SimpleNamespace(profile_requests=False, store=store))
+    owner = SimpleNamespace(state=SimpleNamespace(store=store))
     await request_profile.RequestProfile(app, owner=owner)({"type": "http", "method": "GET"}, None, transport)
 
 

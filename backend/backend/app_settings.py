@@ -784,11 +784,6 @@ SPECS: tuple[SettingSpec, ...] = (
         type="bool", default=False, group="System monitor",
     ),
     SettingSpec(
-        key="monitor.request_profile", label="Detailed request timing",
-        description="Log server latency, response bytes, row counts and recent agent activity for each request.",
-        type="bool", default=False, group="System monitor",
-    ),
-    SettingSpec(
         key="monitor.enabled", label="System monitor",
         description="Sample CPU, memory, disk and network in the background, and keep a record of anything unusual. Off: nothing is sampled and the top bar shows nothing.",
         type="bool", default=True, group="System monitor",

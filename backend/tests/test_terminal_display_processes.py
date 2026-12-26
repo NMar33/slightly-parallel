@@ -8,6 +8,7 @@ import pytest
 
 from backend import request_profile, termlib, ultralog
 from backend.routers import terminal
+from tests.test_request_profile import PROFILE
 
 
 THREAD = "01876543-2100-7000-abcd-123412345678"
@@ -156,15 +157,13 @@ def test_display_reads_one_process_map(client, monkeypatch, route, platform):
 
 
 @pytest.mark.parametrize("route", ["tabs", "sessions"])
-def test_a_display_names_its_walks_as_stages(client, monkeypatch, tmp_path, caplog, route):
+def test_a_display_names_its_walks_as_stages(client, monkeypatch, tmp_path, route):
     real_links = termlib.agent_links
     fixture = ProcessFixture(monkeypatch, "macos", count=3)
     monkeypatch.setattr(termlib, "agent_links", real_links)
     monkeypatch.setattr(termlib, "_scan_agent_links", lambda *_: ({}, {}))
     monkeypatch.setattr(terminal, "PLAIN_POLL_CACHE_S", 0)
     monkeypatch.setattr(request_profile, "FOLD_BELOW_MS", 0)
-    client.post("/api/settings", json={"values": {request_profile.KEY: True}}).raise_for_status()
-    caplog.set_level("INFO", logger="sp.profile")
     path = f"/api/terminal/{route}"
     unarchived = client.get(path)
     unarchived.raise_for_status()
@@ -183,9 +182,8 @@ def test_a_display_names_its_walks_as_stages(client, monkeypatch, tmp_path, capl
     assert [sorted(names) for names in named] == [sorted([*walks, "agent_links"]), sorted(walks)]
     assert fixture.count == 3
     assert not any({"worker", "pid_walk", "agent_links_ms", "rebuild_stages"} & row.keys() for row in asked)
-    # What the operator's own line says does not depend on the archive.
-    lines = [r.profile for r in caplog.records if r.name == "sp.profile" and r.profile["route"] == path]
-    assert len(lines) == 3 and lines[0].keys() == lines[1].keys() == lines[2].keys()
+    # What a request's record says of the request does not depend on what it walked.
+    assert len(asked) == 2 and all(PROFILE <= row.keys() for row in asked)
 
 
 @pytest.mark.parametrize("route", ["tabs", "sessions"])

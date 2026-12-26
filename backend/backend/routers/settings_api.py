@@ -6,7 +6,7 @@ import logging
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from .. import app_settings, example, request_profile, termlib, ultralog
+from .. import app_settings, example, termlib, ultralog
 from ..agentops import mode
 from ..db import ViewStore
 from .deps import get_store, operator_only
@@ -88,8 +88,6 @@ def update_settings(
     if refresh is not None:
         refresh()
     if store is request.app.state.store:
-        if request_profile.KEY in updates:
-            request.app.state.profile_requests = bool(values[request_profile.KEY])
         if ultralog.KEY in updates:
             ultralog.configure(bool(values[ultralog.KEY]), data_root=store.data_root)
         if example.SETTING in updates:

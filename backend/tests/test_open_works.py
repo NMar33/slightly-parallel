@@ -407,7 +407,7 @@ async def silent(*_message) -> Any:
 
 
 def profiled(app) -> RequestProfile:
-    return RequestProfile(app, owner=SimpleNamespace(state=SimpleNamespace(profile_requests=False, store=None)))
+    return RequestProfile(app, owner=SimpleNamespace(state=SimpleNamespace(store=None)))
 
 
 def handler() -> None:

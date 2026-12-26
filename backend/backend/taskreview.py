@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, ContextManager, Iterator, TypeG
 from fastapi import HTTPException
 
 from . import actors, backup, csvio, docs_md, evidence_items, gitwork, limits
-from . import msgdeliver, msgledger, notelib, nowlib, taskevents, taskretry, turns, writekeys
+from . import msgdeliver, msgledger, notelib, nowlib, request_profile, taskevents, taskretry, turns, writekeys
 from .actors import HOUSE_ACTORS, identity_of, is_agent
 from .answers import not_found
 from .csvio import as_int, read_rows, read_rows_for_write, read_task_row, rewrite_rows
@@ -370,7 +370,8 @@ def acquire_backup_busy_for_task(*, timeout_s: float | None = None, gives_way_s:
 def task_write_guard(store_or_root: "ViewStore | Path") -> Iterator[None]:
     root = store_or_root if isinstance(store_or_root, Path) else store_or_root.data_root
     with ExitStack() as held:
-        held.enter_context(acquire_backup_busy_for_task())
+        with request_profile.stage(acquire_backup_busy_for_task):       # the wait: BUSY is no lock that records count
+            held.enter_context(acquire_backup_busy_for_task())
         # Only the wait for this lock is «busy». A lock error from the write itself passes as it is.
         try:
             held.enter_context(acquire_task_domain_lock(root))
@@ -1188,6 +1189,7 @@ def _project_event_rows(data_root: Path, planned_rows: list[dict[str, str]]) -> 
     )
 
 
+@request_profile.staged
 def _apply_op_projections(
     data_root: Path,
     op_record: dict[str, Any],
@@ -1386,6 +1388,7 @@ def has_unfinished_task_ops(data_root: Path, *, only_board_sync: bool = False) -
     return False
 
 
+@request_profile.staged
 def resume_task_ops(store: "ViewStore", target_task_id: str = "") -> bool:
     return resume_task_ops_root(store.data_root, store=store, target_task_id=target_task_id)
 
@@ -2109,6 +2112,7 @@ OPEN_FILES_STOP_A_RESTORE = os.name == "nt"
 EARLY_READ_GIVES_WAY_S = 1.0
 
 
+@request_profile.staged
 def read_command_tags(store: "ViewStore") -> None:
     """Read the chats' #think and #p1 / #p2 / #p3 tags once after a start, outside the task lock.
 
@@ -2145,6 +2149,7 @@ def _marks_write_guard(store: "ViewStore") -> Iterator[None]:
         yield
 
 
+@request_profile.staged
 def _adopt_pending_chat_marks(store: "ViewStore") -> None:
     from . import thinklib
     from .sessions import command_tags_of_chats
@@ -2162,6 +2167,7 @@ def _adopt_pending_chat_marks(store: "ViewStore") -> None:
         log.warning("priority tag adoption inside task lock failed", exc_info=True)
 
 
+@request_profile.staged
 def _probe_task_git_outside_lock(store: "ViewStore", task_id: str) -> gitwork.TaskGitProbe | None:
     """Run targeted bounded git verification for task_id BEFORE acquiring task_domain.lock."""
     root = store.data_root
@@ -2195,6 +2201,7 @@ def _probe_task_git_outside_lock(store: "ViewStore", task_id: str) -> gitwork.Ta
     return gitwork.probe_task_commits_bounded(repo_path, task_id, linked_shas)
 
 
+@request_profile.staged
 def _load_task_disk_context(
     store: "ViewStore",
     task_id: str,
@@ -3463,14 +3470,15 @@ def report_task_staged(
             "event_rows": event_rows,
             "response": response,
         }
-        atomic_write_json(_op_path(store.data_root, task_id, op_id), op_record)
+        with request_profile.stage(atomic_write_json):
+            atomic_write_json(_op_path(store.data_root, task_id, op_id), op_record)
         _apply_op_projections(
             store.data_root,
             op_record,
             store=store,
             task_rewrite_rows=task_rewrite_rows,
         )
-        store.rebuild()
+        store.rebuild()     # no stage: a build is a work of its own, and the wait for one that runs is counted
         return dict(op_record["response"])
 
 

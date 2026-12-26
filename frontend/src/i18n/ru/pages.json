@@ -437,8 +437,6 @@
   "State and the log are kept in `.sp/` in the Slightly Parallel folder, ignored by git.": "Состояние и лог хранятся в `.sp/` в папке Slightly Parallel, git их игнорирует.",
   "Stop the timer": "Остановить таймер",
   "System": "Как в системе",
-  "Detailed request timing": "Подробный журнал запросов",
-  "Log server latency, response bytes, row counts and recent agent activity for each request.": "Записывать для каждого запроса время ответа, его размер, число строк и количество недавно активных агентов.",
   "System monitor": "Системный монитор",
   "Chat memory": "Память чата",
   "Chat memory by project": "Память чата по проектам",

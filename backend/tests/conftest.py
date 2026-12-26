@@ -497,6 +497,29 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def load_sp_py(monkeypatch):
+    """The launcher, ``sp.py``, loaded into this process, for the tests that call its commands there.
+
+    A stop tells the next start its moments through the environment (``STOP_AT``, ``LAUNCH_AT``), which in a test is
+    the worker's own: whatever a test leaves there is taken away when ``monkeypatch`` is undone, or a later test of
+    the worker finds it."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("sp_launcher", Path(__file__).resolve().parents[2] / "sp.py")
+    assert spec is not None and spec.loader is not None
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    for name in (launcher.STOP_AT, launcher.LAUNCH_AT):
+        monkeypatch.setenv(name, "")        # set and taken away: the undo then puts back what was there before
+        monkeypatch.delenv(name)
+    return launcher
+
+
+@pytest.fixture()
+def sp_py(monkeypatch):
+    return load_sp_py(monkeypatch)
+
+
 @pytest.fixture()
 def data_root(tmp_path: Path) -> Path:
     """Two projects: ALPHA (full), BETA (goals+decisions only, no agents)."""

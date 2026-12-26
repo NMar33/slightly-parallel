@@ -73,7 +73,7 @@ async def request(body, *, status: int = 200) -> None:
         pass
 
     store = SimpleNamespace(agent_snapshot=lambda: [])
-    owner = SimpleNamespace(state=SimpleNamespace(profile_requests=False, store=store))
+    owner = SimpleNamespace(state=SimpleNamespace(store=store))
     await request_profile.RequestProfile(app, owner=owner)({"type": "http", "method": "GET"}, None, transport)
 
 
@@ -439,7 +439,7 @@ def test_nothing_of_it_runs_while_the_ultra_log_is_off(monkeypatch):
     async def send(_message):
         pass
 
-    owner = SimpleNamespace(state=SimpleNamespace(profile_requests=False, store=None))
+    owner = SimpleNamespace(state=SimpleNamespace(store=None))
     before = set(threading.enumerate())
     scope = {"type": "http", "method": "GET"}
     assert not ultralog.enabled()
