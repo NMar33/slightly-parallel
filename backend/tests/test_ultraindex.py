@@ -21,7 +21,7 @@ import pytest
 
 from watchdog.events import DirCreatedEvent, FileCreatedEvent, FileModifiedEvent
 
-from backend import backup, ultraindex, ultralog
+from backend import backup, ultraindex, ultralog, ultramarts
 from backend import ultraindex_schema as schema
 from backend.db import ViewStore
 from backend.hookshared import lock_file
@@ -395,6 +395,20 @@ def test_the_slices_of_a_long_work_are_one_work(tmp_path):
     assert rows(path, f"SELECT DISTINCT code_version, start_us FROM ({schema.versions_sql()})") == [("v7", int(START * 1e6))]
 
 
+def test_a_work_has_the_version_of_its_own_life_while_that_is_still_open(tmp_path):
+    """The start of the running life is only in the open segment, that of the life before only in the index."""
+    root, path = tmp_path / "ultralog", tmp_path / "index/index.duckdb"
+    for number, (work, version) in enumerate(((A, "v1"), (B, "v2"))):
+        at = START + 3600 * number
+        write(root, number + 1, 11, [{"kind": "start", "ts": at + 5, "started_ts": at, "version": version, "ms": 5000}, request(at + 10, work, 5)], sealed=number == 0)
+    ultraindex.update(root, path)
+    lives = [("v1", int(START * 1e6)), ("v2", int((START + 3600) * 1e6))]
+    with ultraindex.fresh(root, path) as db:
+        assert db.execute(f"SELECT code_version, start_us FROM ({schema.versions_sql('now_work_events', 'now_server_starts')}) ORDER BY ended_at_us").fetchall() == lives
+        ultramarts.prepare(db, tmp_path / "data", until_us=round((START + 9000) * 1e6))
+        assert db.execute("SELECT code_version, started_at_us FROM lives ORDER BY started_at_us").fetchall() == lives      # what the marts ask
+
+
 def test_records_of_the_later_waves_have_their_tables(tmp_path):
     root, path = tmp_path / "ultralog", tmp_path / "index/index.duckdb"
     write(root, 1, 11, [
@@ -434,6 +448,123 @@ def test_todays_records_fill_the_tables(tmp_path):
     assert rows(path, "SELECT source, rss_bytes, threads_count FROM server_snapshots ORDER BY at_us") == [("monitor", 10**9, None), ("server_minute", 900 * 2**20, 41)]
     changes = dict(rows(path, "SELECT name, is_record_change FROM fs_events"))
     assert changes == {"monitor.sqlite-wal": False, "tasks.csv": True, "chat.md": True, "other*.md": True, "sessions.parquet": False}
+
+
+# ---------------------------------------------------------------- a child whose two records are in different segments
+
+LONG_MS = 1_980_000.0                   # it lives on into the next segments
+RUNS = "SELECT exit_code, spawn_ms, ms, server_pid FROM child_runs ORDER BY exit_code NULLS FIRST, spawn_ms, server_pid"
+
+
+def child(start: float, code: int, *, spawn_ms: float = 2.0, ms: float = LONG_MS, **more) -> tuple[dict, dict]:
+    """The two records of one child program, as the recorder writes them."""
+    told = {"kind": "subprocess", "schema": 1, "executable": "invented", "work": A, "spawned_ts": start, **more}
+    return ({**told, "ts": start + spawn_ms / 1000, "phase": "spawn", "ms": spawn_ms},
+            {**told, "ts": start + ms / 1000, "phase": "exit", "ms": ms, "status": code, "exit_code": code})
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+def test_a_child_with_its_end_in_another_segment_is_one_run(tmp_path, order):
+    """Whichever segment comes in first, and when either comes in again with another size."""
+    root, path, anew = tmp_path / "ultralog", tmp_path / "a/i.duckdb", tmp_path / "b/i.duckdb"
+    start, end = child(START, 7)
+    held = {1: [started(START - 60), start, *child(START + 1, 8, ms=5.0)], 2: [end]}
+    whole, inside = (7, 2.0, LONG_MS, 11), (8, 2.0, 5.0, 11)
+    alone = {1: [(None, 2.0, None, 11), inside], 2: [(7, None, LONG_MS, 11)]}
+    write(root, order[0], 11, held[order[0]])
+    ultraindex.update(root, path)
+    assert rows(path, RUNS) == alone[order[0]]
+    write(root, order[1], 11, held[order[1]])
+    ultraindex.update(root, path)
+    assert rows(path, RUNS) == [whole, inside]
+    assert rows(path, "SELECT (SELECT count(*) FROM child_records)-(SELECT count(*) FROM child_runs)") == [(1,)], "one row less for the one child that is split"
+    assert ultraindex.update(root, path).added == []
+    for number in (*order, *order):
+        held[number].append(request(START + 3000 + len(held[number]), B, 5))
+        write(root, number, 11, held[number])
+        assert len(ultraindex.update(root, path).added) == 1
+        assert rows(path, RUNS) == [whole, inside], number
+    ultraindex.rebuild(root, anew)
+    assert rows(anew, RUNS) == [whole, inside] and content(anew) == content(path)
+    write(root, 2, 11, held[2][1:])                                     # what the end was joined to is not lost with it
+    ultraindex.update(root, path)
+    assert rows(path, RUNS) == alone[1]
+
+
+def test_children_of_one_program_across_a_boundary_keep_each_its_own_end(tmp_path):
+    """Also a microsecond apart, and also at the very same moment: two starts and two ends are two children."""
+    root, path = tmp_path / "ultralog", tmp_path / "a/i.duckdb"
+    near = round(START + 1e-6, 6)
+    children = [child(START, 3, spawn_ms=1.0), child(near, 4), child(START + 9, 5, spawn_ms=3.0), child(START + 9, 6, spawn_ms=3.0, ms=LONG_MS + 1)]
+    assert 0 < near - START < schema.SAME_START_S
+    write(root, 1, 11, [start for start, _ in children])
+    write(root, 2, 11, [end for _, end in reversed(children)])
+    ultraindex.update(root, path)
+    assert rows(path, RUNS) == [(3, 1.0, LONG_MS, 11), (4, 2.0, LONG_MS, 11), (5, 3.0, LONG_MS, 11), (6, 3.0, LONG_MS + 1, 11)]
+
+
+@pytest.mark.parametrize("other", [{"executable": "another"}, {"work": B}, {"work": None}, {"tool": "Bash"}, {"pid": 22}, {"spawned_ts": round(START + 1e-6, 6)}, {"spawned_ts": None}])
+def test_an_end_that_is_not_the_child_s_own_is_left_alone(tmp_path, other):
+    root, path = tmp_path / "ultralog", tmp_path / "a/i.duckdb"
+    start, end = child(START, 7)
+    pid = other.get("pid", 11)                                          # of the server: no start of either is known
+    write(root, 1, 11, [start])
+    write(root, 2, pid, [{**end, **other}])
+    ultraindex.update(root, path)
+    assert rows(path, RUNS) == [(None, 2.0, None, 11), (7, None, LONG_MS, pid)]
+
+
+@pytest.mark.parametrize("other", [{"executable": "another"}, {"work": B}, {"work": None}, {"spawned_ts": round(START + 1e-6, 6)}])
+def test_inside_a_segment_a_child_is_told_by_the_same_key(tmp_path, other):
+    root, path = tmp_path / "ultralog", tmp_path / "a/i.duckdb"
+    start, end = child(START, 7)
+    write(root, 1, 11, [start, {**end, **other}, *child(START + 1, 8, ms=5.0, work=None)])
+    ultraindex.update(root, path)
+    assert rows(path, RUNS) == [(None, 2.0, None, 11), (7, None, LONG_MS, 11), (8, 2.0, 5.0, 11)]
+
+
+def test_old_records_and_those_of_hooks_are_joined_inside_a_segment_only(tmp_path):
+    root, path = tmp_path / "ultralog", tmp_path / "a/i.duckdb"
+    old, hook = child(START, 7, spawned_ts=None), child(START + 100, 8, tool="Bash")
+    write(root, 1, 11, [old[0], hook[0], *child(START + 200, 9, ms=5.0, spawned_ts=None)])
+    write(root, 2, 11, [old[1], hook[1]])
+    ultraindex.update(root, path)
+    assert rows(path, RUNS) == [(None, 2.0, None, 11), (None, 2.0, None, 11), (7, None, LONG_MS, 11), (8, None, LONG_MS, 11), (9, 2.0, 5.0, 11)]
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("told", ["record", "line"])
+@pytest.mark.parametrize("second_pid", [11, 22])
+def test_another_life_of_the_server_has_children_of_its_own(tmp_path, order, told, second_pid):
+    """In a container each life can have the same pid. The segment with the end holds the start of its life too."""
+    root, path = tmp_path / "ultralog", tmp_path / "a/i.duckdb"
+
+    def born(at: float) -> dict:
+        return started(at) if told == "line" else {"kind": "start", "ts": at + 5, "started_ts": at, "version": "v7", "ms": 5000}
+
+    start, end = child(START, 7)
+    late_start, early_end = child(START + 10, 8, spawn_ms=1_000_000.0, ms=1000.0)       # an end before the second life, a start after it
+    held = {1: (11, [born(START - 60), start, early_end]), 2: (second_pid, [born(START + 600), late_start, end])}
+    for number in order:
+        write(root, number, *held[number])
+        ultraindex.update(root, path)
+    assert rows(path, RUNS) == [(None, 2.0, None, 11), (None, 1_000_000.0, None, second_pid), (7, None, LONG_MS, second_pid), (8, None, 1000.0, 11)]
+
+
+@pytest.mark.parametrize("still_open", [1, 2])
+def test_a_child_is_whole_when_one_of_its_segments_is_still_open(tmp_path, still_open):
+    root, path = tmp_path / "ultralog", tmp_path / "a/i.duckdb"
+    children = [child(START + i, i) for i in range(3)]
+    for number in (1, 2):
+        write(root, number, 11, [pair[number - 1] for pair in children], sealed=number != still_open)
+    ultraindex.update(root, path)
+    before = content(path)
+    with ultraindex.fresh(root, path) as db:
+        assert db.execute(RUNS.replace("child_runs", "now_child_runs")).fetchall() == [(i, 2.0, LONG_MS, 11) for i in range(3)]
+        ultramarts.prepare(db, tmp_path / "data", until_us=round((START + 9000) * 1e6), cores=8)
+        [burst] = ultramarts.ask(db, next(m for m in ultramarts.MARTS if m.name == "child_bursts"))
+        assert (burst["bursts"], burst["children"]) == (1, 3)
+    assert content(path) == before
 
 
 def test_a_rebuild_s_stage_has_one_name_in_old_records_and_in_new_ones(tmp_path):
@@ -538,12 +669,12 @@ def test_a_rebuild_begins_again_in_a_file_another_version_left(tmp_path):
     db = duckdb.connect(str(left))
     db.execute("""CREATE TABLE index_info (version INTEGER); INSERT INTO index_info VALUES (0);
         CREATE TABLE work_events (work_id UBIGINT, a_column_of_then INTEGER); INSERT INTO work_events VALUES (1, 2);
-        CREATE TABLE "a table of then" (x INTEGER); CREATE VIEW a_view AS SELECT * FROM work_events""")
+        CREATE TABLE "a table of then" (x INTEGER); CREATE TABLE child_runs (x INTEGER); CREATE VIEW a_view AS SELECT * FROM work_events""")
     db.close()
     assert len(ultraindex.rebuild(root, path).added) == 4
     assert content(path) == content(whole) and not left.exists()
     with ultraindex.reader(path) as db:
-        assert db.execute("SELECT count(*) FROM duckdb_views() WHERE NOT internal").fetchall() == [(0,)]
+        assert db.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall() == [("child_runs",)]    # its own, not `a_view`
     # One of this version is gone on with.
     ultraindex.update(root, left, limit=3)
     assert len(ultraindex.rebuild(root, path).added) == 1
@@ -613,3 +744,4 @@ def test_the_columns_the_code_reads_from_the_schema_are_the_tables_own(tmp_path)
     with ultraindex.reader(path) as db:
         for table in (*schema.SEGMENT_TABLES, *schema.SHARED_TABLES):
             assert [r[0] for r in db.execute(f"DESCRIBE {table}").fetchall()] == schema.columns(schema.DDL, table)
+        assert [r[0] for r in db.execute("DESCRIBE child_runs").fetchall()] == schema.columns(schema.DDL, "child_records")

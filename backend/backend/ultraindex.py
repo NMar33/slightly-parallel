@@ -132,6 +132,7 @@ def open_index(path: Path, *, renew: bool = False) -> duckdb.DuckDBPyConnection:
             db.execute("BEGIN")
             _empty(db)
             db.execute(schema.DDL + schema.CURSOR_DDL + schema.LIVES_DDL)
+            db.execute(f"CREATE VIEW child_runs AS {schema.child_runs_sql()}")
             db.execute("INSERT INTO index_info VALUES (?)", [schema.VERSION])
             db.execute("COMMIT")
         if os.name == "posix":
@@ -320,6 +321,8 @@ def fresh(root: Path, path: Path, *, data_root: Path | None = None, wait_s: floa
                      "stack_texts": f" WHERE stack_id NOT IN (SELECT stack_id FROM {stored}.stack_texts)"}.get(table, "")
             told = " WHERE work_id NOT IN (SELECT work_id FROM temp.main.recorded_rebuilds)" if table == "work_events" else ""
             db.execute(f"CREATE TEMP VIEW now_{table} AS SELECT * FROM (SELECT * FROM {stored}.{table} UNION ALL SELECT * FROM temp.main.{table}{twice}){told}")
+        # Over both again: a child can have its start in the index and its end in the segment that is still open.
+        db.execute(f"CREATE TEMP VIEW now_child_runs AS {schema.child_runs_sql('now_child_records', 'now_server_starts')}")
         yield db
 
 

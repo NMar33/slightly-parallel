@@ -1333,17 +1333,19 @@ def _over_steps(work: Counts):
     """Run code that awaits in this work: its CPU is that of the steps it takes on the event loop. The writer's
     thread knows the work meanwhile."""
     token = counts.set(work)
-    steps, before = _loop_thread(), None
+    steps, before = _loop_thread() if work.work else None, None
     if steps is not None and steps.stepping:        # else its task was made before the ultra-log was switched on
         steps.will_count(work, steps=1)         # the one it begins in
         before = steps.switch(work)
-    with _long_lock:
-        _long[work.work] = work
+    if work.work:
+        with _long_lock:
+            _long[work.work] = work
     try:
         yield
     finally:
-        with _long_lock:
-            _long.pop(work.work, None)
+        if work.work:
+            with _long_lock:
+                _long.pop(work.work, None)
         counts.reset(token)
         if steps is not None and steps.work is work:
             steps.switch(before)

@@ -31,7 +31,7 @@ from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER
 from .watcher import DebouncedHandler
 
 #: Raised when a table or a step changes: an index of another version is built anew.
-VERSION = 4
+VERSION = 5
 
 DDL = """
 -- One record of a unit of work. An ordinary work has one row. A long one has a slice a minute with is_partial, then a closing
@@ -133,8 +133,9 @@ CREATE TABLE wait_edges (
   ended_at_us           BIGINT   NOT NULL,  -- the end of the waiting work
   segment_id            INTEGER  NOT NULL);
 
--- One child program. Old records have two unlinked lines, spawn and exit: they are joined by the moment of the start.
-CREATE TABLE child_runs (
+-- What one segment says of a child program: both its records joined, or the one that is there. A segment holds only its own
+-- half of a child that ran on into the next one; the view child_runs has every child once (child_runs_sql()). Ask that one.
+CREATE TABLE child_records (
   work_id               UBIGINT,            -- the work that started it; NULL: outside a work
   server_pid            INTEGER  NOT NULL,
   is_from_hook          BOOLEAN  NOT NULL,
@@ -157,6 +158,7 @@ CREATE TABLE child_runs (
   write_physical_bytes  BIGINT,
   write_cancelled_bytes BIGINT,
   is_io_missed          BOOLEAN,
+  spawned_ts            DOUBLE,             -- as the records say it, seconds: the two are joined by equality. NULL: old records
   segment_id            INTEGER  NOT NULL);
 
 -- One file watcher event. Neither the path nor the debug text is kept.
@@ -453,10 +455,37 @@ def starts_sql(source: str = "server_starts") -> str:
         AND r.started_at_us BETWEEN s.started_at_us-{START_TAKES_AT_MOST_S * 1_000_000} AND s.started_at_us))"""
 
 
-def versions_sql(works: str = "work_events") -> str:
-    """Works with the start and the code version they ran under."""
+def versions_sql(works: str = "work_events", starts: str = "server_starts") -> str:
+    """Works, or other rows with ``server_pid`` and ``ended_at_us``, with the start and the code version they ran under.
+    On a connection of ``ultraindex.fresh`` name both sources, ``now_…``: a bare ``server_starts`` is only what is not in
+    the index yet."""
     return f"""SELECT w.*, s.started_at_us AS start_us, s.code_version FROM {works} w
-      ASOF LEFT JOIN ({starts_sql()}) s ON s.server_pid=w.server_pid AND s.started_at_us<=w.ended_at_us"""
+      ASOF LEFT JOIN ({starts_sql(starts)}) s ON s.server_pid=w.server_pid AND s.started_at_us<=w.ended_at_us"""
+
+
+#: What both records of a child say of it beside its moment. Inside a segment, which is of one server life, the step
+#: ``pair`` needs no more; across segments the life is told too (``start_us``), and the moments are equal, never near.
+_SAME_CHILD = ("executable", "work_id")
+_ONE_CHILD = ("server_pid", "start_us", *_SAME_CHILD, "spawned_ts")
+
+
+def _same(names: tuple[str, ...]) -> str:
+    """That ``s`` and ``e``, a start and an end, have the same values, also where both have none."""
+    return " AND ".join(f"s.{c} IS NOT DISTINCT FROM e.{c}" for c in names)
+
+
+def child_runs_sql(records: str = "child_records", starts: str = "server_starts") -> str:
+    """One row per child program. A start and an end that different segments hold are joined here, when the question is
+    asked, and not when a segment comes in: so it does not matter which came first, whether one came again, or whether
+    it is in the index yet. Until the end is there, the start is the child's row."""
+    half = "spawned_ts IS NOT NULL AND NOT is_from_hook AND (spawn_ms IS NULL)<>(ms IS NULL)"
+    same, own = _same((*_ONE_CHILD, "nth")), "EXCLUDE (start_us, code_version, nth)"
+    return f"""WITH placed AS ({versions_sql(f"(SELECT * FROM {records} WHERE {half})", starts)}),
+      halves AS MATERIALIZED (SELECT *, row_number() OVER (PARTITION BY {', '.join(_ONE_CHILD)}, ms IS NULL ORDER BY ended_at_us, segment_id) AS nth FROM placed),
+      s AS (SELECT * FROM halves WHERE ms IS NULL), e AS (SELECT * FROM halves WHERE ms IS NOT NULL)
+    SELECT * FROM {records} WHERE NOT ({half})
+    UNION ALL SELECT e.* {own} REPLACE (s.spawn_ms AS spawn_ms) FROM e LEFT JOIN s ON {same}
+    UNION ALL SELECT s.* {own} FROM s ANTI JOIN e ON {same}"""
 
 
 #: The name rebuilds of the views share: the records of them, and the log line that is all an old segment has.
@@ -732,26 +761,28 @@ STEPS = [
     # A child has two lines, when it is spawned and when it ends, and its start in both joins them: the same number, so
     # two children started within a millisecond stay two. Older lines have only their moment and the time since the
     # start: moment - ms, the same to a few microseconds unless the machine was busy, and only they are joined loosely.
+    # A half whose other half is in another segment stays as it is here: child_runs_sql() joins them, by the same
+    # _SAME_CHILD and the moment, and by the server's life, which is one inside a segment.
     f"""CREATE OR REPLACE TEMP TABLE child AS
-    SELECT row_number() OVER () AS n, coalesce(work, trace) AS w, ts, coalesce(spawned_ts, ts-ms/1000) AS began,
-      CASE WHEN spawned_ts IS NULL THEN {SAME_START_S} ELSE 0 END AS loose_s, tool, executable, operation, git_subcommand,
+    SELECT row_number() OVER () AS n, coalesce(work, trace) AS w, {_ref('coalesce(work, trace)')} AS work_id, ts, coalesce(spawned_ts, ts-ms/1000) AS began,
+      CASE WHEN spawned_ts IS NULL THEN {SAME_START_S} ELSE 0 END AS loose_s, spawned_ts, tool, executable, operation, git_subcommand,
       CASE WHEN git_repo IS NOT NULL THEN md5_number_lower(git_repo) END AS target_key, ms, coalesce(exit_code, status) AS exit_code, phase,
       cpu_user_ms, cpu_system_ms, {_COUNTERS}, io_missed
     FROM raw WHERE kind='subprocess' AND executable IS NOT NULL AND phase IN ('spawn', 'exit')""",
-    """CREATE OR REPLACE TEMP TABLE pair AS
+    f"""CREATE OR REPLACE TEMP TABLE pair AS
     SELECT s.n AS spawn_n, e.n AS exit_n, s.ms AS spawn_ms FROM (SELECT * FROM child WHERE phase='spawn') s
     ASOF JOIN (SELECT * FROM child WHERE phase='exit' AND tool IS NULL) e
-      ON coalesce(s.w, '')=coalesce(e.w, '') AND s.executable=e.executable AND s.began<=e.began+e.loose_s
+      ON {_same(_SAME_CHILD)} AND s.began<=e.began+e.loose_s
     WHERE abs(s.began-e.began)<=e.loose_s QUALIFY row_number() OVER (PARTITION BY e.n ORDER BY abs(s.began-e.began), s.n)=1""",
-    f"""INSERT INTO child_runs BY NAME
+    f"""INSERT INTO child_records BY NAME
     WITH command AS (SELECT c.n, t.operation FROM (SELECT n, coalesce(w, '') AS w, ts FROM child WHERE phase='exit' AND executable='tmux' AND tool IS NULL) c
       ASOF JOIN (SELECT coalesce(trace, '') AS w, ts, operation FROM raw WHERE kind='tmux') t ON c.w=t.w AND c.ts<=t.ts WHERE t.ts-c.ts<{TMUX_LINE_AFTER_S})
-    SELECT {_ref('w')} AS work_id, $pid AS server_pid, tool IS NOT NULL AS is_from_hook, executable,
+    SELECT work_id, $pid AS server_pid, tool IS NOT NULL AS is_from_hook, executable,
       coalesce(child.operation, git_subcommand, command.operation) AS operation, target_key, {_AT} AS ended_at_us, spawn_ms, ms, exit_code,
-      cpu_user_ms, cpu_system_ms, {_COUNTERS}, io_missed AS is_io_missed, $seg AS segment_id
+      cpu_user_ms, cpu_system_ms, {_COUNTERS}, io_missed AS is_io_missed, spawned_ts, $seg AS segment_id
     FROM child LEFT JOIN pair ON exit_n=n LEFT JOIN command USING (n) WHERE phase='exit'
-    UNION ALL BY NAME SELECT {_ref('w')} AS work_id, $pid AS server_pid, tool IS NOT NULL AS is_from_hook, executable,
-      coalesce(operation, git_subcommand) AS operation, target_key, {_AT} AS ended_at_us, ms AS spawn_ms, $seg AS segment_id
+    UNION ALL BY NAME SELECT work_id, $pid AS server_pid, tool IS NOT NULL AS is_from_hook, executable,
+      coalesce(operation, git_subcommand) AS operation, target_key, {_AT} AS ended_at_us, ms AS spawn_ms, spawned_ts, $seg AS segment_id
     FROM child WHERE phase='spawn' AND n NOT IN (SELECT spawn_n FROM pair)""",
     _watcher_sql(),
     f"""INSERT INTO server_snapshots BY NAME
@@ -772,6 +803,7 @@ STEPS = [
     f"""INSERT INTO census_types BY NAME
     SELECT {_AT} AS at_us, $pid AS server_pid, t.type AS type, t.objects_count AS objects_count, $seg AS segment_id
     FROM (SELECT ts, unnest(types) AS t FROM raw WHERE kind='census') WHERE t.type IS NOT NULL AND t.objects_count IS NOT NULL""",
+    # Its place among the steps does not matter to child_runs: children across segments are joined when they are asked for.
     f"""INSERT OR IGNORE INTO server_starts BY NAME
     SELECT $pid AS server_pid, CAST(round(coalesce(started_ts, ts)*1e6) AS BIGINT) AS started_at_us, 'start' AS record_kind, version AS code_version, python, platform, loop, switch_interval_ms,
       cpu_count, clock_tick_ms, page_bytes, linux_counters AS is_linux_counters, ms,
