@@ -824,7 +824,7 @@ def _observation(root, folder, where, args, kind, *, timeout: float | None = Non
                 pending.append(json.loads(path.read_text(encoding="utf-8")))
             except FileNotFoundError:
                 pass  # the server committed this observation
-        with messagedb.connection(root) as db:
+        with messagedb.connection(root, timeout=wait_s) as db:
             rows = [dict(row) for row in db.execute("SELECT * FROM messages WHERE archived=0 AND (" + where + ")", args)]
         indexed = {row["id"]: row for row in rows}
         for receipt in pending:

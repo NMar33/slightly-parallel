@@ -56,6 +56,7 @@ def test_restore_lock_allows_parallel_hooks_and_blocks_new_hooks_for_restore(tmp
                 release_hooks.wait(timeout=3.0)
         except BaseException as exc:  # noqa: BLE001
             hook_errors.append(exc)
+            entered.abort()
 
     threads = [threading.Thread(target=reader) for _ in range(4)]
     for t in threads:
@@ -386,22 +387,32 @@ def test_a_new_chats_later_turns_are_recorded_behind_its_first_that_waits(tmp_pa
     assert not log.exists() or "chat.md" not in log.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("then", ["the turn's end", "#usage in the turn"])
+@pytest.mark.parametrize("then", ["the turn's end", "#usage in the turn", "the same prompt again", "a new prompt", "an end with no turn"])
 def test_the_origin_is_kept_when_the_chat_file_is_free_again_a_moment_later(tmp_path: Path, then: str):
     root = tmp_path / "data"
     root.mkdir()
     messagedb.initialize(root)
     cap = capture.TurnCapture(root, "DEMO", "oc-dd44eeee", lock_timeout_s=0.05)
     cap.open_turn("PROMPT 1", snapshot_work=False)
+    if then == "an end with no turn":
+        cap.complete_turn("ANSWER 1")
+    cap = capture.TurnCapture(root, "DEMO", "oc-dd44eeee", lock_timeout_s=0.05)     # each hook is a process of its own
     with hookshared.locked(cap.meta_path, timeout_s=1.0) as held:
         assert held
         cap.note_origin("opencode", "s1", str(tmp_path))
     if then == "the turn's end":
         cap.complete_turn("ANSWER 1")
+    elif then == "the same prompt again":
+        assert cap.open_turn("PROMPT 1", snapshot_work=False)["turn_number"] == 1      # the turn writes nothing
+    elif then == "a new prompt":
+        cap.open_turn("PROMPT 2", snapshot_work=False)
+    elif then == "an end with no turn":
+        cap.complete_turn("", close_if_missing=False)
     else:
         cap.answer_usage("#usage")
     meta = json.loads(cap.meta_path.read_text(encoding="utf-8"))
     assert (meta["tool"], meta["session_ref"], meta["cwd"]) == ("opencode", "s1", str(tmp_path))
+    assert cap._pending_origin is None
 
 
 @pytest.mark.parametrize("ping", [True, False])

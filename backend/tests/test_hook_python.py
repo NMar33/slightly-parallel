@@ -242,6 +242,13 @@ def test_the_codes_are_sqlites_own():
     assert [getattr(messagedb, f"_{name}") for name in names] == [getattr(sqlite3, f"SQLITE_{name}") for name in names]
 
 
+def _killed_writer(root: Path) -> None:
+    subprocess.run([sys.executable, "-c", "import os, sqlite3, sys; db = sqlite3.connect(sys.argv[1]); "
+                    "db.execute('CREATE TABLE left_behind (a)'); db.commit(); os._exit(0)", str(root / messagedb.NAME)],
+                   check=True, timeout=60)
+    assert (root / f"{messagedb.NAME}-wal").stat().st_size
+
+
 def _sqlite_of_macos(monkeypatch, words: str) -> list[str]:
     """The system's own SQLite there, and a base in WAL mode that no other
     program has open. Answers how the base is opened from now on."""
@@ -316,6 +323,27 @@ def test_a_backup_is_restored_with_its_safety_copy_on_macos(tmp_path: Path, monk
     assert (root / "note.md").read_text(encoding="utf-8") == "first" and safety.path is not None and "ro" in modes
 
 
+@pytest.mark.parametrize("restore", [backup.restore, backup.restore_with_safety])
+def test_what_a_killed_writer_left_beside_the_base_is_not_joined_to_the_restored_one(tmp_path: Path, restore):
+    """SQLite would write the old -wal into whatever base stands beside it."""
+    root = tmp_path / "data"
+    root.mkdir()
+    messagedb.initialize(root)
+    made = backup.create(root, tmp_path / "copies", kind="manual", label="v1")
+    _killed_writer(root)
+    restore(tmp_path / "copies", made.name, root)
+    with messagedb.connection(root) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='left_behind'").fetchone()
+
+
+def test_the_base_takes_the_hooks_own_hookshared():
+    asks = "import sys; sys.path.insert(0, sys.argv[1]); import capture; print(capture.msgs._shared is capture.shared is capture.msgs.messagedb.shared_files())"
+    done = subprocess.run([sys.executable, "-c", asks, str(_HOOKS)], capture_output=True, text=True, encoding="utf-8", timeout=60,
+                          env={**os.environ, "PYTHONPATH": "", "PYTHONDONTWRITEBYTECODE": "1"})
+    assert done.stdout.split() == ["True"], done.stderr
+
+
 @pytest.mark.parametrize("python", _pythons(), ids=lambda path: Path(path).name)
 @pytest.mark.parametrize("left", ["closed", "killed"])
 @pytest.mark.parametrize("refuses", [False, pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="fcntl.flock is POSIX only"))])
@@ -323,10 +351,7 @@ def test_each_python_reads_the_base_whatever_its_last_writer_left(tmp_path: Path
     """``refuses``: a hook loads the base by path, and SQLite does as that of macOS."""
     messagedb.initialize(tmp_path)
     if left == "killed":
-        subprocess.run([sys.executable, "-c", "import os, sqlite3, sys; db = sqlite3.connect(sys.argv[1]); "
-                        "db.execute('CREATE TABLE left_behind (a)'); db.commit(); os._exit(0)", str(tmp_path / messagedb.NAME)],
-                       check=True, timeout=60)
-        assert (tmp_path / f"{messagedb.NAME}-wal").stat().st_size
+        _killed_writer(tmp_path)
     # Path.as_uri imports it from Python 3.13 on, and on a Mac it wants a module that only a Mac has.
     as_macos = ("import urllib.request\n"
                 "connect = sqlite3.connect\n"

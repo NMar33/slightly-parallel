@@ -1615,6 +1615,20 @@ class TurnCapture:
                 self._lost(f"deferred turn {kind} kept without {name}", exc)
             return final
 
+    def _meta_with_origin(self) -> dict:
+        """meta.json, with the chat's origin that note_origin found it too busy to take."""
+        return {**self._load_meta(), **(self._pending_origin or {})}
+
+    def _take_origin(self) -> dict:
+        """The same under the lock of meta.json, and written at once: what
+        follows may write nothing (a prompt that came twice), and this hook's
+        process ends with what it only remembers."""
+        meta = self._meta_with_origin()
+        if self._pending_origin:
+            _atomic_write_json(self.meta_path, meta)
+            self._pending_origin = None
+        return meta
+
     def _journal_has_event(self, name: str, spool_key: str | None) -> bool:
         if not spool_key:
             return False
@@ -2069,9 +2083,7 @@ class TurnCapture:
         user_text = (user_text or "").encode("utf-8", "replace").decode("utf-8")
         session_ref = session_ref.strip().encode("utf-8", "replace").decode("utf-8")
         text_key = user_text.rstrip()
-        snap = self._load_meta() if self.meta_path.exists() else self._load_meta()
-        if self._pending_origin:
-            snap.update(self._pending_origin)
+        snap = self._meta_with_origin()
 
         marker_kind, marker_row, transformed_text = ("", None, user_text)
         if not quiet:
@@ -2224,10 +2236,7 @@ class TurnCapture:
                 with self._meta_lock():
                     if self._has_pending_spool():
                         raise TimeoutError("older spooled capture events are still pending")
-                    meta = self._load_meta()
-                    if self._pending_origin:
-                        meta.update(self._pending_origin)
-                        self._pending_origin = None
+                    meta = self._take_origin()
                     if not quiet and marker_kind in ("in", "stray") and self._is_open_operator_turn(meta):
                         mid_turn_wake = True
                         turn = int(meta["pending_turn"])
@@ -3070,10 +3079,8 @@ class TurnCapture:
         lock. Answers what the stamps need, or None when nothing closed."""
         if self._has_pending_spool():
             raise TimeoutError("older spooled capture events are still pending")
-        meta = self._load_meta()
-        meta.update(self._pending_origin or {})
-        closed = self._close_turn_locked(
-            meta, agent_text,
+        return self._close_turn_locked(
+            self._take_origin(), agent_text,
             close_if_missing=close_if_missing, continuation=continuation,
             codex_turn_id=codex_turn_id, transcript=transcript,
             recover_session=recover_session, touched_work=touched_work,
@@ -3083,9 +3090,6 @@ class TurnCapture:
             expected_started=expected_started,
             synthetic_reason=synthetic_reason,
         )
-        if closed is not None:      # meta.json is written
-            self._pending_origin = None
-        return closed
 
     def _close_turn_locked(self, meta: dict, agent_text: str, *, close_if_missing: bool,
                            continuation: bool = False, codex_turn_id: str | None = None,
@@ -4931,13 +4935,11 @@ class TurnCapture:
         name; None when no turn is open (the exchange is a turn of its own)."""
         if not self.meta_path.exists():
             return None
-        meta = self._load_meta()
+        meta = self._take_origin()
         if meta.get("pending_turn") is None:
             return None
-        meta.update(self._pending_origin or {})
         _apply_usage(meta, commands)
         _atomic_write_json(self.meta_path, meta)
-        self._pending_origin = None
         return str(meta.get("tool") or "")
 
     @_with_meta_lock

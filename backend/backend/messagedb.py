@@ -256,12 +256,14 @@ def _code_of(exc: sqlite3.Error) -> int:
 
 @functools.lru_cache(maxsize=None)
 def shared_files() -> Any:
-    """hookshared, for a base that a hook loaded by path: once per process,
-    and the one msgledger uses."""
+    """hookshared, for a base that a hook loaded by path: the hook's own,
+    whose locks are marked as a hook's, or one per process."""
     try:
         from . import hookshared
         return hookshared
     except ImportError:
+        if (own := sys.modules.get("sp_hookshared")) is not None:      # so named by capture._backend_module
+            return own
         import importlib.util
         spec = importlib.util.spec_from_file_location("sp_hookshared_for_base", Path(__file__).with_name("hookshared.py"))
         assert spec is not None and spec.loader is not None
