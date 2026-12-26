@@ -8,7 +8,7 @@ queries. What is judged is what one more chat costs, never how much one run did.
 are in work_count.py. Red means that the work grows with the operator's data, or that the server does not
 answer while its start's jobs run.
 
-The tabs are real tmux sessions, each running a program called «claude» or «codex» that sleeps. The chats
+The tabs are real tmux sessions, each running a program called «claude» or «codex» that waits. The chats
 are tied to them in every way the product does it (LINKS), an old chat to a tab that went to another or is
 gone, and each has a breadcrumb, as the capture hook leaves them."""
 from __future__ import annotations
@@ -149,11 +149,36 @@ def _link_by_screen(data: Path, meta: Path, tab: str, tool: str, by: str) -> Non
     assert tablink._change_owner(data, meta, token, tab, program, now, time.time, by=by) == tab
 
 
+def _stand_ins(folder: Path) -> dict[str, str]:
+    """For each tool the command of a program that waits, and that the product sees under the tool's name. It is this
+    Python under another name, which it does not mind. ``sleep`` does where it is one program with many names
+    (uutils, BusyBox): called «claude» it ends at once."""
+    waits = folder / "waits.py"
+    waits.write_text("import time\ntime.sleep(100_000)\n", encoding="utf-8")
+    for name in ("claude", "codex"):
+        (folder / name).symlink_to(sys.executable)
+    return {tool: f"exec '{folder / name}' -I -S '{waits}'" for tool, name in (("claude-code", "claude"), ("codex", "codex"))}
+
+
+def _open_tab(data: Path, tab: str, tool: str, command: str) -> None:
+    """A tab with the tool's program in it. The pane of a program that ended stays, to be asked how it ended:
+    without one the last session's end is the server's, and the next tab would fail in its place."""
+    name = termlib.PREFIX + tab
+    got = termlib.tmux(data, "new-session", "-d", "-s", name, command, ";", "set-option", "-w", "-t", name, "remain-on-exit", "on")
+    assert got.returncode == 0, got.stderr
+    _program_in(data, tab, tool)
+
+
 def _program_in(data: Path, tab: str, tool: str) -> tuple[int, float]:
     """The program of the tab, once it is the one asked for: tmux answers while its shell still starts it."""
     until = time.monotonic() + HOLD_S
     while (program := tablink.tmux_program(data, tab, tool)) is None:
         shown = termlib.tmux_panes(data).get(tab)
+        if shown and shown["dead"]:
+            pane = termlib.PREFIX + tab
+            ended = termlib.tmux(data, "display-message", "-p", "-t", pane, "#{pane_dead_status}").stdout.strip()
+            said = termlib.tmux(data, "capture-pane", "-p", "-S", "-", "-t", pane).stdout.strip()
+            raise AssertionError(f"{tool} ended in the tab {tab} with status {ended}: {said}")
         assert time.monotonic() < until, f"{tool} did not start in the tab {tab} in {HOLD_S:.0f} s: {shown}"
         time.sleep(0.05)
     return program
@@ -166,14 +191,9 @@ def _wake_tabs(made) -> None:
     tools = {agent: json.loads(meta.read_text(encoding="utf-8"))["tool"] for agent, meta in metas.items()}
     free = {tool: [agent for agent in made.agents if tools[agent] == tool] for tool in ("claude-code", "codex")}
     owners = [free[LINKS[slot % len(LINKS)][0]].pop(0) for slot in range(len(rows))]
-    for name in ("claude", "codex"):
-        (data.parent / name).symlink_to(shutil.which("sleep") or "/bin/sleep")
+    commands = _stand_ins(data.parent)
     for row, agent in zip(rows, owners, strict=True):
-        program = data.parent / ("codex" if tools[agent] == "codex" else "claude")
-        got = termlib.tmux(data, "new-session", "-d", "-s", termlib.PREFIX + row["id"], f"exec '{program}' 100000")
-        assert got.returncode == 0, got.stderr
-    for row, agent in zip(rows, owners, strict=True):
-        _program_in(data, row["id"], tools[agent])
+        _open_tab(data, row["id"], tools[agent], commands[tools[agent]])
     server, panes = termlib.tmux_server_pid(data), termlib.tmux_panes(data)
     assert len(panes) == len(rows)
     for row, agent in zip(rows, owners, strict=True):
@@ -652,6 +672,23 @@ def test_breadcrumbs_that_did_not_change_are_not_listed_again(tmp_path: Path, ch
     assert len(first) == 1 + chats, "the count did not see the first reading"
     # Windows does not promise a folder's time for a replaced file: there each folder is listed, once.
     assert len(listed) <= 1 + (0 if os.name == "posix" else chats)
+
+
+@on_linux
+def test_a_tab_whose_program_ends_at_once_says_how_it_ended(tmp_path: Path) -> None:
+    """And not the next tab, with tmux's «server exited unexpectedly»."""
+    if termlib.tmux_path() is None:
+        need("tmux")
+    refuses = tmp_path / "claude"
+    refuses.write_text("#!/bin/sh\necho \"unknown program '${0##*/}'\"\nexit 3\n", encoding="utf-8")
+    refuses.chmod(0o755)
+    data, good = tmp_path / "data", tmp_path / "good"
+    good.mkdir()
+    with own_tmux(data):
+        with pytest.raises(AssertionError, match="claude-code ended in the tab one with status 3: unknown program 'claude'"):
+            _open_tab(data, "one", "claude-code", f"exec '{refuses}'")
+        for tool, command in _stand_ins(good).items():
+            _open_tab(data, tool, tool, command)
 
 
 def test_the_root_is_a_folder_too() -> None:

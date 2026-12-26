@@ -27,11 +27,17 @@ CHATS, TABS, SEATS = 350, 60, 6
 
 
 def reads(run):
-    """The names of the files a call opened, and how many databases and programs."""
+    """The names of the files a call opened, and how many databases and programs. What was not done is not in it:
+    a call that did nothing gives an empty Counter."""
     work = counted(run)
     found = Counter(Path(path).name for path in work.paths("open"))
     found.update(sqlite=len(work.paths("sqlite")), process=work.starts())
-    return found
+    return +found
+
+
+def test_a_call_that_does_nothing_reads_nothing():
+    found = reads(lambda: None)
+    assert not found and found["sqlite"] == 0
 
 
 def world(root, chats, tabs, team):
