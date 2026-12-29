@@ -426,13 +426,23 @@ test.describe('core flows', () => {
 })
 
 test('a page with no terminal sends its minute of counters under its pattern, and the server names its requests', async ({ page, request }) => {
+  test.setTimeout(60_000)       // a slow machine answers late, and the row waits for an answer
   await page.goto(`/agent/${WRITER}`)
   await expect(page.locator('#main')).toBeVisible()
   await page.mouse.move(600, 400)
   await page.mouse.wheel(0, 300)
-  type Log = { row: () => { routes?: Record<string, { frames?: number }> } | null; flush: () => Promise<void> }
+  type Log = { row: () => { routes?: Record<string, { frames?: number }>; api?: object } | null; flush: () => Promise<void> }
+  // The row that is sent must hold both: frames of this page and a request that has been answered. On a slow machine
+  // the frames come before the first answer, and a row the page sends by itself in between begins the count anew:
+  // so the wheel goes on turning, and the frames of the new row come with the answer.
+  await expect.poll(async () => {
+    await page.mouse.wheel(0, 40)
+    return page.evaluate(() => {
+      const row = (window as unknown as { __spTermLog: Log }).__spTermLog.row()
+      return Math.min(row?.routes?.['/agent/:id']?.frames ?? 0, 4) + (Object.keys(row?.api ?? {}).length ? 1 : 0)
+    })
+  }, { timeout: 25_000 }).toBeGreaterThan(4)
   const sent = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/api/terminal/log'))
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __spTermLog: Log }).__spTermLog.row()?.routes?.['/agent/:id']?.frames ?? 0)).toBeGreaterThan(3)
   await page.evaluate(() => (window as unknown as { __spTermLog: Log }).__spTermLog.flush())
   const { page: tab, rows: [row] } = (await sent).postDataJSON()
   expect(Object.keys(row.routes)).toEqual(['/agent/:id'])
@@ -440,7 +450,7 @@ test('a page with no terminal sends its minute of counters under its pattern, an
   expect(JSON.stringify(row)).not.toContain(PROJECT)
   // What the server kept: its own names of the routes, none of them lost.
   const report = await (await request.get('/api/terminal/log/report')).json()
-  const kept = Object.values(report.light as Record<string, Array<{ page?: string; api?: object; routes?: object }>>).flat().find((r) => r.page === tab)!
+  const kept = Object.values(report.light as Record<string, Array<{ page?: string; api?: object; routes?: object }>>).flat().filter((r) => r.page === tab).at(-1)!       // the last: the page may have sent a row by itself before
   expect(kept.routes).toEqual(row.routes)
   expect(Object.keys(kept.api ?? {}).length).toBeGreaterThan(0)
   expect(kept.api).not.toHaveProperty('other')
