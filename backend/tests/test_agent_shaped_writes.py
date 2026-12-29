@@ -17,7 +17,10 @@ dict, None or a bool, and a refused one leaves the data root as it was.
 from __future__ import annotations
 
 import itertools
+import os
 import shutil
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +51,32 @@ EXPECT: dict[tuple[str, str, str], str | None] = {
     ("problem", "status", repr(["open"])): None,
     ("decision", "weight", repr(["minor"])): None,
 }
+
+
+def test_refusal_snapshot_ignores_wal_read_marks_but_detects_uncheckpointed_writes(tmp_path: Path) -> None:
+    database = tmp_path / "sp.sqlite"
+    shm = tmp_path / "sp.sqlite-shm"
+    with closing(sqlite3.connect(database, isolation_level=None)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE records (value INTEGER)")
+        with closing(sqlite3.connect(database)) as old_reader:
+            old_reader.execute("BEGIN")
+            assert old_reader.execute("SELECT value FROM records").fetchall() == []
+            writer.execute("INSERT INTO records VALUES (1)")
+            before = snapshot(tmp_path)
+            old_marks = shm.read_bytes()
+            # Ensure the metadata-based snapshot sees the SHM change even on
+            # filesystems that do not promptly update mtimes for mmap writes.
+            with closing(sqlite3.connect(database)) as reader:
+                assert reader.execute("SELECT value FROM records").fetchall() == [(1,)]
+            assert shm.read_bytes() != old_marks
+            os.utime(shm, ns=(0, 0))
+            after_read = snapshot(tmp_path)
+            assert changed(before, after_read) == []
+
+            writer.execute("INSERT INTO records VALUES (2)")
+            assert changed(after_read, snapshot(tmp_path)) == ["sp.sqlite-wal"]
 
 
 @pytest.fixture()

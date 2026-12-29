@@ -66,8 +66,9 @@ _session_home = Path(_SESSION_ROOT) / "home"
 _session_home.mkdir()
 _session_data = Path(_SESSION_ROOT) / "data"
 _session_data.mkdir()
+_session_logs = Path(_SESSION_ROOT) / "logs"
 os.environ.update(HOME=str(_session_home), USERPROFILE=str(_session_home),
-                  SP_DATA_ROOT=str(_session_data))
+                  SP_DATA_ROOT=str(_session_data), SP_LOG_DIR=str(_session_logs))
 for _name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
     os.environ.pop(_name, None)
 if os.name == "nt":
@@ -96,6 +97,24 @@ from fastapi.testclient import TestClient
 
 from backend import termlib
 from backend.server import create_app
+
+
+@pytest.fixture(autouse=True)
+def _restore_test_environment():
+    """Restore product environment variables even after direct assignments."""
+    before = {name: value for name, value in os.environ.items() if leaked(name)}
+    yield
+    for name in set(os.environ) - before.keys():
+        if leaked(name):
+            os.environ.pop(name, None)
+    os.environ.update(before)
+
+
+@pytest.fixture
+def monkeypatch(_restore_test_environment, monkeypatch):
+    """Undo monkeypatch changes before restoring the test environment."""
+    return monkeypatch
+
 
 @contextmanager
 def moved_test_clock():

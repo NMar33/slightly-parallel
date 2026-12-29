@@ -44,7 +44,7 @@ def contradicts(detail: str, sent: Any) -> str:
 
 
 def snapshot(root: Path, skip: tuple[str, ...] = ()) -> dict[str, tuple[int, int]]:
-    """Every file under root: (size, mtime_ns). Cheap enough per request."""
+    """Data files and SQLite WAL journals: (size, mtime_ns)."""
     out: dict[str, tuple[int, int]] = {}
     pending = [(os.fspath(root), "")]
     while pending:
@@ -61,8 +61,8 @@ def snapshot(root: Path, skip: tuple[str, ...] = ()) -> dict[str, tuple[int, int
                             continue
                     except OSError:
                         pass  # Like os.walk, still try to inspect the entry as a file.
-                    # Taking a lock can create its sidecar without a data write.
-                    if rel.startswith(skip) or rel.endswith(".lock"):
+                    # Readers can create locks and update SQLite WAL read marks.
+                    if rel.startswith(skip) or rel.endswith((".lock", ".sqlite-shm")):
                         continue
                     try:
                         # Windows can use the metadata already read by scandir.
