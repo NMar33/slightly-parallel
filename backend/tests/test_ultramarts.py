@@ -478,6 +478,84 @@ def test_every_mart_answers_on_an_index_that_has_little(tmp_path, rows):
             n: [] for n in ("decomposition", "root_blockers", "scaling", "rereads", "write_amplification", "stacks", "age_guard")}
 
 
+# ---------------------------------------------------------------- 8. many works in little memory
+
+ASKED, CHILDREN, CHILD_MS, LATER_MINUTES, LOOPS, HEAVY = 14_000, 60, 3, 120, 60_000, 20
+JOB, STAGE, LOOP, OTHER = 1_000_000, 2_000_000, 3_000_000, 4_000_000      # where the ids of each kind begin
+
+
+def crowded(folder: Path) -> tuple[Path, Path]:
+    """An index with a request a second, its job in a pool, and its equal children: one request in eight starts them from a stage of its job.
+    Beside them the steps of a loop, a few calls of a heavy route and one rebuild; then two hours with nothing but children. A step has only its moment
+    and a long name: no answer needs either, and a query that keeps all the works keeps the names too."""
+    root, path = folder / "ultralog", folder / "analytics/index.duckdb"
+    write(root, 1, 11, [started(START)])
+    ultraindex.update(root, path)
+    at = f"{round(START * US)}+(i%{ASKED}+1)*{US}+200000"       # a request that ends there is open at the full second before
+
+    def works(rows: str, first: int, record_kind: str, work_kind: str, owner_key: str, ms: int | str, more: str = "") -> None:
+        db.execute(f"""INSERT INTO work_events BY NAME SELECT {first}+i+1 AS work_id, 0 AS slice, false AS is_partial, '{record_kind}' AS record_kind, '{work_kind}' AS work_kind,
+            '{owner_key}' AS owner_key, 11 AS server_pid, {at} AS ended_at_us, {ms} AS ms, 1 AS segment_id {more} FROM range({rows}) t(i)""")
+
+    with ultraindex.open_index(path) as db:
+        works(f"{ASKED}", 0, "request", "request", f"GET {TABS}", 400)
+        works(f"{ASKED}", JOB, "work", "pool", "m:job", 300, ", 100 AS cpu_ms, i+1 AS parent_work_id, i+1 AS root_work_id")
+        works(f"0, {ASKED}, 8", STAGE, "work", "stage", "m:stage", 200, f", {JOB}+i+1 AS parent_work_id, i+1 AS root_work_id")
+        works(f"{LOOPS}", LOOP, "loop", "loop", "loop:" + "x" * 1500, "NULL")
+        works(f"{ASKED - HEAVY}, {ASKED}", OTHER, "request", "request", "GET /api/heavy", 2000, ", 1 AS cpu_ms, 'work' AS cpu_scope")
+        works("1", OTHER, "work", "rebuild", schema.REBUILD_KEY, 50)
+        child = f"11 AS server_pid, false AS is_from_hook, 'git' AS executable, 'status' AS operation, 7 AS target_key, 1 AS spawn_ms, {CHILD_MS} AS ms, 0 AS exit_code, 1 AS segment_id"
+        db.execute(f"""INSERT INTO child_records BY NAME SELECT CASE WHEN i%8=0 THEN {STAGE} ELSE 0 END+i+1 AS work_id, {at} AS ended_at_us, {child}
+            FROM range({ASKED}) t(i), range({CHILDREN})""")
+        db.execute(f"INSERT INTO child_records BY NAME SELECT {round(START * US)}+({ASKED}+60*(i+1))*{US} AS ended_at_us, {child} FROM range({LATER_MINUTES}) t(i)")
+    return root, path
+
+
+def test_the_marts_and_the_issue_answer_in_little_memory(tmp_path):
+    """DuckDB may write nothing beside the index, so the limit is what a question holds at once. A mart needs 36-52 MB here and the issue 92; a query that
+    keeps all the works or all the children, to join them or to read them twice, needs 190 or more and ends with «out of memory». The limits lie in the
+    middle, for a DuckDB or a system that allocates otherwise. The answers say that nothing was left out to get there."""
+    root, path = crowded(tmp_path)
+
+    def answered(memory_mb: int, question):
+        with ultraindex.fresh(root, path) as db:
+            ultramarts.prepare(db, tmp_path / "data", until_us=round((START + 100 * HOUR) * US), cores=CORES)
+            db.execute(f"SET memory_limit='{memory_mb}MB'")
+            db.execute("SET max_temp_directory_size='0MB'")
+            return question(db)
+
+    marts = {name: answered(110, lambda db, name=name: ask(db, name)) for name in (
+        "age_guard_hindsight", "quiet_polling", "catalogue_by_day", "child_bursts", "decomposition_old_records")}
+    beyond_min = ASKED * (CHILDREN - 1) * CHILD_MS / 60_000
+    # The first request ends in the minute START is in, and the minutes with nothing but children count too.
+    minutes = (round(START) % 60 + ASKED) // 60 + 1 + LATER_MINUTES
+    assert marts["child_bursts"] == [{"owner_key": f"GET {TABS}", "executable": "git", "operation": "status", "bursts": ASKED, "children": ASKED * CHILDREN,
+                                      "largest": CHILDREN, "beyond_one_min": round(beyond_min, 1)}]
+    [old] = marts["decomposition_old_records"]
+    assert (old["slow_requests"], old["cpu_pct"], old["child_pct"], old["unnamed_pct"]) == (ASKED, 25.0, 45.0, 30.0)
+    assert [(row["polls"], row["polls_quiet"]) for row in marts["quiet_polling"]] == [(ASKED, ASKED)] * 2 and marts["age_guard_hindsight"] == []
+    assert sum(row["logged_h"] for row in marts["catalogue_by_day"]) == pytest.approx(minutes / 60, abs=0.1)
+
+    polls, rebuilds = "h of wall time", "rebuilds in 24 h of log"
+    issue = {row["unit"]: row for row in answered(142, ultramarts.issue)}
+    assert issue["min of child time"]["number"] == pytest.approx(beyond_min) and issue["h of extra wall time beside it"]["candidate"] == "GET /api/heavy"
+    assert issue[polls]["number"] == pytest.approx(ASKED * 0.4 / HOUR) and issue[rebuilds]["number"] == pytest.approx(24 * 60 / minutes)
+    assert {issue[unit]["days"] for unit in (polls, rebuilds, "min of child time", "s of waiting a start")} == {minutes / (24 * 60)}
+
+
+def test_the_children_of_a_stage_are_a_request_s_only_through_a_job_of_the_pool(tmp_path):
+    """Of a job whose root is no request they are the job's, and of a task the task's. Children outside the period are nobody's."""
+    def work(n: int, kind: str, parent: int | None = None, root: int | None = None) -> dict:
+        ids = {"parent_work": number(parent), "root_work": number(root)} if parent and root else {}
+        return {"kind": "work", "ts": START + 5, "work": number(n), "work_kind": kind, "owner": f"m:w{n}", "ms": 300, "cpu_ms": 1, **ids}
+
+    works = [work(9, "start"), work(2, "pool", 9, 9), work(3, "stage", 2, 9), request(START + 5, number(1), 1000), work(4, "task", 1, 1), work(5, "stage", 4, 1)]
+    children = [{"kind": "subprocess", "ts": START + at + i / 10, "work": number(stage), "executable": "ps", "phase": "exit", "ms": 100.0, "exit_code": 0}
+                for at in (1, 4, 50) for stage in (3, 5) for i in range(3)]
+    with index(tmp_path, [started(START), *works, *children], from_us=round((START + 2) * US), until_us=round((START + 20) * US)) as db:
+        assert [(row["owner_key"], row["children"]) for row in ask(db, "child_bursts")] == [("m:w2", 3), ("m:w4", 3)]
+
+
 # ---------------------------------------------------------------- the rest
 
 

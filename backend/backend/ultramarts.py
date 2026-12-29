@@ -68,20 +68,22 @@ CREATE OR REPLACE TEMP VIEW events AS SELECT * FROM now_work_events WHERE ended_
 CREATE OR REPLACE TEMP VIEW all_works AS {schema.works_sql('events')};
 CREATE OR REPLACE TEMP VIEW works AS SELECT * FROM all_works WHERE ended_at_us>=getvariable('from_us');
 CREATE OR REPLACE TEMP VIEW requests AS SELECT *, ended_at_us/1e6 AS ts, ended_at_us/1e6-ms/1000 AS t0 FROM works WHERE record_kind='request' AND ms IS NOT NULL;
+-- The children of the period, each under the work that started it. Whoever needs no work around a stage asks this one: it is far cheaper.
+CREATE OR REPLACE TEMP VIEW own_children AS SELECT * FROM now_child_runs WHERE ended_at_us>=getvariable('from_us') AND ended_at_us<getvariable('until_us');
 -- A child that a stage started is counted for the work around its stages, and one of a request's job for the request, as
 -- the records say it of a child that no stage started: the children of one request stay together.
 CREATE OR REPLACE TEMP VIEW children AS WITH RECURSIVE
   stages AS (SELECT DISTINCT work_id, parent_work_id, root_work_id FROM events WHERE work_kind='stage' AND parent_work_id IS NOT NULL),
   up AS (SELECT work_id AS stage_id, parent_work_id AS at_id, root_work_id FROM stages WHERE work_id IN (SELECT work_id FROM now_child_runs)
     UNION ALL SELECT stage_id, s.parent_work_id, s.root_work_id FROM up JOIN stages s ON s.work_id=at_id),
-  around AS (SELECT stage_id, CASE WHEN at_id IN (SELECT work_id FROM events WHERE work_kind='pool') AND root_work_id IN (SELECT work_id FROM events WHERE record_kind='request')
-      THEN root_work_id ELSE at_id END AS around_id FROM up WHERE at_id NOT IN (SELECT work_id FROM stages))
-  SELECT c.* REPLACE (coalesce(around_id, c.work_id) AS work_id) FROM now_child_runs c LEFT JOIN around ON stage_id=c.work_id
-  WHERE c.ended_at_us>=getvariable('from_us') AND c.ended_at_us<getvariable('until_us');
+  -- Through one list: DuckDB takes what a recursion gives for more rows than there are children, and would keep all the children in memory to join the two.
+  around AS (SELECT unnest(list({{'stage_id': stage_id, 'around_id': CASE WHEN at_id IN (SELECT work_id FROM events WHERE work_kind='pool')
+      AND root_work_id IN (SELECT work_id FROM events WHERE record_kind='request') THEN root_work_id ELSE at_id END}}), max_depth := 2) FROM up WHERE at_id NOT IN (SELECT work_id FROM stages))
+  SELECT c.* REPLACE (coalesce(around_id, c.work_id) AS work_id) FROM own_children c LEFT JOIN around ON stage_id=c.work_id;
 CREATE OR REPLACE TEMP VIEW snapshots AS SELECT * FROM now_server_snapshots WHERE at_us>=getvariable('from_us') AND at_us<getvariable('until_us');
 CREATE OR REPLACE TEMP VIEW changes AS SELECT *, at_us//60000000 AS minute FROM now_fs_events WHERE at_us>=getvariable('from_us') AND at_us<getvariable('until_us');
 CREATE OR REPLACE TEMP VIEW logged AS SELECT minute FROM changes UNION SELECT at_us//60000000 FROM snapshots
-  UNION SELECT ended_at_us//60000000 FROM works UNION SELECT ended_at_us//60000000 FROM children;
+  UNION SELECT ended_at_us//60000000 FROM works UNION SELECT ended_at_us//60000000 FROM own_children;
 -- Every life up to the end of the period, the running one too.
 CREATE OR REPLACE TEMP VIEW lives AS SELECT server_pid, started_at_us, least(coalesce(lead(started_at_us) OVER (ORDER BY started_at_us), getvariable('until_us')),
   getvariable('until_us')) AS ended_at_us, code_version, cpu_count FROM ({schema.starts_sql('now_server_starts')}) WHERE started_at_us<getvariable('until_us');
@@ -387,6 +389,8 @@ MARTS = GUARDS + (
 # ---------------------------------------------------------------- the issue
 
 _DAYS = "(SELECT count(*)/1440 FROM logged)"
+# For a query that asks for the minutes twice: without it DuckDB keeps all the works they are made from, to read them twice.
+_LOGGED_ONCE = "logged AS MATERIALIZED (SELECT * FROM temp.logged)"
 
 
 def excess_sql(spans: str) -> str:
@@ -425,7 +429,8 @@ JUMP_SPANS = f"""WITH {_PRICE_TRACK}
     coalesce(ended, getvariable('until_us')) AS until, base_lives FROM jumps WHERE owner_key IN {quoted(SCREEN_ROUTES)} AND coalesce(ended, getvariable('until_us'))>getvariable('from_us')"""
 
 # Open: over the budget in the last life that called it often enough to tell.
-_OVER_BUDGET = f"""SELECT owner_key, any_value(CASE WHEN newest_p50_ms>={BUDGET_P50_MS} THEN 'open' ELSE 'past' END) AS state FROM ({_ROUTE_BUDGET})
+_OVER_BUDGET = f"""WITH prices AS MATERIALIZED (SELECT * FROM temp.prices)      -- asked for twice: see _LOGGED_ONCE
+  SELECT owner_key, any_value(CASE WHEN newest_p50_ms>={BUDGET_P50_MS} THEN 'open' ELSE 'past' END) AS state FROM ({_ROUTE_BUDGET})
     JOIN (SELECT owner_key, arg_max(p50_ms, started_at_us) AS newest_p50_ms FROM prices WHERE record_kind='request' AND calls>={BUDGET_MIN_CALLS} GROUP BY 1) USING (owner_key)
     JOIN requests USING (owner_key) WHERE owner_key NOT IN {quoted(SCREEN_ROUTES)} GROUP BY 1 ORDER BY sum(ms) DESC, 1 LIMIT 5"""
 
@@ -435,7 +440,7 @@ ISSUE = (
     Part("h of extra wall time", "a price jump of a screen route: its calls above their mean in the healthy lives before it", excess_sql(JUMP_SPANS)),
     Part("h of extra wall time beside it", "a route over the budget: the screen's requests that began while it ran, against the others. A coincidence in time, not an experiment",
          beside_sql(_OVER_BUDGET)),
-    Part("h of wall time", "critical: seconds when only such polls were open", f"""WITH {_SECONDS}, {_QUIET},
+    Part("h of wall time", "critical: seconds when only such polls were open", f"""WITH {_LOGGED_ONCE}, {_SECONDS}, {_QUIET},
   polls AS (SELECT sum(ms)/3.6e6 AS h FROM requests JOIN quiet ON minute=ended_at_us//60000000 WHERE owner_key IN {quoted(POLLED_ROUTES)}),
   nothing_else AS (SELECT count(*)/3600 AS h FROM (SELECT sec FROM seconds LEFT JOIN quiet q ON q.minute=CAST(floor(ts/60) AS BIGINT) GROUP BY sec
     HAVING bool_and(q.minute IS NOT NULL AND owner_key IN {quoted(POLLED_ROUTES)})))
@@ -453,7 +458,7 @@ FROM bursts JOIN requests USING (work_id) WHERE owner_key IN {quoted(SCREEN_ROUT
     Part("versions in 24 h of log", "counted from the first version of the period; nobody waits for it", """WITH v AS (SELECT count(*) AS n, min(ended_at_us) AS since FROM works WHERE owner_key='catalogue:write'),
   d AS (SELECT count(*)/1440 AS days FROM logged, v WHERE minute*60000000+60000000>since)
 SELECT 'the writer of the catalogue' AS candidate, 'open' AS state, NULL::BIGINT AS since_us, n/days AS number, 0 AS critical_h, days FROM v, d WHERE n>0"""),
-    Part("rebuilds in 24 h of log", "the old records have no edge from a request to the rebuild it waited for", f"""SELECT 'rebuilds of the views' AS candidate, 'open' AS state, NULL::BIGINT AS since_us,
+    Part("rebuilds in 24 h of log", "the old records have no edge from a request to the rebuild it waited for", f"""WITH {_LOGGED_ONCE} SELECT 'rebuilds of the views' AS candidate, 'open' AS state, NULL::BIGINT AS since_us,
   count(*)/{_DAYS} AS number, NULL::DOUBLE AS critical_h, {_DAYS} AS days FROM works WHERE owner_key='rebuild:views' HAVING count(*)>0"""),
 )
 
