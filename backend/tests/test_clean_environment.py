@@ -80,7 +80,7 @@ def test_the_suites_own_knobs_are_kept() -> None:
 def test_default_log_directory_is_inside_the_test_session() -> None:
     logs = Path(os.environ["SP_LOG_DIR"])
     assert logs.parent == Path(os.environ["SP_DATA_ROOT"]).parent
-    assert logbook.log_dir() == logs.resolve()
+    assert logbook.log_dir().resolve() == logs.resolve()
 
 
 def test_a_launcher_can_change_its_environment_directly(monkeypatch) -> None:
