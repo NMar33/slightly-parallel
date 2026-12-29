@@ -4,6 +4,7 @@ import { BrowserRouter } from 'react-router-dom'
 import { QueryClientProvider } from '@tanstack/react-query'
 
 import { App } from './App'
+import { startTermLog } from './features/terminal/telemetry'
 import { TerminalLimitOverlay } from './features/aqua/app/TerminalLimitPanel'
 import { ThemeProvider } from './providers/ThemeProvider'
 import { queryClient } from './lib/queryClient'
@@ -15,6 +16,8 @@ import { Toaster } from './components/primitives'
  * Russian dictionaries must be in place before this file loads.
  */
 export function boot(rootEl: HTMLElement): void {
+  // Here and not in <App />: a test that renders the app starts no log.
+  startTermLog()
   createRoot(rootEl).render(
     <StrictMode>
       <ThemeProvider>

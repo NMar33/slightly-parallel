@@ -10,12 +10,11 @@ from __future__ import annotations
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fastapi.routing import APIRoute
 
-from backend import mcp
+from backend import mcp, route_table
 from backend.entities import ENTITIES
 from backend.routers import architecture, lenses, prompts, tasks_extra
 from backend.routers.lenses import ROUTE_BASES
@@ -26,22 +25,8 @@ from tests.test_membership_gate import tree
 
 
 def _routes(data_root: Path) -> list[APIRoute]:
-    """Every APIRoute in the order FastAPI tries them (included routers
-    are walked in place; none is included with a prefix)."""
-    app = create_app(data_root=data_root, watch=False)
-    out: list[APIRoute] = []
-
-    def walk(routes: list[Any]) -> None:
-        for r in routes:
-            if isinstance(r, APIRoute):
-                out.append(r)
-            elif hasattr(r, "original_router"):
-                walk(r.original_router.routes)
-            elif hasattr(r, "routes"):
-                walk(r.routes)
-
-    walk(app.routes)
-    return out
+    """Every APIRoute in the order FastAPI tries them."""
+    return route_table.api_routes(create_app(data_root=data_root, watch=False))
 
 
 # The generic lens routes a lens leaves out, because a route of its own

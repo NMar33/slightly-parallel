@@ -362,7 +362,7 @@ class Recorder:
             self._release_marker_lock()
             raise
 
-    def emit(self, kind: str, **fields: Any) -> None:
+    def emit(self, /, kind: str, **fields: Any) -> None:       # a record may have a field called self
         event = {"ts": time.time(), **fields, "kind": kind}     # what is told later says itself when it was
         if trace := trace_id.get():
             event.setdefault("trace", trace)

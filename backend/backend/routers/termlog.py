@@ -18,7 +18,7 @@ from typing import Any
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import Response
 
-from .. import termlib, termlog
+from .. import route_table, termlib, termlog
 from .deps import operator_only
 
 router = APIRouter()
@@ -40,7 +40,7 @@ async def terminal_log_batch(request: Request) -> dict[str, Any]:
     if isinstance(batch, dict):
         operator_only(batch, "Writing the terminal log")
     try:
-        return termlog.accept(_root(request), batch)
+        return termlog.accept(_root(request), batch, api_route=route_table.names(request.app))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 

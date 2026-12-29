@@ -187,7 +187,8 @@ export function hashOf(s: string): number {
   return h >>> 0
 }
 
-/** A request's route with its ids folded: /api/terminal/sessions/:id/open. */
+/** A request's route with its ids folded: /api/terminal/sessions/:id/open. The server names the route
+ *  from this (`names` in backend/route_table.py): an id must stay one segment, or it answers "other". */
 export function routeOf(url: string): string {
   let path = url
   try { path = new URL(url, 'http://x').pathname } catch { /* a bare path */ }

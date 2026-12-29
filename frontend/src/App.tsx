@@ -1,10 +1,11 @@
-import { Suspense, lazy, useRef } from 'react'
+import { Suspense, lazy, useEffect, useRef } from 'react'
 import { Drawer } from './features/terminal/Dock'
 import { useDockShortcut } from './lib/terminal'
-import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
+import { Navigate, Route, Routes, createRoutesFromElements, matchRoutes, useLocation } from 'react-router-dom'
 import { ErrorBoundary, PanelBoundary } from './components/ErrorBoundary'
 import { LoadingSkeleton } from './components/states'
 import { useFreshness } from './lib/settings'
+import { termLog } from './features/terminal/telemetry'
 import { WaitingNotice } from './features/terminal/waiting'
 import { SmartTimer } from './features/time/SmartTimer'
 import { useApplyAppearance } from './lib/appearance'
@@ -79,6 +80,81 @@ const NotFoundPage = lazy(() =>
   import('./pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
 )
 
+/** The product's pages, in the one table the router reads. */
+const PAGES = (
+  <>
+    {/* ------------------------------- the product ---------- */}
+    <Route path="/" element={<Overview />} />
+    <Route path="/project/:code" element={<ProjectPage />} />
+    <Route path="/agent" element={<AgentsIndexPage />} />
+    <Route path="/agent/:id" element={<AgentPage />} />
+    <Route path="/architecture" element={<ArchitecturePage />} />
+    <Route path="/tour" element={<TourPage />} />
+    {/* The studio that writes tours; /tour is the list of them. */}
+    <Route path="/tour/custom" element={<TourCustomPage />} />
+    {/* The timelapse studio: the project's history as a film. */}
+    <Route path="/timelapse" element={<TimelapsePage />} />
+    {/* Chats are read, not scanned: the workbench, not the lens list.
+        The page is /chats since 2026-09-24; /sessions is the address
+        it was published at and keeps answering. */}
+    <Route path="/chats" element={<SessionsPage />} />
+    <Route path="/sessions" element={<SessionsPage />} />
+    <Route path="/calendar" element={<CalendarPage />} />
+    <Route path="/visions" element={<VisionsPage />} />
+    <Route path="/entrypoints" element={<EntryPointsPage />} />
+    <Route path="/problems" element={<ProblemsPage />} />
+    <Route path="/rules" element={<RulesPage />} />
+    <Route path="/skills" element={<SkillsPage />} />
+    <Route path="/artifacts" element={<ArtifactsPage />} />
+    <Route path="/scans" element={<ScansPage />} />
+    <Route path="/standups" element={<StandupsPage />} />
+    <Route path="/decisions" element={<DecisionsPage />} />
+    <Route path="/publish" element={<PublishPage />} />
+    <Route path="/kanban" element={<KanbanPage />} />
+    <Route path="/handover" element={<HandoverRoute />} />
+    <Route path="/sprints" element={<SprintsPage />} />
+    <Route path="/files" element={<FilesPage />} />
+    <Route path="/guide" element={<GuidePage />} />
+    <Route path="/about" element={<AboutPage />} />
+    <Route path="/prompts" element={<PromptLibraryPage />} />
+    <Route path="/prompts/:id" element={<PromptPage />} />
+    <Route path="/internals" element={<InternalsPage />} />
+    {/* Health became the lower half of Monitor; the hash (#capture, #level=…) still points into it. */}
+    <Route path="/health" element={<ToMonitor />} />
+    <Route path="/important" element={<ImportantPage />} />
+    <Route path="/messages" element={<WaitingMessagesPage />} />
+    <Route path="/pins" element={<PinsPage />} />
+    {/* Notes: the long texts agents write for you, the design round's K on the server's notes. */}
+    <Route path="/notes" element={<NotesPage />} />
+    <Route path="/monitor" element={<MonitorPage />} />
+    <Route path="/usage" element={<UsagePage />} />
+    <Route path="/agentops" element={<AgentOpsPageRoute />} />
+    <Route path="/terminal" element={<TerminalPageRoute />} />
+    <Route path="/stats" element={<StatsPage />} />
+    <Route path="/time" element={<TimePage />} />
+    <Route path="/backups" element={<BackupsPage />} />
+    <Route path="/setup" element={<SetupPage />} />
+    <Route path="/settings" element={<SettingsPage />} />
+    <Route path="/settings/prompts" element={<AgentPromptsPage />} />
+    <Route path="/settings/appearance" element={<AppearancePage />} />
+    <Route path="/settings/sidebar" element={<SidebarSettingsPage />} />
+    <Route path="/search" element={<SearchPage />} />
+    {/* Pre-redesign bookmarks: Activity became Chats. */}
+    <Route path="/activity" element={<Navigate to="/chats" replace />} />
+
+    <Route path="*" element={<NotFoundPage />} />
+  </>
+)
+const PAGE_TABLE = [{ path: '/term' }, ...createRoutesFromElements(PAGES)]
+/** The pages by their patterns: what a page may be called in the log (backend/termlog.py holds the same list). */
+export const PAGE_ROUTES = PAGE_TABLE.map((r) => r.path!).filter((path) => path !== '*')
+
+/** The page an address opens, as its pattern (`/agent/:id`), never the address; "other" when it is no page of the product. */
+export function pageRoute(pathname: string): string {
+  const path = matchRoutes(PAGE_TABLE, pathname)?.at(-1)?.route.path
+  return path && path !== '*' ? path : 'other'
+}
+
 /**
  * App — the root shell.
  *
@@ -110,6 +186,8 @@ export function App() {
   const appLocation = useLocation()
   const terminalFocus = useRef<(() => void) | null>(null)
   useDashboardRecordNavigation()
+  // Which page the log's counters belong to. The log itself is started in boot.tsx.
+  useEffect(() => termLog.page(pageRoute(appLocation.pathname)), [appLocation.pathname])
   // Skin, accent and interface scale — the operator's appearance choices.
   useApplyAppearance()
   // The terminal's colour scheme on the page's terminal tokens (the drawer, /term).
@@ -167,66 +245,7 @@ export function App() {
               <ErrorBoundary resetKey={appLocation.pathname}>
               <Routes>
                 {Object.values(optionalRoutes).map(module => module.routes)}
-                {/* ------------------------------- the product ---------- */}
-                <Route path="/" element={<Overview />} />
-                <Route path="/project/:code" element={<ProjectPage />} />
-                <Route path="/agent" element={<AgentsIndexPage />} />
-                <Route path="/agent/:id" element={<AgentPage />} />
-                <Route path="/architecture" element={<ArchitecturePage />} />
-                <Route path="/tour" element={<TourPage />} />
-                {/* The studio that writes tours; /tour is the list of them. */}
-                <Route path="/tour/custom" element={<TourCustomPage />} />
-                {/* The timelapse studio: the project's history as a film. */}
-                <Route path="/timelapse" element={<TimelapsePage />} />
-                {/* Chats are read, not scanned: the workbench, not the lens list.
-                    The page is /chats since 2026-09-24; /sessions is the address
-                    it was published at and keeps answering. */}
-                <Route path="/chats" element={<SessionsPage />} />
-                <Route path="/sessions" element={<SessionsPage />} />
-                <Route path="/calendar" element={<CalendarPage />} />
-                <Route path="/visions" element={<VisionsPage />} />
-                <Route path="/entrypoints" element={<EntryPointsPage />} />
-                <Route path="/problems" element={<ProblemsPage />} />
-                <Route path="/rules" element={<RulesPage />} />
-                <Route path="/skills" element={<SkillsPage />} />
-                <Route path="/artifacts" element={<ArtifactsPage />} />
-                <Route path="/scans" element={<ScansPage />} />
-                <Route path="/standups" element={<StandupsPage />} />
-                <Route path="/decisions" element={<DecisionsPage />} />
-                <Route path="/publish" element={<PublishPage />} />
-                <Route path="/kanban" element={<KanbanPage />} />
-                <Route path="/handover" element={<HandoverRoute />} />
-                <Route path="/sprints" element={<SprintsPage />} />
-                <Route path="/files" element={<FilesPage />} />
-                <Route path="/guide" element={<GuidePage />} />
-                <Route path="/about" element={<AboutPage />} />
-                <Route path="/prompts" element={<PromptLibraryPage />} />
-                <Route path="/prompts/:id" element={<PromptPage />} />
-                <Route path="/internals" element={<InternalsPage />} />
-                {/* Health became the lower half of Monitor; the hash (#capture, #level=…) still points into it. */}
-                <Route path="/health" element={<ToMonitor />} />
-                <Route path="/important" element={<ImportantPage />} />
-                <Route path="/messages" element={<WaitingMessagesPage />} />
-                <Route path="/pins" element={<PinsPage />} />
-                {/* Notes: the long texts agents write for you, the design round's K on the server's notes. */}
-                <Route path="/notes" element={<NotesPage />} />
-                <Route path="/monitor" element={<MonitorPage />} />
-                <Route path="/usage" element={<UsagePage />} />
-                <Route path="/agentops" element={<AgentOpsPageRoute />} />
-                <Route path="/terminal" element={<TerminalPageRoute />} />
-                <Route path="/stats" element={<StatsPage />} />
-                <Route path="/time" element={<TimePage />} />
-                <Route path="/backups" element={<BackupsPage />} />
-                <Route path="/setup" element={<SetupPage />} />
-                <Route path="/settings" element={<SettingsPage />} />
-                <Route path="/settings/prompts" element={<AgentPromptsPage />} />
-                <Route path="/settings/appearance" element={<AppearancePage />} />
-                <Route path="/settings/sidebar" element={<SidebarSettingsPage />} />
-                <Route path="/search" element={<SearchPage />} />
-                {/* Pre-redesign bookmarks: Activity became Chats. */}
-                <Route path="/activity" element={<Navigate to="/chats" replace />} />
-
-                <Route path="*" element={<NotFoundPage />} />
+                {PAGES}
               </Routes>
               </ErrorBoundary>
             </Suspense>

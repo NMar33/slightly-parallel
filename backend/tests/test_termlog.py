@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import app_settings, file_safety, termlog
+from backend import app_settings, file_safety, route_table, termlog, ultralog
 from backend.server import create_app
 
 SECRET = "hunter2-s3cr3t-paste"
@@ -1794,3 +1795,166 @@ def test_switching_data_root_a_to_b_to_a_isolates_pending_and_staged_server_slic
             if r.get("src") == "server"
         ]
         assert a_full_srv == ["keep-a"]
+
+
+# ------------------------------------------------ every page, and the ultra-log
+
+def _page_row(**extra) -> dict:
+    """A minute of a page as the page sends it, with a terminal on it: words of the user's wherever a row can hold them."""
+    return _row(1_700_000_040, where="window", scroll={"smooth": 3}, paste={"native": 1}, sock={"reconnects": 1},
+                longtasks={"n": 2, "max": 300, "ms": 420}, fetch={f"GET /api/project/{SECRET} 500": 1},
+                mem={"heap": 1000, "heap_limit": 9000, "app_kb": 70, "procs": [{"type": SECRET, "kb": 5, "cpu": 1}]},
+                self={"ms": 1.5, "events": 0},
+                routes={"/agent/:id": {"active_ms": 5000, "frames": 300, "frames_over_50": 4, "frames_over_200": 1, "frame_max_ms": 340}},
+                api={"/api/tasks/:id": {"n": 3, "ms": 90, "max": 60, "failed": 1}}, **extra)
+
+
+@pytest.fixture()
+def told(tmp_path, client):
+    """The client records of what the test sends, read back from the ultra-log's files."""
+    folder = tmp_path / "ultralog"
+    ultralog.configure(False)
+    recorder = ultralog.Recorder(folder)
+
+    def read() -> list[dict]:
+        recorder.close()
+        return [e for e in ultralog.read(folder) if e["kind"] == "client"]
+    with ultralog.configured(recorder):
+        yield read
+    recorder.close()
+
+
+def _send(client, *rows: dict) -> None:
+    got = client.post("/api/terminal/log", json={"page": "w1", "rows": list(rows)})
+    assert got.status_code == 200, got.text
+
+
+def _kept(root: Path) -> list[dict]:
+    return [r for r in termlog._read_rows(_light(root)) if r["src"] == "page"]
+
+
+def test_the_pages_the_server_knows_are_the_applications() -> None:
+    """The page's test holds the same file equal to its router's table."""
+    shared = (Path(__file__).parent / "fixtures" / "page_routes.json").read_text(encoding="utf-8")
+    assert json.loads(shared) == sorted(termlog.PAGE_ROUTES)
+
+
+def test_a_page_is_named_from_the_list_or_not_at_all(client, root) -> None:
+    counts = {"active_ms": 100, "frames": 6, "frame_max_ms": 40}
+    strange = ["/notes/meeting-with-bob", "/meeting", "/project/alpha", "/agent/:name", "/kanban?q=word", "/Kanban", "kanban", ""]
+    _send(client, _row(routes={"/kanban": counts, **{name: counts for name in strange}}))
+    [row] = _kept(root)
+    assert row["routes"] == {"/kanban": counts, "other": {"active_ms": 800, "frames": 48, "frame_max_ms": 40}}
+
+
+def test_a_request_is_named_as_the_server_names_its_route(client, root) -> None:
+    one = {"n": 1, "ms": 10, "max": 10}
+    sent = ["/api/terminal/sessions/:id/pos", "/api/project/alpha", "/api/project/beta", "/api/notes/feed", "/api/nothing/meeting-with-bob",
+            "/api/meeting", "/kanban", "meeting"]
+    _send(client, _row(api={name: one for name in sent}))
+    [row] = _kept(root)
+    assert row["api"] == {
+        "/api/terminal/sessions/{sid}/pos": one, "/api/project/{code}": {"n": 2, "ms": 20, "max": 10},
+        "/api/notes/feed": one, "other": {"n": 4, "ms": 40, "max": 10},
+    }
+
+
+def test_no_route_of_the_server_is_lost_when_its_ids_are_folded(client) -> None:
+    """The page writes :id where the server has a name in braces. Each route is found, under a name of its own shape."""
+    app = client.app
+    name = route_table.names(app)
+    paths = {r.path for r in route_table.api_routes(app) if r.path.startswith("/api/")}
+    shape = {p: re.sub(r"\{[^{}]+\}", ":id", p) for p in paths}
+    assert len(paths) > 300 and {p for p in paths if shape[name(shape[p])] != shape[p]} == set()
+    assert {name(p) for p in paths if "{" not in p} == {p for p in paths if "{" not in p}
+
+
+def test_a_request_has_the_name_its_own_record_has(client, tmp_path) -> None:
+    asked = ["/api/tasks/tk_00000001", "/api/project/alpha", "/api/notes/feed", "/api/kanban/meeting", "/api/terminal/log/mode"]
+    ultralog.configure(False)
+    with ultralog.Recorder(tmp_path / "ultralog") as recorder, ultralog.configured(recorder):
+        for address in asked:
+            client.get(address)
+    recorded = [e["route"] for e in ultralog.read(tmp_path / "ultralog") if e["kind"] == "request"]
+    name = route_table.names(client.app)
+    assert [name(address) for address in asked] == [r if r.startswith("/api/") else "other" for r in recorded]
+
+
+def test_the_names_and_numbers_of_a_row_are_bounded(client, root) -> None:
+    routes = {name: {"frames": 1} for name in sorted(termlog.PAGE_ROUTES)}
+    api = {r.path: {"n": 1, "ms": 1} for r in route_table.api_routes(client.app) if "{" not in r.path and r.path.startswith("/api/")}
+    _send(client, _row(routes=routes, api=api))
+    _send(client, _row(routes={"/kanban": {"frames": SECRET, "word": 3, SECRET: 1}, "/notes": [SECRET], "/files": {"frames": True}}, api=SECRET))
+    first, second = _kept(root)
+    assert len(first["routes"]) == termlog.MAX_PAGE_ROUTES + 1 and first["routes"]["other"] == {"frames": len(routes) - termlog.MAX_PAGE_ROUTES}
+    assert len(first["api"]) == termlog.MAX_API_ROUTES + 1
+    assert "routes" not in second and "api" not in second
+
+
+def test_a_client_record_has_these_keys_and_no_others(client, told) -> None:
+    _send(client, _page_row(inputs=[SECRET], keys={"a": 1}))
+    [record] = told()
+    assert set(record) == {"ts", "kind", "trace", "schema", "t", "where", "routes", "longtasks", "frames", "api", "errors", "mem", "self"}
+    record = {k: v for k, v in record.items() if k not in ("ts", "kind", "trace")}
+    hist = [0] * (len(termlog.EDGES) + 1)
+    hist[2], hist[7], hist[11] = 50, 3, 1
+    assert record == {
+        "schema": termlog.CLIENT_SCHEMA, "t": 1_700_000_040, "where": "window",
+        "routes": {"/agent/:id": {"active_ms": 5000, "frames": 300, "frames_over_50": 4, "frames_over_200": 1, "frame_max_ms": 340}},
+        "api": {"/api/tasks/{task_id}": {"n": 3, "ms": 90, "max": 60, "failed": 1}},
+        "longtasks": {"n": 2, "max": 300, "ms": 420}, "frames": {"scroll": {"h": hist, "max": 240}}, "errors": {"js": 0, "fetch": 1},
+        "mem": {"heap": 1000, "heap_limit": 9000, "app_kb": 70}, "self": {"ms": 1.5, "events": 0},
+    }
+
+
+def test_a_forged_row_brings_no_word_into_a_client_record(client, told) -> None:
+    """Every name and every value a row can have, replaced by a word."""
+    forged = {SECRET: 1, "n": SECRET, "max": SECRET, "h": [SECRET, 2]}
+    _send(client, _row(where=SECRET, src=SECRET, routes={SECRET: {"frames": 1}, "/kanban": forged}, api={f"/api/{SECRET}": {"n": 1}},
+                       frames={SECRET: {"h": [1]}, "scroll": forged}, longtasks=forged, errors={SECRET: 1, "js": SECRET},
+                       mem={SECRET: 1, "heap": SECRET}, self={SECRET: 2, "ms": 1}, fetch={SECRET: 1}))
+    [record] = told()
+    assert "where" not in record and record["routes"] == {"other": {"frames": 1}} and record["self"] == {"ms": 1}
+    assert SECRET not in json.dumps(record) and "alpha" not in json.dumps(record)
+
+
+def test_a_batch_sent_again_gives_no_second_client_record(client, told) -> None:
+    first, second = _page_row(), {**_page_row(), "t": 1_700_000_100}
+    _send(client, first)
+    _send(client, first)
+    _send(client, first, second)
+    assert [r["t"] for r in told()] == [first["t"], second["t"]]
+
+
+def test_nothing_is_made_for_the_ultra_log_while_it_is_off(client, root, monkeypatch) -> None:
+    ultralog.configure(False)
+    made = []
+    monkeypatch.setattr(termlog, "client_record", lambda row: made.append(row) or {})
+    monkeypatch.setattr(ultralog, "emit", lambda *a, **k: made.append(a))
+    _send(client, _page_row())
+    assert made == [] and len(_kept(root)) == 1
+
+
+def test_no_client_record_with_the_terminal_log_off(client, told) -> None:
+    client.post("/api/terminal/log/mode", json={"mode": "off"})
+    _send(client, _page_row())
+    assert told() == []
+
+
+def test_the_diagnostics_reports_hold_no_client_record(client, told, tmp_path, monkeypatch) -> None:
+    """The health text tells the ultra-log's size, and its history tells requests: neither takes this record."""
+    monkeypatch.setattr(ultralog, "directory", lambda: tmp_path / "ultralog")
+    _send(client, _page_row())
+    assert len(told()) == 1
+    for path in ("/api/logs/text", "/api/logs", "/api/logs/ultra"):
+        text = client.get(path).text
+        assert SECRET not in text and "frames_over_50" not in text
+
+
+def test_a_page_without_a_terminal_is_not_in_the_terminals_day(client, root) -> None:
+    _send(client, _row())
+    alone = client.get("/api/terminal/log/summary").json()
+    _send(client, {**_page_row(terminal=False), "t": int(time.time() // 60 * 60)})
+    both = client.get("/api/terminal/log/summary").json()
+    assert len(_kept(root)) == 2
+    assert (both["totals"], both["hours"], both["findings"], both["mem"]) == (alone["totals"], alone["hours"], alone["findings"], alone["mem"])

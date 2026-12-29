@@ -424,3 +424,24 @@ test.describe('core flows', () => {
     expect(state.archives.length).toBeGreaterThanOrEqual(2)
   })
 })
+
+test('a page with no terminal sends its minute of counters under its pattern, and the server names its requests', async ({ page, request }) => {
+  await page.goto(`/agent/${WRITER}`)
+  await expect(page.locator('#main')).toBeVisible()
+  await page.mouse.move(600, 400)
+  await page.mouse.wheel(0, 300)
+  type Log = { row: () => { routes?: Record<string, { frames?: number }> } | null; flush: () => Promise<void> }
+  const sent = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/api/terminal/log'))
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __spTermLog: Log }).__spTermLog.row()?.routes?.['/agent/:id']?.frames ?? 0)).toBeGreaterThan(3)
+  await page.evaluate(() => (window as unknown as { __spTermLog: Log }).__spTermLog.flush())
+  const { page: tab, rows: [row] } = (await sent).postDataJSON()
+  expect(Object.keys(row.routes)).toEqual(['/agent/:id'])
+  expect(row.terminal).toBe(false)
+  expect(JSON.stringify(row)).not.toContain(PROJECT)
+  // What the server kept: its own names of the routes, none of them lost.
+  const report = await (await request.get('/api/terminal/log/report')).json()
+  const kept = Object.values(report.light as Record<string, Array<{ page?: string; api?: object; routes?: object }>>).flat().find((r) => r.page === tab)!
+  expect(kept.routes).toEqual(row.routes)
+  expect(Object.keys(kept.api ?? {}).length).toBeGreaterThan(0)
+  expect(kept.api).not.toHaveProperty('other')
+})

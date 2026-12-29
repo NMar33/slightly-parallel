@@ -4,7 +4,7 @@
  * bounded; and nothing typed, pasted or printed ever leaves the page.
  */
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import type { Terminal } from 'xterm'
 import { Rules, bucketOf, hashOf, isReport, keyKind, percentile, routeOf, EDGES, type Finding } from './termRules'
 import { TermLog } from './telemetry'
@@ -344,5 +344,163 @@ describe('keys-lost: keys pressed, no input sent', () => {
     expect(lost).toHaveLength(1)
     expect(lost[0].what).toMatch(/^Shift\+3 printable · focus=body · tmux/)
     expect(bodies.join('')).not.toContain('#')
+  })
+})
+
+/* ------------------------------------------- a page with no terminal */
+
+describe('every page, with a terminal or not', () => {
+  let origFetch: typeof fetch
+  let wake: MockInstance<typeof requestAnimationFrame>
+  let hidden = false
+  let log: TermLog
+  let bodies: string[]
+  const answer = (status: number) => vi.fn(async () => ({ ok: status < 400, status }) as Response) as unknown as typeof fetch
+  const row = async () => { await log.flush(); return bodies.length ? JSON.parse(bodies.at(-1)!).rows[0] : undefined }
+  /** The clock is ours: frames come only from frame(). */
+  const start = (reply: typeof fetch = answer(200)) => {
+    window.fetch = reply
+    log = new TermLog()
+    bodies = []
+    log.post = async (b) => { bodies.push(b); return null }
+    log.setMode('light')
+    ;(log as unknown as { lastRow: number }).lastRow = Date.now()
+  }
+  const stopClock = () => { (log as unknown as { raf: number }).raf = 0; wake.mockClear() }
+
+  beforeEach(() => {
+    origFetch = window.fetch
+    hidden = false
+    wake = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden)
+  })
+  afterEach(() => { log.setMode('off'); window.fetch = origFetch; vi.restoreAllMocks(); vi.useRealTimers() })
+
+  it('splits the minute by the pages it was on: moving time, frames over 50 and 200 ms, long tasks', async () => {
+    start()
+    log.page('/kanban')
+    const t = performance.now() + 1
+    for (const at of [0, 16, 96, 346]) frame(log, t + at)
+    ;(log as unknown as { longtask: (ms: number) => void }).longtask(240)
+    log.page('/agent/:id')
+    frame(log, t + 362)
+    const got = await row()
+    expect(got.routes['/kanban']).toMatchObject({ frames: 4, frames_over_50: 2, frames_over_200: 1, frame_max_ms: 250, longtasks: 1, longtask_ms: 240, longtask_max_ms: 240 })
+    expect(got.routes['/agent/:id']).toEqual({ active_ms: 16, frames: 1, frame_max_ms: 16 })
+    // The terminal's own frames are of terminals only, and the row says there was none.
+    expect(got.frames).toBeUndefined()
+    expect(got.terminal).toBe(false)
+  })
+
+  it('keeps the frame a page held back while it drew, from the moment the answer came', async () => {
+    start()
+    log.page('/kanban')
+    stopClock()
+    await fetch('/api/tasks')
+    frame(log, performance.now() + 400)
+    expect((await row()).routes['/kanban']).toMatchObject({ frames: 1, frames_over_200: 1 })
+  })
+
+  it('wakes the frame clock on a change of page, after a request of the API, and on input', async () => {
+    start()
+    const wakes: Array<[string, () => unknown]> = [
+      ['page', () => log.page('/kanban')],
+      ['request', () => fetch('/api/tasks')],
+      ['wheel', () => window.dispatchEvent(new WheelEvent('wheel'))],
+      ['pointerdown', () => window.dispatchEvent(new Event('pointerdown'))],
+      ['keydown', () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))],
+    ]
+    for (const [name, move] of wakes) {
+      stopClock()
+      await move()
+      expect(wake, name).toHaveBeenCalledTimes(1)
+    }
+    stopClock()
+    await fetch('/assets/x.js')
+    expect(wake).not.toHaveBeenCalled()
+  })
+
+  it('stops the clock a second after the last movement', () => {
+    start()
+    vi.useFakeTimers()
+    log.page('/kanban')
+    stopClock()
+    frame(log, 1)
+    expect(wake).toHaveBeenCalledTimes(1)
+    stopClock()
+    vi.advanceTimersByTime(1001)
+    frame(log, 2)
+    expect(wake).not.toHaveBeenCalled()
+  })
+
+  it('keeps the clock for a fifth of a second after a request, and no less than input asked for', async () => {
+    start()
+    vi.useFakeTimers()
+    const runsOn = (ts: number) => { stopClock(); frame(log, ts); return wake.mock.calls.length === 1 }
+    await fetch('/api/tasks')
+    vi.advanceTimersByTime(150)
+    expect(runsOn(1)).toBe(true)
+    vi.advanceTimersByTime(60)
+    expect(runsOn(2)).toBe(false)
+    window.dispatchEvent(new WheelEvent('wheel'))
+    await fetch('/api/tasks')
+    vi.advanceTimersByTime(900)
+    expect(runsOn(3)).toBe(true)
+  })
+
+  it('does nothing in a hidden tab, and sends no row when nothing moved', async () => {
+    start()
+    expect(await row()).toBeUndefined()
+    hidden = true
+    log.page('/kanban')
+    await fetch('/api/tasks')
+    window.dispatchEvent(new WheelEvent('wheel'))
+    expect(wake).not.toHaveBeenCalled()
+    expect(await row()).toBeUndefined()
+  })
+
+  it('counts the requests of the API by route: how many, how long, the longest, the failed', async () => {
+    start(vi.fn(async (url: string) => ({ ok: !url.includes('bad'), status: url.includes('bad') ? 500 : 200 }) as Response) as unknown as typeof fetch)
+    const clock = vi.spyOn(performance, 'now')
+    let at = 1000
+    clock.mockImplementation(() => at)
+    const orig = (log as unknown as { origFetch: typeof fetch }).origFetch
+    const took = async (url: string, ms: number) => {
+      ;(log as unknown as { origFetch: typeof fetch }).origFetch = orig
+      const waiting = fetch(url)
+      at += ms
+      await waiting
+    }
+    await took('/api/tasks/tk_123456', 30)
+    await took('/api/tasks/tk_654321?word=meeting', 50)
+    await took('/api/bad', 7)
+    log.page('/kanban')
+    frame(log, at + 16)
+    const got = await row()
+    expect(got.api).toEqual({ '/api/tasks/:id': { n: 2, ms: 80, max: 50 }, '/api/bad': { n: 1, ms: 7, max: 7, failed: 1 } })
+    expect(got.fetch).toEqual({ 'GET /api/bad 500': 1 })
+    expect(bodies.join('')).not.toContain('meeting')
+  })
+
+  it('names at most ten pages and twenty routes, those that took longest; the rest are "other"', async () => {
+    start()
+    const request = (url: string, ms: number) => (log as unknown as { request: (u: string, s: number, ms: number) => void }).request(url, 200, ms)
+    for (let i = 0; i < 25; i++) request(`/api/${'abcdefghijklmnopqrstuvwxyz'[i]}`, i + 1)
+    const t = performance.now() + 1
+    for (let i = 0; i < 12; i++) { log.page(`/${'abcdefghijkl'[i]}`); frame(log, t + 16 * i) }
+    const got = await row()
+    expect(Object.keys(got.api)).toHaveLength(21)
+    expect(got.api['/api/y']).toEqual({ n: 1, ms: 25, max: 25 })
+    expect(got.api.other).toEqual({ n: 5, ms: 15, max: 5 })
+    expect(Object.keys(got.routes)).toHaveLength(11)
+    expect(got.routes.other.frames).toBe(2)
+  })
+
+  it('keeps the words of an error on the page that never had a terminal, and counts it', async () => {
+    start()
+    window.dispatchEvent(new ErrorEvent('error', { message: `no ${SECRET}`, filename: 'x.js' }))
+    const got = await row()
+    expect(got.errors).toEqual({ js: 1 })
+    expect(bodies.join('')).not.toContain(SECRET)
   })
 })

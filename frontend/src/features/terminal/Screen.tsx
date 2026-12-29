@@ -45,7 +45,7 @@ import { buildReader, fetchRows, FIRST_ROWS, placeAt, plainRows, readerKeeps, to
 import { joinedRows, tmuxRows } from './fold'
 import { foldIds, hasFolds, onFolds, setFolds, clearFolds } from './foldStore'
 import { RowAccumulator, Scroller, sgrWheel, wheelPx } from './smoothScroll'
-import { startTermLog, termLog, type Attached } from './telemetry'
+import { termLog, type Attached } from './telemetry'
 import { HeldInput, InputMarker } from './operatorInput'
 import { enableTextSelection, hasTextSelectionAnchor, transferTextSelection } from './textSelection'
 import { useProgramClipboard } from './programClipboard'
@@ -705,7 +705,6 @@ export function Screen({ mirror, sid, token, fontSize = 13, scrollback = 10000, 
       // gets it from xterm as before.
       const layer = attachSmoothLayer(t)
       layerRef.current = layer
-      startTermLog()
       logged = termLog.attach({
         sid, project, backend, el, term: t,
         scrollPath: () => readerRef.current ? 'reader' : !smoothRef.current ? 'rows' : backend === 'tmux' ? 'tmux' : t.buffer.active.type === 'alternate' ? 'alt' : 'smooth',

@@ -2805,7 +2805,15 @@ was typed, pasted or printed. Kept under `<data root>/terminal/log/`.
   are minute counters (at most 20), `events` the Full stream as
   `[t_ms, kind, sid, a, b]` (at most 20 000); 2 MB at most. A wrong batch is
   refused whole (422) and writes nothing. Answers the mode in force
-  (`mode`, `setting`, `full_until`) and how much was `kept`.
+  (`mode`, `setting`, `full_until`) and how much was `kept`. Every page of the
+  application sends it, not only one with a terminal. A row's `routes` holds
+  counters for each page by its pattern (`/agent/:id`): `active_ms`, `frames`,
+  `frames_over_50`, `frames_over_200`, `frame_max_ms`, `longtasks`,
+  `longtask_ms`, `longtask_max_ms`. Its `api` holds the requests of each route of
+  this API: `n`, `ms` and `max` until the answer began, `failed`. The names in
+  both come from closed lists, the application's pages and this server's
+  routes; anything else is `other`. `terminal: false` marks a page that never
+  had a terminal: the summary below leaves it out.
 - `GET /api/terminal/log/mode` · `POST /api/terminal/log/mode`
   `{mode: off|light|full, hours?}` — read or switch it; Full turns back to
   Light after `hours` (2 by default, at most 24). The operator's.

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { RotateCcw, SlidersHorizontal, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -10,6 +10,7 @@ import { AppearanceCard } from '../features/settings/AppearanceCard'
 import { GitBackupProjects } from '../features/settings/GitBackupProjects'
 import { DataBackupPlace, GitBackupPlace } from '../features/settings/StoredIn'
 import { PillGroup } from '../components/PillGroup'
+import { Segmented } from '../components/Segmented'
 import { LABEL } from '../components/ui'
 import {
   PROJECT_MEMORY_QUERY_KEY,
@@ -35,6 +36,7 @@ import {
 } from '../features/settings/dangerousSettings'
 import { ComputerCard } from '../features/setup/Computer'
 import { SchemeSetting } from '../features/terminal/SchemePicker'
+import { termLog, type LogMode } from '../features/terminal/telemetry'
 import { SCHEME_KEY, SCOPE_KEY } from '../features/terminal/useScheme'
 import { Button, Input } from '../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../components/states'
@@ -44,10 +46,11 @@ import {
   fetchSettings,
   type SettingSpec,
 } from '../lib/settings'
+import { postJson } from '../lib/getJson'
 import { useKeyedMutation } from '../lib/useKeyedMutation'
 import { PageHeader } from '../components/PageHeader'
 import { LanguagePicker } from '../components/LanguagePicker'
-import { t } from '../i18n/scope/pages'
+import { t, tc } from '../i18n/scope/pages'
 
 /**
  * SettingsPage — every tunable in the system, rendered generically from the
@@ -234,6 +237,9 @@ export default function SettingsPage() {
               {group.settings.map((s) => s.key === SCOPE_KEY ? null : s.key === SCHEME_KEY ? (
                 // The terminal's colour scheme: a grid of previews that applies at once.
                 <SchemeSetting key={s.key} label={t(s.label)} name={s.key} description={t(s.description)} />
+              ) : s.key === 'terminal.log' ? (
+                <LogModeRow key={s.key} spec={s} value={valueOf(s)} error={rowErrors[s.key]}
+                  onInvalid={(msg) => setRowError(s.key, msg)} onClearError={() => clearRowError(s.key)} />
               ) : (
                 <Fragment key={s.key}>
                   {s.key === 'storage.limits_high_mb' && <h3>{t('Service records')}</h3>}
@@ -413,6 +419,34 @@ function groupAnchor(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 }
 
+/** The terminal and page log: its mode is saved through the log's own route, and this page's log follows at once. */
+function LogModeRow({ spec, value, error, onInvalid, onClearError }: {
+  spec: SettingSpec
+  value: SettingValue | null
+  error?: string
+  onInvalid: (message: string) => void
+  onClearError: () => void
+}) {
+  const qc = useQueryClient()
+  const change = (v: SettingValue) => {
+    onClearError()
+    void postJson<{ mode: LogMode }>('/api/terminal/log/mode', { mode: v })
+      .then((got) => termLog.setMode(got.mode), (e: Error) => onInvalid(e.message))
+      .finally(() => void qc.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY }))
+  }
+  return (
+    <SettingRow spec={spec} value={value} currentValues={{}} error={error} isConfirming={false}
+      onCommit={change} onInvalid={onInvalid} onClearError={onClearError}
+      description={value === 'full'
+        ? t('Full: every key, paste, wheel and frame with its time, to find a bug. Uses more memory and disk; goes back to light after 2 hours.')
+        : t('Light: counts slow frames, stalls, errors and lost connections in the terminal and on open pages; a small file a day, shown on the Monitor. With Ultra-log on, the same numbers are written there too. Typed and printed text is never kept.')}
+      control={(
+        <Segmented label={t(spec.label)} shape="pill" height={20} value={value as LogMode} onChange={change}
+          options={[['off', t('off')], ['light', tc('log mode', 'light')], ['full', t('full')]] as const} />
+      )} />
+  )
+}
+
 function SettingRow({
   spec,
   value,
@@ -423,6 +457,8 @@ function SettingRow({
   onCommit,
   onInvalid,
   onClearError,
+  description = t(spec.description),
+  control,
 }: {
   spec: SettingSpec
   value: SettingValue | null
@@ -433,6 +469,10 @@ function SettingRow({
   onCommit: (v: SettingValue, onFinish?: () => void) => void
   onInvalid: (message: string) => void
   onClearError: () => void
+  /** Words of the row's own instead of the server's. */
+  description?: string
+  /** A control of the row's own instead of the one its type gives. */
+  control?: ReactNode
 }) {
   const [editing, setEditing] = useState<string | null>(null)
   const editingRef = useRef<string | null>(null)
@@ -526,7 +566,7 @@ function SettingRow({
           )}
         </div>
         <p className="text-12 text-tertiary leading-relaxed mt-2 max-w-reading break-words">
-          {t(spec.description)}
+          {description}
         </p>
         {isUnknown && (
           <p role="status" className="text-12 text-status-amber mt-4 break-words">
@@ -542,7 +582,7 @@ function SettingRow({
         )}
       </div>
       <div className={SETTING_CONTROL_COL} data-setting-control>
-        {spec.type === 'choice' && spec.free ? (
+        {control ?? (spec.type === 'choice' && spec.free ? (
           <>
             <Input
               type="text"
@@ -628,7 +668,7 @@ function SettingRow({
               <span className="text-11 text-tertiary shrink-0 min-w-[36px]">{unitText(spec.unit)}</span>
             )}
           </>
-        )}
+        ))}
       </div>
     </div>
   )

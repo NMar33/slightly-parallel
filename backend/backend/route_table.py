@@ -30,6 +30,9 @@ This reaches into FastAPI's private classes. When the version or those
 classes are not the ones it was read against (``_differences``), nothing is
 changed and nothing is kept. An error in the work here for a route has the
 same end: FastAPI builds that route for that app, and nothing of it is kept.
+
+Apart from that, ``names`` gives an address the name of the route it belongs
+to, the same as a request's record has.
 """
 
 from __future__ import annotations
@@ -40,10 +43,12 @@ import functools
 import logging
 import threading
 import weakref
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import fastapi
 from fastapi import APIRouter, FastAPI, routing
+from starlette.routing import Match
 
 log = logging.getLogger("sp.routes")
 
@@ -139,6 +144,50 @@ def build_module_routes_once(app: FastAPI, *, own_routers: tuple[APIRouter, ...]
         if key not in slots:
             slots.setdefault(key, _BuiltRoutes(no_app))
         row._build_effective_context = functools.partial(slots[key].for_app, row)
+
+
+def api_routes(app: FastAPI) -> list[routing.APIRoute]:
+    """Every APIRoute of the app in the order FastAPI tries them. Included
+    routers are walked in place; none is included with a prefix."""
+    out: list[routing.APIRoute] = []
+
+    def walk(rows: Any) -> None:
+        for row in rows:
+            if isinstance(row, routing.APIRoute):
+                out.append(row)
+            elif hasattr(row, "original_router"):
+                walk(row.original_router.routes)
+            elif hasattr(row, "routes"):
+                walk(row.routes)
+
+    walk(app.routes)
+    return out
+
+
+def names(app: FastAPI) -> Callable[[str], str]:
+    """The name of the route an address of the API belongs to, or "other": never the
+    address itself. The method is not asked, and an address written out goes before a pattern.
+
+    A request's own record says "(unmatched)" where the server found no route for it. "other" is
+    wider, and so another word: a page counted an address this server has no route for, or a row
+    named more routes than it may. A page sends its addresses with the ids folded to ``:id``
+    (``routeOf`` in termRules.ts), which is a segment as any other and so fits a ``{name}``:
+    folded in another way, they would all be "other"."""
+    known = getattr(app.state, "api_route_names", None)
+    if known is None:
+        known = app.state.api_route_names = _names(api_routes(app))
+    return known
+
+
+def _names(routes: list[routing.APIRoute]) -> Callable[[str], str]:
+    tried = sorted((r for r in routes if r.path.startswith("/api/")), key=lambda r: "{" in r.path)
+
+    @functools.lru_cache(maxsize=1024)
+    def name(address: str) -> str:
+        scope = {"type": "http", "method": "GET", "path": address, "root_path": "", "headers": []}
+        return next((r.path for r in tried if r.matches(scope)[0] is not Match.NONE), "other")
+
+    return name
 
 
 def _is_first_app() -> bool:

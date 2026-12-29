@@ -1,7 +1,8 @@
 """The terminal's own log: how the terminal window works, to find its bugs
 and slowdowns (tk_f89e84c4).
 
-Three modes, Settings › Terminal › Terminal log (``terminal.log``):
+Three modes, Settings › System monitor › Terminal and page log
+(``terminal.log``):
 
 - ``off``   — nothing is kept.
 - ``light`` — the default. The page counts (frame times as a histogram,
@@ -13,6 +14,11 @@ Three modes, Settings › Terminal › Terminal log (``terminal.log``):
   (each key, paste, wheel, frame, socket message: its kind and size), kept
   in rotating ``full-*.jsonl`` files with a size cap. Full turns itself back
   to light after its hours (two by default; the Monitor's button gives one).
+
+The page's half runs on every page of the application, with a terminal on
+it or not: a row also says how smoothly each page moved and how long its
+requests took. While the ultra-log is on, the numbers of a page's row go
+into it too (``client_record``).
 
 What is never kept: what was typed, pasted or printed. Rows hold kinds,
 sizes, counts and times only; strings are short names (a route, a kind, a
@@ -34,11 +40,12 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import app_settings
+from . import app_settings, ultralog
 from .file_safety import (
     APPEND_RECEIPT_GLOB,
     acquire_flock,
@@ -75,6 +82,35 @@ STALL_MS = 200
 #: A tmux call or a write slower than this is a stall on the server.
 SLOW_CALL_MS = 500
 SLOW_SEND_MS = 100
+#: The pages of the application, as its router writes them (frontend/src/App.tsx). A page's
+#: row names its pages from this list and nothing else: an address can hold a user's words.
+PAGE_ROUTES = frozenset({
+    "/", "/about", "/activity", "/agent", "/agent/:id", "/agentops", "/architecture", "/artifacts", "/backups",
+    "/calendar", "/chats", "/decisions", "/entrypoints", "/files", "/guide", "/handover", "/health",
+    "/important", "/internals", "/kanban", "/messages", "/monitor", "/notes", "/pins", "/problems",
+    "/project/:code", "/prompts", "/prompts/:id", "/publish", "/rules", "/scans", "/search", "/sessions",
+    "/settings", "/settings/appearance", "/settings/prompts", "/settings/sidebar", "/setup", "/skills",
+    "/sprints", "/standups", "/stats", "/term", "/terminal", "/time", "/timelapse", "/tour", "/tour/custom",
+    "/usage", "/visions",
+})
+#: Whatever is not in a closed list of names.
+OTHER = "other"
+#: The names a row may have, "other" beside them. The page sends no more than these.
+MAX_PAGE_ROUTES = 10
+MAX_API_ROUTES = 20
+#: What is counted on a page and for a route of the API. The ones in _HIGHEST do not add up.
+_PAGE_COUNTS = ("active_ms", "frames", "frames_over_50", "frames_over_200", "frame_max_ms",
+                "longtasks", "longtask_ms", "longtask_max_ms")
+_API_COUNTS = ("n", "ms", "max", "failed")
+_HIGHEST = frozenset({"frame_max_ms", "longtask_max_ms", "max"})
+#: The ``client`` record of the ultra-log: its version, and its closed lists.
+CLIENT_SCHEMA = 1
+_WHERE = ("window", "browser")
+_DOING = ("scroll", "output", "paste", "typing", "idle")
+_CLIENT_COUNTS = {
+    "longtasks": ("n", "max", "ms"), "errors": ("js", "fetch", "xterm"),
+    "mem": ("heap", "heap_limit", "app_kb"), "self": ("ms", "events"),
+}
 
 _lock = threading.RLock()
 _log = logging.getLogger(__name__)
@@ -240,22 +276,77 @@ def _clean(v: Any, depth: int = 0) -> Any:
 
 
 ROW_KEYS = ("t", "src", "page", "where", "frames", "longtasks", "terms", "scroll", "paste", "sock",
-            "errors", "fetch", "mem", "findings", "self", "keys", "inputs")
+            "errors", "fetch", "mem", "findings", "self", "keys", "inputs", "terminal")
 
 
-def _row(raw: Any, default_page: str = "") -> dict[str, Any]:
+def _numbers(raw: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    """Of an object, the counters that have one of these names and are numbers."""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: _clean(raw[k]) for k in keys if isinstance(raw.get(k), (int, float)) and not isinstance(raw[k], bool)}
+
+
+def _by_name(raw: Any, name_of: Callable[[str], str], counts: tuple[str, ...], limit: int) -> dict[str, dict[str, Any]]:
+    """Counters by a name of a closed list. Two names that are one in the list are one here."""
+    out: dict[str, dict[str, Any]] = {}
+    for sent, value in list(raw.items())[:200] if isinstance(raw, dict) else ():
+        numbers = _numbers(value, counts)
+        if not numbers:
+            continue
+        name = name_of(sent[:MAX_TEXT])
+        if name not in out and len(out.keys() - {OTHER}) >= limit:
+            name = OTHER
+        into = out.setdefault(name, {})
+        for k, v in numbers.items():
+            into[k] = max(into.get(k, 0), v) if k in _HIGHEST else round(into.get(k, 0) + v, 1)
+    return out
+
+
+def _page_route(sent: str) -> str:
+    return sent if sent in PAGE_ROUTES else OTHER
+
+
+def _no_route(_sent: str) -> str:
+    return OTHER
+
+
+def _row(raw: Any, default_page: str = "", api_route: Callable[[str], str] = _no_route) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("a row is an object")
     t = raw.get("t")
     if not isinstance(t, (int, float)) or isinstance(t, bool):
         raise ValueError("a row needs its minute, t")
     row = {k: _clean(raw[k]) for k in ROW_KEYS if k in raw}
+    for key, got in (("routes", _by_name(raw.get("routes"), _page_route, _PAGE_COUNTS, MAX_PAGE_ROUTES)),
+                     ("api", _by_name(raw.get("api"), api_route, _API_COUNTS, MAX_API_ROUTES))):
+        if got:
+            row[key] = got
     if "page" not in row and default_page:
         row["page"] = default_page
     row["src"] = "page"
     if len(json.dumps(row)) > MAX_ROW_BYTES:
         raise ValueError(f"a row is at most {MAX_ROW_BYTES // 1000} KB")
     return row
+
+
+def client_record(row: dict[str, Any]) -> dict[str, Any]:
+    """An accepted row as the ultra-log keeps it: numbers under names of closed lists.
+    Not the row's terminals, findings or failed addresses: those hold a project's code
+    and an error's own words."""
+    out: dict[str, Any] = {"schema": CLIENT_SCHEMA, "t": row["t"]}
+    if row.get("where") in _WHERE:
+        out["where"] = row["where"]
+    frames = {}
+    sent = row.get("frames")
+    for doing in _DOING:
+        got = sent.get(doing) if isinstance(sent, dict) else None
+        if isinstance(got, dict):
+            h = [0] * (len(EDGES) + 1)
+            _hist_add(h, got.get("h"))
+            frames[doing] = {"h": h, **_numbers(got, ("max",))}
+    parts = {"frames": frames, "routes": row.get("routes"), "api": row.get("api"),
+             **{key: _numbers(row.get(key), names) for key, names in _CLIENT_COUNTS.items()}}
+    return {**out, **{key: got for key, got in parts.items() if got}}
 
 
 def _event(raw: Any) -> list[Any]:
@@ -271,9 +362,12 @@ def _event(raw: Any) -> list[Any]:
     return out
 
 
-def validate(batch: Any) -> tuple[list[dict[str, Any]], list[list[Any]], str]:
+def validate(
+    batch: Any, api_route: Callable[[str], str] = _no_route,
+) -> tuple[list[dict[str, Any]], list[list[Any]], str]:
     """The rows and events of a batch, or ValueError: nothing is written
-    for a batch that is refused."""
+    for a batch that is refused. ``api_route`` gives the server's own name of
+    a request's address (route_table.py); without it every one is "other"."""
     if not isinstance(batch, dict):
         raise ValueError("a batch is an object")
     rows = batch.get("rows") or []
@@ -285,7 +379,7 @@ def validate(batch: Any) -> tuple[list[dict[str, Any]], list[list[Any]], str]:
     if len(events) > MAX_EVENTS:
         raise ValueError(f"at most {MAX_EVENTS} events a batch")
     page = str(batch.get("page") or "")[:24]
-    return [_row(r, page) for r in rows], [_event(e) for e in events], page
+    return [_row(r, page, api_route) for r in rows], [_event(e) for e in events], page
 
 
 # ------------------------------------------------------------------ writing
@@ -594,11 +688,13 @@ def _inspect_recovery_error(data_root: Path) -> str:
     return " · ".join(errors)
 
 
-def accept(data_root: Path, batch: Any, now: float | None = None) -> dict[str, Any]:
+def accept(
+    data_root: Path, batch: Any, now: float | None = None, *, api_route: Callable[[str], str] = _no_route,
+) -> dict[str, Any]:
     """Store a page's batch (validated first: a refused one writes nothing),
     the server's own minute with it, and answer the mode in force."""
     now = time.time() if now is None else now
-    rows, events, page = validate(batch)
+    rows, events, page = validate(batch, api_route)
     with _interprocess_lock(data_root), _lock:
         refusals = _recover_all_receipts(data_root)
         _reconcile_pending_chunks(data_root)
@@ -670,6 +766,10 @@ def accept(data_root: Path, batch: Any, now: float | None = None) -> dict[str, A
                 light_entries.append((json.dumps(server_row, separators=(",", ":")), "light", seq))
             _append(light_path, light_entries)
             kept += len(rows)
+            # After the check for a batch sent twice, which leaves the end of the batch: each row is told once.
+            if light_page_lines and ultralog.enabled():
+                for row in rows[-len(light_page_lines):]:
+                    ultralog.emit("client", **client_record(row))
         else:
             REC.stage_rows(now, data_root)
 
@@ -1054,8 +1154,8 @@ def summary(data_root: Path, day: str = "", now: float | None = None) -> dict[st
     page_minutes = 0
     for r in rows:
         t = r.get("t")
-        if not isinstance(t, (int, float)):
-            continue
+        if not isinstance(t, (int, float)) or r.get("terminal") is False:
+            continue        # a page that never had a terminal says nothing of the terminal's day
         hr = hours[datetime.fromtimestamp(t).hour]
         for f in r.get("findings") or []:
             if isinstance(f, dict):
@@ -1234,4 +1334,5 @@ def days_kept(data_root: Path) -> list[str]:
 
 
 __all__ = ["MODES", "EDGES", "REC", "Recorder", "accept", "housekeep", "log_dir", "mode", "percentile",
-           "report", "set_mode", "summary", "timed", "validate", "days_kept"]
+           "report", "set_mode", "summary", "timed", "validate", "days_kept",
+           "PAGE_ROUTES", "client_record"]

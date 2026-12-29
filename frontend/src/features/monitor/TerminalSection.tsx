@@ -152,7 +152,7 @@ export function TerminalSection() {
       {q.isError && <ErrorBanner title={t('Could not read the terminal log')} onRetry={() => void q.refetch()} hideDismiss />}
 
       {s && s.mode === 'off' && tot && tot.page_minutes === 0 && (
-        <p className="text-12 text-tertiary">{t('The terminal log is off. Turn it on in Settings › Terminal.')}</p>
+        <p className="text-12 text-tertiary">{t('The terminal log is off. Turn it on in Settings › System monitor.')}</p>
       )}
 
       {s && tot && (

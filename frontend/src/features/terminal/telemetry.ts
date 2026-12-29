@@ -2,6 +2,11 @@
  * The terminal log, the page's half (the server's half is
  * backend/termlog.py). How the terminal works, to find its bugs and slowdowns.
  *
+ * It runs on every page of the application (boot.tsx starts it). A page with
+ * no terminal has the page's counters only: for each page by its pattern in
+ * the router ("/agent/:id"), how long it moved, its frames and long tasks;
+ * for each route of the API, how long the answers took to begin.
+ *
  * Light (the default): counters for the minute — frame times as a histogram
  * while output flows and while scrolling, long tasks, bytes in and out per
  * terminal, keys, pastes and their path, the wheel's path (smooth layer,
@@ -32,12 +37,29 @@ const IDLE_ROW_MS = 10 * 60_000
 const RING_MAX = 30_000
 const RING_AGE_MS = 10 * 60_000
 const ACTIVE_MS = 1000
+/** After a request the clock waits only for the drawing to begin: every page asks the server
+ * every few seconds, and a clock kept a second each time would never rest. */
+const DRAW_MS = 200
+/** Names in one row, "other" beside them: the server's (termlog.MAX_PAGE_ROUTES, MAX_API_ROUTES). */
+const PAGES_MAX = 10
+const ROUTES_MAX = 20
+/** Different requests kept until the row is made; what comes after goes under "other". */
+const REQUESTS_MAX = 200
+const SLOW_MS = 50
+const OTHER = 'other'
 const FINAL_CODES = new Set([1000, 4000, 4400, 4401, 4403, 4409, 4410, 4429, 4500])
 
 /** [t ms, kind, sid, a, b] — a time, a kind, a terminal, a number, a number or a short word. */
 export type LogEvent = [number, string, string, number | null, number | string | null]
 
 interface Frames { h: number[]; max: number }
+/** A page's counters in the minute. Its moving time is the sum of its frames. */
+interface PageCount {
+  active_ms: number; frames: number; frames_over_50: number; frames_over_200: number; frame_max_ms: number
+  longtasks: number; longtask_ms: number; longtask_max_ms: number
+}
+/** Requests of one route of the API, each until its answer began. */
+interface RequestCount { n: number; ms: number; max: number; failed: number }
 interface TermCount {
   p: string; b: string; in: number; out: number; keys: number; pastes: number; paste_bytes: number
   wheels: number; clicks: number; selections: number; resizes: number; msgs_in: number; msgs_out: number
@@ -52,6 +74,8 @@ interface Minute {
   sock: { reconnects: number; down_ms: number; max_down_ms: number }
   errors: { js: number; fetch: number; xterm: number }
   fetch: Record<string, number>
+  routes: Record<string, PageCount>
+  api: Record<string, RequestCount>
   findings: Finding[]
 }
 
@@ -78,11 +102,35 @@ type Spw = { spWindow?: { metrics?: () => Promise<Array<{ type: string; kb: numb
 function emptyMinute(t: number): Minute {
   return {
     t: Math.floor(t / ROW_MS) * 60, frames: {}, longtasks: { n: 0, max: 0, ms: 0 }, terms: {}, scroll: {}, paste: {},
-    sock: { reconnects: 0, down_ms: 0, max_down_ms: 0 }, errors: { js: 0, fetch: 0, xterm: 0 }, fetch: {}, findings: [],
+    sock: { reconnects: 0, down_ms: 0, max_down_ms: 0 }, errors: { js: 0, fetch: 0, xterm: 0 }, fetch: {}, routes: {}, api: {}, findings: [],
   }
 }
 
 const now = () => Date.now()
+
+/** The counter under a name; a new name beyond the limit is "other". */
+function under<T>(all: Record<string, T>, name: string, limit: number, fresh: () => T): T {
+  const known = name in all || Object.keys(all).length < limit
+  return (all[known ? name : OTHER] ??= fresh())
+}
+
+/** The requests of the row: the routes that took the most time, the rest together. */
+function heaviest(all: Record<string, RequestCount>): Record<string, RequestCount> {
+  const out: Record<string, RequestCount> = {}
+  const order = Object.entries(all).sort(([a, x], [b, y]) => Number(a === OTHER) - Number(b === OTHER) || y.ms - x.ms)
+  order.forEach(([route, c], i) => {
+    const into = (out[i < ROUTES_MAX ? route : OTHER] ??= { n: 0, ms: 0, max: 0, failed: 0 })
+    into.n += c.n
+    into.ms += c.ms
+    into.failed += c.failed
+    into.max = Math.max(into.max, c.max)
+  })
+  return out
+}
+
+function rounded<T extends object>(all: Record<string, T>): Record<string, Record<string, number | string>> {
+  return Object.fromEntries(Object.entries(all).map(([name, c]) => [name, nonZero(Object.fromEntries(Object.entries(c).map(([k, v]) => [k, Math.round(v as number)])))]))
+}
 
 function nonZero<T extends Record<string, number | string>>(o: T): Record<string, number | string> {
   const out: Record<string, number | string> = {}
@@ -92,13 +140,21 @@ function nonZero<T extends Record<string, number | string>>(o: T): Record<string
 
 export class TermLog {
   mode: LogMode = 'light'
-  readonly page = Math.random().toString(36).slice(2, 8)
+  readonly tab = Math.random().toString(36).slice(2, 8)
   private min: Minute = emptyMinute(now())
   private ring: LogEvent[] = []
   private sentSeq = 0
   private seq = 0
   private lastRow = 0
   private active = -Infinity
+  /** The page the tab is on, by its pattern, and until when it may move apart from a terminal. */
+  private route = OTHER
+  private pageUntil = -Infinity
+  /** Since the clock started: a frame was seen; at the last one a terminal was busy. */
+  private framed = false
+  private wasBusy = false
+  /** A terminal has been on this page since it loaded. */
+  private hadTerminal = false
   private doing: Doing = 'idle'
   private doingSid = ''
   private raf = 0
@@ -146,6 +202,7 @@ export class TermLog {
 
   attach(o: AttachOptions): Attached {
     this.terms.set(o.sid, o)
+    this.hadTerminal = true
     if (this.mode !== 'off') this.install()
     const offs: Array<() => void> = []
     const on = <K extends keyof HTMLElementEventMap>(type: K, fn: (e: HTMLElementEventMap[K]) => void) => {
@@ -279,10 +336,12 @@ export class TermLog {
     window.addEventListener('unhandledrejection', this.onRejection)
     document.addEventListener('visibilitychange', this.onVisible)
     window.addEventListener('keydown', this.onWindowKey, { capture: true, passive: true })
+    window.addEventListener('wheel', this.onInput, { capture: true, passive: true })
+    window.addEventListener('pointerdown', this.onInput, { capture: true, passive: true })
     window.addEventListener('keyup', this.onWindowKeyUp, { capture: true, passive: true })
     window.addEventListener('focus', this.onWindowFocus)
     this.focusAt = now()
-    // Requests: a failed one, or a 5xx, of any page with a terminal.
+    // Requests of the API: how long each took, and the failed ones.
     if (!this.origFetch) {
       this.origFetch = window.fetch.bind(window)
       const orig = this.origFetch
@@ -319,6 +378,8 @@ export class TermLog {
     window.removeEventListener('unhandledrejection', this.onRejection)
     document.removeEventListener('visibilitychange', this.onVisible)
     window.removeEventListener('keydown', this.onWindowKey, { capture: true })
+    window.removeEventListener('wheel', this.onInput, { capture: true })
+    window.removeEventListener('pointerdown', this.onInput, { capture: true })
     window.removeEventListener('keyup', this.onWindowKeyUp, { capture: true })
     window.removeEventListener('focus', this.onWindowFocus)
     window.removeEventListener('pagehide', this.onHide)
@@ -363,6 +424,7 @@ export class TermLog {
   private onWindowKey = (e: KeyboardEvent) => {
     if (this.mode === 'off') return
     const t0 = performance.now()
+    this.moved()
     try {
       if (e.key === 'Alt') { this.altHeld = true; return }
       if (e.isComposing || e.key === 'Process' || e.key === 'Dead' || e.ctrlKey || e.metaKey || e.altKey) return
@@ -386,17 +448,31 @@ export class TermLog {
       window.setTimeout(() => this.rules.keysDue(now()), KEY_WAIT_MS + 20)
     } finally { this.selfMs += performance.now() - t0 }
   }
+  private onInput = () => {
+    const t0 = performance.now()
+    this.moved()
+    this.selfMs += performance.now() - t0
+  }
   private onHide = () => { void this.flush(true) }
 
   private request(url: string, status: number, ms: number, method?: string) {
+    const t0 = performance.now()
     const route = routeOf(url)
-    if (status === 0 || status >= 400) {
+    const failed = status === 0 || status >= 400
+    const c = under(this.min.api, route, REQUESTS_MAX, () => ({ n: 0, ms: 0, max: 0, failed: 0 }))
+    c.n++
+    c.ms += ms
+    c.max = Math.max(c.max, ms)
+    if (failed) c.failed++
+    this.moved(DRAW_MS)        // the page draws what came
+    if (failed) {
       const key = `${(method ?? 'GET').toUpperCase()} ${route} ${status}`
       this.min.fetch[key] = (this.min.fetch[key] ?? 0) + 1
       if (status === 0 || status >= 500) this.min.errors.fetch++
       this.rules.fetch(this.doingSid, this.projectOf(this.doingSid), route, status, ms, now(), this.doingNow())
     }
     if (this.mode === 'full' && route.startsWith('/api/terminal')) this.event('req', this.doingSid, Math.round(ms), `${status} ${route}`.slice(0, 40))
+    this.selfMs += performance.now() - t0
   }
 
   private longtask(ms: number) {
@@ -405,6 +481,10 @@ export class TermLog {
     lt.n++
     lt.ms += ms
     lt.max = Math.max(lt.max, ms)
+    const page = this.pageCount()
+    page.longtasks++
+    page.longtask_ms += ms
+    page.longtask_max_ms = Math.max(page.longtask_max_ms, ms)
     this.event('longtask', this.doingSid, Math.round(ms), this.doingNow())
     this.rules.stall(this.doingSid, this.projectOf(this.doingSid), ms, this.doingNow(), now(), 'long task')
   }
@@ -418,20 +498,53 @@ export class TermLog {
     if (!(this.doing === 'scroll' && d === 'output' && at - this.active < 300)) this.doing = d
     this.doingSid = sid
     this.active = at
-    if (!this.raf && this.mode !== 'off' && typeof requestAnimationFrame !== 'undefined') {
-      this.lastFrame = 0
-      this.raf = requestAnimationFrame(this.frame)
-    }
+    this.startClock(0)
+  }
+
+  /** The page of the application that is open, by its pattern in the router (App.tsx). */
+  page(route: string) {
+    this.route = route
+    this.moved()
+  }
+
+  /** The page may be drawing something new, with a terminal on it or not. Not in a hidden tab. */
+  private moved(ms = ACTIVE_MS) {
+    if (!this.installed || document.hidden) return
+    this.pageUntil = Math.max(this.pageUntil, now() + ms)
+    // From now, not from the first frame: a page that draws at once holds that frame back.
+    this.startClock(performance.now())
+  }
+
+  private startClock(since: number) {
+    if (this.raf || this.mode === 'off' || typeof requestAnimationFrame === 'undefined') return
+    this.lastFrame = since
+    this.framed = this.wasBusy = false
+    this.raf = requestAnimationFrame(this.frame)
+  }
+
+  private pageCount(): PageCount {
+    return under(this.min.routes, this.route, PAGES_MAX, () => ({
+      active_ms: 0, frames: 0, frames_over_50: 0, frames_over_200: 0, frame_max_ms: 0, longtasks: 0, longtask_ms: 0, longtask_max_ms: 0,
+    }))
   }
 
   private frame = (ts: number) => {
     this.raf = 0
     if (this.mode === 'off') return
     const t0 = performance.now()
+    const d = this.doingNow()
     if (this.lastFrame && !document.hidden) {
       const dt = ts - this.lastFrame
       if (dt > 0 && dt < 5000) {
-        const d = this.doingNow()
+        const page = this.pageCount()
+        page.active_ms += dt
+        page.frames++
+        if (dt > SLOW_MS) page.frames_over_50++
+        if (dt > STALL_MS) page.frames_over_200++
+        page.frame_max_ms = Math.max(page.frame_max_ms, dt)
+      }
+      // A terminal's own frames, up to the one in which it came to rest.
+      if (dt > 0 && dt < 5000 && this.framed && (d !== 'idle' || this.wasBusy)) {
         const f = (this.min.frames[d] ??= { h: new Array(BUCKETS).fill(0), max: 0 })
         f.h[bucketOf(dt)]!++
         if (dt > f.max) f.max = dt
@@ -444,7 +557,9 @@ export class TermLog {
       }
     }
     this.lastFrame = ts
-    if (now() - this.active < ACTIVE_MS) this.raf = requestAnimationFrame(this.frame)
+    this.framed = true
+    this.wasBusy = d !== 'idle'
+    if (now() < Math.max(this.active + ACTIVE_MS, this.pageUntil)) this.raf = requestAnimationFrame(this.frame)
     this.selfMs += performance.now() - t0
   }
 
@@ -465,7 +580,8 @@ export class TermLog {
   private projectOf(sid: string): string { return this.terms.get(sid)?.project ?? '' }
 
   private finding(f: Finding) {
-    if (this.mode === 'off') return
+    // Findings are the terminal's. An error's words from a page that never had one stay on the page.
+    if (this.mode === 'off' || !this.hadTerminal) return
     if (this.min.findings.length < 50) this.min.findings.push(f)
     this.event('finding', f.sid, f.n, f.kind)
   }
@@ -489,7 +605,7 @@ export class TermLog {
   row(at = now()): Record<string, unknown> | null {
     if (this.mode === 'off') return null
     const m = this.min
-    const busy = Object.keys(m.frames).length || Object.keys(m.terms).length || m.findings.length
+    const busy = Object.keys(m.frames).length || Object.keys(m.routes).length || Object.keys(m.terms).length || m.findings.length
       || m.errors.js || m.errors.fetch || m.errors.xterm || m.longtasks.n
     if (!busy && at - this.lastRow < IDLE_ROW_MS) return null
     const frames: Record<string, Frames> = {}
@@ -502,8 +618,10 @@ export class TermLog {
       t: m.t, where: /SlightlyParallelWindow/.test(navigator.userAgent) ? 'window' : 'browser', frames,
       longtasks: nonZero({ n: lt.n, max: Math.round(lt.max), ms: Math.round(lt.ms) }),
       terms, scroll: m.scroll, paste: m.paste, sock: nonZero(m.sock), errors: nonZero(m.errors), fetch: m.fetch,
+      routes: rounded(m.routes), api: rounded(heaviest(m.api)),
       findings: m.findings, self: { ms: Math.round(this.selfMs * 10) / 10, events: this.ring.length },
     }
+    if (!this.hadTerminal) row.terminal = false
     for (const k of Object.keys(row)) {
       const v = row[k]
       if (v && typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length) delete row[k]
@@ -543,7 +661,7 @@ export class TermLog {
     this.sentSeq = this.seq
     if (!rows.length && !fresh.length) return
     try {
-      const got = await this.post(JSON.stringify({ page: this.page, rows, events: fresh.slice(-20_000) }))
+      const got = await this.post(JSON.stringify({ page: this.tab, rows, events: fresh.slice(-20_000) }))
       if (got && got !== this.mode) this.setMode(got)
     } catch { /* the server is away: this minute is lost, the next is kept */ }
   }
@@ -566,15 +684,20 @@ export class TermLog {
   }
 }
 
-/** The page's one log, shared by every screen on it. */
+/** The page's one log, shared by every page of the application and every screen on it. */
 export const termLog = new TermLog()
 
 let asked = false
-/** The mode the server holds, once per page (the settings switch it after). */
+/**
+ * Start the log, once per load of the application: it counts at once, as the
+ * first page's requests and drawing are the slowest, and stops, with what it
+ * counted dropped, when the server's mode is off (the settings switch it after).
+ */
 export function startTermLog(): void {
   if (asked || typeof window === 'undefined') return
   asked = true
   ;(window as unknown as { __spTermLog?: TermLog }).__spTermLog = termLog
+  termLog.setMode(termLog.mode)
   void fetch('/api/terminal/log/mode').then((r) => (r.ok ? r.json() : null)).then((m: { mode?: LogMode } | null) => {
     if (m?.mode) termLog.setMode(m.mode)
   }).catch(() => undefined)

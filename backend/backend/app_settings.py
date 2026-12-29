@@ -706,11 +706,6 @@ SPECS: tuple[SettingSpec, ...] = (
         type="choice", default="block", group="Terminal", options=("block", "ask", "allow"),
     ),
     SettingSpec(
-        key="terminal.log", label="Terminal log",
-        description="light: counts how the terminal works (slow frames, stalls, errors, reconnects) and keeps a small file a day; the Monitor shows it. full: also every key, paste, wheel and frame with its time, for finding a bug; uses more memory and disk, and turns back to light after 2 hours. What you type and what the terminal prints is never kept.",
-        type="choice", default="light", group="Terminal", options=("off", "light", "full"),
-    ),
-    SettingSpec(
         key="terminal.font_size", label="Terminal text",
         description="The size of the text in every terminal.",
         type="int", default=DEFAULT_TERMINAL_FONT_SIZE_PX, group="Terminal", unit="px", minimum=10, maximum=22,
@@ -782,6 +777,11 @@ SPECS: tuple[SettingSpec, ...] = (
         key="monitor.ultra_log", label="Ultra-log",
         description="Keep detailed internal telemetry and DEBUG logs on this computer until you remove them.",
         type="bool", default=False, group="System monitor",
+    ),
+    SettingSpec(
+        key="terminal.log", label="Terminal and page log",
+        description="light: counts slow frames, stalls, errors and lost connections in the terminal and on open pages; a small file a day, shown on the Monitor. With Ultra-log on, the same numbers are written there too. full: also every key, paste, wheel and frame with its time, for finding a bug; uses more memory and disk, and turns back to light after 2 hours. What you type and what the terminal prints is never kept.",
+        type="choice", default="light", group="System monitor", options=("off", "light", "full"),
     ),
     SettingSpec(
         key="monitor.enabled", label="System monitor",
