@@ -25,7 +25,9 @@ and over every project: the limits are the account's.
 
 from __future__ import annotations
 
+import os
 import statistics
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -73,15 +75,32 @@ def _windows(series: list[dict[str, Any]]) -> dict[str, list[tuple[datetime, flo
     return out
 
 
-def _slots(store: Any, book: dict[str, Any]) -> dict[tuple[str, str], int]:
-    """Every chat's ten-minute slots of dollars by model, summed."""
+def _slots(store: Any, book: dict[str, Any], *, min_mtime: float | None = None) -> dict[tuple[str, str], int]:
+    """Every Claude Code chat's ten-minute slots of dollars by model, summed."""
     out: dict[tuple[str, str], int] = {}
     for a in store.agents():
+        tool = str(a.get("tool") or "").strip()
+        if tool and tool != "claude-code":
+            continue
         folder = usagelib.chat_folder(a)
         if folder is None:
             continue
-        for key, micro in (usagelib.chat_usage(folder / usagelib.USAGE_FILE, book=book).get("slots") or {}).items():
+        for key, micro in usagelib.chat_slots(folder / usagelib.USAGE_FILE, book=book, min_mtime=min_mtime).items():
             out[key] = out.get(key, 0) + micro
+    return out
+
+
+def _unit_windows(series: list[dict[str, Any]], ref: datetime) -> list[tuple[datetime, float, datetime, float]]:
+    """5-hour windows in the last ``UNIT_DAYS`` with >= 2 points rising by at least ``MIN_RISE``."""
+    since = ref - timedelta(days=UNIT_DAYS)
+    out: list[tuple[datetime, float, datetime, float]] = []
+    for _resets, points in _windows(series).items():
+        if len(points) < 2 or points[0][0] < since:
+            continue
+        (a, ua), (b, ub) = points[0], points[-1]
+        if ub - ua < MIN_RISE:
+            continue
+        out.append((a, ua, b, ub))
     return out
 
 
@@ -108,14 +127,10 @@ def _between(slots: dict[tuple[str, str], int], a: datetime, b: datetime) -> dic
 def units(series: list[dict[str, Any]], slots: dict[tuple[str, str], int], ref: datetime) -> dict[str, Any]:
     """Percent of the 5-hour window per dollar, per model: ``{models: [{model,
     pct_per_usd, low, high, windows, window_usd}], windows, mixed}``."""
-    since = ref - timedelta(days=UNIT_DAYS)
     per_model: dict[str, list[float]] = {}
     every: list[float] = []
     counted = mixed = 0
-    for _resets, points in _windows(series).items():
-        if len(points) < 2 or points[0][0] < since:
-            continue
-        (a, ua), (b, ub) = points[0], points[-1]
+    for a, ua, b, ub in _unit_windows(series, ref):
         spent = _between(slots, a, b)
         total = sum(spent.values())
         if ub - ua < MIN_RISE or total < MIN_DOLLARS * 1_000_000:
@@ -143,8 +158,16 @@ def compute_units(store: Any) -> dict[str, Any]:
     """Compute the account-wide calibration without writing to disk."""
     root = Path(store.data_root)
     ref = usagelib.now()
+    series = _series(root)
+    wins = _unit_windows(series, ref)
+    if not wins:
+        return units(series, {}, ref)
     book = usagelib.use_prices(root)
-    return units(_series(root), _slots(store, book), ref)
+    min_mtime: float | None = None
+    if not os.environ.get("SP_NOW") and abs(ref.timestamp() - time.time()) <= 3600:
+        earliest = min(a for a, _ua, _b, _ub in wins)
+        min_mtime = earliest.timestamp() - 86400.0
+    return units(series, _slots(store, book, min_mtime=min_mtime), ref)
 
 
 def refresh_units(store: Any) -> bool:

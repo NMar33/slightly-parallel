@@ -257,3 +257,262 @@ def test_the_pace_falls_while_the_operator_is_idle() -> None:
     # No reading at all for 90 minutes: the same.
     w = usageanalysis.window_now(series[:3], {}, busy + timedelta(minutes=90), reading=_held(series[2]))
     assert w is not None and w["pace_per_hour"] == 0.0 and w["lasts"]
+
+
+def test_compute_units_skips_usage_files_when_no_30d_windows(data_root: Path, monkeypatch) -> None:
+    from backend.db import ViewStore
+    from tests.conftest import make_chat
+
+    make_chat(data_root, "ALPHA", "cc-nowin001", [("2026-11-01T09:00:00", "hi", "ok")])
+    ch = data_root / "projects" / "ALPHA" / "chats" / "cc-nowin001"
+    (ch / usagelib.USAGE_FILE).write_text(json.dumps(_rec(1, datetime(2026, 11, 1, 9, 0), new=1_000_000)) + "\n",
+                                          encoding="utf-8")
+    store = ViewStore(data_root)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("usage.jsonl must not be read when there are no 30-day windows")
+
+    monkeypatch.setattr(usagelib, "chat_slots", fail)
+    monkeypatch.setattr(usagelib, "chat_usage", fail)
+    got = usageanalysis.compute_units(store)
+    assert got == {"models": [], "windows": 0, "mixed": 0, "days": usageanalysis.UNIT_DAYS, "fallback": None}
+
+    # Also skip usage.jsonl when limits.jsonl only has old (>30d) or <MIN_RISE windows.
+    ref = datetime.now().replace(microsecond=0)
+    old_start = ref - timedelta(days=usageanalysis.UNIT_DAYS + 5)
+    small_start = ref - timedelta(hours=2)
+    limits_path = data_root / ".usage" / usagelib.LIMITS_FILE
+    limits_path.parent.mkdir(parents=True, exist_ok=True)
+    limits_path.write_text(
+        "\n".join(json.dumps({**_reading(at, used, end), "tool": "claude-code"}) for at, used, end in (
+            (old_start, 10, old_start + timedelta(hours=5)),
+            (old_start + timedelta(hours=1), 40, old_start + timedelta(hours=5)),
+            (small_start, 10, small_start + timedelta(hours=5)),
+            (small_start + timedelta(minutes=20), 11, small_start + timedelta(hours=5)),  # rise 1 < MIN_RISE
+        )) + "\n",
+        encoding="utf-8",
+    )
+    assert usageanalysis.compute_units(store) == {"models": [], "windows": 0, "mixed": 0, "days": usageanalysis.UNIT_DAYS, "fallback": None}
+
+
+def test_compute_units_skips_non_claude_tools_and_old_mtime_and_matches_full_parse(
+    data_root: Path, monkeypatch,
+) -> None:
+    import os
+    from backend.db import ViewStore
+    from tests.conftest import make_chat
+
+    monkeypatch.delenv("SP_NOW", raising=False)
+    ref = datetime.now().replace(microsecond=0)
+    w_start = (ref - timedelta(hours=4)).replace(minute=0, second=0)
+    w_end = w_start + timedelta(hours=5)
+
+    def write_chat(agent_id: str, tool: str, recs: list[dict[str, Any]], *, age_days: float | None = None) -> Path:
+        make_chat(data_root, "ALPHA", agent_id, [(w_start.isoformat(), "hi", "ok")])
+        ch = data_root / "projects" / "ALPHA" / "chats" / agent_id
+        meta_path = ch / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["tool"] = tool
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        uf = ch / usagelib.USAGE_FILE
+        uf.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        if age_days is not None:
+            old_ts = (ref - timedelta(days=age_days)).timestamp()
+            os.utime(uf, (old_ts, old_ts))
+        return uf
+
+    # Recent claude-code chat ($4) + legacy empty-tool chat ($4) -> $8 total in window.
+    cc_uf = write_chat("cc-live0001", "claude-code", [_rec(1, w_start + timedelta(minutes=5), id="cc1", new=1_000_000, ttl="")])
+    legacy_uf = write_chat("cc-legacy01", "", [_rec(1, w_start + timedelta(minutes=15), id="lg1", new=1_000_000, ttl="")])
+    codex_uf = write_chat("cx-skip0001", "codex", [_rec(1, w_start + timedelta(minutes=5), id="cx1", tool="codex", model="gpt-6.1-sol", new=2_000_000)])
+    oc_uf = write_chat("oc-skip0001", "opencode", [_rec(1, w_start + timedelta(minutes=5), id="oc1", tool="opencode", model="claude-opus-5-5", new=2_000_000)])
+    old_uf = write_chat("cc-old00001", "claude-code", [_rec(1, ref - timedelta(days=45), id="old1", new=1_000_000, ttl="")], age_days=40)
+
+    usage_dir = data_root / ".usage"
+    usage_dir.mkdir(exist_ok=True)
+    (usage_dir / "api-prices.jsonl").write_text(
+        json.dumps({"at": (w_start - timedelta(days=1)).isoformat(), "models": {"claude-opus-5-5": {"input": 4.0}}}) + "\n",
+        encoding="utf-8",
+    )
+    (usage_dir / usagelib.LIMITS_FILE).write_text(
+        "\n".join(json.dumps({**_reading(at, used, w_end), "tool": "claude-code"})
+                  for at, used in ((w_start, 10), (w_start + timedelta(minutes=30), 26))) + "\n",
+        encoding="utf-8",
+    )
+    store = ViewStore(data_root)
+    usagelib._usage.clear()
+    parsed_bytes: list[bytes] = []
+    real_parse = usagelib._parse_usage
+
+    def spy_parse(data: bytes, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        parsed_bytes.append(data)
+        return real_parse(data, *args, **kwargs)
+
+    monkeypatch.setattr(usagelib, "_parse_usage", spy_parse)
+    got = usageanalysis.compute_units(store)
+
+    # 16 pct points over $8 ($4 cc + $4 legacy) -> 2.0 pct/usd.
+    assert got["fallback"] == 2.0
+    assert [(m["model"], m["pct_per_usd"]) for m in got["models"]] == [("claude-opus-5-5", 2.0)]
+    joined = b"".join(parsed_bytes)
+    assert b'"cc1"' in joined and b'"lg1"' in joined
+    assert b'"cx1"' not in joined and b'"oc1"' not in joined and b'"old1"' not in joined
+    # Must match full un-filtered parse bit-for-bit.
+    book = usagelib.use_prices(data_root)
+    full_slots: dict[tuple[str, str], int] = {}
+    for uf in (cc_uf, legacy_uf, codex_uf, oc_uf, old_uf):
+        for k, v in real_parse(uf.read_bytes(), with_buckets=True, book=book)["slots"].items():
+            full_slots[k] = full_slots.get(k, 0) + v
+    assert got == usageanalysis.units(usageanalysis._series(data_root), full_slots, ref)
+
+    # When SP_NOW is set (mocked clock in tests), min_mtime filtering is disabled so old-mtime files still parse.
+    monkeypatch.setenv("SP_NOW", ref.isoformat())
+    usagelib._usage.clear()
+    parsed_bytes.clear()
+    assert usageanalysis.compute_units(store) == got
+    assert b'"old1"' in b"".join(parsed_bytes)
+
+
+def test_chat_slots_reuses_checkpoint_readonly_and_preserves_full_cache(tmp_path: Path, monkeypatch) -> None:
+    from backend import hookshared, usagecheckpoint
+
+    t0 = datetime(2026, 11, 9, 10, 0)
+    uf = tmp_path / usagelib.USAGE_FILE
+    # Build a >= MIN_CHECKPOINT_SIZE usage.jsonl with valid append lineage.
+    lines = []
+    n = 0
+    while sum(len(x) for x in lines) < usagecheckpoint.MIN_CHECKPOINT_SIZE + 8192:
+        n += 1
+        rec = _rec(n, t0 + timedelta(seconds=10 * n), id=f"m{n}", new=1_000, ttl="")
+        lines.append(json.dumps(rec) + "\n")
+    payload = "".join(lines).encode("utf-8")
+    uf.write_bytes(payload)
+    # Write a fresh file with NO checkpoint sidecar first (Case D: must stay read-only).
+    book = usagelib.use_prices(tmp_path)
+    usagelib._usage.clear()
+    no_cp_slots = usagelib.chat_slots(uf, book=book)
+    assert not usagecheckpoint.has_sidecar(uf, include_pending=True), "chat_slots must never create sidecars"
+    expected_initial = usagelib._parse_usage(payload, with_buckets=True, book=book)["slots"]
+    assert no_cp_slots == expected_initial
+
+    # Now let _hook_chat_usage build a real checkpoint sidecar on disk.
+    prev_lin = usagecheckpoint.before_append(uf, 0)
+    usagecheckpoint.after_append(uf, prev_lin, hookshared.replace_file)
+    usagelib._usage.clear()
+    usagelib._hook_chat_usage(uf, book)
+    idx_path = usagecheckpoint._index_path(uf)
+    lin_path = usagecheckpoint._lineage_path(uf)
+    assert idx_path.is_file() and lin_path.is_file()
+    idx_bytes_before = idx_path.read_bytes()
+    idx_mtime_before = idx_path.stat().st_mtime_ns
+
+    # Case A: exact checkpoint hit on cold cache -> parses 0 bytes, matches full parse, leaves sidecar untouched.
+    usagelib._usage.clear()
+    parsed_sizes: list[int] = []
+    real_parse = usagelib._parse_usage
+
+    def spy_parse(data: bytes, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        parsed_sizes.append(len(data))
+        return real_parse(data, *args, **kwargs)
+
+    monkeypatch.setattr(usagelib, "_parse_usage", spy_parse)
+    exact_slots = usagelib.chat_slots(uf, book=book)
+    assert exact_slots == expected_initial
+    assert parsed_sizes == [0], f"exact checkpoint hit should replay 0 bytes, saw {parsed_sizes}"
+    assert idx_path.read_bytes() == idx_bytes_before and idx_path.stat().st_mtime_ns == idx_mtime_before
+
+    # Case B: append 1 turn via lineage -> replays only the tiny tail, read-only (does not rewrite sidecar
+    # even when tail >= REFRESH_BYTES).
+    monkeypatch.setattr(usagecheckpoint, "REFRESH_BYTES", 1)
+    extra_rec = _rec(n + 1, t0 + timedelta(seconds=10 * (n + 1)), id=f"m{n + 1}", new=1_000_000, ttl="")
+    extra_line = (json.dumps(extra_rec) + "\n").encode("utf-8")
+    prev_lin = usagecheckpoint.before_append(uf, len(extra_line))
+    with uf.open("ab") as fh:
+        fh.write(extra_line)
+    usagecheckpoint.after_append(uf, prev_lin, hookshared.replace_file)
+    usagelib._usage.clear()
+    parsed_sizes.clear()
+    tail_slots = usagelib.chat_slots(uf, book=book)
+    expected_after = real_parse(uf.read_bytes(), with_buckets=True, book=book)["slots"]
+    assert tail_slots == expected_after
+    assert parsed_sizes == [len(extra_line)], f"expected tail-only parse of {len(extra_line)}B, saw {parsed_sizes}"
+    assert idx_path.read_bytes() == idx_bytes_before and idx_path.stat().st_mtime_ns == idx_mtime_before
+
+    # Case B2: late-correction duplicate turn id triggers Replay inside _parse_usage -> falls back cleanly read-only.
+    dup_rec = _rec(1, t0 + timedelta(seconds=10), id="m1", new=500_000, ttl="")
+    dup_line = (json.dumps(dup_rec) + "\n").encode("utf-8")
+    prev_lin = usagecheckpoint.before_append(uf, len(dup_line))
+    with uf.open("ab") as fh:
+        fh.write(dup_line)
+    usagecheckpoint.after_append(uf, prev_lin, hookshared.replace_file)
+    usagelib._usage.clear()
+    parsed_sizes.clear()
+    replay_slots = usagelib.chat_slots(uf, book=book)
+    expected_after = real_parse(uf.read_bytes(), with_buckets=True, book=book)["slots"]
+    assert replay_slots == expected_after
+    assert parsed_sizes == [len(extra_line) + len(dup_line), uf.stat().st_size]
+    assert idx_path.read_bytes() == idx_bytes_before and idx_path.stat().st_mtime_ns == idx_mtime_before
+
+    # Case C: corrupt checkpoint -> falls back cleanly to full parse without rewriting sidecar.
+    corrupt_bytes = b"not-a-valid-zlib-checkpoint"
+    idx_path.write_bytes(corrupt_bytes)
+    usagelib._usage.clear()
+    parsed_sizes.clear()
+    fallback_slots = usagelib.chat_slots(uf, book=book)
+    assert fallback_slots == expected_after
+    assert parsed_sizes == [uf.stat().st_size]
+    assert idx_path.read_bytes() == corrupt_bytes, "readonly fallback must not rewrite corrupt sidecar"
+
+    # Case E1: warm full (with_buckets=True) cache hit -> no re-parse and full entry preserved
+    # for chat_slots, chat_usage(with_buckets=False), and _hook_chat_usage.
+    usagelib._usage.clear()
+    full_entry = usagelib.chat_usage(uf, with_buckets=True, book=book)
+    assert full_entry["buckets"], "sanity check: full entry has buckets"
+    parsed_sizes.clear()
+    assert usagelib.chat_slots(uf, book=book) == expected_after
+    assert usagelib.chat_usage(uf, with_buckets=False, book=book) is full_entry
+    assert usagelib._hook_chat_usage(uf, book) is full_entry
+    assert parsed_sizes == [], "warm full cache should satisfy bucketless readers without parsing"
+    assert usagelib._usage[str(uf)][1] is full_entry and usagelib._usage[str(uf)][1]["buckets"]
+
+    # Case E2: race guard — concurrent full chat_usage arriving during chat_slots parse OR during
+    # project_readonly right before fallback (both same sig and newer price sig) is never overwritten.
+    real_project_readonly = usagecheckpoint.project_readonly
+    for newer_stamp in (book["stamp"], book["stamp"] + "-newer"):
+        usagelib._usage.clear()
+        injected = False
+
+        def parse_with_concurrent_full(data: bytes, *args: Any, _stamp: str = newer_stamp, **kwargs: Any) -> dict[str, Any]:
+            nonlocal injected
+            res = real_parse(data, *args, **kwargs)
+            if not injected:
+                injected = True
+                sig = (*usagelib._stat_sig(uf), _stamp)
+                usagelib._usage[str(uf)] = (sig, full_entry)
+            return res
+
+        monkeypatch.setattr(usagecheckpoint, "project_readonly", real_project_readonly)
+        monkeypatch.setattr(usagelib, "_parse_usage", parse_with_concurrent_full)
+        assert usagelib.chat_slots(uf, book=book) == expected_after
+        assert usagelib._usage[str(uf)][1] is full_entry, "chat_slots must not overwrite a concurrent full cache entry"
+
+        # Inject full_entry inside project_readonly right before fallback to chat_usage(with_buckets=False).
+        usagelib._usage.clear()
+        fallback_parses: list[int] = []
+
+        def spy_fallback_parse(data: bytes, *args: Any, _out: list[int] = fallback_parses, **kwargs: Any) -> dict[str, Any]:
+            _out.append(len(data))
+            return real_parse(data, *args, **kwargs)
+
+        def failing_readonly(*_args: Any, _stamp: str = newer_stamp, **_kwargs: Any) -> dict[str, Any]:
+            sig = (*usagelib._stat_sig(uf), _stamp)
+            usagelib._usage[str(uf)] = (sig, full_entry)
+            raise usagecheckpoint.Replay
+
+        monkeypatch.setattr(usagelib, "_parse_usage", spy_fallback_parse)
+        monkeypatch.setattr(usagecheckpoint, "project_readonly", failing_readonly)
+        assert usagelib.chat_slots(uf, book=book) == expected_after
+        assert usagelib._usage[str(uf)][1] is full_entry, "fallback must not overwrite a concurrent full cache entry"
+        if newer_stamp == book["stamp"]:
+            assert fallback_parses == [], "fallback with matching full entry should not re-parse"
+    monkeypatch.setattr(usagecheckpoint, "project_readonly", real_project_readonly)

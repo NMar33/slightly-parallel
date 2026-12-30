@@ -849,6 +849,26 @@ def _sweep() -> None:
                 _derived.pop(k, None)
 
 
+def _cache_usage(key: str, sig: tuple[Any, ...], parsed: dict[str, Any], *,
+                 hit: Any = None, with_buckets: bool = True) -> None:
+    """Keep a parsed usage file in ``_usage``. A bucketless entry never
+    overwrites a concurrent cache update or a current full entry."""
+    parsed["sig"] = sig
+    with _lock:
+        if with_buckets:
+            _usage[key] = (sig, parsed)
+        else:
+            cur = _usage.get(key)
+            current_full = (
+                cur is not None
+                and len(cur[0]) == len(sig) - 1
+                and (cur[0][:-1] == sig[:-2] or cur[0][:2] > sig[:2])
+            )
+            if cur is None or (cur is hit and not current_full):
+                _usage[key] = (sig, parsed)
+    _sweep()
+
+
 def chat_usage(path: Path, *, with_buckets: bool = True,
                book: dict[str, Any] | None = None) -> dict[str, Any]:
     """A chat's usage file, summed (see _parse_usage); the empty shape when
@@ -860,17 +880,16 @@ def chat_usage(path: Path, *, with_buckets: bool = True,
     path = Path(path)
     key = str(path)
     try:
-        sig = _stat_sig(path)
-        if sig is None:
+        stamp = _stat_sig(path)
+        if stamp is None:
             with _lock:
                 _usage.pop(key, None)
             return _EMPTY_USAGE
-        sig = (*sig, book["stamp"])
-        if not with_buckets:
-            sig = (*sig, "hook")
+        sig_full = (*stamp, book["stamp"])
+        sig = sig_full if with_buckets else (*sig_full, "hook")
         with _lock:
             hit = _usage.get(key)
-        if hit is not None and hit[0] == sig:
+        if hit is not None and (hit[0] == sig or (not with_buckets and hit[0] == sig_full)):
             return hit[1]
         try:
             data = path.read_bytes()
@@ -883,10 +902,7 @@ def chat_usage(path: Path, *, with_buckets: bool = True,
             _usage.pop(key, None)
         return {**_EMPTY_USAGE, "unreadable": True}
     parsed = _parse_usage(data, with_buckets=with_buckets, book=book)
-    parsed["sig"] = sig
-    with _lock:
-        _usage[key] = (sig, parsed)
-    _sweep()
+    _cache_usage(key, sig, parsed, hit=hit, with_buckets=with_buckets)
     return parsed
 
 
@@ -925,26 +941,69 @@ def _drop_obsolete_checkpoint(path: Path, *, missing: bool) -> None:
             pass
 
 
+def chat_slots(
+    path: Path, *, book: dict[str, Any] | None = None, min_mtime: float | None = None,
+) -> dict[tuple[str, str], int]:
+    """A chat's ten-minute Claude Code dollar slots, read-only.
+
+    Reuses any warm entry in ``_usage`` (either full ``with_buckets=True`` or
+    bucketless ``hook``). On a miss for a large file, reads an existing
+    ``usagecheckpoint`` sidecar read-only without acquiring locks or writing
+    sidecars; otherwise delegates to ``chat_usage(..., with_buckets=False)``.
+    """
+    book = _book if book is None else book
+    path = Path(path)
+    key = str(path)
+    try:
+        stamp = _stat_sig(path)
+    except Unreadable:
+        with _lock:
+            _usage.pop(key, None)
+        return {}
+    if stamp is None:
+        with _lock:
+            _usage.pop(key, None)
+        return {}
+    if min_mtime is not None and stamp[0] < min_mtime * 1_000_000_000:
+        return {}
+    sig_full = (*stamp, book["stamp"])
+    sig_hook = (*stamp, book["stamp"], "hook")
+    with _lock:
+        hit = _usage.get(key)
+    if hit is not None and (hit[0] == sig_full or hit[0] == sig_hook):
+        return hit[1].get("slots") or {}
+    if stamp[1] >= usagecheckpoint.MIN_CHECKPOINT_SIZE:
+        try:
+            prices = hashlib.sha256(book["stamp"].encode()).hexdigest()
+            state = usagecheckpoint.project_readonly(
+                path, prices, lambda s, b: _resume_usage(s, b, book),
+            )
+            parsed = state["usage"]
+            _cache_usage(key, sig_hook, parsed, hit=hit, with_buckets=False)
+            return parsed.get("slots") or {}
+        except (OSError, Unreadable, usagecheckpoint.Replay):
+            pass
+    return chat_usage(path, with_buckets=False, book=book).get("slots") or {}
+
+
 def _hook_chat_usage(path: Path, book: dict[str, Any]) -> dict[str, Any]:
     try:
         stamp = _stat_sig(path)
         if stamp is None or stamp[1] < usagecheckpoint.MIN_CHECKPOINT_SIZE:
             _drop_obsolete_checkpoint(path, missing=stamp is None)
             return chat_usage(path, with_buckets=False, book=book)
-        sig = (*stamp, book["stamp"], "hook")
+        sig_full = (*stamp, book["stamp"])
+        sig = (*sig_full, "hook")
         key = str(path)
         with _lock:
             hit = _usage.get(key)
-        if hit is not None and hit[0] == sig:
+        if hit is not None and (hit[0] == sig or hit[0] == sig_full):
             return hit[1]
         prices = hashlib.sha256(book["stamp"].encode()).hexdigest()
         state = usagecheckpoint.project(path, prices, lambda s, b: _resume_usage(s, b, book),
                                         _save_usage, _checkpoint_lock, hookshared.replace_file)
         parsed = state["usage"]
-        parsed["sig"] = sig
-        with _lock:
-            _usage[key] = (sig, parsed)
-        _sweep()
+        _cache_usage(key, sig, parsed, hit=hit, with_buckets=False)
         return parsed
     except (OSError, Unreadable, usagecheckpoint.Replay):
         return chat_usage(path, with_buckets=False, book=book)

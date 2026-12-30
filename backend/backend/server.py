@@ -858,6 +858,9 @@ async def _resurface_loop(app: FastAPI, stop: asyncio.Event) -> None:
 
 
 USAGE_UNITS_INTERVAL_SECONDS = 5 * 60
+#: Delay the first calibration pass past the startup storm when a non-empty
+#: units.json from the previous server life is already on disk.
+USAGE_UNITS_STARTUP_DELAY_SECONDS = 3 * 60
 
 
 async def _usage_units_loop(app: FastAPI, stop: asyncio.Event) -> None:
@@ -884,6 +887,25 @@ async def _usage_units_loop(app: FastAPI, stop: asyncio.Event) -> None:
             usagewarn.write_units(active_root, computed)
 
         _run_background_write(app, write_if_current, expected_root=root)
+
+    def has_existing_units() -> bool:
+        try:
+            initial_root = app.state.store.data_root
+            if initial_root.resolve() == FIXTURES.resolve():
+                return False
+            existing = usagewarn.read_units(initial_root)
+            return existing is not None and (bool(existing.get("models")) or existing.get("fallback") is not None)
+        except OSError:
+            return False
+
+    if has_existing_units():
+        delay = min(USAGE_UNITS_STARTUP_DELAY_SECONDS, USAGE_UNITS_INTERVAL_SECONDS)
+        if delay > 0:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=delay)
+                return
+            except TimeoutError:
+                pass
 
     while not stop.is_set():
         try:

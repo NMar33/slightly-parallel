@@ -463,3 +463,111 @@ def test_codex_and_opencode_answer_that_warnings_are_claude_codes(root: Path, to
         assert ("Usage warnings are shown in Claude Code only. "
                 f"{name} does not show them, so this command changes nothing in this chat.") in out
         assert "Usage warnings are on" not in out and "Usage warnings are off" not in out
+
+
+@pytest.mark.parametrize("existing_payload", [
+    {"models": [{"model": MODEL, "pct_per_usd": 1.25}], "fallback": 1.25, "days": 30},
+    {"models": [{"model": MODEL, "pct_per_usd": 1.25}], "fallback": None, "days": 30},
+    {"models": [], "fallback": 1.25, "days": 30},
+])
+def test_usage_units_loop_defers_startup_when_nonempty_calibration_exists(
+    data_root: Path, monkeypatch, existing_payload: dict,
+) -> None:
+    import asyncio
+    import threading
+    import time
+    from types import SimpleNamespace
+    from typing import Any
+    from backend import usageanalysis
+
+    assert usagewarn.write_units(data_root, existing_payload)
+    calls: list[float] = []
+    monkeypatch.setattr(usageanalysis, "compute_units", lambda _store: (calls.append(time.monotonic()), existing_payload)[1])
+    app: Any = SimpleNamespace(
+        state=SimpleNamespace(
+            store=SimpleNamespace(data_root=data_root),
+            data_root_swap_lock=threading.Lock(),
+            restore_epoch=0,
+            run_background_write=lambda fn, expected_root=None: fn(data_root),
+        )
+    )
+
+    # Large delay: stopping during the delay exits cleanly without calling compute_units.
+    monkeypatch.setattr(server, "USAGE_UNITS_STARTUP_DELAY_SECONDS", 60.0)
+    monkeypatch.setattr(server, "USAGE_UNITS_INTERVAL_SECONDS", 60.0)
+
+    async def stop_during_delay() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(server._usage_units_loop(app, stop))
+        await asyncio.sleep(0.05)
+        assert calls == [], "must not compute during startup delay when calibration already exists"
+        stop.set()
+        await task
+
+    asyncio.run(stop_during_delay())
+    assert calls == []
+
+    # Short delay: compute_units runs only after the delay elapses.
+    monkeypatch.setattr(server, "USAGE_UNITS_STARTUP_DELAY_SECONDS", 0.12)
+    monkeypatch.setattr(server, "USAGE_UNITS_INTERVAL_SECONDS", 10.0)
+    started = time.monotonic()
+
+    async def run_after_delay() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(server._usage_units_loop(app, stop))
+        for _ in range(300):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        stop.set()
+        await task
+
+    asyncio.run(run_after_delay())
+    assert len(calls) == 1 and calls[0] - started >= 0.10
+
+
+@pytest.mark.parametrize("state", ["missing", "empty_object", "empty_rates", "corrupt"])
+def test_usage_units_loop_runs_immediately_when_calibration_missing_empty_or_corrupt(
+    data_root: Path, monkeypatch, state: str,
+) -> None:
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    from typing import Any
+    from backend import usageanalysis
+
+    path = usagewarn.units_path(data_root)
+    if state != "missing":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "empty_object": "{}\n",
+            "empty_rates": json.dumps({"models": {}, "fallback": None, "days": 30}) + "\n",
+            "corrupt": "not-json\n",
+        }[state]
+        path.write_text(payload, encoding="utf-8")
+
+    monkeypatch.setattr(server, "USAGE_UNITS_STARTUP_DELAY_SECONDS", 60.0)
+    monkeypatch.setattr(server, "USAGE_UNITS_INTERVAL_SECONDS", 60.0)
+    calls: list[int] = []
+    monkeypatch.setattr(usageanalysis, "compute_units", lambda _store: (calls.append(1), {"models": [], "fallback": None, "days": 30})[1])
+    app: Any = SimpleNamespace(
+        state=SimpleNamespace(
+            store=SimpleNamespace(data_root=data_root),
+            data_root_swap_lock=threading.Lock(),
+            restore_epoch=0,
+            run_background_write=lambda fn, expected_root=None: fn(data_root),
+        )
+    )
+
+    async def once() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(server._usage_units_loop(app, stop))
+        for _ in range(200):
+            if calls:
+                break
+            await asyncio.sleep(0.01)
+        stop.set()
+        await task
+
+    asyncio.run(once())
+    assert calls == [1], f"expected immediate calibration for state={state}"

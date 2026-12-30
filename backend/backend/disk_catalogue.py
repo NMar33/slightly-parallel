@@ -197,31 +197,64 @@ def catch_up(store: Any) -> bool:
 
 
 _CODE: str | None = None
+_CATALOGUE_CODE: str | None = None
+
+#: Every Python source file of this package that builds or serialises the
+#: catalogue tables (ViewStore SQL/CSVs, session/tag derivation, turn times,
+#: quote spans, skill uses, TaskAppend, and DiskCatalogue itself). Held in sync
+#: with the imports and runtime calls by test_disk_catalogue.py.
+CATALOGUE_SOURCES: tuple[str, ...] = tuple(sorted((
+    # Catalogue persistence and DuckDB table builders
+    "disk_catalogue.py", "db.py", "entities.py", "csvio.py", "chatstore.py", "membership_fold.py",
+    # Chat transcript parsing, turn timing, quotes, tags and skill uses
+    "sessions.py", "turntimes.py", "spquotes.py", "task_refs.py", "pingstate.py",
+    "hookshared.py", "msgledger.py", "skilllib.py",
+)))
+
+
+def _sources_fingerprint(package: Path, files: Any) -> str:
+    """Hash of the given Python sources under ``package`` (names and bytes).
+    An unreadable or missing file marks its name in the hash; where no source
+    can be read (a frozen build), the release's version stands in."""
+    h = hashlib.sha256()
+    read = 0
+    for f in sorted(files):
+        rel = f.relative_to(package).as_posix().encode("utf-8")
+        try:
+            data = f.read_bytes()
+        except OSError:
+            h.update(rel + b"\0missing\0")
+            continue
+        read += 1
+        h.update(rel + b"\0")
+        h.update(hashlib.sha256(data).digest())
+    if not read:
+        from . import __version__
+        h = hashlib.sha256(f"release {__version__}".encode())
+    return h.hexdigest()[:24]
 
 
 def code_fingerprint() -> str:
-    """The code that builds the tables: a hash of this package's Python
-    sources (names and bytes), read once. A version written by other code —
-    any update that touched a view's SQL, a column, the session parse or the
-    clustering — is not loaded, with no number to bump by hand. Where the
-    sources are not files (a frozen build), the release's version stands in."""
+    """The whole package's code: a hash of this package's Python sources
+    (names and bytes), read once (used by snapshots.code_version())."""
     global _CODE
     if _CODE is None:
         package = Path(__file__).resolve().parent
-        h = hashlib.sha256()
-        files = sorted(package.rglob("*.py"))
-        for f in files:
-            try:
-                data = f.read_bytes()
-            except OSError:
-                continue
-            h.update(f.relative_to(package).as_posix().encode("utf-8") + b"\0")
-            h.update(hashlib.sha256(data).digest())
-        if not files:
-            from . import __version__
-            h.update(f"release {__version__}".encode())
-        _CODE = h.hexdigest()[:24]
+        _CODE = _sources_fingerprint(package, package.rglob("*.py"))
     return _CODE
+
+
+def catalogue_fingerprint() -> str:
+    """The code that builds the catalogue tables: a hash of CATALOGUE_SOURCES
+    (names and bytes), read once. An update that touches a view's SQL, a
+    column, the session parse, clustering or DiskCatalogue itself moves this
+    hash and triggers a rebuild, while edits to unrelated modules keep the
+    on-disk catalogue usable."""
+    global _CATALOGUE_CODE
+    if _CATALOGUE_CODE is None:
+        package = Path(__file__).resolve().parent
+        _CATALOGUE_CODE = _sources_fingerprint(package, (package / rel for rel in CATALOGUE_SOURCES))
+    return _CATALOGUE_CODE
 
 
 def _sig_hash(sig: Any) -> str:
@@ -359,6 +392,10 @@ class DiskCatalogue:
             have = _versions(self.base)
             previous = pointed(store.data_root)
             prev_manifest = self._manifest(previous) if previous is not None else None
+            if previous is not None and prev_manifest is not None and _usable(prev_manifest, self.base / _name(previous)):
+                # Never hard-link Parquet files written by other builder code,
+                # another schema/DuckDB version or a damaged version.
+                prev_manifest = None
             number = max([*have, previous or 0]) + 1
             tmp = self.base / f"{_name(number)}.tmp"
             if tmp.exists():
@@ -367,7 +404,7 @@ class DiskCatalogue:
             manifest: dict[str, Any] = {
                 "format": FORMAT, "schema": SCHEMA, "version": number,
                 "made": time.strftime("%Y-%m-%dT%H:%M:%S"), "duckdb": duckdb.__version__,
-                "code": code_fingerprint(),
+                "code": catalogue_fingerprint(),
                 "revision": published.revision, "stamps": dict(published.stamps),
                 "errors": list(published.errors),
                 # Each chat file behind the chat tables: a start re-parses
@@ -458,7 +495,7 @@ def _usable(manifest: Any, version: Path) -> str:
         return f"schema {manifest.get('schema')}, this code reads {SCHEMA}"
     if str(manifest.get("duckdb", "")).split(".")[:1] != duckdb.__version__.split(".")[:1]:
         return f"written by DuckDB {manifest.get('duckdb')}"
-    if manifest.get("code") != code_fingerprint():
+    if manifest.get("code") != catalogue_fingerprint():
         return "written by other code (another version of the server)"
     tables, sizes, sigs = (manifest.get(k) for k in ("tables", "sizes", "sigs"))
     if not (isinstance(tables, dict) and isinstance(sizes, dict) and isinstance(sigs, dict)) or not tables:

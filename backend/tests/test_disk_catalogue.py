@@ -381,10 +381,16 @@ def test_searches_after_splicing_three_chats_match_a_full_build(store, writer, d
 
 def test_a_version_written_by_other_code_is_not_loaded(store, writer, data_root: Path, monkeypatch) -> None:
     """Same files, an updated server: its tables may have other columns or
-    meanings, so it builds."""
-    writer.write()
+    meanings, so it builds — only when the catalogue builders changed, not
+    when an unrelated module of the package did."""
+    number = writer.write()
+    manifest = json.loads((dc.folder(data_root) / f"v{number:06d}" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["code"] == dc.catalogue_fingerprint()
+    assert manifest["code"] != dc.code_fingerprint()
     assert dc.load(_fresh(data_root)), "the same code loads it"
-    monkeypatch.setattr(dc, "_CODE", "another release")
+    monkeypatch.setattr(dc, "_CODE", "another unrelated release")
+    assert dc.load(_fresh(data_root)), "an unrelated package change still loads the catalogue"
+    monkeypatch.setattr(dc, "_CATALOGUE_CODE", "another builder release")
     loaded = _fresh(data_root)
     assert not dc.load(loaded)
     assert loaded._published.revision == 0
@@ -402,6 +408,454 @@ def test_the_code_fingerprint_follows_the_sources(monkeypatch, tmp_path: Path) -
     (fake / "disk_catalogue.py").write_text("x = 2\n", encoding="utf-8")
     monkeypatch.setattr(dc, "_CODE", None)
     assert dc.code_fingerprint() not in (one, first)
+
+
+def test_the_catalogue_fingerprint_follows_only_the_builders(monkeypatch, tmp_path: Path) -> None:
+    """Unrelated backend edits move snapshots.code_version() (the full-package
+    fingerprint) without invalidating the disk catalogue; every builder file
+    moves the catalogue fingerprint, and a frozen build with no .py files falls
+    back to the release version."""
+    from backend import snapshots
+
+    real_cat = dc.catalogue_fingerprint()
+    assert real_cat == dc.catalogue_fingerprint(), "read once, stable"
+    assert len(real_cat) == 24 and real_cat != dc.code_fingerprint()
+
+    fake = tmp_path / "backend"
+    fake.mkdir()
+    (fake / "routers").mkdir()
+    (fake / "agentops").mkdir()
+    for rel in dc.CATALOGUE_SOURCES:
+        target = fake / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"# {rel} v1\n", encoding="utf-8")
+    unrelated = [fake / "ultramarts.py", fake / "routers" / "settings_api.py", fake / "agentops" / "pool.py"]
+    for p in unrelated:
+        p.write_text("v = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(dc, "__file__", str(fake / "disk_catalogue.py"))
+
+    def fresh_fingerprints() -> tuple[str, str, str]:
+        monkeypatch.setattr(dc, "_CODE", None)
+        monkeypatch.setattr(dc, "_CATALOGUE_CODE", None)
+        return dc.code_fingerprint(), snapshots.code_version(), dc.catalogue_fingerprint()
+
+    base_code, base_ver, base_cat = fresh_fingerprints()
+    assert base_cat not in (base_code, real_cat)
+
+    # Editing unrelated files moves code_fingerprint() and snapshots.code_version(),
+    # leaving catalogue_fingerprint() unchanged.
+    for idx, p in enumerate(unrelated, 2):
+        p.write_text(f"v = {idx}\n", encoding="utf-8")
+        new_code, new_ver, new_cat = fresh_fingerprints()
+        assert new_code != base_code and new_ver != base_ver, p.name
+        assert new_cat == base_cat, f"unrelated edit to {p.name} moved catalogue_fingerprint"
+        base_code, base_ver = new_code, new_ver
+
+    # Editing each builder source moves catalogue_fingerprint().
+    for rel in dc.CATALOGUE_SOURCES:
+        target = fake / rel
+        original = target.read_text(encoding="utf-8")
+        target.write_text(original + "# changed\n", encoding="utf-8")
+        _, _, changed_cat = fresh_fingerprints()
+        assert changed_cat != base_cat, f"editing {rel} did not move catalogue_fingerprint"
+        target.write_text(original, encoding="utf-8")
+        assert fresh_fingerprints()[2] == base_cat
+
+    # A missing builder file (while others exist) changes the fingerprint instead of matching.
+    empty = tmp_path / "partial"
+    empty.mkdir()
+    for rel in dc.CATALOGUE_SOURCES[1:]:
+        target = empty / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"# {rel} v1\n", encoding="utf-8")
+    monkeypatch.setattr(dc, "__file__", str(empty / "disk_catalogue.py"))
+    assert fresh_fingerprints()[2] != base_cat
+
+    # Frozen build (no .py files on disk): falls back to release __version__, same as code_fingerprint().
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
+    monkeypatch.setattr(dc, "__file__", str(frozen / "disk_catalogue.py"))
+    frozen_code, _, frozen_cat = fresh_fingerprints()
+    assert frozen_cat == frozen_code and len(frozen_cat) == 24 and frozen_cat != base_cat
+
+
+def test_a_version_written_after_a_code_change_does_not_link_stale_tables(
+    store, writer, data_root: Path, monkeypatch,
+) -> None:
+    """After a builder code upgrade, the rebuilt catalogue must not hard-link
+    Parquet files from the previous version written under the old code hash,
+    even though the source CSV/chat signatures did not move."""
+    monkeypatch.setattr(dc, "_CATALOGUE_CODE", "111111111111111111111111")
+    first_n = writer.write()
+    assert first_n == 1
+    first = dc.folder(data_root) / "v000001"
+    # Simulate an upgraded builder producing a different row in sessions while
+    # source file signatures (_sigs) are unchanged.
+    store._con.execute("UPDATE sessions SET l1 = 'upgraded builder output'")
+    monkeypatch.setattr(dc, "_CATALOGUE_CODE", "222222222222222222222222")
+    second_n = writer.write()
+    assert second_n == 2
+    second = dc.folder(data_root) / "v000002"
+    manifest = json.loads((second / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["code"] == "222222222222222222222222"
+    for name in manifest["tables"]:
+        assert (first / f"{name}.parquet").stat().st_ino != (second / f"{name}.parquet").stat().st_ino, (
+            f"{name}.parquet was hard-linked across a builder code change"
+        )
+    loaded = _fresh(data_root)
+    assert dc.load(loaded)
+    assert {r["l1"] for r in loaded.query("SELECT l1 FROM sessions")} == {"upgraded builder output"}
+
+
+def test_catalogue_sources_cover_every_builder_import_ast() -> None:
+    """Every local import of the catalogue builder modules is either in
+    CATALOGUE_SOURCES or explicitly classified as non-builder infrastructure,
+    and narrow-symbol dependencies (msgledger._MARKER_PATTERN, skilllib.read_uses)
+    stay self-contained without pulling in unrelated subsystems."""
+    import ast
+
+    pkg = Path(dc.__file__).resolve().parent
+    sources = dc.CATALOGUE_SOURCES
+    assert tuple(sorted(set(sources))) == sources, "CATALOGUE_SOURCES must be sorted and unique"
+    for rel in sources:
+        assert (pkg / rel).is_file(), f"missing builder source {rel}"
+
+    builder_mods = {rel.removesuffix(".py").replace("/", ".") for rel in sources}
+    narrow_mods = {"msgledger", "skilllib"}
+    assert {"disk_catalogue", "db", *narrow_mods} <= builder_mods
+    core_mods = builder_mods - narrow_mods
+
+    # Non-builder imports explicitly audited not to affect Parquet table contents.
+    # Checked as actual <= allowed so removing an unused import never breaks the test.
+    allowed_non_builders: set[tuple[str, str, str]] = {
+        ("chatstore", "set_name", "file_safety"),
+        ("csvio", "<module>", "file_safety"),
+        ("db", "<module>", "data_root"),
+        ("db", "<module>", "file_safety"),
+        ("db", "<module>", "memberships"),
+        ("db", "<module>", "request_profile"),
+        ("db", "<module>", "ultralog"),
+        ("db", "<module>", "worklocks"),
+        ("db", "ViewStore.__init__", "storage_sync"),
+        ("db", "ViewStore._chats_signature", "app_settings"),
+        ("db", "ViewStore._derive", "app_settings"),
+        ("disk_catalogue", "<module>", "config"),
+        ("disk_catalogue", "<module>", "file_safety"),
+        ("disk_catalogue", "<module>", "request_profile"),
+        ("disk_catalogue", "<module>", "ultralog"),
+        ("hookshared", "_usage_checkpoint", "usagecheckpoint"),
+        ("sessions", "<module>", "file_safety"),
+        ("sessions", "turns_with_usage", "usagelib"),
+        ("sessions", "turns_with_work", "gitwork"),
+        ("sessions", "usage_signature", "usagelib"),
+        ("sessions", "with_session_ids", "app_settings"),
+        ("turntimes", "_backfill_chat", "file_safety"),
+        ("turntimes", "backfill", "file_safety"),
+    }
+
+    def mod_exists(name: str) -> bool:
+        rel_path = name.replace(".", "/")
+        return (pkg / f"{rel_path}.py").is_file() or (pkg / rel_path / "__init__.py").is_file()
+
+    def local_imports(mod_name: str) -> list[tuple[str, str, list[str]]]:
+        tree = ast.parse((pkg / (mod_name.replace(".", "/") + ".py")).read_text(encoding="utf-8"))
+        found: list[tuple[str, str, list[str]]] = []
+
+        def walk(node: ast.AST, scope: str = "<module>") -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                ns = f"{scope}.{node.name}" if scope != "<module>" else node.name
+                for ch in ast.iter_child_nodes(node):
+                    walk(ch, ns)
+                return
+            if isinstance(node, ast.ImportFrom):
+                if node.level >= 1:
+                    base = mod_name.split(".")[:-node.level]
+                    if node.module:
+                        target = ".".join(base + node.module.split("."))
+                        if (pkg / (target.replace(".", "/") + ".py")).is_file():
+                            found.append((scope, target, [a.name for a in node.names]))
+                        elif (pkg / target.replace(".", "/")).is_dir():
+                            matched_sub = False
+                            for a in node.names:
+                                sub = f"{target}.{a.name}"
+                                if mod_exists(sub):
+                                    found.append((scope, sub, ["*"]))
+                                    matched_sub = True
+                            if not matched_sub and mod_exists(target):
+                                found.append((scope, target, [a.name for a in node.names]))
+                    else:
+                        for a in node.names:
+                            target = ".".join(base + [a.name])
+                            if mod_exists(target):
+                                found.append((scope, target, [a.asname or "*"]))
+                elif node.module == "backend":
+                    for a in node.names:
+                        if mod_exists(a.name):
+                            found.append((scope, a.name, [a.asname or "*"]))
+                elif node.module and node.module.startswith("backend."):
+                    target = node.module.removeprefix("backend.")
+                    if mod_exists(target):
+                        found.append((scope, target, [a.name for a in node.names]))
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name.startswith("backend."):
+                        target = a.name.removeprefix("backend.")
+                        if mod_exists(target):
+                            found.append((scope, target, [a.asname or "*"]))
+            elif isinstance(node, ast.Call):
+                callee = (node.func.id if isinstance(node.func, ast.Name)
+                          else node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                if (callee == "load_beside" and node.args and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)):
+                    found.append((scope, node.args[0].value, ["*"]))
+                elif (callee == "import_module" and node.args and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)):
+                    raw = node.args[0].value
+                    target = raw.lstrip(".") if raw.startswith(".") else raw.removeprefix("backend.") if raw.startswith("backend.") else ""
+                    if target and mod_exists(target):
+                        found.append((scope, target, ["*"]))
+            for ch in ast.iter_child_nodes(node):
+                walk(ch, scope)
+
+        walk(tree)
+        return found
+
+    unexpected: list[tuple[str, str, str]] = []
+    narrow_callers: dict[str, list[tuple[str, str, list[str]]]] = {m: [] for m in narrow_mods}
+    for mod in sorted(core_mods):
+        for scope, target, names in local_imports(mod):
+            if target in narrow_mods:
+                narrow_callers[target].append((mod, scope, names))
+            elif target not in builder_mods and (mod, scope, target) not in allowed_non_builders:
+                unexpected.append((mod, scope, target))
+    assert not unexpected, (
+        "New local import(s) in catalogue builder modules — add to CATALOGUE_SOURCES "
+        f"or classify as non-builder: {unexpected}"
+    )
+
+    # Narrow-symbol check 1: only sessions.py uses msgledger (unaliased), and only msgledger._MARKER_PATTERN.
+    assert narrow_callers["msgledger"] == [("sessions", "<module>", ["*"])]
+    sessions_tree = ast.parse((pkg / "sessions.py").read_text(encoding="utf-8"))
+    msgledger_attrs = {
+        node.attr for node in ast.walk(sessions_tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "msgledger"
+    }
+    assert msgledger_attrs == {"_MARKER_PATTERN"}
+    ml_tree = ast.parse((pkg / "msgledger.py").read_text(encoding="utf-8"))
+    ml_assigns: dict[str, ast.AST] = {}
+    for stmt in ml_tree.body:
+        if isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    ml_assigns[t.id] = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            ml_assigns[stmt.target.id] = stmt.value
+    assert "_MARKER_PATTERN" in ml_assigns
+    seen_ml: set[str] = set()
+    queue_ml = ["_MARKER_PATTERN"]
+    while queue_ml:
+        sym = queue_ml.pop()
+        if sym in seen_ml:
+            continue
+        seen_ml.add(sym)
+        expr = ml_assigns[sym]
+        for sub in ast.walk(expr):
+            assert not isinstance(sub, (ast.Call, ast.Attribute)), (
+                f"msgledger.{sym} must stay a pure constant, found {ast.dump(sub)}"
+            )
+            if isinstance(sub, ast.Name):
+                assert sub.id in ml_assigns, f"msgledger.{sym} references non-local name {sub.id}"
+                queue_ml.append(sub.id)
+
+    # Narrow-symbol check 2: only db.py imports skilllib, and only read_uses; read_uses stays self-contained.
+    assert narrow_callers["skilllib"] == [("db", "ViewStore._derive", ["read_uses"])]
+    sk_tree = ast.parse((pkg / "skilllib.py").read_text(encoding="utf-8"))
+    sk_defs: dict[str, ast.AST] = {}
+    sk_imported_local: dict[str, str] = {}
+    for stmt in sk_tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            sk_defs[stmt.name] = stmt
+        elif isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    sk_defs[t.id] = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            sk_defs[stmt.target.id] = stmt.value
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.level >= 1:
+                for a in stmt.names:
+                    bound = a.asname or a.name
+                    target = stmt.module or a.name
+                    if mod_exists(target):
+                        sk_imported_local[bound] = target
+            elif stmt.module == "backend":
+                for a in stmt.names:
+                    if mod_exists(a.name):
+                        sk_imported_local[a.asname or a.name] = a.name
+            elif stmt.module and stmt.module.startswith("backend."):
+                target = stmt.module.removeprefix("backend.")
+                if mod_exists(target):
+                    for a in stmt.names:
+                        sk_imported_local[a.asname or a.name] = target
+        elif isinstance(stmt, ast.Import):
+            for a in stmt.names:
+                if a.name.startswith("backend."):
+                    target = a.name.removeprefix("backend.")
+                    if mod_exists(target):
+                        sk_imported_local[a.asname or a.name.split(".")[0]] = target
+    assert "read_uses" in sk_defs
+    sk_allowed_mods = builder_mods | {"file_safety"}
+    seen_sk: set[str] = set()
+    queue_sk = ["read_uses"]
+    while queue_sk:
+        sym = queue_sk.pop()
+        if sym in seen_sk:
+            continue
+        seen_sk.add(sym)
+        node = sk_defs[sym]
+        local_bound: set[str] = set()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                local_bound.add(arg.arg)
+            if node.args.vararg:
+                local_bound.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                local_bound.add(node.args.kwarg.arg)
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    local_bound.add(sub.id)
+                elif isinstance(sub, ast.ExceptHandler) and sub.name:
+                    local_bound.add(sub.name)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.ImportFrom):
+                if sub.level >= 1:
+                    targets = [sub.module] if sub.module else [a.name for a in sub.names]
+                elif sub.module == "backend":
+                    targets = [a.name for a in sub.names]
+                elif sub.module and sub.module.startswith("backend."):
+                    targets = [sub.module.removeprefix("backend.")]
+                else:
+                    targets = []
+                for target in targets:
+                    if target and mod_exists(target):
+                        assert target in sk_allowed_mods, f"skilllib.{sym} imports {target}"
+            elif isinstance(sub, ast.Import):
+                for a in sub.names:
+                    if a.name.startswith("backend."):
+                        target = a.name.removeprefix("backend.")
+                        if mod_exists(target):
+                            assert target in sk_allowed_mods, f"skilllib.{sym} imports {target}"
+            elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in local_bound:
+                if sub.id in sk_imported_local:
+                    assert sk_imported_local[sub.id] in sk_allowed_mods, (
+                        f"skilllib.{sym} uses {sub.id} from {sk_imported_local[sub.id]}"
+                    )
+                elif sub.id in sk_defs and sub.id not in seen_sk:
+                    queue_sk.append(sub.id)
+
+
+def test_catalogue_sources_cover_every_module_called_during_build(data_root: Path) -> None:
+    """Dynamic safety net: trace a full ViewStore build, TaskAppend fast path,
+    DiskCatalogue write, disk load and splice_chats; every executed backend
+    module must be in CATALOGUE_SOURCES or the small runtime infra set."""
+    from backend import app_settings, csvio, db, entities, sessions, skilllib, spquotes, storage_sync, turntimes  # noqa: F401
+
+    pkg = Path(dc.__file__).resolve().parent
+    turn1 = (
+        "#important #prompt #vision #done tk_12345678 #now #think tk_12345678 #easy tk_12345678 "
+        "please run the full store series on the candidate branch tonight"
+    )
+    turn2 = "please run the full store series on the candidate branch tonight again"
+    make_chat(data_root, "ALPHA", "cc-00000001", [
+        ("2026-11-01T09:00:00", turn1, "answer tk_12345678"),
+        ("2026-11-01T09:05:00", turn2, "answer 2"),
+    ])
+    ch = data_root / "projects" / "ALPHA" / "chats" / "cc-00000001"
+    (ch / "skills.jsonl").write_text('{"skill":"foo","at":"2026-11-01T09:00:00","turn":1}\n', encoding="utf-8")
+    (ch / "turns.jsonl").write_text(
+        '{"turn":1,"start":"2026-11-01T09:00:00","end":"2026-11-01T09:01:00","active_sec":60}\n', encoding="utf-8")
+    (ch / "work.jsonl").write_text('{"turn":2,"at":"2026-11-01T09:06:00"}\n', encoding="utf-8")
+    spquotes.append_quote_spans(
+        ch, turn=1, text=turn1,
+        spans=[spquotes.QuoteSpan(0, 10, "ALPHA", "cc-00000001", 1, "agent", 2, 10)],
+    )
+    ent = entities.ENTITIES["task"]
+    tasks_csv = data_root / ent.csv
+    row1 = {c: "" for c in ent.columns}
+    row1.update(id="tk_12345678", project="ALPHA", title="First", status="todo")
+    csvio.append_row(tasks_csv, ent.columns, row1)
+    (data_root / "projects" / "ALPHA" / "goals.csv").write_text(
+        "id,goal_text,parent_goal_id,status,retro_notes\ng_1,test,,active,hit\n", encoding="utf-8")
+    (data_root / "scans.csv").write_text(
+        "id,created_date,created_time,project,agent_id,l1,files_n,lines_add,lines_del,decisions_n,scope,md_ref\n"
+        "sp_1,2611-01,09:00,ALPHA,cc-00000001,test,1,2,3,0,,\n", encoding="utf-8")
+
+    called: set[str] = set()
+    called_funcs: set[tuple[str, str]] = set()
+    path_memo: dict[str, str] = {}
+
+    def tracer(frame, event, arg):
+        if event == "call":
+            raw = frame.f_code.co_filename
+            rel = path_memo.get(raw)
+            if rel is None:
+                try:
+                    rel = Path(raw).resolve().relative_to(pkg).as_posix()
+                except (ValueError, OSError):
+                    rel = ""
+                path_memo[raw] = rel
+            if rel.endswith(".py"):
+                called.add(rel)
+                called_funcs.add((rel, frame.f_code.co_name))
+        return tracer
+
+    prev_trace = sys.gettrace()
+    try:
+        sys.settrace(tracer)
+        built = ViewStore(data_root)
+        prefix = built.task_append_prefix()
+        assert prefix is not None
+        # Pause tracing while writing the fixture row to tasks.csv so csvio.py is
+        # recorded only if TaskAppend.matches() actually runs inside rebuild_tasks.
+        sys.settrace(prev_trace)
+        row2 = {c: "" for c in ent.columns}
+        row2.update(id="tk_87654321", project="ALPHA", title="Appended", status="todo")
+        csvio.append_row(tasks_csv, ent.columns, row2)
+        sys.settrace(tracer)
+        after = built.task_source_version()
+        built.rebuild_tasks(db.TaskAppend(prefix[0], after, row2, prefix[1]))
+        assert {r["id"] for r in built.query("SELECT id FROM tasks_mutual")} >= {"tk_12345678", "tk_87654321"}
+        writer = dc.DiskCatalogue(built)
+        assert writer.start()
+        try:
+            assert writer.write() == 1
+        finally:
+            writer.stop()
+        assert dc.load(_fresh(data_root))
+        sys.settrace(prev_trace)
+        make_chat(data_root, "ALPHA", "cc-00000001", [
+            ("2026-11-01T09:00:00", turn1, "answer tk_12345678"),
+            ("2026-11-01T09:05:00", turn2, "answer 2"),
+            ("2026-11-01T09:10:00", "third turn", "answer 3"),
+        ])
+        sys.settrace(tracer)
+        spliced = _fresh(data_root)
+        assert dc.load(spliced)
+    finally:
+        sys.settrace(prev_trace)
+
+    allowed_runtime = set(dc.CATALOGUE_SOURCES) | {
+        "app_settings.py",
+        "file_safety.py",
+        "logbook.py",
+        "request_profile.py",
+        "ultralog.py",
+        "worklocks.py",
+    }
+    assert ("csvio.py", "csv_escape") in called_funcs, "TaskAppend fast path must be exercised by the trace"
+    assert ("spquotes.py", "spans_for_text") in called_funcs, "quote-spans matching must be exercised by the trace"
+    assert called <= allowed_runtime, f"Untracked backend modules executed during build/load: {sorted(called - allowed_runtime)}"
 
 
 @pytest.mark.parametrize("damage", ["size", "missing", "schema", "step 1 manifest", "pointer"])
