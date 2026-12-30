@@ -155,6 +155,10 @@ def test_real_terminal_rejects_unsupported_reasoning(setup, monkeypatch, reasoni
     monkeypatch.setattr(spawn_terminal.shutil, "which", lambda _: "codex")
     with pytest.raises(spawn_terminal.Unavailable, match="reasoning"):
         spawn_terminal.Terminal(setup.view, None).check("codex", "Nova", reasoning)
+    with pytest.raises(spawn_terminal.Unavailable, match="reasoning"):
+        spawn_terminal.Terminal(setup.view, None).check("antigravity", "Nova", reasoning)
+    for effort in ("none", "low", "medium", "high", "xhigh", "max"):
+        spawn_terminal.Terminal(setup.view, None).check("antigravity", "Nova", effort)
 
 
 def test_preview_frees_expired_reservation_only_in_snapshot(setup, monkeypatch):  # noqa: F811

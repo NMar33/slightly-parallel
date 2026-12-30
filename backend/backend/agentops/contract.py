@@ -42,7 +42,7 @@ class LaunchFailure(StrEnum):
 Operation = Literal[
     "ops_read", "ops_graph", "ops_config", "ops_access", "ops_spawn", "ops_work",
     "ops_request", "ops_result", "ops_replace", "ops_team", "ops_resource",
-    "ops_intent", "ops_manage",
+    "ops_intent",
 ]
 Start = Literal["go", "wait"]
 Delivery = Literal["soft", "normal", "hard"]
@@ -57,9 +57,17 @@ WorkspaceType = Literal["project", "worktree", "directory", "existing"]
 WorkspaceState = Literal["present", "changed", "missing", "unknown"]
 Mode = Literal["new", "fork", "inherit"]
 Action = Literal[
-    "graph", "manage", "spawn", "delegate", "redelegate", "catalog",
-    "create_resource", "transfer", "connect", "hard", "cli_answer",
+    "graph", "spawn", "delegate", "redelegate", "catalog",
+    "create_resource", "transfer", "connect", "hard",
 ]
+PERMISSION_GROUPS: tuple[tuple[Action, ...], ...] = (
+    ("graph", "spawn"),
+    ("create_resource", "transfer"),
+    ("catalog", "delegate"),
+    ("hard",),
+)
+COORDINATOR_ACTIONS: tuple[Action, ...] = tuple(action for group in PERMISSION_GROUPS for action in group)
+LEGACY_DEAD_ACTIONS = frozenset({"manage", "cli_answer"})
 Fields = dict[str, JsonValue]
 
 
@@ -242,7 +250,7 @@ class Participation(Record):
     agent_id: str
     joined_at: AwareDatetime
     left_at: AwareDatetime | None = None
-    availability: Literal["available", "busy", "exhausted", "unknown"] = "unknown"
+    availability: Literal["available", "busy", "exhausted", "unknown"] = "available"
     capacity: PositiveInt = 1
     idle_since: AwareDatetime | None = None
     workspace_id: str | None = None
@@ -257,7 +265,7 @@ class AgentRole(Record):
     agent_id: str
     session_ref: str
     role_id: str
-    role_version: PositiveInt
+    role_version: PositiveInt = 1
     overrides: Fields = {}
 
 
@@ -267,7 +275,13 @@ class Scope(Model):
     role_ids: list[str] | None = None
     models: list[str] | None = None
     limits: dict[str, int] = {}
-    answer_classes: list[str] = []
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_fields(cls, data):
+        if isinstance(data, dict) and "answer_classes" in data:
+            return {k: v for k, v in data.items() if k != "answer_classes"}
+        return data
 
 
 class Grant(Record):
@@ -281,6 +295,19 @@ class Grant(Record):
     participation_id: str | None = None
     expires_at: AwareDatetime | None = None
     revoked_at: AwareDatetime | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_legacy_actions(cls, data):
+        if isinstance(data, dict) and data.get("id") != "preview":
+            updated = None
+            for field in ("actions", "delegable"):
+                if isinstance(data.get(field), list) and any(a in LEGACY_DEAD_ACTIONS for a in data[field]):
+                    updated = dict(data) if updated is None else updated
+                    updated[field] = [a for a in data[field] if a not in LEGACY_DEAD_ACTIONS]
+            if updated is not None:
+                return updated
+        return data
 
 
 class ConnectionType(Record):

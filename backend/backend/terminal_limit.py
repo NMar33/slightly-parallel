@@ -11,8 +11,9 @@ import sys
 import time as clock
 from collections import defaultdict
 from datetime import datetime, time, timedelta
+from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, NamedTuple, Protocol, TypeVar
 
 import psutil
 
@@ -121,12 +122,133 @@ def child_index(parents: dict[int, int]) -> dict[int, list[int]]:
     return children
 
 
+class _Started(Protocol):
+    """A process and when it started: psutil's own object, or what one read of /proc said."""
+
+    @property
+    def pid(self) -> int: ...
+
+    def create_time(self) -> float: ...
+
+
+_P = TypeVar("_P", bound=_Started)
+
+
+class _Birth(NamedTuple):
+    pid: int
+    born: float
+
+    def create_time(self) -> float:
+        return self.born
+
+
+class _ReadProcess(psutil.Process):
+    """psutil's process for a number whose start is already read. psutil reads
+    /proc/<pid>/stat to make one and /proc/stat to tell when it started."""
+
+    def __init__(self, pid: int, ticks: int, hz: int, boot: float) -> None:
+        # Before psutil's constructor, which asks for the identity.
+        self.ticks, self._since_boot = ticks, float(ticks) / hz
+        self._born = self._since_boot + boot
+        super().__init__(pid)
+        self._create_time = self._born
+        if psutil.version_info < (6, 1):
+            self._ident = (self.pid, self._born)
+
+    def _get_ident(self) -> tuple[int, float]:
+        # psutil >= 7.1 keys Linux process identity on boot-relative start time;
+        # psutil 6.0 .. 7.0.x keys it on wall-clock create_time().
+        return self.pid, (self._since_boot if psutil.version_info >= (7, 1) else self._born)
+
+    def create_time(self) -> float:
+        return self._born
+
+
+class _ProcReads:
+    """/proc/<pid>/stat of the processes asked about, each opened once, and
+    the start times psutil would tell from them, to the same float."""
+
+    def __init__(self, boot: float) -> None:
+        self.boot = boot
+        self._hz = os.sysconf("SC_CLK_TCK")
+        self._read: dict[int, list[str] | type[psutil.Error]] = {}
+
+    def fields(self, pid: int) -> list[str]:
+        known = self._read.get(pid)
+        if known is None:
+            try:
+                known = hookshared._proc_fields(pid)
+            except PermissionError:
+                known = psutil.AccessDenied
+            except (FileNotFoundError, ProcessLookupError):
+                known = psutil.NoSuchProcess
+            self._read[pid] = known
+        if isinstance(known, type):
+            raise known(pid)
+        return known
+
+    def ticks(self, pid: int) -> int:
+        return int(self.fields(pid)[19])
+
+    def birth(self, pid: int) -> _Birth:
+        return _Birth(pid, float(self.ticks(pid)) / self._hz + self.boot)
+
+    def process(self, pid: int) -> psutil.Process:
+        return _ReadProcess(pid, self.ticks(pid), self._hz, self.boot)
+
+    def foreground_group(self, pid: int) -> int:
+        return int(self.fields(pid)[termlib._PROC_STAT_TPGID_INDEX])
+
+
+def _proc_reads() -> _ProcReads | None:
+    """None where /proc does not tell (macOS, Windows) or cannot be read: psutil is asked there."""
+    if not sys.platform.startswith("linux") or termlib.WINDOWS or psutil.Process is not _ReadProcess.__base__:
+        return None
+    try:
+        return _ProcReads(psutil.boot_time())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+class _LaterLook:
+    """The processes a display named, read again now, each once: a number may
+    have passed to another process since. Nothing here comes from the first read."""
+
+    def __init__(self, started_at: float, reads: _ProcReads | None) -> None:
+        self._started_at = started_at
+        self._reads = reads
+
+    def current(self, process: psutil.Process) -> bool:
+        if process.create_time() > self._started_at:
+            return False
+        if self._reads is None or not isinstance(process, _ReadProcess):
+            return process.is_running()
+        try:
+            return self._reads.ticks(process.pid) == process.ticks
+        except (psutil.Error, OSError, ValueError, IndexError):
+            return False
+
+    def parent(self, process: psutil.Process) -> int:
+        return process.ppid() if self._reads is None else int(self._reads.fields(process.pid)[1])
+
+    def foreground_group(self, pid: int) -> int:
+        return termlib._foreground_process_group(pid) if self._reads is None else self._reads.foreground_group(pid)
+
+
 class DisplayProcesses:
-    """One lazy process table owned by a terminal display request."""
+    """One lazy process table owned by a terminal display request.
+
+    On Linux it opens /proc/stat once, and /proc/<pid>/stat once for each
+    process it is asked about: the tabs' roots and what runs under them, never
+    the machine's other processes (their parents come from ``_ps_parents``)."""
 
     def __init__(self) -> None:
         self._children: dict[int, list[int]] | None = None
         self._started_at = clock.time()
+
+    @cached_property
+    def _reads(self) -> _ProcReads | None:
+        return _proc_reads()
 
     @property
     def children(self) -> dict[int, list[int]]:
@@ -137,15 +259,47 @@ class DisplayProcesses:
                 self._children = {}
         return self._children
 
-    def current(self, process: psutil.Process) -> bool:
-        return process.create_time() <= self._started_at and process.is_running()
+    def process(self, pid: int) -> psutil.Process:
+        return psutil.Process(pid) if self._reads is None else self._reads.process(pid)
+
+    def foreground_group(self, pid: int) -> int:
+        return termlib._foreground_process_group(pid) if self._reads is None else self._reads.foreground_group(pid)
+
+    def born(self, pid: int) -> float:
+        return psutil.Process(pid).create_time() if self._reads is None else self._reads.birth(pid).born
+
+    def look_again(self) -> _LaterLook:
+        return _LaterLook(self._started_at, None if self._reads is None else _ProcReads(self._reads.boot))
+
+    def births(self, root: int) -> dict[int, float] | None:
+        """When each process under ``root`` started. None when the table or one
+        of them cannot be read, or a number passed to another process."""
+        if not self.children:
+            return None
+        try:
+            if self._reads is not None:
+                top = self._reads.birth(root)
+                if top.born > self._started_at:
+                    return None
+                return {path[-1].pid: path[-1].born
+                        for path in self._walk(top, self._reads.birth, recursive=True, strict=True)}
+            process = psutil.Process(root)
+            if not self.look_again().current(process):
+                return None
+            return {path[-1].pid: path[-1].create_time()
+                    for path in self._walk(process, psutil.Process, recursive=True, strict=True)}
+        except (psutil.Error, ValueError, IndexError, OSError):
+            return None
 
     def descendants(self, root: psutil.Process, *, recursive: bool, strict: bool = False) -> list[tuple[psutil.Process, ...]]:
+        return self._walk(root, self.process, recursive=recursive, strict=strict)
+
+    def _walk(self, root: _P, read: Callable[[int], _P], *, recursive: bool, strict: bool) -> list[tuple[_P, ...]]:
         children = self.children
         if root.create_time() > self._started_at:
             return []
-        result: list[tuple[psutil.Process, ...]] = []
-        pending: list[tuple[psutil.Process, ...]] = [(root,)]
+        result: list[tuple[_P, ...]] = []
+        pending: list[tuple[_P, ...]] = [(root,)]
         seen = {root.pid}
         while pending:
             path = pending.pop()
@@ -155,14 +309,14 @@ class DisplayProcesses:
                     continue
                 seen.add(pid)
                 try:
-                    child = psutil.Process(pid)
+                    child = read(pid)
                     if not parent.create_time() <= child.create_time() <= self._started_at:
                         if strict:
                             raise ValueError("process identity changed during the display snapshot")
                         continue
                 except psutil.NoSuchProcess:
                     continue
-                except (psutil.AccessDenied, OSError):
+                except (psutil.AccessDenied, OSError, ValueError, IndexError):
                     if strict:
                         raise
                     continue

@@ -36,11 +36,22 @@ def present(store, team, seat):
 
 
 def sender(store, project, work_id, origin, assignment=None):
+    from .preview import Preview
+
     for job in store.all(c.Assignment):
-        if job.work_id != work_id or job.status not in ("started", "waiting") or (assignment and job.id != assignment):
+        if job.work_id != work_id or (assignment and job.id != assignment):
+            continue
+        if job.status not in ("started", "waiting") and not (job.status in (*c.UNTAKEN, "accepted") and job.go_at):
             continue
         seat = store.get(c.Participation, job.participation_id)
         if seat.hub_id == origin and valid(store, project, seat) and store.actor in ("operator", seat.agent_id):
+            if job.status in (*c.UNTAKEN, "accepted"):
+                from . import work
+                work.require_writer(store, job, seat, project)
+                if store.actor == seat.agent_id and (store._db is not None or isinstance(store, Preview)):
+                    now = c.timestamp()
+                    job = store.edit(job, "started", status="started",
+                                     accepted_at=job.accepted_at or now, started_at=job.started_at or now)
             return job
     refuse(c.ErrorCode.FORBIDDEN, "A current assignment in the sending hub is required")
 

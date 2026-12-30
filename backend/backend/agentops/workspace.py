@@ -85,19 +85,21 @@ def hold_windows(directory: Path):
         yield
 
 
-def reserve_windows(path: Path) -> os.stat_result:
+def reserve_windows(path: Path, *, exist_ok: bool = False) -> os.stat_result:
     with hold_windows(path.parent):
         try:
-            path.mkdir()
+            path.mkdir(exist_ok=exist_ok)
         except FileExistsError:
             raise Occupied("Directory already exists") from None
         return checked(path).stat()
 
 
-def reserve(path: Path) -> os.stat_result:
+def reserve(path: Path, *, exist_ok: bool = False) -> os.stat_result:
+    if exist_ok and os.path.lexists(path):
+        return checked(path).stat()
     try:
         if os.name == "nt":
-            return reserve_windows(path)
+            return reserve_windows(path, exist_ok=exist_ok)
         fd = open_directory(path.parent)
         try:
             parent = os.fstat(fd)
@@ -106,7 +108,8 @@ def reserve(path: Path) -> os.stat_result:
             try:
                 os.mkdir(path.name, dir_fd=fd)
             except FileExistsError:
-                raise Occupied("Directory already exists") from None
+                if not exist_ok:
+                    raise Occupied("Directory already exists") from None
             created = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
             if (not os.path.samestat(checked(path.parent).stat(), parent)
                     or not os.path.samestat(checked(path).stat(), created)):
@@ -117,6 +120,10 @@ def reserve(path: Path) -> os.stat_result:
     except Occupied:
         raise
     except (InvalidWorkspace, OSError) as exc:
+        if exist_ok:
+            if isinstance(exc, InvalidWorkspace):
+                raise
+            raise InvalidWorkspace("Directory changed or unavailable") from exc
         raise UncertainWorkspace(f"Verify the directory and its parent: {path}") from exc
 
 
@@ -128,8 +135,11 @@ def relative_directory(relative: str) -> Path:
     return child
 
 
-def destination(root: Path, relative: str) -> Path:
+def destination(root: Path, relative: str, *, allow_missing_root: bool = False) -> Path:
     child = relative_directory(relative)
+    if allow_missing_root and not os.path.lexists(root):
+        checked(root.parent)
+        return root / child
     parent = checked(root)
     for part in child.parts[:-1]:
         parent = checked(parent / part)
@@ -201,8 +211,12 @@ class Worktree:
         return self.root / self.relative
 
     @classmethod
-    def plan(cls, repository: Path, root: Path, relative: str, branch: str, base: str) -> Worktree:
-        destination(root, relative)
+    def plan(cls, repository: Path, root: Path, relative: str, branch: str, base: str,
+             *, allow_missing_root: bool = False) -> Worktree:
+        if allow_missing_root:
+            destination(root, relative, allow_missing_root=True)
+        else:
+            destination(root, relative)
         if os.name != "nt" and (os.mkdir not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW")
                                 or not hasattr(os, "O_DIRECTORY")):
             raise InvalidWorkspace("Secure worktree creation is unavailable on this platform")

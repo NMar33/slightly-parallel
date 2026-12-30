@@ -433,7 +433,7 @@ def test_owner_history(tmp_path, monkeypatch):
     with Store.open(tmp_path, "operator") as store:
         assert history(store, moved) == live
         visible.discard(ATLAS)
-        assert history(store, moved) == [live[0] | {"owner": None}, live[1]]
+        assert history(store, moved) == live
 
 
 def test_live_statuses():

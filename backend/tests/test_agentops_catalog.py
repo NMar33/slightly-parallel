@@ -25,8 +25,9 @@ def test_catalog(page, world):  # noqa: F811
                 expected_version=1).is_success
     rows = post(page, "ops_read", "read").json()["objects"]
     seat = next(r for r in rows if r["type"] == "AgentRole")
-    assert seat["role_name"] == "Sol"
-    assert seat["effective"] == {"model": "Nova", "count": 0}
+    assert seat["role_name"] == "Vega"
+    assert seat["role_version"] == 2
+    assert seat["effective"] == {"model": "Vega", "count": 0}
     assert seat["sources"] == {"model": "role", "count": "agent"}
     for preview in (True, False):
         refusal = post(page, "ops_access", "pin", role_id=role["role_id"], to=ATLAS,
@@ -34,4 +35,4 @@ def test_catalog(page, world):  # noqa: F811
         assert refusal.status_code == 409 and refusal.json()["code"] == "version_conflict"
         assert refusal.json()["version"] == 2 and refusal.json()["changed"] == ["updated"]
     assert post(page, "ops_access", "pin", role_id=role["role_id"], to=ATLAS,
-                expected_version=1, expected_role_version=2).is_success
+                expected_version=1).is_success

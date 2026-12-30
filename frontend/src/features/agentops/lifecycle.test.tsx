@@ -35,34 +35,39 @@ function mount(options: { separate?: boolean; blocked?: boolean; wrong?: boolean
     } }, { status: 409 })
     if (!body.preview) return Response.json({ awaiting_acceptance: !!body.to })
     const common = { preview: true, team_id: team.id, cursor: 12, assignments: [], requests: ['review'] }
-    if (body.to) return Response.json({ ...common, to: options.wrong ? 'Sol' : body.to,
+    return Response.json({ ...common, to: options.wrong ? 'Sol' : body.to,
       ended: ['old'], dependent_ids: ['dependent'], stop_required: false, separate_copy: !!options.separate, ...options.place,
       changes: [
         { type: 'Participation', id: seat.id, reason: 'replaced', after: {} },
         { type: 'Participation', id: 'next', reason: 'replacement', after: { agent_id: body.to } },
       ] })
-    const status = body.action === 'archive' ? 'archived' : body.action === 'pause' ? 'paused' : 'active'
-    return Response.json({ ...common, status, changes: [{ type: 'Team', id: team.id, reason: body.action, after: { status, model_defaults: {} } }] })
   })
   const page = render(make(12))
   return { calls, refresh: (cursor: number, enabled?: boolean) => page.rerender(make(cursor, enabled)) }
 }
 
-it.each([['pause', 'Pause team'], ['resume', 'Resume team'], ['archive', 'Archive team']])(
-  'requires a preview cursor for %s', async (action, title) => {
+it.each([['pause', 'Pause team'], ['resume', 'Resume team']])(
+  'executes %s directly in one click without preview modal', async (action, title) => {
     const { calls } = mount()
     click(title)
-    click('Preview')
-    if (action === 'pause') {
-      expect(await dialog().findByText(/· Pause$/)).toBeVisible()
-      expect(dialog().queryByText('Default model')).toBeNull()
-    }
-    await confirm(title)
-    await waitFor(() => expect(calls).toHaveLength(2))
-    expect(calls[0]).toMatchObject({ url: '/api/agentops/ops_team', action, preview: true })
-    expect(calls[1]).toMatchObject({ action, expected_cursor: 12, expected_version: team.version })
-    expect(calls[1]).not.toHaveProperty('preview')
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(calls[0]).toMatchObject({ url: '/api/agentops/ops_team', action, expected_version: team.version })
+    expect(calls[0]).not.toHaveProperty('preview')
   })
+
+it('uses a simple inline confirm for archive without server preview', async () => {
+  const { calls } = mount()
+  click('Archive team')
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByText(/Routes and team subscriptions will stop permanently/)).toBeVisible()
+  expect(calls).toHaveLength(0)
+  const group = screen.getByRole('group', { name: 'Archive team' })
+  fireEvent.click(within(group).getByRole('button', { name: 'Archive team' }))
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]).toMatchObject({ url: '/api/agentops/ops_team', action: 'archive', expected_version: team.version })
+  expect(calls[0]).not.toHaveProperty('preview')
+})
 
 function selectReplacement() {
   click('Replace participant')
@@ -145,15 +150,15 @@ it('rejects a preview for a different target', async () => {
   expect(dialog().queryByRole('button', { name: 'Replace participant' })).toBeNull()
 })
 
-it('rechecks permissions and cursor while the confirmation is open', async () => {
+it('rechecks permissions and cursor while replacement confirmation is open', async () => {
   const { refresh, calls } = mount()
-  click('Pause team')
+  selectReplacement()
   click('Preview')
-  await dialog().findByRole('button', { name: 'Pause team' })
+  await dialog().findByRole('button', { name: 'Replace participant' })
   refresh(12, false)
-  expect(dialog().queryByRole('button', { name: 'Pause team' })).toBeNull()
+  expect(dialog().queryByRole('button', { name: 'Replace participant' })).toBeNull()
   refresh(13)
-  expect(dialog().queryByRole('button', { name: 'Pause team' })).toBeNull()
+  expect(dialog().queryByRole('button', { name: 'Replace participant' })).toBeNull()
   expect(calls).toHaveLength(1)
 })
 

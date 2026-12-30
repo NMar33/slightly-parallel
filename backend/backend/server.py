@@ -43,7 +43,7 @@ import urllib.parse
 from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Iterable
+from typing import Any, AsyncIterator, Callable
 
 from uuid import uuid4
 
@@ -58,7 +58,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, route_table, snapshots, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, hookshared, logbook, memberships, msgledger, programs, request_profile, route_table, snapshots, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
 from . import chatstore
@@ -1011,10 +1011,8 @@ async def _mirror_loop(app: FastAPI) -> None:
 # biggest write, well under it. Uploads are not JSON and do not pass here.
 MAX_JSON_BODY = 64 * 1024 * 1024
 
-MCP_VIA_HEADER = b"x-sp-via"
-# An MCP server started before the rename (a session still running since)
-# sends the old header; it is the same translator, so it passes too.
-MCP_VIA_HEADERS = (MCP_VIA_HEADER, b"x-merkhet-via")
+MCP_VIA_HEADER = hookshared.MCP_VIA_HEADER
+MCP_VIA_HEADERS = hookshared.MCP_VIA_HEADERS
 from .mcp import TOOLS as _MCP_TOOLS  # noqa: E402 — the one tool list
 
 _WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "task_agent_move", "task_takeover", "task_assess",
@@ -1473,13 +1471,13 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
 _LINK_CREATE = re.compile(r"/api/tasks/[^/]+/link")
 _FRESH_CAPTURE_MEMORY = re.compile(rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/(?:mark|observe)")
 _HOOK_MEMORY_PATH = re.compile(rf"{chatstore.CHATS_API_PREFIX}([^/]+)/memory/(context|ack)")
+_HOOK_TEAM_TAG_PATH = "/api/agentops/capture_tag"
 _STOP_PROOF_HEADER_BYTES = msgledger.STOP_PROOF_HEADER.lower().encode("latin-1")
 HOOK_MEMORY_REFUSAL = "a chat memory hook call is for its own capture hook"
+HOOK_TEAM_TAG_REFUSAL = "a team tag capture call is for its own capture hook"
 
 
-def mcp_marked(headers: Iterable[tuple[bytes, bytes]]) -> bool:
-    """Recognize any MCP marker, even when the header name occurs more than once."""
-    return any(k.lower() in MCP_VIA_HEADERS and v.lower() == b"mcp" for k, v in headers)
+mcp_marked = hookshared.mcp_marked
 
 
 # ---------------------------------------------------------------------------
@@ -1701,13 +1699,17 @@ class AgentsViaMcp:
                 detail = f"actor and agent_id name different agents ({', '.join(agents)}): send one of them"
                 await refusal_response(detail, 422)(scope, replay, send)
                 return
+        m_hook = _HOOK_MEMORY_PATH.fullmatch(path)
+        is_team_hook = path == _HOOK_TEAM_TAG_PATH
         if (
             not via_mcp
             and scope.get("method") == "POST"
-            and (m_hook := _HOOK_MEMORY_PATH.fullmatch(path)) is not None
-            and (_STOP_PROOF_HEADER_BYTES in headers or (operator and m_hook.group(2) == "ack"))
+            and (
+                (m_hook is not None and (_STOP_PROOF_HEADER_BYTES in headers or (operator and m_hook.group(2) == "ack")))
+                or (is_team_hook and _STOP_PROOF_HEADER_BYTES in headers)
+            )
         ):
-            url_agent = urllib.parse.unquote(m_hook.group(1))
+            url_agent = urllib.parse.unquote(m_hook.group(1)) if m_hook is not None else actor
             proof = headers.get(_STOP_PROOF_HEADER_BYTES, b"").decode("latin-1").strip()
             root = self.app_ref.state.settings.data_root
             owned_projs = (
@@ -1716,7 +1718,8 @@ class AgentsViaMcp:
                 else ()
             )
             if not owned_projs:
-                await refusal_response(HOOK_MEMORY_REFUSAL, 403)(scope, replay, send)
+                refusal_msg = HOOK_TEAM_TAG_REFUSAL if is_team_hook else HOOK_MEMORY_REFUSAL
+                await refusal_response(refusal_msg, 403)(scope, replay, send)
                 return
             if isinstance(data, dict):
                 proj_check = dict(data)

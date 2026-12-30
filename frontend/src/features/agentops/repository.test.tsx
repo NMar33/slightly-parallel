@@ -10,6 +10,7 @@ import type { Values } from './view'
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 const team = fixture.objects.find(o => o.type === 'Team')!
+const role = fixture.objects.find(o => o.type === 'Role' && o.name === 'Worker')!
 const tree = { type: 'Resource', id: 'aors_1', version: 1, project: 'app', kind: 'worktree', address: 'app/one/Vega', repository: 'app/one/Nova',
   status: 'active', purpose: null, creator: null, owner: null, created_at: '2026-01-02T00:00:00Z' }
 const scan = { status: 'ok', at: null, errors: 0, candidates: [
@@ -22,29 +23,28 @@ const all = (label: string) => within(screen.getByRole('dialog')).getAllByLabelT
 function open(agents: string[]) {
   const calls: Values[] = []
   const view = projectView({ ...fixture, registry: true, scan, objects: [...fixture.objects, tree],
-    actions: { [team.id]: { allowed: ['spawn', 'preview_spawn'], blocked: {} } } } as never)
+    actions: { [team.id]: { allowed: ['spawn'], blocked: {} } } } as never)
   Object.assign(view.settings, { registry: true, create_roots: ['app/one'], base: 'main' })
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     if (!path.endsWith('ops_spawn')) return Response.json({ groups: [] })
     const body = JSON.parse(String(init.body))
     calls.push(body)
-    return Response.json({ preview: body.preview, items: body.items.map((row: Values) => ({ ...row, expected: {}, parameters: row })) })
+    return Response.json({ items: body.items.map((row: Values) => ({ ...row, stage: 'ready', parameters: row })) })
   })
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamActions view={view} team={view.teams[0]!} pick={() => {}} />
   </QueryClientProvider>)
   click('Launch')
   agents.slice(1).forEach(() => click('Add agent'))
-  fill(all('Hub')[0]!, fixture.objects.find(o => o.type === 'Hub')!.id)
-  fill(all('Role')[0]!, fixture.objects.find(o => o.type === 'Role')!.id)
-  const radio = (name: string) => fireEvent.click(within(screen.getByRole('dialog')).getAllByRole('radio', { name })[0]!)
-  radio('Wait')
-  radio('New worktree')
+  const dialog = within(screen.getByRole('dialog'))
+  dialog.getAllByText('More options').forEach(el => fireEvent.click(el))
+  fireEvent.click(dialog.getAllByRole('radio', { name: 'New worktree' })[0]!)
+  fill(all('Role')[0]!, role.id)
   for (const label of ['Name', 'Branch', 'Relative path']) all(label).forEach((field, i) => fill(field, agents[i]!))
   return calls
 }
 const sent = async (calls: Values[]) => {
-  click('Preview')
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(calls).toHaveLength(1))
   return (calls[0]!.items as Values[]).map(item => item.workspace as Values)
 }
@@ -56,14 +56,13 @@ it('leaves the project repository to the server and lists each known one once', 
   expect((await sent(calls))[0]).not.toHaveProperty('repository')
 })
 
-it('requires the path of another repository and names it in the preview', async () => {
+it('requires the path of another repository and sends it directly', async () => {
   const calls = open(['Vega'])
   fill(all('Repository')[0]!, 'other')
-  click('Preview')
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
   expect(calls).toHaveLength(0)
   fill(screen.getByLabelText('Full path'), '/work/Sol')
   expect((await sent(calls))[0]).toMatchObject({ type: 'worktree', repository: '/work/Sol' })
-  expect(await screen.findByText(/After launch: .* · \/work\/Sol · Vega/)).toBeVisible()
 })
 
 it('lets one agent return to the project repository from the launch defaults', async () => {

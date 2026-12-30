@@ -67,11 +67,21 @@ def test_without_a_value_the_field_stays_empty(named):
     assert e.run()["stage"] == "failed" and not list(e.trees.iterdir())
 
 
-def test_a_project_without_templates_is_as_before(named):
+def test_a_project_without_templates_uses_default_worktree_names(named):
     e = named
     e.templates(branch_template=None, path_template=None)
     seen = e.run(preview=True)
-    assert "names" not in seen and "names" not in seen["expected"] and seen["failure"] == "invalid_workspace"
+    assert seen["names"] == {"branch": {"name": "batch/atlas/vega"}, "path": {"name": "atlas-vega"}}
+    assert seen["expected"]["names"] == {"branch": "batch/atlas/vega", "path": "atlas-vega"}
+    assert "error" not in seen and "failure" not in seen
+    e.spec["expected"] = seen["expected"]
+    assert e.run()["stage"] == "ready"
+    assert git(e.trees / "atlas-vega", "branch", "--show-current") == "batch/atlas/vega"
+    # Typed names without project templates get no false name_outside_template warnings.
+    e.spec.pop("expected", None)
+    e.spec["workspace"].update(branch="custom/sol", path="custom-sol")
+    typed_preview = e.run(request_id="L-typed", preview=True)
+    assert "names" not in typed_preview and "error" not in typed_preview and "failure" not in typed_preview
 
 
 def test_a_retry_keeps_the_name_of_the_first_attempt(named):

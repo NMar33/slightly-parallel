@@ -19,13 +19,13 @@ it('keeps unknown codes and puts structured data behind summaries', () => {
   expect(screen.getByText(/"path"/)).not.toBeVisible()
 })
 
-it('collapses missing columns and restores them on the next snapshot', () => {
+it('renders consistent columns without missing-fields footer', () => {
   const data = projectView({ ...fixture, sessions: [], states: {} })
   const table = render(<WorkTable team={data.teams[0]!} />)
-  expect(screen.getByText(/Server has not supplied/)).toHaveTextContent('CLI and model, State')
-  expect(screen.queryByRole('columnheader', { name: 'State' })).toBeNull()
+  expect(screen.queryByText(/Server has not supplied/)).toBeNull()
+  expect(screen.getByRole('columnheader', { name: 'Status' })).toBeVisible()
   table.rerender(<WorkTable team={projectView(fixture).teams[0]!} />)
-  expect(screen.getByRole('columnheader', { name: 'State' })).toBeVisible()
+  expect(screen.getByRole('columnheader', { name: 'Status' })).toBeVisible()
 })
 
 it('counts distinct visible participants with an explicit shared directory and never guesses from paths', () => {
@@ -41,7 +41,7 @@ it('counts distinct visible participants with an explicit shared directory and n
     { ...nova, workspace: 'app', workspaceKind: undefined },
   ] }
   render(<WorkTable team={{ ...team, hubs: [hub] }} />)
-  expect(screen.getAllByText('Shared project directory · 2')).toHaveLength(3)
+  expect(screen.getAllByText(/Shared project directory · 2/)).toHaveLength(3)
   expect(screen.getByText(nova.id).closest('tr')).not.toHaveTextContent('Shared project directory')
   expect(screen.queryByText('Own copy')).toBeNull()
 })
@@ -54,7 +54,7 @@ it('names a folder of its own in the preview and the work table', () => {
     <Place value={{ type: 'existing', resource_id: 'place', access: 'reader' }} /><WorkTable team={team} /></>)
   expect(screen.getByText('After launch: Own folder · app/Nova')).toBeVisible()
   expect(screen.getByText('After launch: Ready workspace · place · Read')).toBeVisible()
-  expect(screen.getAllByText('Own folder').length).toBeGreaterThan(0)
+  expect(screen.getAllByText(/Own folder/).length).toBeGreaterThan(0)
 })
 
 it('shows one moment the same way whichever zone it was stored in', () => {

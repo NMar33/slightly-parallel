@@ -65,6 +65,21 @@ def test_graph_race_and_cycle(page, world):  # noqa: F811
         assert sorted(workers.map(edit, ["Vega", "Sol"])) == [200, 409]
     conflict = post(page, "ops_graph", "stale", team_id=team, expected_version=1, name="Atlas")
     assert conflict.status_code == 409 and conflict.json()["changed"] == ["name"]
+    assert conflict.json()["fields"] == ["name"]
+    missing_team = post(page, "ops_graph", "no-team", team_id="aot_missing", expected_version=1, name="Atlas")
+    assert missing_team.status_code in (403, 404)
+    missing_hub = post(page, "ops_graph", "no-hub", team_id=team, expected_version=2,
+                       changes=[{"op": "rename", "hub_id": "aoh_missing", "name": "Sol"}])
+    assert missing_hub.status_code == 404
+    assert missing_hub.json()["reason_code"] == "object_unavailable"
+    assert "Hub aoh_missing not found" in missing_hub.json()["detail"]
+    bad_param = post(page, "ops_work", "missing-key", action="create")
+    assert bad_param.status_code == 422 and "participation_id" in bad_param.json()["detail"]
+    assert bad_param.json()["fields"] == ["participation_id"]
+    bad_launch = post(page, "ops_spawn", "bad-launch", team_id=team, items=[{}])
+    assert bad_launch.status_code == 422
+    assert bad_launch.json()["reason_code"] == "invalid_launch_parameters"
+    assert "name" in bad_launch.json()["detail"] and "name" in bad_launch.json()["fields"]
     result = post(page, "ops_read", "read").json()
     assert set(result["actions"][team]["allowed"]) == {"spawn", "preview_spawn", "ops_graph", "ops_team", "pause", "archive", "replace", "ops_work", "ops_request"}
     assert "replace" not in result["actions"][team]["blocked"]
@@ -85,6 +100,25 @@ def test_access_preview_and_revocation(page, world):  # noqa: F811
     assert post(page, "ops_access", "revoke", to=NOVA, revoke_id=saved["grant_id"], expected_version=1).is_success
     objects = post(page, "ops_read", "read").json()["objects"]
     assert next(row for row in objects if row["id"] == saved["grant_id"])["revoked_at"]
+    # Explicit "grant": null assigns coordinator role without auto-issuing a coordinator grant,
+    # and supersedes an existing auto-issued default coordinator grant when toggled off.
+    no_grant_preview = post(page, "ops_access", "coord-null-preview", preview=True,
+                            to=ATLAS, role_id="coordinator", grant=None)
+    assert no_grant_preview.is_success, no_grant_preview.text
+    assert no_grant_preview.json()["grants"] == []
+    no_grant = post(page, "ops_access", "coord-null", to=ATLAS, role_id="coordinator", grant=None)
+    assert no_grant.is_success, no_grant.text
+    assert "grant_id" not in no_grant.json()
+    atlas_grants = [r for r in post(page, "ops_read", "read").json()["objects"]
+                    if r["type"] == "Grant" and r["agent_id"] == ATLAS]
+    assert atlas_grants == []
+    auto_coord = post(page, "ops_access", "coord-auto", to=ATLAS, role_id="coordinator")
+    assert auto_coord.is_success and "grant_id" in auto_coord.json()
+    cleared = post(page, "ops_access", "coord-clear", to=ATLAS, role_id="coordinator", grant=None)
+    assert cleared.is_success and "grant_id" not in cleared.json()
+    live_atlas_grants = [r for r in post(page, "ops_read", "read").json()["objects"]
+                         if r["type"] == "Grant" and r["agent_id"] == ATLAS and not r["revoked_at"]]
+    assert live_atlas_grants == []
 
 
 def test_role_source_and_exact_session(page, world, monkeypatch):  # noqa: F811
@@ -147,7 +181,9 @@ def test_mcp_grants_and_stale_tools(page, world, monkeypatch):  # noqa: F811
     translator.call("ops_access", {"to": NOVA, "grant": {
         "parent_id": grant, "actions": ["graph"], "scope": {"projects": ["app"]}}})
     who.update(agent_id=NOVA, session_id="Nova")
-    assert translator.call("ops_read", {})["objects"]
+    nova_read = translator.call("ops_read", {})
+    assert nova_read["objects"]
+    assert any(r["type"] == "Grant" and r["agent_id"] == NOVA for r in nova_read["objects"])
     assert translator.call("ops_graph", {"name": "Vega"})["team_id"]
     assert post(page, "ops_access", "revoke", to=ATLAS, revoke_id=grant, expected_version=1).is_success
     with pytest.raises(mcp.ApiError):
@@ -172,13 +208,15 @@ def test_pinned_catalog_edit_and_restore(page, world):  # noqa: F811
     changed = post(page, "ops_access", "edit", catalog={"role_id": "worker", "name": "Sol"},
                    expected_version=1)
     assert changed.json()["version"] == 2
+    assert current_role(root, NOVA, "app", "Nova")["name"] == "Sol"
     assert post(page, "ops_access", "patch", to=NOVA, overrides={"count": 0}, expected_version=1).is_success
-    assert current_role(root, NOVA, "app", "Nova") == original
+    assert current_role(root, NOVA, "app", "Nova")["name"] == "Sol"
     assert post(page, "ops_access", "pin", to=ATLAS, role_id="worker").is_success
     assert current_role(root, ATLAS, "app", "Atlas")["name"] == "Sol"
     assert post(page, "ops_access", "restore", catalog={"role_id": "worker", "restore_version": 1},
                 expected_version=2).is_success
-    assert current_role(root, ATLAS, "app", "Atlas")["name"] == "Sol"
+    assert current_role(root, NOVA, "app", "Nova")["name"] == original["name"]
+    assert current_role(root, ATLAS, "app", "Atlas")["name"] == original["name"]
 
 
 @pytest.mark.parametrize(("op", "payload"), [
@@ -208,23 +246,66 @@ def test_pinned_role_refuses_legacy_changes(page, world):  # noqa: F811
     from unittest.mock import patch
 
     from backend.agent_roles import current_role
+    from backend.agentops import contract as c
+    from backend.agentops.store import Store
 
     root = world.data_root
     path = "/api/roles/assign"
-    with patch("backend.routers.agent_roles.send_message") as notice:
+    with patch("backend.agent_roles.notify_chat") as notice:
         assert page.post(path, json={"to": NOVA, "role": "worker"}).status_code == 409
         assert page.post(path, json={"to": NOVA, "role": None}).is_success
         notice.assert_not_called()
         app_settings.save(root, {SETTING: True})
         assert page.post(path, json={"to": NOVA, "role": "worker"}).is_success
         assert current_role(root, NOVA, "app", "Nova")["role"] == "worker"
-        notice.assert_called_once()
+        assert notice.call_count == 1
         assert post(page, "ops_access", "pin", to=NOVA, role_id="critic", expected_version=1).is_success
-        for role in ("worker", None):
-            refused = page.post(path, json={"to": NOVA, "role": role})
-            assert refused.status_code == 409 and "AgentOps" in refused.text
-        notice.assert_called_once()
         assert current_role(root, NOVA, "app", "Nova")["role"] == "critic"
+        # /api/roles/assign updates and removes the role cleanly without 409.
+        assert page.post(path, json={"to": NOVA, "role": "coordinator"}).is_success
+        assert current_role(root, NOVA, "app", "Nova")["role"] == "coordinator"
+        assert notice.call_count == 2
+        with Store.open(root, "operator", page.app.state.store) as store:
+            grants = [g for g in store.all(c.Grant) if g.agent_id == NOVA and not g.revoked_at]
+            assert len(grants) == 1 and set(grants[0].actions) == set(c.COORDINATOR_ACTIONS)
+            assert grants[0].expires_at is None
+        assert page.post(path, json={"to": NOVA, "role": None}).is_success
+        assert current_role(root, NOVA, "app", "Nova") == {}
+
+
+def test_coordinator_default_and_narrowed_grants(page, world):  # noqa: F811
+    from backend.agentops import contract as c
+    from backend.agentops.store import Store
+
+    root = world.data_root
+    app_settings.save(root, {SETTING: True})
+    # Narrowed explicit grant on role_id="coordinator" is respected as requested.
+    narrow = post(page, "ops_access", "narrow", to=NOVA, role_id="coordinator",
+                  grant={"actions": ["graph"], "scope": {"projects": ["app"]}})
+    assert narrow.is_success, narrow.text
+    with Store.open(root, "operator", page.app.state.store) as store:
+        nova_grants = [g for g in store.all(c.Grant) if g.agent_id == NOVA]
+        assert len(nova_grants) == 1 and nova_grants[0].actions == ["graph"]
+
+    # Default role_id="coordinator" without explicit grant issues perpetual coordinator grant.
+    preview = post(page, "ops_access", "coord-preview", to=ATLAS, role_id="coordinator", preview=True)
+    assert preview.is_success and len(preview.json()["grants"]) == 1
+    assert set(preview.json()["grants"][0]["actions"]) == set(c.COORDINATOR_ACTIONS)
+    assert preview.json()["grants"][0]["expires_at"] is None
+
+    assigned = post(page, "ops_access", "coord", to=ATLAS, role_id="coordinator")
+    assert assigned.is_success and assigned.json()["grant_id"]
+    with Store.open(root, "operator", page.app.state.store) as store:
+        atlas_grants = [g for g in store.all(c.Grant) if g.agent_id == ATLAS]
+        assert len(atlas_grants) == 1
+        assert set(atlas_grants[0].actions) == set(c.COORDINATOR_ACTIONS)
+        assert atlas_grants[0].expires_at is None
+
+    # Reject dead actions and answer_classes on new grant requests.
+    for dead in ({"actions": ["manage"], "scope": {"projects": ["app"]}},
+                 {"actions": ["cli_answer"], "scope": {"projects": ["app"]}},
+                 {"actions": ["graph"], "scope": {"projects": ["app"], "answer_classes": ["trust"]}}):
+        assert post(page, "ops_access", "dead", to=NOVA, grant=dead).status_code == 422
 
 
 def test_revoke_absent_target(page, world):  # noqa: F811
@@ -541,7 +622,7 @@ def test_registry_snapshot(page, world, monkeypatch):  # noqa: F811
         place = store.add(c.Workspace, "place", project="app", directory="Astra", shared=[key], writer_id=ATLAS)
         store.add(c.Use, "use", resource_id=key, agent_id=ATLAS, workspace_id=place.id)
 
-    def check(snapshot, hidden):
+    def check(snapshot):
         assert snapshot["scan"] == {"at": None, "errors": 0, "status": "not_run"}
         assert "register" in snapshot["actions"]["project"]["allowed"]
         rows = snapshot["objects"]
@@ -549,27 +630,27 @@ def test_registry_snapshot(page, world, monkeypatch):  # noqa: F811
         workspace, = [r for r in rows if r["type"] == "Workspace"]
         assert workspace["directory"] == "Astra"
         assert "notification_key" not in resource and resource["remaining_users"] == 1
-        assert resource["purpose"] == (None if hidden else "Sol")
-        owner = None if hidden else ATLAS
-        assert resource["owner"] == workspace["writer_id"] == resource["history"][0]["owner"] == owner
-        assert len([r for r in rows if r["type"] == "Use"]) == (0 if hidden else 2)
+        assert resource["purpose"] == "Sol"
+        assert resource["creator"] == "operator"
+        assert resource["owner"] == workspace["writer_id"] == resource["history"][0]["owner"] == ATLAS
+        assert len([r for r in rows if r["type"] == "Use"]) == 2
         assert "release" in snapshot["actions"][key]["blocked"]
 
     for enabled in (False, True):
         app_settings.save(world.data_root, {SETTING: enabled})
         operator = post(page, "ops_read", "read").json()
-        check(operator, False)
+        check(operator)
         assert operator["objects"][0]["scan_active"] is False
         assert "extend" in operator["actions"][key]["allowed"]
         agent = translator.call("ops_read", {})
-        check(agent, False)
+        check(agent)
         assert "extend" in agent["actions"][key]["blocked"]
         assert agent["cursor"] == operator["cursor"]
         with monkeypatch.context() as patch:
             member = access.member
             patch.setattr(access, "member", lambda v, a, p, member=member: None if a == ATLAS else member(v, a, p))
-            check(translator.call("ops_read", {}), True)
-            check(post(page, "ops_read", "read").json(), True)
+            check(translator.call("ops_read", {}))
+            check(post(page, "ops_read", "read").json())
     with Store.open(world.data_root, "operator", world, write=True) as store:
         for use in store.all(c.Use):
             if not use.workspace_id:

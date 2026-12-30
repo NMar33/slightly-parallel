@@ -3258,3 +3258,8 @@ Older records use matching visible launch parameters or null when uncertain.
 
 The operator's ops_read returns the pinned role_name, effective fields
 and their sources on each AgentRole.
+
+- `POST /api/agentops/capture_tag` — local capture-hook endpoint settling
+  operator `#team`, `#team {name}`, `#team-role` and `#team-permissions`
+  commands and immediate numbered replies on the server; requires the
+  chat's `X-SP-Stop-Proof` header and matching `capture_root`.

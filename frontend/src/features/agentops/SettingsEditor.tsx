@@ -5,9 +5,9 @@ import { Switch } from '../../components/Switch'
 import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { FREE_CHOICE_RE } from '../settings/autosave'
-import { useReview } from './commands'
+import { useCommand } from './commands'
 import { label as fieldLabel } from './Display'
-import { ReviewModal } from './GraphReview'
+import { ActionModal, CommandError } from './GraphReview'
 import { FreeChoice, ModelFields, validChoice } from './ModelFields'
 import type { ProjectView, TeamView } from './view'
 
@@ -38,15 +38,14 @@ export function SettingsEditor({ view, target, team, close }: {
   const [tier, setTier] = useState('')
   const tiers = Object.keys(base.tiers ?? {})
   const [value, change] = useState((target === 'team' ? team?.defaults : target === 'tier' ? {} : base.model_defaults) ?? {})
-  const state = useReview(view.project, close)
-  const { review } = state
+  const command = useCommand(view.project)
   const permission = target === 'team' && team ? view.permission(team.id, 'ops_graph') : view.permission('project', 'ops_config')
   const valid = target === 'registry' || (validChoice(value) &&
     (target !== 'tier' || (!!value.model && !!value.cli && FREE_CHOICE_RE.test(tier))))
-  function prepare() {
-    if (!permission.allowed || !valid) return
+  function submit() {
+    if (!permission.allowed || !valid || command.isPending) return
     if (target === 'team') {
-      if (team) review({ op: 'ops_graph', body: { expected_version: version, team_id: team.id, model_defaults: value } })
+      if (team) command.mutate({ op: 'ops_graph', body: { expected_version: version, team_id: team.id, model_defaults: value } }, { onSuccess: close })
       return
     }
     const settings = target === 'registry'
@@ -56,14 +55,14 @@ export function SettingsEditor({ view, target, team, close }: {
         ...(folderNames !== (base.path_template ?? '') && { path_template: folderNames.trim() || null }),
         ...(delay !== initialDelay && { escalation_minutes: delay ? Number(delay) : null }) }
       : target === 'tier' ? { tiers: { ...base.tiers, [tier]: value } } : { model_defaults: value }
-    review({ op: 'ops_config', body: { settings, expected_version: base.version } })
+    command.mutate({ op: 'ops_config', body: { settings, expected_version: base.version } }, { onSuccess: close })
   }
   const label = target === 'registry' ? 'Registry' : target === 'tier' ? t('Tiers') : t('Default model')
   function pick(name: string) {
     setTier(name)
     change(base.tiers?.[name] ?? {})
   }
-  return <ReviewModal label={label} state={state} view={view} close={close} team={target === 'team' ? team : undefined} heading={<>
+  return <ActionModal label={label} busy={command.isPending} close={close} heading={<>
     <h2>{label} · {target === 'team' ? team?.name : view.project}</h2>
   </>}>
     {target === 'registry' ? <>
@@ -104,7 +103,8 @@ export function SettingsEditor({ view, target, team, close }: {
       </>}
       <ModelFields value={value} change={change} clis={view.clis} tiers={target === 'tier' ? undefined : tiers} />
     </>}
-    <Button className="self-start" variant="primary" onClick={prepare} disabled={!permission.allowed || !valid}>{t('Review changes')}</Button>
+    <CommandError command={command} />
+    <Button className="self-start" variant="primary" onClick={submit} disabled={!permission.allowed || !valid || command.isPending}>{t('Save changes')}</Button>
     {!permission.allowed && <p>{permission.reason ?? t('Unavailable')}</p>}
-  </ReviewModal>
+  </ActionModal>
 }

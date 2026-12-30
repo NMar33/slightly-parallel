@@ -75,9 +75,7 @@ def update_settings(
     if "agents.mcp_only" in updates:
         operator_only(body, "Changing agents.mcp_only")
     try:
-        waited = _trace(mode.before_enabling, store.data_root, store, updates)
-        values = app_settings.save(store.data_root, updates)
-        _trace(mode.record_enabled, store.data_root, store, waited)
+        values = mode.save_settings(store.data_root, store, updates, trace=_trace)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except (OSError, TimeoutError) as exc:

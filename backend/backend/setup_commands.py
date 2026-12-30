@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 
-from .setup_work import hook_line
+from .setup_work import HOOK_LINE, _powershell_quoted, hook_line
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -112,6 +112,30 @@ def hook_command(project_code: str, data_root: Path, tool: str = "claude-code") 
         # PowerShell 5.1 has no ||. The hook failed on every prompt.
         return hook_line(name, _hook_python(), _q(_CAPTURE_SCRIPT), project_code, _q(data_root), "powershell")
     return hook_line(name, _hook_python(), _q(_CAPTURE_SCRIPT), project_code, _q(data_root))
+
+
+_CURSOR_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / HOOK_LINE["cursor"][0]
+
+
+def cursor_hook_command(project_code: str, data_root: Path, *, script: Path | None = None) -> str:
+    """The Cursor / Antigravity hook line: its own adapter, which answers the
+    JSON the tool reads on stdout. The same ``|| exit 0`` tail as the other
+    hooks: a moved repository must never block a prompt."""
+    target = _CURSOR_SCRIPT if script is None else script
+    name = "antigravity" if target.name == HOOK_LINE["antigravity"][0] else "cursor"
+    if _windows():
+        # The desktop client pipes JSON to this command in PowerShell.
+        python = _venv_python()
+        interpreter = _powershell_quoted(hook_path(python)) if python.exists() else "py -3"
+        return hook_line(
+            name,
+            interpreter,
+            _powershell_quoted(hook_path(target)),
+            project_code,
+            _powershell_quoted(hook_path(data_root)),
+            "powershell",
+        )
+    return hook_line(name, _hook_python(), _q(target), project_code, _q(data_root))
 
 
 _MCP_PYTHON = _venv_python()

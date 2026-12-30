@@ -44,19 +44,17 @@ class Overview:
         requests = {r.id: r for r in store.all(c.Request) if r.work_id in works}
         self._attempts = [(requests[a.request_id], a) for a in store.all(c.Attempt) if a.request_id in requests]
         items = {i.participation_id: i for i in store.all(c.Item) if i.participation_id}
+        self._last_command: dict[str, str] = {}
+        for _, _, _, event_actor, at, _ in store._state.events:
+            self._last_command[event_actor] = at
         self.folders = {}
         self.rows = {seat.id: self._collect(store, seat, items.get(seat.id)) for seat in seats}
 
     def _address(self, store, address):
-        """Name only an address this reader can already see."""
+        """Preserve the full target address without masking waiting_for.id."""
         if address is None:
             return None
-        shown = address.id
-        if address.kind == "agent":
-            shown = access.visible_agent(store.view_store, address.id, self.project)
-        elif not self.operator and store.get(c.Hub, address.id).team_id not in self.teams.values():
-            shown = None
-        return {"kind": address.kind, "id": shown}
+        return {"kind": address.kind, "id": address.id}
 
     def _since(self, store, record):
         """When the current waiting stretch began, not when its record last changed."""
@@ -87,10 +85,10 @@ class Overview:
         return row
 
     def _last_event(self, store, seat, jobs, attempts):
-        """Only this seat's work, so activity in another team is not disclosed."""
-        records = {j.id for j in jobs} | {j.work_id for j in jobs} | {a.id for _, a in attempts}
-        found = [(datetime.fromisoformat(at), "agent") for key in records
-                 for at, actor in store.transitions(key) if actor == seat.agent_id]
+        """Include the agent's latest command across teams in the journal alongside CLI turns."""
+        found = []
+        if last_cmd := self._last_command.get(seat.agent_id):
+            found.append((datetime.fromisoformat(last_cmd), "agent"))
         binding = access.member_binding(store.view_store, seat.agent_id, self.project)
         turn = session_facts.capture(*binding) if binding else {}
         if turn.get("last_write_project") == self.project:
@@ -134,13 +132,11 @@ class Overview:
                 row["overview"] = self.rows[row["id"]]
 
     def _delivery(self, seat, queue, now):
-        """A coordinator counts only messages sent inside the shared team."""
-        own = self.operator or seat.agent_id == self.actor
-        scope = "all" if own else "team"
+        """Count all undelivered project messages to this participant, including operator messages."""
+        scope = "all"
         if queue is None:
             return fact(None, "server", scope=scope)
-        team = self.members[self.teams[seat.id]]
-        mine = [wait for row, wait in queue if row["to_agent"] == seat.agent_id and (own or row["from_agent"] in team)]
+        mine = [wait for row, wait in queue if row["to_agent"] == seat.agent_id]
         if not mine:
             return fact(0, "server", now, scope=scope)
         oldest = min(mine, key=lambda wait: wait["sent_at"])

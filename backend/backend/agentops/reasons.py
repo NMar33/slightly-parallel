@@ -333,6 +333,13 @@ EARLIER = {
     "Требуется сверка": "reconciliation_needed",
 }
 
+# Codes kept in REASONS so saved journal records and UI translation tables continue to match.
+RETIRED = frozenset({
+    "antigravity_outside_project",
+    "right_in_every_project",
+    "start_attempt_reporting",
+})
+
 # Faults of a caller's request or of the storage, and the names of a failed step and
 # its exception. No page shows them as a sentence.
 INTERNAL = frozenset({
@@ -346,12 +353,14 @@ INTERNAL = frozenset({
     "Effect requires reconciliation",
     "Expected a list of changes",
     "Expected a preview per item",
+    "Expected an object",
     "Expected connection rules",
     "Expected distinct item keys",
     "Invalid command parameters",
     "Missing request_id",
     "Preview cannot issue effects",
     "Provide a launch ID",
+    "Supply a revision or work in a Git workspace with a commit",
     "Unknown command parameter",
     "Unknown connection change",
     "Unknown graph change",

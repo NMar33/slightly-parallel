@@ -1,13 +1,12 @@
 import { useState } from 'react'
-import { Confirm } from '../../components/Confirm'
 import { Button } from '../../components/primitives/Button'
 import { FIELD, FIELD_GRID, FIELD_LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/aqua'
 import { ApiError } from '../../lib/getJson'
-import { label, Stamp } from './Display'
+import { label } from './Display'
 import { ExpiryFields, expiresAt, NO_TERM, validTerm } from './Expiry'
-import { ReviewModal } from './GraphReview'
-import { useReview } from './commands'
+import { ActionModal } from './GraphReview'
+import { useCommand } from './commands'
 import type { Candidate, Resource } from './registryData'
 import type { ProjectView } from './view'
 
@@ -32,8 +31,7 @@ export function ResourceActions(props: Props) {
 
 /** A scan candidate fills in what is registered. Without one, register describes an environment. */
 export function Editor({ view, resource, candidate, who, action, close }: Props & { candidate?: Candidate; action: string; close: () => void }) {
-  const state = useReview(view.project, close)
-  const { edit, preview, save, review, back } = state
+  const command = useCommand(view.project)
   const [initial] = useState(resource)
   const [to, target] = useState('')
   const [place, locate] = useState('')
@@ -53,8 +51,8 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
   const data = view.registry!
   const valid = allowed && (!agent || to || candidate) && (!register || address.trim()) && (!(register || release) || purpose.trim())
     && (!expiry || validTerm(term))
-  function prepare() {
-    if (!valid) return
+  function submit() {
+    if (!valid || command.isPending) return
     const body: Record<string, unknown> = { action }
     if (initial) Object.assign(body, { resource_id: initial.id, expected_version: initial.version })
     if (agent && to) body.to = to
@@ -64,40 +62,14 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
     if (expiry) body.expires_at = expiresAt(term)
     if (usage && place) body.workspace_id = place
     if (release) body.reason = purpose.trim()
-    review({ op: 'ops_resource', body })
+    command.mutate({ op: 'ops_resource', body }, { onSuccess: close })
   }
-  const error = save.error ?? preview.error
+  const error = command.error
   const owner = error instanceof ApiError && error.status === 409 ? (error.body as { owner_id?: unknown })?.owner_id : null
-  const draft = preview.data
-  const result = save.data ?? draft
-  const complete = draft?.preview && Number.isSafeInteger(draft.cursor) && draft.resource_id &&
-    (!initial || draft.resource_id === initial.id) && (!(release || action === 'transfer') || Number.isSafeInteger(draft.remaining_users))
-  const failure = save.refusal ?? preview.refusal
-  const confirmation = edit && <>
-    {agent && <p>{candidate ? t('Responsible agent') : t('Agent')} · {to || !candidate ? who(to) : t('Operator')}</p>}
-    {usage && <p>{place || t('Without a workspace')}</p>}
-    {(register || release) && <p className="break-words">{purpose} {work}</p>}
-    {expiry && <p>{t('Expires')} · {edit.body.expires_at ? <Stamp at={String(edit.body.expires_at)} /> : '∞'}</p>}
-    {preview.isPending && <p role="status">{t('Preview')}…</p>}
-    {failure && <p role="alert">{failure} {typeof owner === 'string' && who(owner)}</p>}
-    {draft && !complete && <p role="alert">{t('Preview incomplete')}</p>}
-    {complete && result && <>
-      <p>{register && !save.data ? t('The ID appears after saving') : result.resource_id} {result.status && label(result.status === 'review' ? 'resource_review' : result.status)}</p>
-      {draft.changes?.length === 0 && <p>{t('Already recorded')}</p>}
-      {result.remaining_users != null && <p>{t('Remaining users')} · {result.remaining_users}</p>}
-      {release && <p>{result.remaining_users ? t('Only your use ends. The resource stays registered.') : t('No files will be deleted.')}</p>}
-      {action === 'transfer' && <p>{t('Write access will not change.')}</p>}
-    </>}
-    {save.isSuccess ? <p role="status">{t('Saved resource')}</p> :
-      complete && allowed && !save.isError ? <Confirm action={name} text={t('Confirm the changes shown above')}
-        busy={save.isPending} cancelLabel={t('Cancel')} onNo={back} onYes={() => save.mutate({
-          op: edit.op, body: { ...edit.body, expected_cursor: draft.cursor },
-        })} /> : <Button disabled={save.isPending} onClick={() => { save.reset(); back() }}>{t('Back')}</Button>}
-  </>
-  return <ReviewModal {...{ view, state, close, confirmation }} label={name} heading={<>
+  return <ActionModal label={name} busy={command.isPending} close={close} heading={<>
     <b className="break-words">{name} · {initial?.address ?? address}</b>
     {candidate && <p className="break-words">{t('Type')} · {label(candidate.kind)}{candidate.repository && <> · {t('Repository')} · {candidate.repository}</>}</p>}
-    {!save.isSuccess && !allowed && <p role="alert">{permission.reason || t('The resource changed. Open it again.')}</p>}
+    {!allowed && <p role="alert">{permission.reason || t('The resource changed. Open it again.')}</p>}
   </>}>
     <div className={`${FIELD_GRID} items-end`}>
       {register && !candidate && <label className={FIELD_LABEL}>{t('Environment identifier')}<input className={FIELD} value={address} onChange={e => identify(e.target.value)} /></label>}
@@ -114,6 +86,9 @@ export function Editor({ view, resource, candidate, who, action, close }: Props 
       {register && <label className={FIELD_LABEL}>{t('Work IDs (optional)')}<input className={FIELD} value={work} onChange={e => link(e.target.value)} /></label>}
       {expiry && <ExpiryFields value={term} change={choose} />}
     </div>
-    <Button className="self-start" variant="primary" disabled={!valid} onClick={prepare}>{t('Preview')}</Button>
-  </ReviewModal>
+    {release && <p className="text-12 text-secondary">{t('No files will be deleted.')}</p>}
+    {action === 'transfer' && <p className="text-12 text-secondary">{t('Write access will not change.')}</p>}
+    {command.refusal && <p role="alert">{command.refusal} {typeof owner === 'string' && who(owner)}</p>}
+    <Button className="self-start" variant="primary" disabled={!valid || command.isPending} onClick={submit}>{name}</Button>
+  </ActionModal>
 }

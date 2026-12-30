@@ -44,6 +44,10 @@ def definitions(allowed, arguments):
         if name == "ops_resource":
             props["action"]["enum"] = sorted(RESOURCE_FIELDS)
             props["expires_at"] = {"type": ["string", "null"], "format": "date-time"}
+        if "grant" in props:
+            props["grant"] = {"type": ["object", "null"]}
+        if name == "ops_request" and "revision" in props:
+            props["revision"] = {"type": ["object", "null"]}
         for key in ("findings", "required_hubs", "work_ids"):
             if key in props:
                 props[key]["items"] = {"type": "string"}

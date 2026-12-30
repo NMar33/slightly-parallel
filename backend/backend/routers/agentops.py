@@ -20,6 +20,12 @@ def refusal(status: int, data: dict | str):
         named = reasons.of(data)
         return JSONResponse(Refused([Reason(data, status=status)]).body() | named, status_code=status) if named else None
     code, reason = data.get("code"), data.get("reason")
+    if code is None and isinstance(reason, str):
+        detail = data["detail"] if isinstance(data.get("detail"), str) and data["detail"] else reason
+        body = Refused([Reason(detail, status=status)]).body() | {"reason": reason, **reasons.of(reason)}
+        if isinstance(data.get("fields"), list) and all(isinstance(f, str) for f in data["fields"]):
+            body["fields"] = data["fields"]
+        return JSONResponse(body, status_code=status)
     if code not in {c.value for c in ErrorCode} or not isinstance(reason, str):
         return None
     body = {"code": code, "reason": reason, "detail": reason,
@@ -28,8 +34,8 @@ def refusal(status: int, data: dict | str):
         body["owner_id"] = data["owner_id"]
     if code == ErrorCode.VERSION_CONFLICT:
         body.update({k: data[k] for k in ("version", "changed") if k in data})
-        if data.get("fields") == ["cursor"]:
-            body["fields"] = ["cursor"]
+        if isinstance(data.get("fields"), list) and all(isinstance(f, str) for f in data["fields"]):
+            body["fields"] = data["fields"]
     if data.get("separate_copy") is True:
         body["separate_copy"] = True
         if isinstance(data.get("next_step"), str):
@@ -127,3 +133,59 @@ def launch(request: Request, body: dict = Body(...), store: ViewStore = Depends(
     payload = {k: v for k, v in body.items() if k not in ("agent_id", "session_id")}
     return spawn.run(store, actor, payload | {"project": project}, hub=request.app.state.terminal_hub,
                      api_url=api_url(request))
+
+
+@router.post("/api/agentops/capture_tag")
+def capture_tag(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+    from pathlib import Path
+    from .. import msgledger
+    from ..agentops import team_tags
+    from ..server import HOOK_TEAM_TAG_REFUSAL
+
+    agent_id = body.get("agent_id")
+    if not isinstance(agent_id, str) or not is_agent(agent_id):
+        raise HTTPException(403, HOOK_TEAM_TAG_REFUSAL)
+    owned_projs = msgledger.hook_projects_of(request, store.data_root, agent_id)
+    if not owned_projs:
+        raise HTTPException(403, HOOK_TEAM_TAG_REFUSAL)
+    if body.keys() - {"agent_id", "project", "session_id", "turn", "text", "capture_root", "quote_spans"}:
+        raise HTTPException(422, "Unknown capture tag parameter")
+    capture_root = body.get("capture_root")
+    if not isinstance(capture_root, str) or not capture_root.strip():
+        raise HTTPException(422, "capture_root is required")
+    try:
+        same_root = Path(capture_root).resolve() == store.data_root.resolve()
+    except OSError:
+        same_root = False
+    if not same_root:
+        raise HTTPException(409, "the hook and server use different data roots")
+    project = known_project(store, body.get("project"))
+    if project not in owned_projs:
+        raise HTTPException(403, HOOK_TEAM_TAG_REFUSAL)
+    turn = body.get("turn")
+    if type(turn) is not int or turn < 1:
+        raise HTTPException(422, "turn must be a positive integer")
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise HTTPException(422, "text must be a string")
+    session_id = body.get("session_id")
+    if session_id is not None and not isinstance(session_id, str):
+        raise HTTPException(422, "session_id must be a string")
+    raw_spans = body.get("quote_spans") or []
+    if not isinstance(raw_spans, list):
+        raise HTTPException(422, "quote_spans must be a list")
+    spans: list[tuple[int, int]] = []
+    for item in raw_spans:
+        if (not isinstance(item, list) or len(item) != 2
+                or type(item[0]) is not int or type(item[1]) is not int):
+            raise HTTPException(422, "quote_spans entries must be integer pairs")
+        spans.append((item[0], item[1]))
+    return team_tags.handle_capture_tag(
+        store,
+        project=project,
+        agent_id=agent_id,
+        session_ref=session_id or "",
+        turn=turn,
+        text=text,
+        quote_spans=tuple(spans),
+    )

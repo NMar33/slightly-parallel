@@ -50,26 +50,26 @@ it('retains manual groups and view identity and drops links after session reuse'
   expect(views.tabs([source])).toEqual([])
 })
 
-async function mount() {
+async function mount(sessionTab: WindowTab = tab) {
   vi.useFakeTimers()
-  const calls: string[] = []
+  const calls: { url: string; body?: Record<string, unknown> }[] = []
   const data: Record<string, unknown> = {
     '/api/terminal/state': { enabled: true, supported: true, projects: { app: 'app', site: 'site' }, tmux: true },
-    '/api/terminal/sessions': { sessions: [tab], counts: {} },
+    '/api/terminal/sessions': { sessions: [sessionTab], counts: {} },
     '/api/terminal/groups': { groups: [] },
     '/api/settings': { groups: [{ settings: [{ key: 'agents.multi_agent_development', value: true }] }] },
     '/api/agents/Nova/membership': { agent_id: 'Nova', home: 'app', members: ['site', 'app'] },
     '/api/agentops/ops_read': fixture,
   }
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
-    calls.push(url)
-    if (url.endsWith('ops_read') && JSON.parse(String(init?.body)).finish_terminal_id === tab.id) {
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined
+    calls.push({ url, body })
+    if (url.endsWith('ops_read') && body?.finish_terminal_id === sessionTab.id) {
       return Response.json({ project: 'app', sessions: [{ session_id: 'Atlas', agent_id: 'Nova',
         affected_teams: [{ team_id: 'Sol', name: 'Vega', project: 'app' }, { team_id: 'Sol', name: 'Vega', project: 'site' }] }] })
     }
     return Response.json(data[url] ?? {}, { status: url in data || url.endsWith('/close') ? 200 : 404 })
   })
-  // Start in an already open terminal. Membership and the impact of ending it still come from the server.
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(['terminal', 'state'], data['/api/terminal/state'])
   client.setQueryData(['terminal', 'sessions'], data['/api/terminal/sessions'])
@@ -112,22 +112,34 @@ it('opens through a confirmed membership and returns without ending the session'
   await choose('Close this view')
   expect(screen.queryByTestId('site')).toBeNull()
   expect(screen.getByTestId('app').closest('.aqua-screen')).toBeTruthy()
-  expect(calls.some(url => url.endsWith('/close'))).toBe(false)
+  expect(calls.some(c => c.url.endsWith('/close'))).toBe(false)
 })
 
-it('confirms the affected teams before ending a session', async () => {
-  const calls = await mount()
+it('closes a non-team chat terminal in one click without querying finish_terminal_id', async () => {
+  const calls = await mount({ ...tab, active_member: false })
+  menu()
+  await choose('End session')
+  expect(screen.queryByText('Checking changes')).toBeNull()
+  expect(calls.some(c => c.body?.finish_terminal_id)).toBe(false)
+  expect(calls.filter(c => c.url.endsWith('/close'))).toHaveLength(1)
+})
+
+it.each([
+  ['active team member', { ...tab, active_member: true }],
+  ['unknown membership', { ...tab, active_member: undefined }],
+])('confirms affected teams via finish_terminal_id for %s', async (_, sessionTab) => {
+  const calls = await mount(sessionTab)
   menu()
   await choose('End session')
   await act(async () => { await vi.advanceTimersByTimeAsync(0) })
   expect(screen.getByText('Vega · app, site')).toBeVisible()
   expect(screen.getByText('Affected teams · 1')).toBeVisible()
-  expect(calls.some(url => url.endsWith('/close'))).toBe(false)
+  expect(calls.some(c => c.url.endsWith('/close'))).toBe(false)
   const end = screen.getByText('End session', { selector: 'button' })
   expect(end).toBeVisible()
   expect(end).toHaveAccessibleName('End session')
   fireEvent.click(end)
-  expect(calls.filter(url => url.endsWith('/close'))).toHaveLength(1)
+  expect(calls.filter(c => c.url.endsWith('/close'))).toHaveLength(1)
 })
 
 it('keeps the original Alt action and only closes the mirror with its own ×', async () => {
@@ -141,9 +153,9 @@ it('keeps the original Alt action and only closes the mirror with its own ×', a
   alt()
   fireEvent.click(screen.getByRole('button', { name: 'Close this view. The session will keep running.' }))
   expect(screen.queryByTestId('site')).toBeNull()
-  expect(calls.some(url => url.endsWith('/close'))).toBe(false)
+  expect(calls.some(c => c.url.endsWith('/close'))).toBe(false)
   fireEvent.keyUp(window, { key: 'Alt', code: 'AltLeft' })
   alt()
   fireEvent.click(screen.getByRole('button', { name: 'Close the tab Atlas' }))
-  expect(calls.filter(url => url.endsWith('/close'))).toHaveLength(1)
+  expect(calls.filter(c => c.url.endsWith('/close'))).toHaveLength(1)
 })

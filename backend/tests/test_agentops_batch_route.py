@@ -14,8 +14,8 @@ def test_mcp_batch(page, world, monkeypatch):  # noqa: F811
         {"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Atlas"},
         {"op": "join", "hub_id": "lead", "to": ATLAS},
         {"op": "hub", "key": "work", "purpose": "work", "name": "Vega", "manager_id": "lead"}]).json()
-    grant = post(page, "ops_access", "rights", to=ATLAS, grant={
-        "actions": ["spawn", "connect"], "scope": {"projects": ["app"]}}).json()["grant_id"]
+    grant, = [row["id"] for row in post(page, "ops_read", "grants").json()["objects"]
+              if row["type"] == "Grant" and row["agent_id"] == ATLAS]
     client = mcp.Translator(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(client, "_ask_identity", lambda: {
         "agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"})

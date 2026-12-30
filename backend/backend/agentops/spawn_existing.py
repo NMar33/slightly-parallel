@@ -127,7 +127,7 @@ def preview(store, runner):
         return {"failure": c.LaunchFailure.INVALID_WORKSPACE, "reason": str(error)}
     except HTTPException as error:
         detail: Any = error.detail
-        if not isinstance(detail, dict):
+        if not isinstance(detail, dict) or "code" not in detail:
             raise
         return {"error": detail["code"], "reason": detail["reason"]}
 

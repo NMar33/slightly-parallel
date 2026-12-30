@@ -1,16 +1,12 @@
 """Operator assignments and current role reads for an identified chat."""
 
-from uuid import uuid4
-
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from .. import app_settings, memberships, msgdeliver
+from .. import agent_roles, app_settings, memberships, msgdeliver
 from ..actors import operator_only
-from ..agent_roles import ASSIGNMENTS, BUILTINS, SETTING, current_role
+from ..agent_roles import BUILTINS, SETTING, current_role
 from ..db import ViewStore
-from ..file_safety import edit_json
 from .deps import get_store
-from .messages import send_message
 
 router = APIRouter()
 
@@ -55,27 +51,12 @@ def assign(request: Request, body: dict = Body(...), store: ViewStore = Depends(
     if role and (not isinstance(session, str) or not session.strip()):
         raise HTTPException(422, "the chat needs a captured session reference")
 
-    def change(rows):
-        if role is None:
-            rows.pop(to, None)
-        else:
-            binding = {"role": role, "project": project, "session_ref": session}
-            if any(rows.get(to, {}).get(key) != value for key, value in binding.items()):
-                rows[to] = {**binding, "notice": "role_" + uuid4().hex}
-
-    if app_settings.load(store.data_root)[SETTING]:
-        from ..agentops import roles
-        from ..agentops.store import Store
-
-        with memberships.locked(store.data_root), Store.open(store.data_root, "operator", store) as current:
-            if roles.current(current, to, session):
-                raise HTTPException(409, "Role pinned in AgentOps. Edit it there with its current version.")
-            saved = edit_json(store.data_root / ASSIGNMENTS, change)
-    else:
-        saved = edit_json(store.data_root / ASSIGNMENTS, change)
-    if role and app_settings.load(store.data_root)[SETTING]:
-        send_message(request, {
-            "to": to,
-            "text": "Your role assignment changed. Call my_role {} to read your current assignment.",
-        }, return_key=saved[to]["notice"])
+    agent_roles.assign_role(
+        store,
+        to,
+        str(project or ""),
+        str(session or ""),
+        role,
+        pin_in_store=False,
+    )
     return {"to": to, "role": role}

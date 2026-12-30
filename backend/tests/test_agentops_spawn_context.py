@@ -143,7 +143,7 @@ def test_agent_scope(setup, monkeypatch, mode, case):  # noqa: F811
             store.add(c.Participation, "join", hub_id=hub, agent_id=aid,
                       session_ref=child["session_ref"], joined_at=c.timestamp())
     preview = spawn.run(e.view, ATLAS, e.body | {"preview": True}, hub=None)["items"][0]
-    if case in ("self", "subordinate"):
+    if case in ("self", "subordinate", "other_team", "outside"):
         assert not preview.get("error"), preview
     else:
         failed = spawn.run(e.view, ATLAS, e.body, hub=None)["items"][0]

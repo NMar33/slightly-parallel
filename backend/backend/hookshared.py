@@ -430,6 +430,65 @@ def task_braces(after_tag: str) -> list[str]:
         pos = m.end()
 
 
+TEAM_COMMANDS: tuple[str, ...] = ("team", "team-role", "team-permissions")
+MCP_VIA_HEADER = b"x-sp-via"
+MCP_VIA_HEADERS = (MCP_VIA_HEADER, b"x-merkhet-via")
+
+
+def mcp_marked(headers: Iterable[tuple[bytes, bytes]]) -> bool:
+    """Recognize any MCP marker, even when the header name occurs more than once."""
+    return any(k.lower() in MCP_VIA_HEADERS and v.lower() == b"mcp" for k, v in headers)
+_TEAM_TAG_RE = re.compile(r"(?<![\w#])#(team-permissions|team-role|team)(?![\w-])", re.IGNORECASE)
+_STANDALONE_TEAM_ARG_RE = re.compile(
+    r"^\s*#team(?:[ \t]+\{([^}\n]{1,80})\}|[ \t]+([^\n#{}]{1,80}?))?\s*$",
+    re.IGNORECASE,
+)
+_STANDALONE_TEAM_OTHER_RE = re.compile(r"^\s*#(team-role|team-permissions)\s*$", re.IGNORECASE)
+
+
+def clean_team_name(raw: str) -> str:
+    return " ".join((raw or "").split()).strip(" «»\"'")[:BRACE_MAX].strip()
+
+
+def team_tag_only(
+    text: str, *, quote_spans: Sequence[tuple[int, int]] = (),
+) -> bool:
+    """True when the operator's message consists solely of a #team* command."""
+    if not operator_wrote(text):
+        return False
+    said = command_text(text or "", quote_spans=quote_spans)
+    return bool(said and (_STANDALONE_TEAM_OTHER_RE.match(said) or _STANDALONE_TEAM_ARG_RE.match(said)))
+
+
+def parse_team_tag(
+    text: str, *, quote_spans: Sequence[tuple[int, int]] = (),
+) -> dict[str, str] | None:
+    """Extract the effective #team* tag from operator text, or None."""
+    if not operator_wrote(text):
+        return None
+    said = command_text(text or "", quote_spans=quote_spans)
+    if not said:
+        return None
+    solo_other = _STANDALONE_TEAM_OTHER_RE.match(said)
+    if solo_other:
+        return {"cmd": solo_other.group(1).lower(), "team_name": ""}
+    solo_team = _STANDALONE_TEAM_ARG_RE.match(said)
+    if solo_team:
+        arg = solo_team.group(1) or solo_team.group(2) or ""
+        return {"cmd": "team", "team_name": clean_team_name(arg)}
+    matches = list(_TEAM_TAG_RE.finditer(said))
+    if not matches:
+        return None
+    hit = matches[-1]
+    cmd = hit.group(1).lower()
+    team_name = ""
+    if cmd == "team":
+        braces = task_braces(said[hit.end():])
+        if braces:
+            team_name = clean_team_name(braces[0])
+    return {"cmd": cmd, "team_name": team_name}
+
+
 def pick_task_hit(hits: list[Any], kind: str = "") -> Any:
     """Of a message's #task / #now matches, the one its card is for: the
     #now when there is one (the task this chat starts on; the hook names
@@ -2349,8 +2408,9 @@ def last_json(path: Any, key: str) -> Any:
 
 def _proc_fields(pid: int) -> list[str]:
     """What /proc says of ``pid`` (Linux) after its name: the state, the parent …"""
-    with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-        # "pid (name) state ppid …" — the name may hold spaces and brackets.
+    with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        # "pid (name) state ppid …" — the name may hold spaces and brackets, and the kernel
+        # cuts it at 15 bytes, inside a letter too.
         return f.read().rsplit(")", 1)[1].split()
 
 

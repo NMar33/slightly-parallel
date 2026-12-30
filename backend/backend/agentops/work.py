@@ -24,16 +24,18 @@ def edit(store, data):
         if not pool.valid(store, project, seat):
             refuse(c.ErrorCode.NO_MEMBERSHIP, "Assignment needs a current participant")
         work = create(store, project, data)
-        job = assign(store, project, seat, work, data.get("start", "wait"), "assigned")
+        job = assign(store, project, seat, work, data.get("start", "go"), "assigned")
     else:
         job = store.get(c.Assignment, data["assignment"])
         work = authorize(store, project, job, action)
         if action == "revise":
-            store.expect(work, data.get("expected_version"))
+            if "expected_version" in data:
+                store.expect(work, data.get("expected_version"))
             work = store.edit(work, "revised", **revision_fields(store, project, data))
         else:
             # Slightly Parallel marks an assignment delivered while its agent is reading it.
-            store.expect(job, data.get("expected_version"), besides=(c.DELIVERED,))
+            if action == "cancel" or "expected_version" in data:
+                store.expect(job, data.get("expected_version"), besides=(c.DELIVERED,))
             check_state(job, action, awaited(store))
             job = advance(store, project, job, action, data)
             if job.status in c.ENDED:
@@ -69,7 +71,7 @@ def authorize(store, project, job, action, *, memo=None):
         refuse(c.ErrorCode.NO_MEMBERSHIP, "Participation ended")
     if work.status != "open" or job.status in c.ENDED:
         raise HTTPException(409, "Assignment closed")
-    if action in ("go", "start"):
+    if action in ("go", "start") or (action in ("wait", "complete") and job.status in (*c.UNTAKEN, "accepted")):
         once(memo, lambda: require_writer(store, job, seat, work.project), "writer", job.id)
     if action in ("go", "cancel") or (action == "revise" and store.actor != seat.agent_id):
         once(memo, lambda: access.require(store, project, "graph", team_id=hub.team_id), "graph", hub.team_id, project)
@@ -125,28 +127,32 @@ def assign(store, project, seat, work, start, reason):
 def revision_fields(store, project, data):
     fields = {}
     if "revision" in data:
-        fields["revision"] = requests.revision(data["revision"])
+        fields["revision"] = requests.revision(data["revision"], store=store, project=project)
     if "required_hubs" in data:
         fields["required_hubs"] = [pool.address(store, project, key).id for key in data["required_hubs"]]
     return fields
 
 
 def advance(store, project, job, action, data):
+    now = c.timestamp()
     if action == "go" and not job.go_at:
-        return store.edit(job, "go", go_at=c.timestamp())
+        return store.edit(job, "go", go_at=now)
     if action == "accept" and job.status in c.UNTAKEN:
-        return store.edit(job, "accepted", status="accepted", accepted_at=c.timestamp())
-    if action == "start" and job.status in ("accepted", "waiting") and job.go_at:
-        return store.edit(job, "started", status="started", started_at=c.timestamp(), waiting_for=None, reason=None)
-    if action == "wait" and job.status == "started" and data.get("reason"):
+        return store.edit(job, "accepted", status="accepted", accepted_at=now)
+    if action == "start" and job.status in (*c.UNTAKEN, "accepted", "waiting") and job.go_at:
+        return store.edit(job, "started", status="started", accepted_at=job.accepted_at or now,
+                          started_at=job.started_at or now, waiting_for=None, reason=None)
+    if action == "wait" and (job.status == "started" or (job.status in (*c.UNTAKEN, "accepted") and job.go_at)) and data.get("reason"):
         address = c.Address.model_validate(data["waiting_for"])
         if address.kind == "hub":
             pool.address(store, project, address.id, issuing=False)
         elif not access.member(store.view_store, address.id, project):
             refuse(c.ErrorCode.NO_MEMBERSHIP, "Waiting address unavailable")
-        return store.edit(job, "waiting", status="waiting", waiting_for=address, reason=data["reason"])
-    if action == "complete" and job.status == "started" and data.get("result"):
-        return store.edit(job, "completed", status="completed", result=data["result"])
+        return store.edit(job, "waiting", status="waiting", accepted_at=job.accepted_at or now,
+                          started_at=job.started_at or now, waiting_for=address, reason=data["reason"])
+    if action == "complete" and (job.status in ("started", "waiting") or (job.status in (*c.UNTAKEN, "accepted") and job.go_at)) and data.get("result"):
+        return store.edit(job, "completed", status="completed", accepted_at=job.accepted_at or now,
+                          started_at=job.started_at or now, waiting_for=None, reason=None, result=data["result"])
     if action == "cancel":
         return store.edit(job, "stopped", status="cancelled", reason=data.get("reason"))
     raise HTTPException(409, "Invalid assignment transition")

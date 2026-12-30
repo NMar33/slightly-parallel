@@ -7,7 +7,7 @@ from . import contract as c
 
 
 def authorize(store, project, key, action):
-    grant = access.require_all(store, project, key, "graph", team_wide=True)
+    grant = access.require(store, project, "graph", team_id=key, team_wide=True)
     team = store.get(c.Team, key)
     before, after = {"pause": ("active", "paused"), "resume": ("paused", "active"),
                      "archive": (team.status, "archived")}[action]
@@ -45,7 +45,7 @@ def open_work(store, key):
 
 def change_projects(store, project, team, op, code):
     """Membership and grants stay as they are: whoever is not in the project gets neither from its team."""
-    access.require_all(store, project, team.id, "graph", team_wide=True)
+    access.require(store, project, "graph", team_id=team.id, team_wide=True)
     if op == "add_project":
         if code in team.projects:
             raise HTTPException(409, "The team is already in this project")

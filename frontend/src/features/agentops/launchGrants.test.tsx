@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
 import { projectView } from './snapshot'
@@ -16,16 +16,17 @@ const failed = fixture.objects.find(o => o.type === 'Item' && o.name === 'Sirius
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
 const fill = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
 const flip = (name: string) => fireEvent.click(screen.getByRole('switch', { name }))
+const launch = () => fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
 
 function mount(item: Values = {}) {
   const calls: Values[] = []
   const view = projectView({ ...fixture, objects: fixture.objects.map(o => o.id === failed.id ? { ...o, ...item } : o),
-    actions: { [team.id]: { allowed: ['spawn', 'preview_spawn'], blocked: {} }, [failed.id]: { allowed: ['retry'], blocked: {} } } })
+    actions: { [team.id]: { allowed: ['spawn'], blocked: {} }, [failed.id]: { allowed: ['retry'], blocked: {} } } })
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     if (!path.endsWith('ops_spawn')) return Response.json({ groups: [] })
     const body = JSON.parse(String(init.body))
     calls.push(body)
-    return Response.json({ preview: body.preview, items: body.items.map((row: Values) => ({ ...row, expected: { key: row.key }, parameters: row })) })
+    return Response.json({ items: body.items.map((row: Values) => ({ ...row, stage: 'ready', parameters: row })) })
   })
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamActions view={view} team={view.teams[0]!} pick={() => {}} />
@@ -36,36 +37,32 @@ function mount(item: Values = {}) {
 function form() {
   click('Launch')
   fill('Name', 'Nova')
-  fill('Hub', hub.id)
   fill('Role', role.id)
-  fireEvent.click(screen.getByRole('radio', { name: 'Wait' }))
+  fireEvent.click(screen.getByText('More options'))
+  fill('Hub', hub.id)
 }
 
 it('sends neither an assignment nor permissions that nobody asked for', async () => {
   const calls = mount()
   form()
-  click('Preview')
+  launch()
   await waitFor(() => expect(calls).toHaveLength(1))
   const [item] = calls[0]!.items as Values[]
   for (const key of ['goal', 'grants', 'work', 'rights', 'overrides', 'instructions']) expect(item).not.toHaveProperty(key)
 })
 
-it('gives the first assignment and permissions of this team for a limited time', async () => {
+it('gives the first assignment and permanent permissions of this team', async () => {
   const calls = mount()
   form()
   fill('First assignment', ' Fix search ')
   expect(screen.getByLabelText('Work')).toBeDisabled()
   flip('Permissions for the new participant')
-  expect(screen.getByRole('button', { name: 'Preview' })).toBeDisabled()
-  flip('Launch agents')
-  fireEvent.change(screen.getByLabelText('Duration'), { target: { value: 'limited' } })
-  fill('Hours', '5')
-  click('Preview')
-  expect(await screen.findByText('First assignment · Fix search')).toBeVisible()
-  expect(screen.getByText(/^Permissions for the new participant/)).toHaveTextContent(
-    `Permissions for the new participant · Launch agents, Manage agents · ${team.name} · Hours · 5`)
+  expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' })).toBeDisabled()
+  flip('Assemble team and launch agents')
+  launch()
+  await waitFor(() => expect(calls).toHaveLength(1))
   expect((calls[0]!.items as Values[])[0]).toMatchObject({ goal: 'Fix search',
-    grants: [{ actions: ['spawn', 'manage'], scope: { projects: ['app'], team_ids: [team.id] }, duration_seconds: 18000 }] })
+    grants: [{ actions: ['graph', 'spawn'], scope: { projects: ['app'], team_ids: [team.id] } }] })
 })
 
 it('takes existing work or a new assignment, never both', () => {
@@ -92,7 +89,7 @@ it('adds personal instructions without copying those of the role', async () => {
   const calls = mount()
   form()
   fill('Personal instructions', ' Answer briefly \n\n Ask before deploying ')
-  click('Preview')
-  expect(await screen.findByText('Personal instructions · Answer briefly, Ask before deploying')).toBeVisible()
+  launch()
+  await waitFor(() => expect(calls).toHaveLength(1))
   expect((calls[0]!.items as Values[])[0]!.overrides).toEqual({ added_duties: ['Answer briefly', 'Ask before deploying'] })
 })

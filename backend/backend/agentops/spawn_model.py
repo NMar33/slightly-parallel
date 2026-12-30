@@ -1,7 +1,29 @@
 """Choose once per launch item and compare again before external effects."""
 from dataclasses import dataclass, field
 
-from . import contract as c, registry, roles
+from .. import app_settings, termlib
+from . import contract as c, registry, roles, spawn_terminal
+
+
+def default_cli(view_store) -> str:
+    preferred = ""
+    root = getattr(view_store, "data_root", None)
+    if root is not None:
+        try:
+            configured = str(app_settings.load(root).get("terminal.agent") or "")
+            if configured:
+                preferred = (
+                    configured if configured in termlib.TOOL_EXECUTABLE
+                    else next((tool for tool, exe in termlib.TOOL_EXECUTABLE.items() if exe == configured), "")
+                )
+        except OSError:
+            preferred = ""
+    available = [cli for cli in termlib.TOOL_EXECUTABLE if spawn_terminal.launchable(cli)]
+    if preferred and (preferred in available or not available):
+        return preferred
+    if available:
+        return available[0]
+    return preferred or "claude-code"
 
 
 @dataclass(frozen=True)
@@ -92,7 +114,12 @@ def select(store, command, spec, direct, *, source_cli=None) -> Selection:
         return result("Invalid model settings")
     # Named pairs constrain a model selected independently of its CLI.
     if settings and model and source != cli_source:
-        known = {v["cli"] for v in settings.tiers.values() if v["model"] == model}
-        if known and cli not in known:
-            return result(f"Incompatible CLI ({cli_source}) and model ({source})")
+        known = [v["cli"] for v in settings.tiers.values() if v["model"] == model]
+        if known:
+            if not cli and len(set(known)) == 1:
+                cli, cli_source = known[0], "project"
+            elif cli not in known:
+                return result(f"Incompatible CLI ({cli_source}) and model ({source})")
+    if not cli:
+        cli, cli_source = default_cli(store.view_store), "cli_default"
     return result()

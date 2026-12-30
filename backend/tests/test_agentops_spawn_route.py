@@ -54,11 +54,15 @@ def test_launch_from_team(page, world, monkeypatch, via_mcp, given, shown):  # n
         assert response.is_success, response.text
         return response.json()
 
+    with Store.open(root, "operator", world) as store:
+        auto_grant, = [g for g in store.all(c.Grant) if g.agent_id == ATLAS and not g.revoked_at]
+    assert post(page, "ops_access", "revoke-auto", to=ATLAS, revoke_id=auto_grant.id, expected_version=1).is_success
     with pytest.raises(mcp.ApiError):
         translator.call("ops_spawn", args)
     assert not adapter.opened
+    # spawn alone is sufficient without duplicate connect permission.
     assert post(page, "ops_access", "rights", to=ATLAS, grant={
-        "actions": ["spawn", "connect"], "scope": {"projects": ["app"]}}).is_success
+        "actions": ["spawn"], "scope": {"projects": ["app"]}}).is_success
     result = launch()
     assert result["items"][0]["stage"] == "ready", result
     assert launch() == result
@@ -145,6 +149,9 @@ def test_mcp_retry_controls(page, world, monkeypatch):  # noqa: F811
         {"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Atlas"},
         {"op": "join", "hub_id": "lead", "to": ATLAS},
         {"op": "hub", "key": "work", "purpose": "work", "name": "Vega", "manager_id": "lead"}]).json()
+    with Store.open(root, "operator", world) as store:
+        auto_grant, = [g for g in store.all(c.Grant) if g.agent_id == ATLAS and not g.revoked_at]
+    assert post(page, "ops_access", "revoke-auto", to=ATLAS, revoke_id=auto_grant.id, expected_version=1).is_success
     spec = {"key": "v", "name": "Vega", "hub_id": team["ids"]["work"], "role_id": "worker",
             "mode": "new", "cli": "codex", "start": "wait", "workspace": {"type": "project"}}
     args = {"team_id": team["team_id"], "items": [spec]}

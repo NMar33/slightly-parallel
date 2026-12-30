@@ -21,13 +21,13 @@ function mount(item: Values = {}, answer: Values = {}) {
   const calls: Values[] = []
   const view = projectView({ ...fixture, agents: [...fixture.agents, claude],
     objects: fixture.objects.map(o => o.id === failed.id ? { ...o, ...item } : o),
-    actions: { [team.id]: { allowed: ['spawn', 'preview_spawn'], blocked: {} }, [failed.id]: { allowed: ['retry'], blocked: {} } } })
+    actions: { [team.id]: { allowed: ['spawn'], blocked: {} }, [failed.id]: { allowed: ['retry'], blocked: {} } } })
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     if (!path.endsWith('ops_spawn')) return Response.json({ groups: [] })
     const body = JSON.parse(String(init.body))
     calls.push(body)
-    return Response.json({ preview: body.preview, items: body.items.map((row: Values) => ({
-      ...row, expected: { key: row.key }, parameters: row, ...(!body.preview && { stage: 'ready', ...answer }) })) })
+    return Response.json({ items: body.items.map((row: Values) => ({
+      ...row, parameters: row, stage: 'ready', ...answer })) })
   })
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamActions view={view} team={view.teams[0]!} pick={() => {}} />
@@ -38,9 +38,9 @@ function mount(item: Values = {}, answer: Values = {}) {
 function form() {
   click('Launch')
   fill('Name', 'Nova')
-  fill('Hub', hub.id)
   fill('Role', role.id)
-  pick('Wait')
+  fireEvent.click(screen.getByText('More options'))
+  fill('Hub', hub.id)
 }
 
 it('forks only Claude Code and Codex chats and never sends a model of its own', async () => {
@@ -51,11 +51,11 @@ it('forks only Claude Code and Codex chats and never sends a model of its own', 
   expect(screen.queryByLabelText('CLI')).toBeNull()
   const source = screen.getByLabelText('Context source')
   expect(within(source).getAllByRole('option').map(o => o.getAttribute('value'))).toEqual(['', claude.agent_id])
-  click('Preview')
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
   expect(calls).toHaveLength(0)
   fireEvent.change(source, { target: { value: claude.agent_id } })
-  click('Preview')
-  expect(await screen.findByText('Context · Fork · Lyra · ' + claude.agent_id)).toBeVisible()
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(calls).toHaveLength(1))
   const [item] = calls[0]!.items as Values[]
   expect(item).toMatchObject({ mode: 'fork', source_agent_id: claude.agent_id })
   expect(item).not.toHaveProperty('cli')
@@ -71,7 +71,7 @@ it('drops the source with the mode that needed it', async () => {
   fill('Context source', claude.agent_id)
   pick('New')
   expect(screen.queryByLabelText('Context source')).toBeNull()
-  click('Preview')
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(calls).toHaveLength(1))
   const [item] = calls[0]!.items as Values[]
   expect(item).toMatchObject({ mode: 'new' })

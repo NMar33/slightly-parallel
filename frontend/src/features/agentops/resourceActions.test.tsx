@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Registry } from './Registry'
 import { projectView } from './snapshot'
@@ -20,21 +20,17 @@ function mount(action: string, reply: Values = {}, refused = false, patch: Value
     const input = JSON.parse(String(init.body))
     calls.push({ url, ...input })
     if (refused) return Response.json({ detail: 'Occupied', owner_id: 'Sol' }, { status: 409 })
-    return Response.json({ resource_id: 'Atlas', ...(input.preview ? { preview: true, cursor: 0 } : {}), ...reply })
+    return Response.json({ resource_id: 'Atlas', ...reply })
   })
   render(<QueryClientProvider client={new QueryClient()}><Registry view={view} settings={vi.fn()} /></QueryClientProvider>)
   return calls
 }
 
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
+const dialogClick = (name: string) => fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name }))
 const change = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } })
-async function confirm(name: string) {
-  const group = await screen.findByRole('group', { name })
-  fireEvent.click(within(group).getByRole('button', { name }))
-  expect(await screen.findByText('Saved resource')).toBeVisible()
-}
 
-it('registers an existing permanent environment with team mode off', async () => {
+it('registers an existing permanent environment directly without preview', async () => {
   const calls = mount('use')
   expect(screen.getByRole('button', { name: 'Release resource' })).toBeDisabled()
   expect(screen.getByText('Other users remain')).toBeVisible()
@@ -44,10 +40,12 @@ it('registers an existing permanent environment with team mode off', async () =>
   change('Agent', 'Sol')
   change('Purpose', 'Nova')
   change('Duration', '∞')
-  click('Preview')
-  await confirm('Register environment')
-  expect(calls[1]).toMatchObject({ url: '/api/agentops/ops_resource', project: 'app', action: 'register',
-    kind: 'environment', address: 'Astra', purpose: 'Nova', expires_at: null, to: 'Sol', expected_cursor: 0 })
+  dialogClick('Register environment')
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).not.toHaveProperty('preview')
+  expect(calls[0]).toMatchObject({ url: '/api/agentops/ops_resource', project: 'app', action: 'register',
+    kind: 'environment', address: 'Astra', purpose: 'Nova', expires_at: null, to: 'Sol' })
 })
 
 it('keeps the form after a conflict and names only the returned owner', async () => {
@@ -57,42 +55,33 @@ it('keeps the form after a conflict and names only the returned owner', async ()
   change('Agent', 'Sol')
   change('Purpose', 'Nova')
   change('Duration', '2')
-  click('Preview')
+  dialogClick('Register environment')
   expect(await screen.findByRole('alert')).toHaveTextContent('Occupied Vega · Sol')
-  click('Back')
   expect(screen.getByLabelText('Purpose')).toHaveValue('Nova')
   expect(calls[0].expires_at).toMatch(/Z$/)
   expect(calls).toHaveLength(1)
 })
 
-it.each([['use', 'Use environment'], ['stop_use', 'Stop using']])('binds %s to the selected workspace', async (action, name) => {
+it.each([['use', 'Use environment'], ['stop_use', 'Stop using']])('binds %s to the selected workspace directly', async (action, name) => {
   const calls = mount(action)
   click(name)
   change('Agent', 'Sol')
   fireEvent.change(screen.getAllByRole('combobox')[1], { target: { value: 'Nova' } })
-  click('Preview')
-  await confirm(name)
-  expect(calls[1]).toMatchObject({ action, resource_id: 'Atlas', expected_version: 3, workspace_id: 'Nova', to: 'Sol' })
+  dialogClick(name)
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ action, resource_id: 'Atlas', expected_version: 3, workspace_id: 'Nova', to: 'Sol' })
 })
 
-it('shows the server count before and after a partial release', async () => {
-  const calls = mount('release', { status: 'review', remaining_users: 2 })
+it('releases a resource directly and clarifies no files are deleted', async () => {
+  const calls = mount('release', { status: 'released', remaining_users: 0 })
   click('Release resource')
+  expect(screen.getByText('No files will be deleted.')).toBeVisible()
   change('Reason', 'Nova')
-  click('Preview')
-  expect(await screen.findByText('Remaining users · 2')).toBeVisible()
-  await confirm('Release resource')
-  expect(screen.getByText('Only your use ends. The resource stays registered.')).toBeVisible()
-  expect(calls[1]).toMatchObject({ action: 'release', reason: 'Nova', expected_cursor: 0, expected_version: 3 })
-})
-
-it('will not confirm a transfer with an incomplete preview', async () => {
-  mount('transfer')
-  click('Transfer responsibility')
-  change('Agent', 'Sol')
-  click('Preview')
-  expect(await screen.findByRole('alert')).toHaveTextContent('Preview incomplete')
-  expect(screen.queryByRole('group', { name: 'Transfer responsibility' })).toBeNull()
+  dialogClick('Release resource')
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ action: 'release', reason: 'Nova', expected_version: 3 })
 })
 
 it('passes an explicit expiry with a time zone when extending a resource', async () => {
@@ -100,20 +89,9 @@ it('passes an explicit expiry with a time zone when extending a resource', async
   click('Change expiry')
   change('Duration', 'date')
   change('Date and time', '2030-02-01T14:00')
-  click('Preview')
-  await confirm('Change expiry')
-  expect(calls[1]).toMatchObject({ action: 'extend', expires_at: new Date('2030-02-01T14:00').toISOString() })
-})
-
-it('confirms release only with the server outcome and preserves the record', async () => {
-  const calls = mount('release', { status: 'released', remaining_users: 0 })
-  click('Release resource')
-  change('Reason', 'Nova')
-  click('Preview')
-  expect(await screen.findByText('No files will be deleted.')).toBeVisible()
-  await confirm('Release resource')
-  expect(screen.getByText('Remaining users · 0')).toBeVisible()
-  expect(calls[1]).toMatchObject({ expected_cursor: 0, action: 'release' })
+  dialogClick('Change expiry')
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls[0]).toMatchObject({ action: 'extend', expires_at: new Date('2030-02-01T14:00').toISOString() })
 })
 
 const found = [
@@ -122,7 +100,7 @@ const found = [
   { kind: 'directory', address: 'app/two/Sol', repository: null },
 ]
 
-/** The Registry with scan findings. The saved one leaves the next snapshot. */
+/** The Registry with scan findings. */
 function scanned(candidates: Values[], { allowed = true, refused = false } = {}) {
   const calls: Values[] = []
   const client = new QueryClient()
@@ -135,32 +113,30 @@ function scanned(candidates: Values[], { allowed = true, refused = false } = {})
     const input = JSON.parse(String(init.body))
     calls.push(input)
     return refused ? Response.json({ detail: 'Resource already registered' }, { status: 409 })
-      : Response.json({ resource_id: 'Atlas', version: 1, ...(input.preview ? { preview: true, cursor: 7 } : {}) })
+      : Response.json({ resource_id: 'Atlas', version: 1 })
   })
   const { rerender } = render(page(candidates))
   return { calls, next: (rows: Values[]) => rerender(page(rows)) }
 }
 
-it.each(found)('registers the found $kind exactly as the scan reports it', async candidate => {
+it.each(found)('registers the found $kind directly without preview', async candidate => {
   const { calls, next } = scanned([candidate])
   click('Register')
   expect(screen.queryByLabelText('Environment identifier')).toBeNull()
   expect(screen.getByRole('dialog')).toHaveTextContent('Register · ' + candidate.address)
-  expect(screen.getByRole('button', { name: 'Preview' })).toBeDisabled()
+  expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Register' })).toBeDisabled()
   change('Purpose', 'Search')
-  expect(screen.getByRole('button', { name: 'Preview' })).toBeDisabled()
+  expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Register' })).toBeDisabled()
   change('Duration', '∞')
-  click('Preview')
-  expect(await screen.findByText('Responsible agent · Operator')).toBeVisible()
-  await confirm('Register')
-  const { preview, request_id, expected_cursor, ...body } = calls[1]
-  expect([preview, expected_cursor]).toEqual([undefined, 7])
+  dialogClick('Register')
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  const { preview, request_id, ...body } = calls[0]
+  expect(preview).toBeUndefined()
   expect(request_id).toBeTruthy()
   expect(body).toEqual({ project: 'app', action: 'register', kind: candidate.kind, address: candidate.address,
     ...(candidate.repository && { repository: candidate.repository }), purpose: 'Search', work_ids: [], expires_at: null })
   next([])
   expect(screen.queryByRole('table')).toBeNull()
-  expect(screen.getByText('Saved resource')).toBeVisible()
 })
 
 it('names another responsible agent for a finding and shows a refusal', async () => {
@@ -169,10 +145,11 @@ it('names another responsible agent for a finding and shows a refusal', async ()
   change('Responsible agent', 'Sol')
   change('Purpose', 'Search')
   change('Duration', '2')
-  click('Preview')
+  dialogClick('Register')
   expect(await screen.findByRole('alert')).toHaveTextContent('Resource already registered')
   expect(calls).toHaveLength(1)
-  expect(calls[0]).toMatchObject({ to: 'Sol', address: 'app/one/Vega', preview: true })
+  expect(calls[0]).toMatchObject({ to: 'Sol', address: 'app/one/Vega' })
+  expect(calls[0]).not.toHaveProperty('preview')
 })
 
 it('shows findings without the button to a reader who cannot register', () => {
@@ -189,12 +166,12 @@ it('shows the chosen expiry in local time, not in the zone it is stored in', asy
     click('Change expiry')
     change('Duration', 'date')
     change('Date and time', '2030-02-01T14:00')
-    click('Preview')
-    await confirm('Change expiry')
-    expect(calls[1].expires_at).toBe('2030-02-01T05:00:00.000Z')
+    dialogClick('Change expiry')
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0].expires_at).toBe('2030-02-01T05:00:00.000Z')
     cleanup()
-    mount('extend', {}, false, { expires_at: calls[1].expires_at })
-    const shown = document.querySelector(`time[datetime="${calls[1].expires_at}"]`)
+    mount('extend', {}, false, { expires_at: calls[0].expires_at })
+    const shown = document.querySelector(`time[datetime="${calls[0].expires_at}"]`)
     expect(shown).toHaveTextContent('1 Feb 2030, 14:00')
   } finally {
     vi.unstubAllEnvs()

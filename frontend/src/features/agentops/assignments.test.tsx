@@ -25,8 +25,8 @@ function mount(patch: Values = {}, allowed = ['ops_graph', 'ops_work'], message:
     calls.push({ path, ...body })
     if (path === '/api/messages') return message()
     const created = body.action === 'create'
-    return Response.json({ preview: body.preview, changes: [{ type: 'Assignment', id: created ? 'new' : job.id, version: 1,
-      reason: created ? 'assigned' : body.action, after: { ...job, status: body.action === 'cancel' ? 'cancelled' : job.status, participation_id: seat.id, start: body.start ?? 'wait', go_at: created ? null : '2030-01-01T00:00:00Z' } }] })
+    return Response.json({ changes: [{ type: 'Assignment', id: created ? 'new' : job.id, version: 1,
+      reason: created ? 'assigned' : body.action, after: { ...job, status: body.action === 'cancel' ? 'cancelled' : job.status, participation_id: seat.id, start: body.start ?? 'go', go_at: created ? null : '2030-01-01T00:00:00Z' } }] })
   })
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
@@ -34,29 +34,27 @@ function mount(patch: Values = {}, allowed = ['ops_graph', 'ops_work'], message:
   return { calls, card: within(document.querySelector<HTMLElement>(`[data-direction="${seat.hub_id}"]`)!) }
 }
 
-it('gives an assignment only after a preview, waiting by default', async () => {
+it('gives an assignment directly in one step, defaulting to Start now', async () => {
   const { calls, card } = mount()
   fireEvent.click(card.getByRole('button', { name: 'Give an assignment' }))
-  click('Review changes')
+  click('Give an assignment')
   expect(calls).toHaveLength(0)
   fireEvent.change(screen.getByLabelText('What to do'), { target: { value: '  Fix search ' } })
-  expect(screen.getByRole('radio', { name: 'Wait' })).toHaveAttribute('aria-checked', 'true')
-  click('Review changes')
-  await screen.findByText('Confirm the changes shown above')
-  click('Save changes')
+  expect(screen.getByRole('radio', { name: 'Start now' })).toHaveAttribute('aria-checked', 'true')
+  click('Give an assignment')
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  const sent = { path: '/api/agentops/ops_work', action: 'create', participation_id: seat.id, goal: 'Fix search', start: 'wait' }
-  expect(calls).toEqual([expect.objectContaining({ ...sent, preview: true }), expect.not.objectContaining({ preview: true })])
-  expect(calls[1]).toMatchObject(sent)
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ path: '/api/agentops/ops_work', action: 'create', participation_id: seat.id, goal: 'Fix search', start: 'go' })
+  expect(calls[0]).not.toHaveProperty('preview')
 })
 
-it('allows a start against the version of the assignment, not of the work', async () => {
+it('allows a start in one click without a modal, against the assignment version', async () => {
   const { calls, card } = mount()
   fireEvent.click(card.getByRole('button', { name: 'Allow start' }))
-  await screen.findByText('Confirm the changes shown above')
-  click('Save changes')
-  await waitFor(() => expect(calls).toHaveLength(2))
-  expect(calls[1]).toMatchObject({ action: 'go', assignment: job.id, expected_version: job.version })
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(calls[0]).toMatchObject({ action: 'go', assignment: job.id, expected_version: job.version })
+  expect(calls[0]).not.toHaveProperty('preview')
 })
 
 it.each([
@@ -88,19 +86,17 @@ it('takes the go and the cancel from the server, with the reason when one is clo
 })
 
 // A paused team does not offer ops_work, yet its work can be stopped.
-it.each([[['ops_graph', 'ops_work'], 'Not needed '], [['ops_graph'], '']])('cancels a started assignment with %s after a preview', async (allowed, reason) => {
+it.each([[['ops_graph', 'ops_work'], 'Not needed '], [['ops_graph'], '']])('cancels a started assignment with %s directly without preview', async (allowed, reason) => {
   const { calls, card } = mount({ status: 'started', started_at: '2030-01-01T00:00:00Z' }, allowed)
   fireEvent.click(card.getByRole('button', { name: 'Cancel assignment' }))
   expect(screen.getByText(/Its terminal and files stay/)).toBeVisible()
   fireEvent.change(screen.getByLabelText('Reason (optional)'), { target: { value: reason } })
-  click('Review changes')
-  await screen.findByText('Confirm the changes shown above')
-  expect(calls).toHaveLength(1)
-  click('Save changes')
+  click('Cancel assignment')
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(calls[0]).toMatchObject({ preview: true })
-  expect(calls[1]).toMatchObject({ action: 'cancel', assignment: job.id, expected_version: job.version, ...(reason && { reason: 'Not needed' }) })
-  if (!reason) expect(calls[1]).not.toHaveProperty('reason')
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ action: 'cancel', assignment: job.id, expected_version: job.version, ...(reason && { reason: 'Not needed' }) })
+  expect(calls[0]).not.toHaveProperty('preview')
+  if (!reason) expect(calls[0]).not.toHaveProperty('reason')
 })
 
 it('sends the edited question once, even when the first answer is lost', async () => {

@@ -13,8 +13,6 @@ import type { ProjectView, Values } from './view'
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 const team = fixture.objects.find(o => o.type === 'Team')!
-const hub = fixture.objects.find(o => o.type === 'Hub')!
-const role = fixture.objects.find(o => o.type === 'Role')!
 const failed = fixture.objects.find(o => o.type === 'Item' && o.name === 'Sirius')!
 const clis = ['claude-code', 'codex']
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
@@ -26,7 +24,7 @@ function show(page: (view: ProjectView) => ReactNode, item: Values = {}, allowed
   const view = projectView({ ...fixture, clis, registry: true, objects: [
     ...fixture.objects.filter(o => o.type !== 'ProjectSettings').map(o => o.id === failed.id ? { ...o, ...item } : o),
     { type: 'ProjectSettings', id: 'settings', project: 'app', version: 1, registry: true, create_roots: ['app/one'], base: 'main' }],
-  actions: { [team.id]: { allowed: ['spawn', 'preview_spawn'], blocked: {} }, [failed.id]: { allowed, blocked: {} },
+  actions: { [team.id]: { allowed: ['spawn'], blocked: {} }, [failed.id]: { allowed, blocked: {} },
     project: { allowed: ['ops_config', 'catalog'], blocked: {} } } } as never)
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     if (!path.includes('/api/agentops/')) return Response.json({ groups: [] })
@@ -42,32 +40,22 @@ const graph = (view: ProjectView) => <TeamGraph view={view} team={view.teams[0]!
 it('offers only the CLIs the server can launch', () => {
   show(actions)
   click('Launch')
-  for (const field of within(screen.getByRole('dialog')).getAllByLabelText('CLI')) expect(offered(field)).toEqual(clis)
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.click(dialog.getByText('More options'))
+  for (const field of dialog.getAllByLabelText('CLI')) expect(offered(field)).toEqual(clis)
   cleanup()
   show(view => <RoleEditor view={view} close={() => {}} />)
   expect(offered(screen.getByLabelText('CLI'))).toEqual(clis)
 })
 
-it('names the field a launch lacks, with its agent, and goes to it', () => {
+it('validates missing agent name and focuses it while keeping worktree fields optional', () => {
   const calls = show(actions)
   click('Launch')
-  click('Add agent')
   const dialog = within(screen.getByRole('dialog'))
-  fill(dialog.getAllByLabelText('Name')[0], 'Vega')
-  fill(dialog.getAllByLabelText('Name')[1], 'Nova')
-  fill(dialog.getAllByLabelText('Hub')[0], hub.id)
-  fill(dialog.getAllByLabelText('Role')[1], role.id)
-  fill(dialog.getAllByLabelText('Hub')[2], hub.id)
-  click('Preview')
-  expect(dialog.getByRole('alert')).toHaveTextContent('Nova · Role · Fill in this field.')
-  expect(dialog.getAllByLabelText('Role')[2]).toHaveFocus()
-  fill(dialog.getAllByLabelText('Role')[2], role.id)
-  expect(dialog.queryByRole('alert')).toBeNull()
-  fireEvent.click(dialog.getAllByRole('radio', { name: 'New worktree' })[2])
-  fill(dialog.getByLabelText('Branch'), 'nova')
-  click('Preview')
-  expect(dialog.getByRole('alert')).toHaveTextContent('Nova · Relative path · Fill in this field.')
-  expect(dialog.getByLabelText('Relative path')).toHaveFocus()
+  fireEvent.click(dialog.getByRole('radio', { name: 'New worktree' }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Launch' }))
+  expect(dialog.getByRole('alert')).toHaveTextContent('Name · Fill in this field.')
+  expect(dialog.getByLabelText('Name')).toHaveFocus()
   expect(calls).toHaveLength(0)
 })
 

@@ -15,7 +15,8 @@ export const blankRule = {
   max_rounds: '', trigger: 'manual', escalation_hub_id: '',
 }
 
-type Rule = typeof blankRule
+export type Rule = typeof blankRule
+
 /** `none` stands for an emptied field: an edit has to say null, or the server keeps the old value. */
 export function rulesForSave(rule: Rule, none?: null) {
   return {

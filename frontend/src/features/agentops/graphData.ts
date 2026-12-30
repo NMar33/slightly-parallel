@@ -1,6 +1,6 @@
 import type { Delivery } from '../../lib/messages'
 import { whyText } from './reasons'
-import type { Member, ProjectView, TeamView } from './view'
+import type { Member, ProjectView, TeamView, Values } from './view'
 
 type Row = Record<string, unknown>
 const text = (v: unknown) => typeof v === 'string' ? v : ''
@@ -12,6 +12,41 @@ export interface AssignmentView {
   goal: string
   version: number
   revision: unknown
+  hasWorkspace?: boolean
+  repository?: string
+}
+
+/** Readable text for pre-filling the optional revision input from a Revision object. */
+export function revisionText(value: unknown): string {
+  const r = value as Values | undefined
+  if (!r || typeof r !== 'object') return ''
+  if (r.kind === 'code' && typeof r.sha === 'string') return r.sha
+  if (r.kind === 'note' && typeof r.note_id === 'string')
+    return r.version ? `${r.note_id}:${r.version}` : r.note_id
+  if (r.kind === 'result' && typeof r.result_id === 'string') return r.result_id
+  return ''
+}
+
+/**
+ * Turn an optional revision input back into a server Revision object.
+ * Empty input returns `undefined` so the server resolves HEAD from the sender's workspace.
+ */
+export function buildRevision(input: string, initial: unknown, repository: string): unknown {
+  const trimmed = input.trim()
+  if (!trimmed) return undefined
+  if (initial && trimmed === revisionText(initial)) return initial
+  const existing = initial as Values | undefined
+  if (existing?.kind === 'result') return { ...existing, result_id: trimmed }
+  const note = /^(nt_[0-9a-z_]{3,40})(?::([1-9]\d*))?$/.exec(trimmed)
+  if (note) {
+    const [, note_id, ver] = note
+    const version = ver ? Number(ver)
+      : existing?.kind === 'note' && existing.note_id === note_id && Number(existing.version) > 0
+        ? Number(existing.version) : 1
+    return { kind: 'note', note_id, version }
+  }
+  const repo = (existing?.kind === 'code' && typeof existing.repository === 'string' && existing.repository) || repository
+  return { kind: 'code', repository: repo, sha: trimmed }
 }
 
 export const rowsByType = (objects: Row[]) => (kind: string) => objects.filter(o => o.type === kind)

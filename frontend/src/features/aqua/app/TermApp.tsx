@@ -324,7 +324,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const selectedWs = !ready || workspaces.some((w) => w.id === wsSel) ? wsSel : ''
   const ws = fixedWs || selectedWs || (pickedS ? wsIdOf(pickedS, groups) : '') || firstWs
   const wsObj = workspaces.find((w) => w.id === ws)
-  const teamStrip = useTeamStrip(kind !== 'chat' && wsObj?.kind === 'project' ? wsObj.key : '')
+  const teamStrip = useTeamStrip(kind !== 'chat' && wsObj?.kind === 'project' ? wsObj.key : '', !!pageOn?.startsWith('team:'))
   const { grouped } = teamStrip
   const graph = teamStrip.teams.find(team => pageOn === `team:${team.id}`)
   useEffect(() => {

@@ -1079,12 +1079,19 @@ TOOL_EXECUTABLE = {"claude-code": "claude", "codex": "codex", "opencode": "openc
 
 
 def start_command(tool: str, task: dict[str, Any] | None, family: str | None = None, *,
-                  model: str = "", launch_sid: str = "") -> str:
+                  model: str = "", reasoning: str = "", launch_sid: str = "") -> str:
     """Start a task or capture a new team member before SP addresses a brief."""
     shell = family or command_family()
     prompt = task_prompt(task) if task is not None else hookshared.spawn_prompt(launch_sid)
-    executable = codex_in_terminal() if tool == "codex" else TOOL_EXECUTABLE.get(tool, "claude")
+    if tool == "codex":
+        executable = codex_in_terminal()
+    elif tool == "antigravity":
+        executable = "agy --no-server"
+    else:
+        executable = TOOL_EXECUTABLE.get(tool, "claude")
     option = " --model " + quote_for(shell, model) if task is None and model else ""
+    if task is None and tool == "antigravity" and reasoning:
+        option += " --effort " + quote_for(shell, reasoning)
     flag = {"opencode": "--prompt ", "antigravity": "--prompt-interactive "}.get(tool, "")
     return f"{executable}{option} {flag}{quote_for(shell, prompt)}"
 
@@ -4303,11 +4310,13 @@ def _codex_writer(pane: dict[str, Any], display: DisplayProcesses | None) -> str
     import psutil
 
     try:
-        root = psutil.Process(int(pane.get("pid") or 0))
-        group = None if WINDOWS else _foreground_process_group(root.pid)
+        read = psutil.Process if display is None else display.process
+        group_of = _foreground_process_group if display is None else display.foreground_group
+        root = read(int(pane.get("pid") or 0))
+        group = None if WINDOWS else group_of(root.pid)
         if group is not None and group <= 0:
             return ""
-        process = root if group is None else psutil.Process(group)
+        process = root if group is None else read(group)
         candidates: list[tuple[psutil.Process, ...]] = [(process,)]
         if group is None or Path(process.exe()).stem.lower() == "node":
             if display is None:
@@ -4333,21 +4342,23 @@ def _codex_writer(pane: dict[str, Any], display: DisplayProcesses | None) -> str
                     writers.append((handle_path.stem, path))
 
         threads = set()
+        # Read after open_files(): a number may have passed to another process meanwhile.
+        later = display.look_again() if display is not None and writers else None
         for thread, path in writers:
-            if display is not None:
-                if any(not display.current(proc) for proc in path):
+            if later is not None:
+                if any(not later.current(proc) for proc in path):
                     continue
                 # Unix can reparent a child after the display snapshot.
                 # Windows parent IDs are fixed at creation. The snapshot
                 # checks the birth time and we verify every ancestor above.
                 process = path[-1]
                 if (group is not None and len(path) > 1
-                        and (process.ppid() != path[-2].pid or os.getpgid(process.pid) != group)):
+                        and (later.parent(process) != path[-2].pid or os.getpgid(process.pid) != group)):
                     continue
             threads.add(thread)
         if len(threads) == 1:
-            if (display is not None and
-                    (not display.current(root) or group is not None and _foreground_process_group(root.pid) != group)):
+            if (later is not None and
+                    (not later.current(root) or group is not None and later.foreground_group(root.pid) != group)):
                 return ""
             from .hookshared import session_key
             return "codex-" + session_key("codex", threads.pop())

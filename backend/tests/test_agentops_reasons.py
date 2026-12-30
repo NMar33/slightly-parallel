@@ -74,9 +74,10 @@ def test_no_code_outlives_its_text():
     named = {key for node in nodes if isinstance(node, ast.Call) and ast.unparse(node.func) == "reasons.text"
              for key in sentences(node.args[0])}
     prefixes = {text.partition("{")[0] for text in reasons.REASONS.values() if "{" in text}
-    lost = [key for key, text in reasons.REASONS.items() if key not in named and shape(text) not in spelled
-            and not ("{" in text and text.partition("{")[0] in prefixes & spelled)]
+    lost = [key for key, text in reasons.REASONS.items() if key not in reasons.RETIRED and key not in named
+            and shape(text) not in spelled and not ("{" in text and text.partition("{")[0] in prefixes & spelled)]
     assert not lost
+    assert reasons.RETIRED <= set(reasons.REASONS)
     assert reasons.INTERNAL <= spelled and set(reasons.EARLIER.values()) <= reasons.REASONS.keys()
 
 

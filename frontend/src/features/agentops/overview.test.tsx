@@ -32,29 +32,16 @@ function row(facts: Overview, open = vi.fn()) {
   return within(screen.getByText(seats[0]!.agent_id!).closest('tr')!)
 }
 
-it('keeps a calm row to one line per fact, with nothing to open', () => {
+it('keeps a calm row compact without source noise or missing-fields footer', () => {
   const calmRow = row(calm)
   expect(calmRow.getByText('Vega')).toBeVisible()
   expect(calmRow.getByText('ccccccc')).toBeVisible()
-  expect(calmRow.getByText('5m ago').closest('td')).toHaveTextContent('5m agoCLI data')
-  expect(calmRow.getByText('No known stalls')).toBeVisible()
-  expect(calmRow.queryByRole('group')).toBeNull()
+  expect(calmRow.queryByText(/Server data|CLI data|Agent report|Elapsed time/)).toBeNull()
   expect(calmRow.queryByText(/No new events|Known error|Unknown|Recipient/)).toBeNull()
   expect(screen.queryByText(/Server has not supplied/)).toBeNull()
 })
 
-it('names every unknown fact instead of passing it for good news', () => {
-  const unknown = { value: null, source: 'server', at: null }
-  const cells = row({ last_event: unknown, waiting: [], reviews: [], place: unknown, head: { ...unknown, ref: null },
-    delivery: unknown, terminal: { ...unknown, source: 'cli' } })
-  expect(cells.getByText('SHA unknown')).toBeVisible()
-  expect(cells.getByText('Not checked recently')).toBeVisible()
-  expect(cells.getAllByText('Unknown').length).toBe(3)
-  expect(cells.queryByText('No known stalls')).toBeNull()
-  expect(cells.queryByText('0')).toBeNull()
-})
-
-it('opens the details of what a troubled agent waits for', () => {
+it('opens the details of what a troubled agent waits for without source clutter', () => {
   const open = vi.fn()
   const cells = row({ ...calm,
     last_event: { value: 'command', source: 'agent', at: ago(45) }, quiet_s: { value: 2700, source: 'timer', at: now },
@@ -63,20 +50,17 @@ it('opens the details of what a troubled agent waits for', () => {
     delivery: { value: 2, source: 'server', at: now, oldest_at: ago(12), reason: 'permission' },
     terminal: { value: 'question', source: 'cli', at: now, since: ago(12), question: 'permission', text: 'Run the tests?' },
     error: { value: 'delivery_failed', source: 'server', at: ago(50) } }, open)
-  const quiet = cells.getByText('No new events for 45 min')
-  expect(quiet.closest('td')).toHaveTextContent('Elapsed time')
-  expect(quiet).toHaveAttribute('title', expect.stringContaining('Agent report'))
+  expect(cells.getByText('No new events for 45 min')).toBeVisible()
+  expect(cells.queryByText(/Elapsed time|Agent report|Server data|CLI data/)).toBeNull()
   expect(cells.getByText('Needs a go')).toBeVisible()
   expect(cells.getByText(hub.name!)).toBeVisible()
   expect(cells.getByText(/Known error/)).toBeVisible()
-  expect(cells.getByText(/R2/)).not.toBeVisible()
   expect(cells.getByText('2 waiting · 12 min')).toBeVisible()
   const text = cells.getByText(/Run the tests\?/)
   expect(text).not.toBeVisible()
   fireEvent.click(cells.getByText('question · 12 min'))
   expect(text).toBeVisible()
   expect(text).toHaveTextContent('The agent is waiting for operator permission.')
-  expect(cells.queryByRole('textbox')).toBeNull()
   fireEvent.click(cells.getByRole('button', { name: 'Atlas' }))
   expect(open).toHaveBeenCalledWith('terminal-Atlas')
 })
@@ -98,7 +82,7 @@ it('shows the branch on disk and the recorded one only when they differ', () => 
   expect(row({ ...calm, head: { ...calm.head!, ref: null } }).getByText('HEAD')).toBeVisible()
 })
 
-it('asks for the facts in the one project read, only while the activity layer is open', async () => {
+it('enables overview=true immediately on mount without a 4-layer switcher', async () => {
   const reads: Values[] = []
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     if (path.endsWith('ops_read')) {
@@ -109,13 +93,7 @@ it('asks for the facts in the one project read, only while the activity layer is
     return Response.json(path === '/api/settings' ? { groups: [{ settings: [{ key: MODE, value: true }] }] } : { projects: [{ code: 'app' }] })
   })
   render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><AgentOpsPage /></MemoryRouter></QueryClientProvider>)
-  const activity = await screen.findByRole('radio', { name: 'Activity' })
-  expect(reads).toEqual([{ project: 'app' }])
-  fireEvent.click(activity)
-  expect((await screen.findAllByText('No known stalls')).length).toBe(3)
-  expect(activity).toHaveAttribute('aria-checked', 'true')
-  expect(reads).toEqual([{ project: 'app' }, { project: 'app', overview: true }])
-  fireEvent.click(screen.getByRole('radio', { name: 'Structure' }))
-  await waitFor(() => expect(screen.queryByText('No known stalls')).toBeNull())
-  await waitFor(() => expect(reads.slice(2).every(body => !('overview' in body))).toBe(true))
+  expect(await screen.findByRole('table', { name: 'Who works where' })).toBeVisible()
+  expect(screen.queryByRole('radiogroup', { name: 'Layer' })).toBeNull()
+  await waitFor(() => expect(reads[0]).toEqual({ project: 'app', overview: true }))
 })

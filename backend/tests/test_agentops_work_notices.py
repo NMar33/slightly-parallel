@@ -183,7 +183,7 @@ def test_the_page_offers_exactly_the_steps_the_command_accepts(world):  # noqa: 
 
 
 def assign_again(view, seat):
-    return call(view, "ops_work", "again", action="create", participation_id=seat, goal="Sol")
+    return call(view, "ops_work", "again", action="create", participation_id=seat, goal="Sol", start="wait")
 
 
 def delivered(view, job):

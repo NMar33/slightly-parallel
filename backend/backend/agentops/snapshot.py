@@ -259,10 +259,9 @@ def operator_objects(store, records):
         if isinstance(record, c.Role):
             row["builtin"] = record.id in agent_roles.BUILTINS
         if isinstance(record, c.AgentRole):
-            card = cards.get(record.role_id)
-            if not card or card.version != record.role_version:
-                card = store.find(c.Role, record.role_id, record.role_version)
+            card = cards.get(record.role_id) or store.find(c.Role, record.role_id)
             if card:
+                row["role_version"] = card.version
                 fields, sources = roles.effective(card, record.overrides)
                 row["role_name"] = card.name
                 fields.pop("name", None)

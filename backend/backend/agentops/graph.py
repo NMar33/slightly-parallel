@@ -3,7 +3,7 @@ from fastapi import HTTPException
 
 from . import access, connections, lifecycle, pool, roles
 from . import contract as c
-from .store import refuse
+from .store import missing, refuse
 
 
 def name(value):
@@ -21,7 +21,7 @@ def graph(store, body):
     if key is None:
         access.require(store, project, "graph")
     else:
-        access.require_all(store, project, key, "graph")
+        access.require(store, project, "graph", team_id=key)
     changes = body.get("changes", [])
     if not isinstance(changes, list) or any(not isinstance(change, dict) for change in changes):
         raise HTTPException(422, "Expected a list of changes")
@@ -50,8 +50,8 @@ def graph(store, body):
                 local = name(change.get("key"))
                 if local in ids or store.find(c.Hub, local):
                     raise HTTPException(422, "Duplicate hub key")
-                hub = store.add(c.Hub, "created", team_id=team.id, name=name(change.get("name")),
-                                role_ids=change.get("role_ids", []), purpose=name(change.get("purpose")))
+                hub = store.add(c.Hub, "created", team_id=team.id, name=name(change.get("name") or local),
+                                role_ids=change.get("role_ids", []), purpose=name(change.get("purpose") or "work"))
                 ids[local] = hub.id
                 if change.get("manager_id"):
                     set_manager(store, hub, change["manager_id"], ids, project)
@@ -61,11 +61,13 @@ def graph(store, body):
                 continue
             target = change.get("hub_id")
             if op == "join" and not target:
-                target = store.add(c.Hub, "created", team_id=team.id, purpose="work",
+                purpose = name(change["purpose"]) if change.get("purpose") else "work"
+                target = store.add(c.Hub, "created", team_id=team.id, purpose=purpose,
+                                   role_ids=change.get("role_ids", []),
                                    name=name(change.get("name") or change.get("to") or change.get("agent_id"))).id
             hub = store.get(c.Hub, ids.get(name(target), target))
             if hub.team_id != team.id:
-                raise HTTPException(404, "Object unavailable")
+                missing(f"Hub {hub.id} belongs to another team", fields=["hub_id"])
             if op == "join":
                 join(store, hub, project, name(change.get("to") or change.get("agent_id")))
             elif op == "manager" and "manager_id" in change:
@@ -96,7 +98,7 @@ def set_manager(store, hub, value, ids, project):
         seen.add(cursor)
         manager = store.get(c.Hub, cursor)
         if manager.team_id != hub.team_id:
-            access.require_all(store, project, manager.team_id, "graph")
+            access.require(store, project, "graph", team_id=manager.team_id)
         cursor = manager.manager_id
     store.edit(hub, "manager", manager_id=parent)
 
@@ -107,7 +109,7 @@ def join(store, hub, project, agent):
         refuse(c.ErrorCode.NO_MEMBERSHIP, "Existing project membership required")
     session = meta["session_ref"]
     role = roles.visible(store, project, agent, session)
-    access.require_all(store, project, hub.team_id, "graph", role_id=role.role_id if role else "")
+    access.require(store, project, "graph", team_id=hub.team_id, role_id=role.role_id if role else "")
     if hub.role_ids and (not role or role.role_id not in hub.role_ids):
         raise HTTPException(409, "Role incompatible with hub")
     for participant in store.all(c.Participation):
@@ -116,5 +118,11 @@ def join(store, hub, project, agent):
                 raise HTTPException(409, "Already participating")
             if hub.purpose == "coordinate" and not hub.manager_id:
                 raise HTTPException(409, "Replace the coordinator explicitly")
-    store.add(c.Participation, "joined", hub_id=hub.id, agent_id=agent,
-              session_ref=session, joined_at=c.timestamp())
+    now = c.timestamp()
+    seat = store.add(c.Participation, "joined", hub_id=hub.id, agent_id=agent,
+                     session_ref=session, joined_at=now, availability="available", idle_since=now)
+    if hub.purpose == "coordinate" and not hub.manager_id:
+        from . import permissions
+
+        permissions.ensure_coordinator_grant(store, project, agent, session,
+                                             participation_id=seat.id, respect_existing=True)

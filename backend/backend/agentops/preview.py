@@ -1,6 +1,6 @@
 """Validate command shapes and evaluate previews on a read-only snapshot."""
 from fastapi import HTTPException
-from pydantic import AwareDatetime, TypeAdapter
+from pydantic import AwareDatetime, TypeAdapter, ValidationError
 
 from . import access, contract as c, reasons
 from .store import Store
@@ -28,7 +28,7 @@ CHANGES = {
     "unsubscribe": {"subscription_id"},
     "availability": {"participation_id", "availability", "capacity", "expected_version"},
     "hub": {"key", "name", "purpose", "role_ids", "manager_id"},
-    "join": {"hub_id", "to", "agent_id", "name"},
+    "join": {"hub_id", "to", "agent_id", "name", "purpose", "role_ids"},
     "rename": {"hub_id", "name"},
     "manager": {"hub_id", "manager_id"},
     "add_project": {"project"},
@@ -36,16 +36,47 @@ CHANGES = {
 }
 
 
+def validation_problem(label: str, exc: Exception) -> dict:
+    fields: list[str] = []
+    if isinstance(exc, KeyError):
+        key = str(exc.args[0]) if exc.args else "parameter"
+        fields = [key]
+        detail = f"{label}: missing required field '{key}'"
+    elif isinstance(exc, ValidationError):
+        parts = []
+        for err in exc.errors(include_url=False):
+            loc = ".".join(str(p) for p in err.get("loc", ()))
+            if loc and loc not in fields:
+                fields.append(loc)
+            msg = err.get("msg", "invalid value")
+            parts.append(f"{loc}: {msg}" if loc else msg)
+        detail = f"{label}: {'; '.join(parts)}" if parts else label
+    else:
+        text = str(exc).strip()
+        detail = f"{label}: {text}" if text else label
+    payload: dict = {"reason": label, "detail": detail}
+    if fields:
+        payload["fields"] = fields
+    return payload
+
+
 def shape(value, allowed):
-    if not isinstance(value, dict) or set(value) - allowed:
-        raise HTTPException(422, "Unknown command parameter")
+    if not isinstance(value, dict):
+        raise HTTPException(422, "Expected an object")
+    unknown = sorted(str(k) for k in set(value) - allowed)
+    if unknown:
+        raise HTTPException(422, {"reason": "Unknown command parameter",
+                                  "detail": f"Unknown command parameter: {', '.join(unknown)}",
+                                  "fields": unknown})
 
 
 def validate(operation, body):
     if operation == "ops_resource":
         action = body.get("action")
         if not isinstance(action, str) or action not in RESOURCE_FIELDS:
-            raise HTTPException(422, "Unknown resource action")
+            raise HTTPException(422, {"reason": "Unknown resource action",
+                                      "detail": f"Unknown resource action: {action}",
+                                      "fields": ["action"]})
         shape(body, (COMMON - {"expected_version"}) | {"expected_cursor", "action"} | RESOURCE_FIELDS[action])
         if action == "register" and "repository" in body and body.get("kind") == "environment":
             raise HTTPException(422, "An environment has no repository")
@@ -58,14 +89,17 @@ def validate(operation, body):
     if "catalog" in body:
         shape(body, COMMON | {"catalog"})
         shape(body["catalog"], {"name", "role_id", "fields", "restore_version"})
-    if "grant" in body:
+    if body.get("grant") is not None:
         shape(body["grant"], {"duration_seconds", "actions", "delegable", "parent_id", "participation_id", "scope"})
     if not isinstance(body.get("changes", []), list):
         raise HTTPException(422, "Expected a list of changes")
     for change in body.get("changes", []):
-        if not isinstance(change, dict) or not isinstance(change.get("op"), str) or change["op"] not in CHANGES:
-            raise HTTPException(422, "Unknown graph operation")
-        shape(change, CHANGES[change["op"]] | {"op"})
+        op = change.get("op") if isinstance(change, dict) else None
+        if not isinstance(change, dict) or not isinstance(op, str) or op not in CHANGES:
+            raise HTTPException(422, {"reason": "Unknown graph operation",
+                                      "detail": f"Unknown graph operation: {op}",
+                                      "fields": ["changes"]})
+        shape(change, CHANGES[op] | {"op"})
 
 
 class Preview(Store):
@@ -73,6 +107,8 @@ class Preview(Store):
     def __init__(self, source):
         super().__init__(source._state, source.actor, source.view_store, uncertain=source._uncertain)
         self._leases = source._leases.copy()
+        self._resolved_revisions = getattr(source, "_resolved_revisions", {}).copy()
+        self._auto_revision = getattr(source, "_auto_revision", None)
 
     def _write(self, record, transition):
         if isinstance(record, c.Effect):
@@ -86,7 +122,7 @@ class Preview(Store):
     def response(self, result, project=None):
         if self._pending and not project:
             raise HTTPException(422, "Project required to preview changes")
-        from .connections import visible_rule
+        from .connections import find_rule, visible_rule
         changes = [{"type": kind, "id": row["id"], "version": row["version"], "reason": reason, "after": row}
                    for _, kind, row, reason in self._pending
                    if (kind not in ("Request", "Attempt")
@@ -94,7 +130,7 @@ class Preview(Store):
         rules = {row["type_id"] for _, kind, row, _ in self._pending if kind == "Connection"}
         objects = []
         for key in sorted(rules):
-            rule = visible_rule(self, project, self.get(c.ConnectionType, key))
+            rule = visible_rule(self, project, find_rule(self, key) or self.get(c.ConnectionType, key))
             if rule:
                 objects.append({"type": "ConnectionType", **rule.model_dump(mode="json")})
         for change in changes:

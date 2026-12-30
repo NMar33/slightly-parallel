@@ -1,8 +1,8 @@
 import { t } from '../../i18n/scope/aqua'
-import { label, placeLabel, Stamp } from './Display'
-import { heldBy, isLive, type Resource } from './registryData'
+import { label, Stamp } from './Display'
+import { isLive, type Resource } from './registryData'
 import { reasonText } from './reasons'
-import type { Member, ProjectView, TeamView } from './view'
+import type { ProjectView, TeamView } from './view'
 
 /** What a resource is, its state and its end, worded once for the Registry table and the graph. */
 export const resourceCells = (r: Resource) => ({
@@ -24,18 +24,7 @@ function List({ title, resources }: { title: string; resources: Resource[] }) {
   </div>
 }
 
-/** On the Resources layer: where a participant works, what they answer for and what they only use. */
-export function MemberResources({ member, view }: { member: Member; view: ProjectView }) {
-  const { owned, used } = heldBy(view.registry, member.id)
-  const place = [placeLabel(member.workspaceKind), member.workspace, member.branch].filter(Boolean).join(' · ')
-  return <div className="flex flex-col gap-4 text-12 mt-4">
-    {place && <p className="[overflow-wrap:anywhere]">{place}</p>}
-    <List title={t('Responsible for')} resources={owned} />
-    <List title={t('Uses')} resources={used} />
-  </div>
-}
-
-/** What nobody in this team answers for, so the layer hides nothing. */
+/** What nobody in this team answers for, so the view hides nothing. */
 export function OtherResources({ team, view }: { team: TeamView; view: ProjectView }) {
   if (!view.registry) return <p className="mt-16 text-13">{reasonText({ reason: 'Registry is off', reason_code: 'registry_off' })}</p>
   const members = new Set(team.hubs.flatMap(hub => hub.members.map(m => m.id)))

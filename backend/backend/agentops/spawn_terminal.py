@@ -29,8 +29,14 @@ class Unconfirmed(Exception):
     """The session may exist. Retrying must not open a second terminal."""
 
 
-def check_options(model: str, reasoning: str | int | bool) -> None:
-    if reasoning != "" or (model and not app_settings.MODEL_NAME.fullmatch(model)):
+ANTIGRAVITY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+
+
+def check_options(model: str, reasoning: str | int | bool, cli: str = "") -> None:
+    valid_reasoning = reasoning == "" or (
+        cli == "antigravity" and type(reasoning) is str and reasoning in ANTIGRAVITY_EFFORTS
+    )
+    if not valid_reasoning or (model and not app_settings.MODEL_NAME.fullmatch(model)):
         raise Unavailable("Unsupported model or reasoning option")
 
 
@@ -74,12 +80,15 @@ class Terminal:
 
     def check(self, cli: str, model: str, reasoning: str | int | bool) -> None:
         if cli in termlib.TOOL_EXECUTABLE:
-            check_options(model, reasoning)
+            check_options(model, reasoning, cli)
         if not launchable(cli):
             raise MissingExecutable(reasons.text("cli_unavailable"))
 
-    def open(self, sid: str, project: str, name: str, directory: Path, cli: str, model: str) -> None:
-        self._start(sid, project, name, directory, termlib.start_command(cli, None, model=model, launch_sid=sid))
+    def open(self, sid: str, project: str, name: str, directory: Path, cli: str, model: str,
+             reasoning: str | int | bool = "") -> None:
+        effort = reasoning if isinstance(reasoning, str) else ""
+        self._start(sid, project, name, directory,
+                    termlib.start_command(cli, None, model=model, reasoning=effort, launch_sid=sid))
 
     def start(self, sid: str, project: str, name: str, directory: Path, command: str) -> None:
         # Fork runs in the already confirmed folder, without another shell cd.

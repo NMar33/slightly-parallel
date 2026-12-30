@@ -41,12 +41,12 @@ from ..project_admin import (
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
 from ..file_safety import FileSafetyError, atomic_write_json, read_with_windows_retry, write_in_place
-from ..setup_work import OPENCODE_WATCH_IGNORES, PROJECT_CODE_RE, EditedHook, hook_line
+from ..setup_work import OPENCODE_WATCH_IGNORES, PROJECT_CODE_RE, EditedHook
 from ..hookshared import (
     agent_tool_of, codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
 )
 from ..integration_text import (
-    ANTIGRAVITY_SCRIPT, BEGIN_MARK, BRIDGE_FILE, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, CODEX_NOTIFY_SCRIPT, END_MARK,
+    BEGIN_MARK, BRIDGE_FILE, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, CODEX_NOTIFY_SCRIPT, END_MARK,
     HOOK_TOOL_OF_FOLDER, MCP_SERVER, _drop_json_key,
     _is_our_codex_notify, antigravity_hooks, _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
     _remove_hooks, _upsert_block, _upsert_bridge, _upsert_codex_mcp, _upsert_cursor_hooks,
@@ -305,24 +305,14 @@ def ensure_statuslines(data_root: Path) -> list[str]:
     return changed
 
 
-_CURSOR_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "cursor-capture.py"
+_CURSOR_SCRIPT = setup_commands._CURSOR_SCRIPT
 
 
-def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path = _CURSOR_SCRIPT) -> str:
-    """The Cursor hook line: its own adapter, which answers the JSON Cursor
-    reads on stdout. The same ``|| exit 0`` tail as the other hooks: Cursor
-    reads exit 2 as "block", and a moved repository must never block a prompt."""
-    name = "antigravity" if script.name == ANTIGRAVITY_SCRIPT else "cursor"
-    if setup_commands._windows():
-        # The desktop client pipes JSON to this command in PowerShell.
-        def quoted(path: Path) -> str:
-            escaped = re.sub(r'([`$“”„])', r'`\1', setup_commands.hook_path(path))
-            return f'"{escaped}"'
-
-        python = setup_commands._venv_python()
-        interpreter = quoted(python) if python.exists() else "py -3"
-        return hook_line(name, interpreter, quoted(script), project_code, quoted(data_root), "powershell")
-    return hook_line(name, setup_commands._hook_python(), setup_commands._q(script), project_code, setup_commands._q(data_root))
+def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path | None = None) -> str:
+    """Delegate Cursor / Antigravity hook-line assembly to setup_commands."""
+    return setup_commands.cursor_hook_command(
+        project_code, data_root, script=_CURSOR_SCRIPT if script is None else script,
+    )
 
 
 def _write_or_remove(path: Path, text: str) -> None:

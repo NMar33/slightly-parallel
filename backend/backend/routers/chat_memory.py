@@ -75,17 +75,7 @@ def chat_memory_read(
 
 
 def _hook_projects_of(request: Request, store: ViewStore, agent_id: str) -> tuple[str, ...]:
-    from ..server import mcp_marked
-
-    if mcp_marked(request.headers.raw):
-        return ()
-    cached = getattr(request.state, "sp_hook_memory_projects", None)
-    if isinstance(cached, tuple) and cached:
-        return cached
-    proof = request.headers.get(msgledger.STOP_PROOF_HEADER, "").strip()
-    if not proof:
-        return ()
-    return msgledger.stop_proof_projects(store.data_root, agent_id, proof)
+    return msgledger.hook_projects_of(request, store.data_root, agent_id)
 
 
 @router.post(f"{chatstore.CHATS_API}/{{agent_id}}/memory/context")

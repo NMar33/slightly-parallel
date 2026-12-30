@@ -1,5 +1,7 @@
 """Submit, withdraw, replace and report on a specific revision in a review lane."""
+from pathlib import Path
 import re
+import subprocess
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
@@ -10,11 +12,59 @@ from .store import refuse
 
 REVISION = TypeAdapter(c.Revision)
 OPEN = ("queued", "assigned", "handover")
+FULL_HEX_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def _resolve_git_sha(repository: str, ref: str, *, view=None, project: str | None = None,
+                     repo: Path | None = None, settings: c.ProjectSettings | None = None) -> str | None:
+    if (not ref or ref != ref.strip() or ref.startswith("-")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in ref)):
+        return None
+    from .. import termlib
+    from . import registry_facts, spawn_repository, workspace
+
+    candidates: list[Path] = []
+    if repo is not None:
+        candidates.append(repo)
+    raw_repo = repository.strip()
+    project_dir = None
+    if view is not None and getattr(view, "data_root", None) and project:
+        project_dir = termlib.registered_project_dirs(view.data_root).get(project)
+    raw_path = Path(raw_repo) if raw_repo else None
+    if raw_path and raw_path.is_absolute() and ".." not in raw_path.parts:
+        if view is None:
+            candidates.append(raw_path)
+        elif project_dir is not None:
+            allowed_roots: set[Path] = set()
+            try:
+                allowed_roots.add(spawn_repository.default_worktrees_root(project_dir))
+            except workspace.InvalidWorkspace:
+                pass
+            if settings and settings.create_roots:
+                allowed_roots.update(map(Path, settings.create_roots))
+            if settings and settings.scan_roots:
+                allowed_roots.update(map(Path, settings.scan_roots))
+            if raw_path == project_dir or registry_facts.inside(raw_path, allowed_roots):
+                candidates.append(raw_path)
+    if project_dir is not None and project_dir not in candidates:
+        candidates.append(project_dir)
+    for candidate in candidates:
+        try:
+            checked_dir = workspace.checked(candidate)
+            if Path(workspace.git(checked_dir, "rev-parse", "--show-toplevel")) != checked_dir:
+                continue
+            resolved = workspace.git(checked_dir, "rev-parse", "--verify", "--end-of-options",
+                                     f"{ref}^{{commit}}").strip().lower()
+            if FULL_HEX_SHA.fullmatch(resolved):
+                return resolved
+        except (workspace.InvalidWorkspace, subprocess.CalledProcessError, OSError, ValueError):
+            continue
+    return None
 
 
 def revision_error(value):
     if isinstance(value, c.Code):
-        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value.sha):
+        if not FULL_HEX_SHA.fullmatch(value.sha):
             return reasons.text("use_full_lowercase_commit")
         if not value.repository.strip() or value.repository != value.repository.strip():
             return "Identify the repository"
@@ -27,12 +77,90 @@ def revision_error(value):
     return None
 
 
-def revision(data):
+def revision(data, *, store=None, view=None, project: str | None = None,
+             repo: Path | None = None, settings: c.ProjectSettings | None = None):
     value = REVISION.validate_python(data, strict=True)
+    if isinstance(value, c.Code) and value.repository.strip() == value.repository and value.repository.strip():
+        if not FULL_HEX_SHA.fullmatch(value.sha):
+            cached = getattr(store, "_resolved_revisions", {}).get(("code", value.repository, value.sha))
+            if cached is not None:
+                value = cached
+            elif store is None:
+                resolved = _resolve_git_sha(value.repository, value.sha, view=view,
+                                            project=project, repo=repo, settings=settings)
+                if resolved:
+                    value = value.model_copy(update={"sha": resolved})
     reason = revision_error(value)
     if reason:
         raise HTTPException(422, reason)
     return value
+
+
+def sender_workspace_folders(store, project: str, body: dict) -> list[tuple[Path, str]]:
+    """Collect candidate Git folders from the journal snapshot without invoking Git under lock."""
+    from .. import termlib
+
+    action = body.get("action", "submit")
+    from_hub = body.get("from_hub")
+    work_id = body.get("work")
+    assignment_id = body.get("assignment")
+    if action == "replace" and body.get("request"):
+        old = store.find(c.Request, str(body["request"]))
+        if old is not None:
+            from_hub = old.from_hub
+            work_id = old.work_id
+            assignment_id = assignment_id or old.assignment_id
+    seat = None
+    if work_id:
+        for job in store.all(c.Assignment):
+            if job.work_id != work_id or (assignment_id and job.id != assignment_id) or job.status in c.ENDED:
+                continue
+            candidate = store.find(c.Participation, job.participation_id)
+            if (candidate and not candidate.left_at and (not from_hub or candidate.hub_id == from_hub)
+                    and store.actor in ("operator", candidate.agent_id)):
+                seat = candidate
+                break
+    if seat is None and from_hub:
+        seat = next((p for p in store.all(c.Participation)
+                     if p.hub_id == from_hub and not p.left_at
+                     and store.actor in ("operator", p.agent_id)), None)
+    folders: list[tuple[Path, str]] = []
+    if seat and seat.workspace_id:
+        place = store.find(c.Workspace, seat.workspace_id)
+        if place and place.directory:
+            folders.append((Path(place.directory), place.repository or project))
+    root = getattr(store.view_store, "data_root", None)
+    if root is not None:
+        project_dir = termlib.registered_project_dirs(root).get(project)
+        if project_dir is not None:
+            folders.append((project_dir, project))
+    return folders
+
+
+def resolve_head_revision(folders: list[tuple[Path, str]]) -> c.Code | None:
+    """Resolve current HEAD of the sender's Git workspace strictly outside journal locks."""
+    from . import workspace
+
+    for folder, repo_label in folders:
+        try:
+            checked_dir = workspace.checked(folder)
+            if Path(workspace.git(checked_dir, "rev-parse", "--show-toplevel")) != checked_dir:
+                continue
+            sha = workspace.git(checked_dir, "rev-parse", "--verify", "HEAD^{commit}").strip().lower()
+            if FULL_HEX_SHA.fullmatch(sha):
+                return c.Code(kind="code", repository=repo_label, sha=sha)
+        except (workspace.InvalidWorkspace, subprocess.CalledProcessError, OSError, ValueError):
+            continue
+    return None
+
+
+def request_revision(store, project: str, data: dict) -> c.Revision:
+    if data.get("revision") is not None:
+        return revision(data["revision"], store=store, project=project)
+    auto = getattr(store, "_auto_revision", None)
+    if auto is not None:
+        return auto
+    raise HTTPException(422, "Supply a revision or work in a Git workspace with a commit")
 
 
 def work_in(store, project, key):
@@ -53,7 +181,8 @@ def result(store, key):
 def submit(store, data):
     project = data["project"]
     work = work_in(store, project, data["work"])
-    store.expect(work, data.get("expected_version"))
+    if "expected_version" in data:
+        store.expect(work, data.get("expected_version"))
     if work.status != "open":
         raise HTTPException(409, "Work is closed")
     source = pool.address(store, project, data["from_hub"])
@@ -65,7 +194,7 @@ def submit(store, data):
                                      if e.enabled and e.from_hub == source.id})}
     target = pool.address(store, project, data["to_hub"])
     rule = connections.rules_for(store, source, target, data)
-    rev = revision(data["revision"])
+    rev = request_revision(store, project, data)
     passed = None
     ordered = pool.in_order(store)
     if data.get("action") == "resubmit":
@@ -121,8 +250,10 @@ def authorize(store, project, old, action, assignment=None, *, command=None):
         if old.connection_id:
             if not store.get(c.Connection, old.connection_id).enabled:
                 refuse(c.ErrorCode.FORBIDDEN, "Route unavailable")
-        elif old.rules.id not in target.inbound:
-            refuse(c.ErrorCode.FORBIDDEN, "One-time entry no longer allowed")
+        else:
+            origin = store.get(c.Hub, old.from_hub)
+            if not connections.one_time_allowed(store, origin, target, old.rules.id):
+                refuse(c.ErrorCode.FORBIDDEN, "One-time entry no longer allowed")
     elif action != "cancel":
         raise HTTPException(422, "Choose cancel, replace or handover")
     return job
@@ -130,7 +261,7 @@ def authorize(store, project, old, action, assignment=None, *, command=None):
 
 def action_block(detail):
     if isinstance(detail, dict):
-        return c.Block(code=detail["code"], reason=detail["reason"])
+        return c.Block(code=detail.get("code", c.ErrorCode.FORBIDDEN), reason=detail["reason"])
     return c.Block(code=c.ErrorCode.FORBIDDEN, reason=detail)
 
 
@@ -159,7 +290,7 @@ def withdraw(store, data):
         return result(store, old.id)
     replacement = None
     if action == "replace" and job:
-        rev = revision(data["revision"])
+        rev = request_revision(store, project, data)
         new = store.add(c.Request, "replacement", work_id=old.work_id, assignment_id=job.id,
                         from_hub=old.from_hub, to_hub=old.to_hub, author=store.actor, rules=old.rules,
                         connection_id=old.connection_id, revision=rev, status="queued", round=old.round)
@@ -172,15 +303,22 @@ def withdraw(store, data):
 
 def report(store, data):
     project = data["project"]
+    action = data.get("action", "result")
     request = store.get(c.Request, data["request"])
     work_in(store, project, request.work_id)
-    target = pool.address(store, project, request.to_hub, issuing=data["action"] == "accept")
-    pool.address(store, project, request.from_hub, issuing=data["action"] == "accept")
-    attempt = store.get(c.Attempt, data["attempt"])
-    if (attempt.request_id != request.id or attempt.executor != store.actor
-            or type(data["round"]) is not int or data["round"] != attempt.round or revision(data["revision"]) != attempt.revision):
+    active_attempt = pool.active(store, request)
+    attempt_id = data.get("attempt") or (active_attempt.id if active_attempt else None)
+    if not attempt_id:
         refuse(c.ErrorCode.STALE_ATTEMPT, "Wrong attempt, executor, round or revision", 409)
-    action = data["action"]
+    attempt = store.get(c.Attempt, attempt_id)
+    auto_accept = action == "accept" or (action in ("start", "result") and attempt.status in ("reserved", "delivered"))
+    target = pool.address(store, project, request.to_hub, issuing=auto_accept)
+    pool.address(store, project, request.from_hub, issuing=auto_accept)
+    round_no = attempt.round if "round" not in data else data["round"]
+    rev = attempt.revision if "revision" not in data else revision(data["revision"], store=store, project=project)
+    if (attempt.request_id != request.id or attempt.executor != store.actor
+            or type(round_no) is not int or round_no != attempt.round or rev != attempt.revision):
+        refuse(c.ErrorCode.STALE_ATTEMPT, "Wrong attempt, executor, round or revision", 409)
     if (attempt.status == "closed" or request.status != "assigned"
             or not pool.eligible(store, project, target, store.actor)):
         if action == "result":
@@ -190,11 +328,13 @@ def report(store, data):
                 store.edit(attempt, "late result", late_results=[*attempt.late_results, late])
         return {"attempt": attempt.id, "credited": False, "code": c.ErrorCode.STALE_ATTEMPT.value}
     if action == "result":
-        if attempt.status != "started":
-            refuse(c.ErrorCode.STALE_ATTEMPT, "Start the attempt before reporting", 409)
-        outcome = data["outcome"]
+        outcome = data.get("outcome")
         if outcome not in ("pass", "changes", "answer") or not data.get("evidence"):
             raise HTTPException(422, "Supply an outcome and its evidence")
+        if attempt.status in ("reserved", "delivered"):
+            attempt = store.edit(attempt, "accepted", status="accepted")
+        if attempt.status in ("accepted", "waiting"):
+            attempt = store.edit(attempt, "started", status="started")
         pool.close(store, attempt, "result", outcome=outcome, evidence=data["evidence"],
                    findings=data.get("findings", []))
         limit = request.rules.max_rounds
@@ -203,10 +343,13 @@ def report(store, data):
                    reason="Round limit reached" if escalation else outcome)
         pool.dispatch(store, project)
         return result(store, request.id) | {"credited": True}
-    transitions = {"accept": ("accepted", ("delivered",)), "start": ("started", ("accepted", "waiting")),
+    transitions = {"accept": ("accepted", ("reserved", "delivered")),
+                   "start": ("started", ("reserved", "delivered", "accepted", "waiting")),
                    "wait": ("waiting", ("started",))}
     if action not in transitions or attempt.status not in transitions[action][1]:
         refuse(c.ErrorCode.STALE_ATTEMPT, "Invalid attempt transition", 409)
+    if action == "start" and attempt.status in ("reserved", "delivered"):
+        attempt = store.edit(attempt, "accepted", status="accepted")
     changes = {}
     if action == "wait":
         changes["evidence"] = c.Address.model_validate(data["waiting_for"]).model_dump_json()

@@ -5,10 +5,10 @@ import { Button } from '../../components/primitives/Button'
 import { Switch } from '../../components/Switch'
 import { t } from '../../i18n/scope/aqua'
 import { DELIVERY, deliveryHint, deliveryLabel, type Delivery } from '../../lib/messages'
-import { useReview } from './commands'
+import { useCommand } from './commands'
 import { eventLabel, withId } from './Display'
 import { agentName, hubNames, type Subscription } from './graphData'
-import { GraphReview } from './GraphReview'
+import { CommandError } from './GraphReview'
 import type { ProjectView, TeamView } from './view'
 
 /** The events that the server sends to subscribers. */
@@ -28,35 +28,35 @@ function Editor({ view, team, subscription, close }: {
   const [recipient, address] = useState('')
   const [events, choose] = useState<string[]>([])
   const [delivery, deliver] = useState<Delivery>('soft')
-  const { edit, review, preview, save, dismiss, back } = useReview(view.project, close)
+  const command = useCommand(view.project)
+  const dismiss = () => { if (!command.isPending) close() }
   const access = view.permission(team.id, 'ops_graph')
   const title = subscription ? t('Unsubscribe') : t('Subscribe')
   const ready = access.allowed && (subscription || (recipient && events.length))
-  function prepare() {
-    if (!ready) return
+  function submit() {
+    if (!ready || command.isPending) return
     const kind = base.hubs.some(h => h.id === recipient) ? 'hub' : 'agent'
-    review({ op: 'ops_graph', body: { team_id: base.id, expected_version: base.version, changes: [subscription
+    command.mutate({ op: 'ops_graph', body: { team_id: base.id, expected_version: base.version, changes: [subscription
       ? { op: 'unsubscribe', subscription_id: subscription.id }
-      : { op: 'subscribe', key: 'subscription', recipient: { kind, id: recipient }, events, delivery }] } })
+      : { op: 'subscribe', key: 'subscription', recipient: { kind, id: recipient }, events, delivery }] } }, { onSuccess: close })
   }
   return <Modal label={title} width="w-[640px]" isolateKeys onClose={dismiss}>
     <div className="flex flex-col gap-12 text-13">
       <h2>{title} · {base.name}</h2>
-      {edit ? <GraphReview {...{ edit, view, team, close, save, preview, back }} /> : <>
-        {subscription ? <strong>{recipientName(view, team, subscription)} · {subscription.events.map(eventLabel).join(', ')}</strong> : <>
-          <PillGroup label={t('Recipient')} wrap value={recipient} onChange={address}
-            options={[...base.hubs.map(h => [h.id, hubLabel(h.name), h.id] as const), ...view.agents.map(a => [a.id, withId(a)] as const)]} />
-          <div className="flex flex-wrap gap-12">{EVENTS.map(event => <Switch key={event} label={eventLabel(event)} on={events.includes(event)}
-            onChange={on => choose(EVENTS.filter(e => e === event ? on : events.includes(e)))} />)}</div>
-          <PillGroup label={t('Delivery')} value={delivery} clearable={false}
-            options={MODES.map(mode => [mode, deliveryLabel(mode)])} onChange={mode => deliver(mode as Delivery)} />
-          <p className="text-12 text-secondary">{deliveryHint(delivery)}</p>
-          <p className="text-12 text-secondary">{t('Covers the reviews that this team requested. Past reviews are not reported.')}</p>
-        </>}
-        {!access.allowed && <span role="alert">{access.reason || t('Unavailable')}</span>}
-        <Button className="self-start" disabled={!ready} variant="primary" onClick={prepare}>{t('Review changes')}</Button>
+      {subscription ? <strong>{recipientName(view, team, subscription)} · {subscription.events.map(eventLabel).join(', ')}</strong> : <>
+        <PillGroup label={t('Recipient')} wrap value={recipient} onChange={address}
+          options={[...base.hubs.map(h => [h.id, hubLabel(h.name), h.id] as const), ...view.agents.map(a => [a.id, withId(a)] as const)]} />
+        <div className="flex flex-wrap gap-12">{EVENTS.map(event => <Switch key={event} label={eventLabel(event)} on={events.includes(event)}
+          onChange={on => choose(EVENTS.filter(e => e === event ? on : events.includes(e)))} />)}</div>
+        <PillGroup label={t('Delivery')} value={delivery} clearable={false}
+          options={MODES.map(mode => [mode, deliveryLabel(mode)])} onChange={mode => deliver(mode as Delivery)} />
+        <p className="text-12 text-secondary">{deliveryHint(delivery)}</p>
+        <p className="text-12 text-secondary">{t('Covers the reviews that this team requested. Past reviews are not reported.')}</p>
       </>}
-      <Button disabled={save.isPending} onClick={dismiss}>{t('Close')}</Button>
+      {!access.allowed && <span role="alert">{access.reason || t('Unavailable')}</span>}
+      <CommandError command={command} />
+      <Button className="self-start" disabled={!ready || command.isPending} variant="primary" onClick={submit}>{title}</Button>
+      <Button disabled={command.isPending} onClick={dismiss}>{t('Close')}</Button>
     </div>
   </Modal>
 }

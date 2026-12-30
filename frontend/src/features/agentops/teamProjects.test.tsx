@@ -21,9 +21,7 @@ function mount(projects: string[], refusal?: Values) {
     const body = JSON.parse(String(init?.body))
     calls.push(body)
     if (refusal) return Response.json(refusal, { status: 409 })
-    const { op, project } = body.changes[0]
-    const after = { name: team.name, projects: op === 'add_project' ? [...projects, project] : projects.filter(p => p !== project) }
-    return Response.json(body.preview ? { preview: true, changes: [{ type: 'Team', id: team.id, version: 2, reason: op, after }] } : { version: 2 })
+    return Response.json({ version: 2 })
   })
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
@@ -31,26 +29,26 @@ function mount(projects: string[], refusal?: Values) {
   return calls
 }
 
-it('adds the team to a project where it is not yet, after a review', async () => {
+it('adds the team to a project directly in one step', async () => {
   const calls = mount(['app'])
   expect(screen.queryByText(/^Projects ·/)).toBeNull()
   click('Edit graph')
   radio('Add to project', 'Action')
   expect(screen.queryByRole('radiogroup', { name: 'Hub' })).toBeNull()
-  expect(screen.getByRole('button', { name: 'Review changes' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
   const choice = within(await screen.findByRole('radiogroup', { name: 'Project' }))
   await choice.findByRole('radio', { name: 'site' })
   expect(choice.queryByRole('radio', { name: 'app' })).toBeNull()
   expect(screen.getByText(/Members and permissions stay the same/)).toBeVisible()
   radio('site', 'Project')
-  click('Review changes')
-  expect(await screen.findByText('app, site')).toBeVisible()
   click('Save changes')
-  await waitFor(() => expect(calls).toHaveLength(2))
-  expect(calls[1]).toMatchObject({ team_id: team.id, expected_version: team.version, changes: [{ op: 'add_project', project: 'site' }] })
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).not.toHaveProperty('preview')
+  expect(calls[0]).toMatchObject({ team_id: team.id, expected_version: team.version, changes: [{ op: 'add_project', project: 'site' }] })
 })
 
-it('names the projects of a shared team and offers only those for removal', async () => {
+it('names the projects of a shared team and removes one directly', async () => {
   const calls = mount(['app', 'site'])
   expect(screen.getByText('Projects · app, site')).toBeVisible()
   click('Edit graph')
@@ -58,9 +56,10 @@ it('names the projects of a shared team and offers only those for removal', asyn
   const choice = within(screen.getByRole('radiogroup', { name: 'Project' }))
   expect(choice.getAllByRole('radio').map(r => r.textContent)).toEqual(['app', 'site'])
   radio('site', 'Project')
-  click('Review changes')
-  expect(await screen.findByRole('button', { name: 'Save changes' })).toBeEnabled()
-  expect(calls[0]).toMatchObject({ preview: true, changes: [{ op: 'remove_project', project: 'site' }] })
+  click('Save changes')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]).not.toHaveProperty('preview')
+  expect(calls[0]).toMatchObject({ changes: [{ op: 'remove_project', project: 'site' }] })
 })
 
 it('leaves the last project to the server and shows its refusal', async () => {
@@ -68,7 +67,6 @@ it('leaves the last project to the server and shows its refusal', async () => {
   click('Edit graph')
   radio('Remove from project', 'Action')
   radio('app', 'Project')
-  click('Review changes')
+  click('Save changes')
   expect(await screen.findByText('A team keeps at least one project')).toBeVisible()
-  expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull()
 })

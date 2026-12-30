@@ -5,10 +5,58 @@ from fastapi import HTTPException
 
 from . import access, pool, reasons
 from . import contract as c
-from .store import refuse
+from .store import missing, refuse
 
 
 OPERATIONS = ("connection_type", "connect", "disconnect", "inbound", "subscribe", "unsubscribe", "availability")
+
+BUILTINS: tuple[c.ConnectionType, ...] = (
+    c.ConnectionType(
+        id="review",
+        version=1,
+        project=None,
+        purpose="review",
+        sender_instruction="Send the revision and summary of changes for review.",
+        receiver_instruction="Review the revision and reply with pass or changes.",
+        trigger="manual",
+        expected_result="pass",
+        max_rounds=3,
+        escalation_hub_id=None,
+    ),
+    c.ConnectionType(
+        id="consult",
+        version=1,
+        project=None,
+        purpose="consult",
+        sender_instruction="Ask a focused question on the revision.",
+        receiver_instruction="Answer the question with concrete guidance.",
+        trigger="manual",
+        expected_result="answer",
+        max_rounds=None,
+        escalation_hub_id=None,
+    ),
+)
+BUILTIN_IDS = frozenset(rule.id for rule in BUILTINS)
+
+
+def catalog(store) -> list[c.ConnectionType]:
+    saved = {rule.id: rule for rule in store.all(c.ConnectionType)}
+    result = [saved.pop(rule.id, rule) for rule in BUILTINS]
+    result.extend(saved[key] for key in sorted(saved))
+    return result
+
+
+def find_rule(store, key: str) -> c.ConnectionType | None:
+    saved = store.find(c.ConnectionType, key)
+    if saved is not None:
+        return saved
+    return next((rule for rule in BUILTINS if rule.id == key), None)
+
+
+def team_coordinator_hub(store, team_id: str) -> str | None:
+    hubs = [h for h in store.all(c.Hub) if h.team_id == team_id and h.purpose == "coordinate"]
+    root = next((h.id for h in hubs if h.manager_id is None), None)
+    return root or (hubs[0].id if hubs else None)
 
 
 def local_hub(store, project, team, key):
@@ -46,6 +94,10 @@ def change(store, project, team, data, ids):
         if data.get("type_id"):
             old = rule_for_change(store, project, resolve("type_id"))
             access.require(store, project, "catalog")
+            if store.find(c.ConnectionType, old.id) is None:
+                store.expect(old, data.get("expected_version"))
+                merged = old.model_dump(exclude={"id", "version", "project"}) | rule
+                return store.add(c.ConnectionType, "rules", project=project, **merged)
             store.expect(old, data.get("expected_version"))
             return store.edit(old, "rules", **rule)
         return store.add(c.ConnectionType, "rules", project=project, **rule)
@@ -54,7 +106,7 @@ def change(store, project, team, data, ids):
         target = pool.address(store, project, resolve("to_hub"), issuing=False)
         rules = rule_for_change(store, project, resolve("type_id"))
         if rules.id not in target.inbound:
-            access.require_all(store, project, target.team_id, "graph")
+            access.require(store, project, "graph", team_id=target.team_id)
         return store.add(c.Connection, "connected", from_hub=source.id, to_hub=target.id,
                          type_id=rules.id, type_version=rules.version)
     if op == "disconnect":
@@ -94,6 +146,15 @@ def change(store, project, team, data, ids):
     raise HTTPException(422, "Unknown connection change")
 
 
+def one_time_allowed(store, source, target, kind: str | None) -> bool:
+    if not kind:
+        return False
+    if kind in target.inbound or (source.team_id == target.team_id and kind in BUILTIN_IDS):
+        return True
+    return any(e.enabled and (e.from_hub, e.to_hub, e.type_id) == (source.id, target.id, kind)
+               for e in store.all(c.Connection))
+
+
 def rules_for(store, source, target, data):
     key = data.get("connection_id")
     if key:
@@ -103,45 +164,47 @@ def rules_for(store, source, target, data):
         kind = edge.type_id
     else:
         kind = data.get("type_id")
-        if not kind or kind not in target.inbound:
+        edges = [e for e in store.all(c.Connection)
+                 if e.enabled and (e.from_hub, edge_to := e.to_hub) == (source.id, target.id) and edge_to]
+        if not kind:
+            if len(edges) == 1:
+                kind = edges[0].type_id
+            elif source.team_id == target.team_id:
+                kind = "consult" if target.purpose == "consult" else "review"
+        if not one_time_allowed(store, source, target, kind):
             refuse(c.ErrorCode.FORBIDDEN, "No one-time entry for this request")
-    rules = store.get(c.ConnectionType, kind)
+    rules = find_rule(store, kind)
+    if rules is None:
+        missing(f"ConnectionType {kind} not found")
     if not visible_rule(store, data["project"], rules):
-        raise HTTPException(404, "Connection type unavailable")
+        refuse(c.ErrorCode.FORBIDDEN, "Connection type unavailable")
     if data.get("trigger", "manual") != rules.trigger:
         raise HTTPException(409, "Wrong route trigger")
+    if rules.id == "review" and not rules.escalation_hub_id:
+        coord = team_coordinator_hub(store, source.team_id) or team_coordinator_hub(store, target.team_id)
+        if coord:
+            rules = rules.model_copy(update={"escalation_hub_id": coord})
     return rules
 
 
 def visible_rule(store, project, rule, *, addresses=None, route=None):
-    """Project boundary and participant-side instructions for every rule projection."""
-    hubs = {h.id for h in store.all(c.Hub) if project in store.get(c.Team, h.team_id).projects}
-    edges = [e for e in store.all(c.Connection) if e.type_id == rule.id]
-    incoming = {h.id for h in store.all(c.Hub) if rule.id in h.inbound}
-    linked = incoming | {key for e in edges for key in (e.from_hub, e.to_hub)}
-    if rule.project is None:
-        if not linked.intersection(hubs):
-            return None
-    elif rule.project != project:
+    """Enforce cross-project boundary without masking instructions inside the project."""
+    if rule.project is not None and rule.project != project:
+        hubs = {h.id for h in store.all(c.Hub) if project in store.get(c.Team, h.team_id).projects}
+        edges = [e for e in store.all(c.Connection) if e.type_id == rule.id]
+        incoming = {h.id for h in store.all(c.Hub) if rule.id in h.inbound}
+        linked = incoming | {key for e in edges for key in (e.from_hub, e.to_hub)}
         shared = any(rule.project in store.get(c.Team, store.get(c.Hub, key).team_id).projects
                      for key in linked.intersection(hubs))
-        if not shared or store.actor == "operator" or not access.member(store.view_store, store.actor, rule.project):
+        if not shared or (store.actor != "operator" and not access.member(store.view_store, store.actor, rule.project)):
             return None
-    if store.actor == "operator":
-        return rule
-    if addresses is None:
-        addresses = {p.hub_id for p in store.all(c.Participation) if p.agent_id == store.actor
-                     and not p.left_at and p.hub_id in hubs and pool.valid(store, project, p)}
-    senders = {route.from_hub} if route else {e.from_hub for e in edges}
-    receivers = {route.to_hub} if route else incoming | {e.to_hub for e in edges}
-    return rule.model_copy(update={
-        "sender_instruction": rule.sender_instruction if addresses & senders else "",
-        "receiver_instruction": rule.receiver_instruction if addresses & receivers else "",
-    })
+    return rule
 
 
 def rule_for_change(store, project, key):
-    rule = store.find(c.ConnectionType, key)
-    if not rule or not visible_rule(store, project, rule) or rule.project not in (None, project):
-        raise HTTPException(404, "Connection type unavailable")
+    rule = find_rule(store, key)
+    if rule is None:
+        missing(f"ConnectionType {key} not found")
+    if not visible_rule(store, project, rule) or rule.project not in (None, project):
+        refuse(c.ErrorCode.FORBIDDEN, "Connection type unavailable")
     return rule

@@ -1,12 +1,22 @@
 """Only the display routes can reuse a process table within one request."""
+import builtins
+import io
+import os
+import re
+import sys
+import threading
+import time
+from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Callable
 
 import psutil
 import pytest
 
-from backend import request_profile, termlib, ultralog
+from backend import hookshared, request_profile, stall, terminal_limit, termlib, ultralog
 from backend.routers import terminal
 from tests.test_request_profile import PROFILE
 
@@ -281,3 +291,271 @@ def test_fresh_listing_still_reads_each_process_tree(client, monkeypatch):
     response.raise_for_status()
     assert {row["agent_id"] for row in response.json()["sessions"] if row["id"] != "t00000000"} == {OWNER}
     assert fixture.count == 4
+
+
+linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+HZ = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+TABS, UNDER = 30, 5
+FIRST = 200_000_000     # above any number the kernel gives
+
+
+@dataclass
+class ProcRow:
+    parent: int
+    ticks: int
+    group: int
+    front: int
+    name: str = "work"
+    denied: bool = False
+
+
+class ProcFiles:
+    """Invented processes behind /proc/<pid>/stat, and every opening of such a file by this thread."""
+
+    def __init__(self, monkeypatch, tabs=TABS):
+        self.now = time.time()
+        self.boot = int(self.now) - 100_000
+        self.opened = Counter()
+        self.on_open_files: Callable[[], None] | None = None
+        self.table: dict[int, int] | None = None           # what ps said, when it differs from the files
+        self.rows = {FIRST - 1: ProcRow(1, self.ticks(-9000), FIRST - 1, FIRST - 1, "stranger")}
+        self.tabs = {}
+        for i in range(tabs):
+            root = FIRST + 10 * i
+            sid = f"t{i + 1:07x}"
+            front = root + 1
+            self.tabs[sid] = root
+            self.rows[root] = ProcRow(1, self.ticks(-9000), root, front, "bash")
+            self.rows[front] = ProcRow(root, self.ticks(-8000), front, front, "node")
+            self.rows[root + 2] = ProcRow(front, self.ticks(-7999), front, front, "codex" if i == 0 else "mcp) (server")
+            for n in range(3, UNDER + 1):
+                self.rows[root + n] = ProcRow(root + n - 1, self.ticks(-7000), front, front)
+        self.links = {}
+        me, real_open, real_file, real_group = threading.get_ident(), builtins.open, Path.is_file, os.getpgid
+
+        def opened(file, mode="r", *args, **kwargs):
+            asked = re.fullmatch(r"/proc/(?:(\d+)/)?stat", str(file))
+            if not asked or threading.get_ident() != me or asked[1] and int(asked[1]) < FIRST - 1:
+                return real_open(file, mode, *args, **kwargs)
+            self.opened[int(asked[1] or 0)] += 1
+            data = self.text(int(asked[1])) if asked[1] else f"cpu 1 2 3\nbtime {self.boot}\nprocesses 9\n"
+            return io.BytesIO(data.encode()) if "b" in mode else io.StringIO(data)
+
+        monkeypatch.setattr(builtins, "open", opened)
+        monkeypatch.setattr(io, "open", opened)
+        monkeypatch.setattr(Path, "is_file", lambda path: True if re.fullmatch(rf"/proc/{str(FIRST)[:3]}\d+/stat", str(path)) else real_file(path))
+        monkeypatch.setattr(os, "getpgid", lambda pid: self.rows[pid].group if pid in self.rows else real_group(pid))
+        monkeypatch.setattr(psutil.Process, "exe", lambda process: f"/opt/{self.rows[process.pid].name}")
+        monkeypatch.setattr(psutil.Process, "cmdline", lambda process: [self.rows[process.pid].name])
+        monkeypatch.setattr(psutil.Process, "open_files", lambda process: self.open_files())
+        monkeypatch.setattr(terminal_limit, "_ps_parents", lambda: self.table or {pid: row.parent for pid, row in self.rows.items()})
+        monkeypatch.setattr(termlib, "rows", lambda *_: [{"id": sid, "backend": "tmux", "project": "ALPHA", "agent_id": self.agent(sid)}
+                                                         for sid in self.tabs])
+        monkeypatch.setattr(termlib, "agent_links", lambda *_, **__: self.links)
+        monkeypatch.setattr(termlib, "tmux_panes", lambda _: {
+            sid: {"pid": str(root), "fg": "node", "dead": False, "activity": self.now - 7200} for sid, root in self.tabs.items()})
+        monkeypatch.setattr(termlib, "_startup_questions", lambda _, panes: {pane[0]: "" for pane in panes})
+        monkeypatch.setattr(stall, "waiting_since", lambda _: {self.agent(sid): self.now - 7200 for sid in self.tabs} | {OWNER: self.now - 7200})
+        stall.forget()
+
+    @staticmethod
+    def agent(sid):
+        return f"cc-{int(sid[1:], 16):08x}"
+
+    def ticks(self, since_now):
+        """The start of a process ``since_now`` seconds from the listing, in the kernel's ticks."""
+        return int((self.now + since_now - self.boot) * HZ)
+
+    def text(self, pid):
+        row = self.rows.get(pid)
+        if row is None:
+            raise FileNotFoundError(pid)
+        if row.denied:
+            raise PermissionError(pid)
+        return f"{pid} ({row.name}) S {row.parent} {row.group} {row.group} 0 {row.front} " + "0 " * 13 + f"{row.ticks} " + "0 " * 30
+
+    def open_files(self):
+        if self.on_open_files:
+            self.on_open_files()
+        return [SimpleNamespace(path=f"/synthetic/thread-writer-locks/{THREAD}.lock")]
+
+    def turn(self, began, stopped):
+        """Every chat's last turn, in seconds from the listing."""
+        at = [datetime.fromtimestamp(self.now + seconds).isoformat(timespec="seconds") for seconds in (began, stopped)]
+        self.links = {sid: {"agent_id": self.agent(sid), "last_active": at[0], "last_stop": at[1]} for sid in self.tabs}
+
+    def listing(self, root):
+        self.opened.clear()
+        return {row["id"]: row for row in termlib.listing(root, display=terminal_limit.DisplayProcesses())}
+
+
+@linux
+def test_a_listing_opens_each_process_of_its_tabs_once(tmp_path, monkeypatch):
+    files = ProcFiles(monkeypatch)
+    files.turn(-7500, -30)
+    shown = files.listing(tmp_path)
+    assert len(shown) == TABS and shown["t0000001"]["agent_id"] == OWNER
+    holder = {FIRST, FIRST + 1, FIRST + 2}      # the lock's holder and the two above it: once more, after open_files()
+    under_tabs = {root + n for root in files.tabs.values() for n in range(UNDER + 1)}
+    assert files.opened == Counter({0: 1} | {pid: 2 if pid in holder else 1 for pid in under_tabs})
+
+    # The next listing asks for what the turn left running: gone, or moved out from under its tab.
+    for root in files.tabs.values():
+        del files.rows[root + 3], files.rows[root + 5]
+        files.rows[root + 4].parent = 1
+    files.listing(tmp_path)
+    assert files.opened[0] == 1 and files.opened[FIRST - 1] == 0
+    assert {pid: n for pid, n in files.opened.items() if pid and n > (2 if pid in holder else 1)} == {}
+    assert files.opened[FIRST + 13] == files.opened[FIRST + 14] == 1
+
+
+# What became of a process → is it seen under its tab (None: the tab's processes are not known), and the reason told.
+CHANGES = {
+    "alive": ({4: {}}, True, None),
+    "gone after the table": ({4: None}, False, "asleep"),
+    "number passed to a later process": ({4: {"since": 500}}, None, None),
+    "number passed to an older process": ({4: {"since": -9500}}, None, None),
+    "access denied": ({4: {"denied": True}}, None, None),
+    "started in its parent's second": ({4: {"tick": 1}}, True, "asleep"),
+    "started in its parent's tick": ({4: {"tick": 0}}, True, "asleep"),
+    "a tick before its parent": ({4: {"tick": -1}}, None, None),
+    "the shell gone": ({0: None}, None, None),
+    "the shell's number passed on": ({0: {"since": 500}}, None, None),
+    "the shell denied": ({0: {"denied": True}}, None, None),
+}
+
+
+@linux
+@pytest.mark.parametrize("change", CHANGES)
+def test_a_listing_says_of_a_changed_process_what_psutil_said(tmp_path, monkeypatch, change):
+    files = ProcFiles(monkeypatch, tabs=2)
+    files.turn(-7500, -3600)
+    files.table = {pid: row.parent for pid, row in files.rows.items()}
+    root = files.tabs["t0000002"]
+    files.rows[root + 3].ticks = files.ticks(-8990) // HZ * HZ     # the first tick of a second, before the turn
+    files.rows[root + 2].ticks = files.rows[root + 1].ticks = files.rows[root].ticks
+    del files.rows[root + 5]
+    work, runs, code = CHANGES[change]
+    for n, how in work.items():
+        if how is None:
+            files.rows.pop(root + n, None)
+        elif "since" in how:
+            files.rows[root + n].ticks = files.ticks(how["since"])
+        elif "tick" in how:
+            files.rows[root + n].ticks = files.rows[root + 3].ticks + how["tick"]
+        else:
+            files.rows[root + n].denied = how.get("denied", False)
+    ours = files.listing(tmp_path)
+    seen = stall.turn_processes(root, 0, display=terminal_limit.DisplayProcesses())
+    monkeypatch.setattr(terminal_limit, "_proc_reads", lambda: None, raising=False)
+    stall.forget()
+    assert ours == files.listing(tmp_path)
+    assert seen == stall.turn_processes(root, 0, display=terminal_limit.DisplayProcesses())
+    assert (None if seen is None else root + 4 in seen) is runs
+    assert ours["t0000002"].get("stall", {}).get("code") == code
+
+
+@linux
+@pytest.mark.parametrize("fate,code", [("alive", None), ("denied", None), ("gone", "asleep"), ("reused", "asleep")])
+def test_work_that_left_its_tab_is_asked_for_through_the_listing(tmp_path, monkeypatch, fate, code):
+    files = ProcFiles(monkeypatch, tabs=1)
+    files.turn(-7500, -30)
+    left = FIRST + 5
+    del files.rows[FIRST + 4], files.rows[FIRST + 3]
+    files.rows[left].parent = FIRST + 2
+    assert "stall" not in files.listing(tmp_path)["t0000001"]
+    files.rows[left].parent = 1
+    if fate == "gone":
+        del files.rows[left]
+    elif fate == "reused":
+        files.rows[left].ticks = files.ticks(-20)
+    files.rows.get(left, files.rows[FIRST]).denied = fate == "denied"
+    found = files.listing(tmp_path)["t0000001"].get("stall")
+    assert (found and found["code"]) == code
+    assert files.opened[left] == 1 and files.opened[0] == 1
+
+
+@linux
+@pytest.mark.parametrize(
+    "change",
+    ["none", "holder reused", "intermediate reused", "shell reused", "holder's parent", "holder pgid", "front program", "holder gone"],
+)
+def test_a_lock_holder_is_read_again_after_its_files(tmp_path, monkeypatch, change):
+    files = ProcFiles(monkeypatch, tabs=1)
+
+    def during():
+        rows = files.rows
+        if change == "holder reused":
+            rows[FIRST + 2].ticks += 1
+        elif change == "intermediate reused":
+            rows[FIRST + 1].ticks += 1
+        elif change == "shell reused":
+            rows[FIRST].ticks += 1
+        elif change == "holder's parent":
+            rows[FIRST + 2].parent = 1
+        elif change == "holder pgid":
+            rows[FIRST + 2].group = FIRST + 2
+        elif change == "front program":
+            rows[FIRST].front = FIRST
+        elif change == "holder gone":
+            del rows[FIRST + 2]
+
+    files.on_open_files = during
+    shown = files.listing(tmp_path)["t0000001"]["agent_id"]
+    assert shown == (OWNER if change == "none" else files.agent("t0000001"))
+    assert files.opened[0] == 1
+
+
+@linux
+def test_without_a_boot_time_psutil_is_asked(tmp_path, monkeypatch):
+    files = ProcFiles(monkeypatch, tabs=1)
+    # Forces _proc_reads() -> None so DisplayProcesses falls back to psutil directly.
+    monkeypatch.setattr(psutil, "boot_time", lambda: (_ for _ in ()).throw(RuntimeError("no btime")))
+    assert files.listing(tmp_path)["t0000001"]["agent_id"] == OWNER
+    assert files.opened[0] > 1
+
+
+@linux
+def test_a_name_cut_inside_a_letter_is_still_read(monkeypatch):
+    real = builtins.open
+
+    def cut(file, mode="r", **kwargs):
+        if str(file) != f"/proc/{FIRST}/stat":
+            return real(file, mode, **kwargs)
+        return io.TextIOWrapper(io.BytesIO(f"{FIRST} (".encode() + "программа".encode()[:15] + b") S 7 8"), **kwargs)
+
+    monkeypatch.setattr(builtins, "open", cut)
+    assert hookshared._proc_fields(FIRST) == ["S", "7", "8"]
+
+
+@linux
+@pytest.mark.parametrize("raw", ["", f"{FIRST} no-parens", f"{FIRST} (x) S 1 2", f"{FIRST} (x) S " + " ".join(["1"] * 18) + " bad"])
+def test_malformed_proc_stat_fails_conservatively(monkeypatch, raw):
+    real = builtins.open
+    bad_pid = FIRST + 99
+
+    def fake_open(file, mode="r", *args, **kwargs):
+        if str(file) == f"/proc/{bad_pid}/stat":
+            return io.StringIO(raw)
+        return real(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    display = terminal_limit.DisplayProcesses()
+    me = os.getpid()
+    display._children = {me: [bad_pid]}
+    assert display.births(me) is None
+    assert display.descendants(display.process(me), recursive=True, strict=False) == []
+    assert stall._alive({bad_pid: 100.0}, display) is True
+    fake_proc = terminal_limit._ReadProcess(bad_pid, 100, HZ, display._reads.boot if display._reads else 0.0)
+    assert display.look_again().current(fake_proc) is False
+
+
+@linux
+def test_read_process_matches_psutil_process_identity():
+    me = os.getpid()
+    real = psutil.Process(me)
+    display = terminal_limit.DisplayProcesses()
+    cached = display.process(me)
+    assert cached == real and hash(cached) == hash(real)
+    assert cached.create_time() == real.create_time()
+    assert cached.is_running() is True and cached.ppid() == real.ppid()

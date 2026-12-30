@@ -2,8 +2,6 @@
 from datetime import timezone
 from pathlib import Path
 
-from fastapi import HTTPException
-
 from .. import chatstore, clocktime, file_safety, memberships, msgdeliver, msgledger
 from .mode import flags
 from . import contract as c, reasons
@@ -219,7 +217,7 @@ def live(store: Store, grant: c.Grant, project: str, now, *, required=None, prop
 
 
 def covers(grant, action, team_id, role_id, model, count):
-    if action not in grant.actions and not (action == "manage" and "spawn" in grant.actions):
+    if action not in grant.actions:
         return False
     scope = grant.scope
     if scope.team_ids is not None and team_id not in scope.team_ids:
@@ -243,12 +241,13 @@ def stopped(team: c.Team, action: str) -> str | None:
 
 
 def require(store: Store, project: str, action: c.Action, *, team_id=None,
-            role_id=None, model=None, count=1, work_only=False, team_wide=False, replacing=None) -> c.Grant | None:
+            role_id=None, model=None, count=1, work_only=False, team_wide=False,
+            replacing=None, auto_registry: bool = False) -> c.Grant | None:
     view = store.view_store
     if view is None:
         refuse(c.ErrorCode.FORBIDDEN, "Project unavailable")
     enabled = flags(view.data_root, project, store=store)
-    registry_action = action == "create_resource" or action == "transfer" and not work_only
+    registry_action = (action == "create_resource" and not auto_registry) or (action == "transfer" and not work_only)
     if not (enabled.registry if registry_action else enabled.team):
         refuse(c.ErrorCode.TEAM_STOPPED, reasons.text("registry_off_in", project=project) if registry_action else "Team mode is off", 409)
     if store.actor != "operator" and not member(view, store.actor, project):
@@ -269,20 +268,3 @@ def require(store: Store, project: str, action: c.Action, *, team_id=None,
             return grant
     refuse(c.ErrorCode.FORBIDDEN, f"An active {action} grant is required")
     return None
-
-
-def require_all(store: Store, project: str, team_id: str, action: c.Action, **scope) -> c.Grant | None:
-    """The right in each project of a shared team. A grant covers one project, so each needs its own.
-
-    The team's structure and state take this check. Work, requests, launches and roles in one project take ``require``."""
-    grant = require(store, project, action, team_id=team_id, **scope)
-    for other in store.get(c.Team, team_id).projects:
-        if other == project:
-            continue
-        try:
-            require(store, other, action, team_id=team_id, **scope)
-        except HTTPException as exc:
-            if exc.status_code != 403:
-                raise
-            refuse(c.ErrorCode.FORBIDDEN, reasons.text("right_in_every_project", project=other))
-    return grant

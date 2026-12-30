@@ -84,7 +84,7 @@ class Example:
     def empower(self, agent, seat):
         return self.add(c.Grant, actor="operator", issuer="operator", agent_id=agent,
                         participation_id=seat, session_ref="session-" + agent, scope=c.Scope(projects=["app"]),
-                        actions=["graph", "spawn", "manage", "create_resource", "connect"])
+                        actions=["graph", "spawn", "create_resource", "connect"])
 
     def setup(self):
         self.team = self.add(c.Team, name="Программа", projects=["app"], actor="operator")

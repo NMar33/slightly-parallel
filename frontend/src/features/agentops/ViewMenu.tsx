@@ -11,8 +11,10 @@ export default function ViewMenu({ tab, open, back, close, finish, count }: {
   finish: () => void; count?: number
 }) {
   const [step, set] = useState<'projects' | 'finish'>()
+  // Only close in 1 click when the server explicitly confirmed the chat is not an active team member.
+  const confirmedNonMember = tab.active_member === false
   const member = useMembership(tab.agent_id, step === 'projects')
-  const impact = useTerminalFacts(tab.project, tab.id, tab.agent_id, 'finish_terminal_id', step === 'finish')
+  const impact = useTerminalFacts(tab.project, tab.id, tab.agent_id, 'finish_terminal_id', step === 'finish' && !confirmedNonMember)
   if (step === 'projects' && open) {
     const data = member.data
     const projects = data?.agent_id === tab.agent_id
@@ -46,6 +48,6 @@ export default function ViewMenu({ tab, open, back, close, finish, count }: {
     {open && <Item onClick={() => set('projects')}>{t('Open in project')}</Item>}
     {back && <Item onClick={back}>{t('Back')}</Item>}
     {tab.mirror && <Item onClick={close}>{t('Close this view')}</Item>}
-    <Item onClick={() => set('finish')}>{t('End session')}</Item>
+    <Item onClick={() => confirmedNonMember ? finish() : set('finish')}>{t('End session')}</Item>
   </>
 }

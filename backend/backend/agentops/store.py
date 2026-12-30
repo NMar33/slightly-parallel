@@ -14,7 +14,7 @@ from typing import NoReturn, TypeVar
 from fastapi import HTTPException
 
 from .. import clocktime, csvio, file_safety
-from . import contract as c
+from . import contract as c, reasons
 from .journal import BadCommand, Fold, encode, journal
 from .runtime import runtime, uncertainty
 
@@ -49,6 +49,14 @@ def watched(ledger, caller):
 
 def refuse(code: c.ErrorCode, reason: str, status: int = 403, **details) -> NoReturn:
     raise HTTPException(status, {"code": code.value, "reason": reason, **details})
+
+
+def missing(detail: str, *, fields: list[str] | None = None) -> NoReturn:
+    label = reasons.text("object_unavailable")
+    payload: dict = {"reason": label, "detail": f"{label}: {detail}"}
+    if fields:
+        payload["fields"] = fields
+    raise HTTPException(404, payload)
 
 
 class Store:
@@ -187,17 +195,12 @@ class Store:
         return self._state.times.get(key, [])
 
     def owner_history(self, resource: c.Resource) -> list[dict]:
-        """Committed transitions only, with membership checked at read time."""
-        from .access import visible_agent
-
-        visible = {}
+        """Committed transitions in journal order."""
         result = []
         for at, owner, version in self._state.owners.get(resource.id, ()):
             if version > resource.version:
                 break
-            if owner not in visible:
-                visible[owner] = visible_agent(self.view_store, owner, resource.project)
-            result.append({"at": at, "owner": visible[owner], "version": version})
+            result.append({"at": at, "owner": owner, "version": version})
         return result
 
     def needs_reconciliation(self, record):
@@ -320,7 +323,8 @@ class Store:
     def get(self, model: type[R], key: str, version: int | None = None) -> R:
         obj = self.find(model, key, version)
         if obj is None:
-            raise HTTPException(404, "Object unavailable")
+            suffix = f" at version {version}" if version is not None else ""
+            missing(f"{model.__name__} {key}{suffix} not found")
         return obj
 
     def all(self, model: type[R]) -> list[R]:
@@ -370,8 +374,17 @@ class Store:
         reasons = [r for _, key, v, _, _, r in self._state.events if key == record.id and v > since]
         if since and reasons and set(reasons) <= set(besides):
             return
+        fields: list[str] = []
+        if since:
+            prior = self.find(type(record), record.id, since)
+            if prior is not None:
+                before, after = c.public(prior), c.public(record)
+                fields = sorted(k for k in before.keys() | after.keys()
+                                if k != "version" and before.get(k) != after.get(k))
+        if not fields:
+            fields = ["version"]
         refuse(c.ErrorCode.VERSION_CONFLICT, "Refresh before editing", 409,
-               version=record.version, changed=reasons)
+               version=record.version, changed=reasons, fields=fields)
 
     def check_receipt(self, operation, body):
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()

@@ -61,6 +61,14 @@ rest; you see the result on the page named.
 | `#core` | Attaches this message, and the task this chat works on, to the matching core. | The core's page |
 | `#core-off <words>` | Removes a core from view after you confirm by number. Its notes and links are kept; restore it on its page. | Architecture · switch "cores" |
 
+**Teams — multi-agent roles and permissions**
+
+| Command | What it does | Where you see it |
+|---|---|---|
+| `#team <optional {name}>` | Without a name, shows this chat's teams, role and active permissions. `#team {name}` creates a new team with this chat as coordinator or joins an existing team with a chosen role, after your numbered confirmation. | The terminal · Teams |
+| `#team-role` | Shows this chat's current role and a numbered menu of catalog roles (`0` removes the role; choosing Coordinator also issues standard coordinator permissions). | The terminal · Teams |
+| `#team-permissions` | Shows the four perpetual permission groups for this chat (`a` off / `b` on); reply `1 b` or `1 b, 3 a` to update them. | The terminal · Teams |
+
 **Usage — tokens and plan limits**
 
 | Command | What it does | Where you see it |

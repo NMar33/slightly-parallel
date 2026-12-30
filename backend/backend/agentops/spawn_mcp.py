@@ -13,14 +13,12 @@ EXTERNAL_SETUP = {
     "claude-code": "mcp-config-and-settings",
     "opencode": "config-env",
     "codex": "hooks",
-    "antigravity": "unavailable",
+    "antigravity": "project-files",
 }
 
 
 def external_problem(cli: str) -> str:
     setup = EXTERNAL_SETUP.get(cli)
-    if setup == "unavailable":
-        return reasons.text("antigravity_outside_project")
     if setup == "config-env" and "OPENCODE_CONFIG" in os.environ:
         return reasons.text("opencode_config_already_set")
     return ""
@@ -196,15 +194,80 @@ def _claude_options(root: Path, project: str, directory: Path, entry: dict, sour
     return flags
 
 
+def _antigravity(root: Path, project: str, directory: Path, entry: dict) -> None:
+    from ..integration_text import ANTIGRAVITY_SCRIPT, _upsert_json_key, antigravity_hooks, hook_lines, read_hooks
+    from . import registry_refs, workspace
+    from .spawn_terminal import Unavailable
+
+    if not setup_work.PROJECT_CODE_RE.fullmatch(project):
+        raise OSError("Invalid project code")
+    conflict = reasons.text("hooks_conflict", cli=hookshared.TOOL_LABELS["antigravity"])
+    checked_dir = workspace.checked(directory)
+    agents_dir = checked_dir / ".agents"
+    hooks_path = agents_dir / "hooks.json"
+    mcp_path = agents_dir / "mcp_config.json"
+    if (agents_dir.is_symlink()
+            or (os.path.lexists(agents_dir) and not agents_dir.is_dir())
+            or hooks_path.is_symlink()
+            or mcp_path.is_symlink()):
+        raise Unavailable(conflict)
+    try:
+        existing_hooks = registry_refs.metadata(hooks_path, limit=128 * 1024).decode("utf-8-sig")
+    except FileNotFoundError:
+        existing_hooks = ""
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise Unavailable(conflict) from exc
+    hook_cmd = setup_commands.cursor_hook_command(
+        project, root, script=setup_commands._CURSOR_SCRIPT.with_name(ANTIGRAVITY_SCRIPT),
+    )
+    data_root = str(root)
+    try:
+        if existing_hooks.strip():
+            parsed_hooks, _ = read_hooks("antigravity", existing_hooks)
+            own = hook_lines("antigravity", parsed_hooks, data_root)[setup_work.OWN]
+            if any(line != hook_cmd for line in own):
+                raise Unavailable(conflict)
+        new_hooks, hooks_action = antigravity_hooks(existing_hooks, hook_cmd, data_root)
+    except Unavailable:
+        raise
+    except (setup_work.EditedHook, OSError, ValueError) as exc:
+        raise Unavailable(conflict) from exc
+
+    try:
+        existing_mcp = registry_refs.metadata(mcp_path, limit=128 * 1024).decode("utf-8-sig")
+    except FileNotFoundError:
+        existing_mcp = ""
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise OSError("Cannot read Antigravity MCP config") from exc
+    ag_entry = {**entry, "cwd": str(checked_dir), "env": {**entry["env"], "SP_MCP_TOOL": "antigravity"}}
+    try:
+        new_mcp, mcp_action = _upsert_json_key(existing_mcp, "mcpServers", MCP_SERVER, ag_entry)
+    except ValueError as exc:
+        raise OSError("Cannot update Antigravity MCP config") from exc
+
+    if hooks_action == "unchanged" and mcp_action == "unchanged":
+        return
+    workspace.reserve(agents_dir, exist_ok=True)
+    if hooks_path.is_symlink() or mcp_path.is_symlink():
+        raise Unavailable(conflict)
+    if hooks_action != "unchanged":
+        file_safety.atomic_write(hooks_path, new_hooks)
+    if mcp_action != "unchanged":
+        file_safety.atomic_write(mcp_path, new_mcp)
+
+
 def command_for(root: Path, project: str, directory: Path, command: str, api_url: str | None) -> tuple[str, str]:
     # Both New and Fork pass a single generated command with a final prompt.
     executable = command.partition(" ")[0]
     cli = next((key for key, name in termlib.TOOL_EXECUTABLE.items() if name == executable), "")
     setup = EXTERNAL_SETUP.get(cli)
-    if not api_url or setup not in ("mcp-config-and-settings", "config-env", "hooks"):
+    if not api_url or setup not in ("mcp-config-and-settings", "config-env", "hooks", "project-files"):
         return command, ""
     source = external_project(root, project, directory)
     if source is None:
+        return command, ""
+    if setup == "project-files":
+        _antigravity(root, project, directory, setup_commands.mcp_server_entry(api_url))
         return command, ""
     if setup == "hooks":
         flags = "".join(" -c " + _codex_argument(flag) for flag in _codex_flags(root, project, directory))

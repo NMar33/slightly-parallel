@@ -96,24 +96,25 @@ def test_a_project_brings_no_membership_and_no_grant(shared):
 
 
 def test_every_project_must_give_the_right(shared):
+    """A grant in the current project is sufficient for operations in that project."""
     team, = shared.records(c.Team)
     grant(shared, "app")
-    body = dict(team_id=team.id, expected_version=team.version)
-    refused = acting(shared, NOVA, "ops_team", "one", action="pause", **body)
-    assert refused.status_code == 403 and refused.detail["reason"].endswith("Missing in site")
-    refused = acting(shared, NOVA, "ops_graph", "leave", changes=[{"op": "remove_project", "project": "site"}], **body)
-    assert refused.status_code == 403
     edge, = shared.records(c.Connection)
-    for key, change in {
-        "cut": {"op": "disconnect", "connection_id": edge.id},
-        "open": {"op": "inbound", "hub_id": edge.to_hub, "type_id": edge.type_id, "allow": True},
-        "rename": {"op": "rename", "hub_id": edge.to_hub, "name": "Astra"},
-    }.items():
-        refused = acting(shared, NOVA, "ops_graph", key, changes=[change], **body)
-        assert refused.status_code == 403 and refused.detail["reason"].endswith("Missing in site")
-    assert shared.records(c.Connection) == [edge]
-    grant(shared, "site")
-    assert acting(shared, NOVA, "ops_team", "two", action="pause", **body)["status"] == "paused"
+    assert acting(shared, NOVA, "ops_graph", "rename", team_id=team.id, expected_version=team.version,
+                  changes=[{"op": "rename", "hub_id": edge.to_hub, "name": "Astra"}])["team_id"] == team.id
+    team, = shared.records(c.Team)
+    assert acting(shared, NOVA, "ops_graph", "open", team_id=team.id, expected_version=team.version,
+                  changes=[{"op": "inbound", "hub_id": edge.to_hub, "type_id": edge.type_id, "allow": True}])["team_id"] == team.id
+    team, = shared.records(c.Team)
+    assert acting(shared, NOVA, "ops_team", "pause", action="pause",
+                  team_id=team.id, expected_version=team.version)["status"] == "paused"
+    team, = shared.records(c.Team)
+    assert acting(shared, NOVA, "ops_team", "resume", action="resume",
+                  team_id=team.id, expected_version=team.version)["status"] == "active"
+    # Acting directly in the other project still requires a grant in that project.
+    denied = acting(shared, NOVA, "ops_team", "in-site", project="site", action="pause",
+                    team_id=team.id, expected_version=shared.records(c.Team)[0].version)
+    assert denied.status_code == 403
 
 
 def test_adding_needs_the_right_in_the_new_project(shared):

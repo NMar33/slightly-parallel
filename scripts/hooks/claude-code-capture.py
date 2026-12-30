@@ -736,6 +736,17 @@ def close_overtaken(cap: TurnCapture, prompt: str, transcript_path: str) -> None
     )
 
 
+def _print_suppressed_prompt_answer(answer: str) -> None:
+    print(json.dumps({
+        "decision": "block",
+        "reason": answer,
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "suppressOriginalPrompt": True,
+        },
+    }, ensure_ascii=False))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--project", required=True)
@@ -864,11 +875,14 @@ def main() -> int:
                 # (UserPromptSubmit decision "block": its reason is shown to
                 # the user and not added to context). The exchange is a turn
                 # of the chat, so the chat viewer has it too.
-                answer = cap.answer_usage(prompt, session_ref=session_ref)
-                print(json.dumps({"decision": "block", "reason": answer,
-                                  "hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-                                                         "suppressOriginalPrompt": True}}, ensure_ascii=False))
+                _print_suppressed_prompt_answer(cap.answer_usage(prompt, session_ref=session_ref))
                 return 0
+            if args.tool == "claude-code" and not cap.is_helper() and cap.may_intercept_team(prompt):
+                close_overtaken(cap, prompt, transcript)
+                team_answer = cap.answer_team(prompt, session_ref=session_ref)
+                if team_answer is not None:
+                    _print_suppressed_prompt_answer(team_answer)
+                    return 0
             if args.tool == "claude-code":
                 close_overtaken(cap, prompt, transcript)
             elif args.tool == "codex" and transcript and session_ref:

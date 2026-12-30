@@ -145,42 +145,35 @@ def turn_processes(
     except ImportError:
         return None
     try:
-        root = psutil.Process(int(pane_pid))
-        found: dict[int, float] = {}
-        if display is None:
-            children = root.children(recursive=True)
+        if display is not None:
+            births = display.births(int(pane_pid))
+            if births is None:
+                return None
         else:
-            if not display.children or not display.current(root):
-                return None
-            children = [path[-1] for path in display.descendants(root, recursive=True, strict=True)]
-        for child in children:
-            try:
-                created = child.create_time()
-            except psutil.NoSuchProcess:
-                continue
-            except psutil.AccessDenied:
-                return None
-            if child.pid == agent_pid:
-                continue
-            if created >= since - 1 and (until is None or created <= until + 1):
-                found[child.pid] = created
-        return found
-    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, OSError):
+            births = {}
+            for child in psutil.Process(int(pane_pid)).children(recursive=True):
+                try:
+                    births[child.pid] = child.create_time()
+                except psutil.NoSuchProcess:
+                    continue
+        return {pid: created for pid, created in births.items()
+                if pid != agent_pid and created >= since - 1 and (until is None or created <= until + 1)}
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError, IndexError, OSError):
         return None
 
 
-def _alive(left: dict[int, float]) -> bool:
+def _alive(left: dict[int, float], display: DisplayProcesses | None = None) -> bool:
     try:
         import psutil
     except ImportError:
         return True
     for pid, created in left.items():
         try:
-            if abs(psutil.Process(pid).create_time() - created) < 1:
+            if abs((psutil.Process(pid).create_time() if display is None else display.born(pid)) - created) < 1:
                 return True
         except psutil.NoSuchProcess:
             continue
-        except psutil.AccessDenied:
+        except (psutil.AccessDenied, OSError, ValueError, IndexError):
             # Cannot prove this process ended: treat conservatively as alive.
             return True
     return False
@@ -272,13 +265,15 @@ def stop_missed(
 def reason(item: dict[str, Any], *, link: dict[str, Any] | None, now: float,
            offline_since: float | None, waiting_since: float | None,
            processes: Callable[..., dict[int, float] | None] | None = None,
-           root: str = "", has_pending_spool: bool | None = False) -> dict[str, Any] | None:
+           root: str = "", has_pending_spool: bool | None = False,
+           display: DisplayProcesses | None = None) -> dict[str, Any] | None:
     """The reason the agent's tab ``item`` (a row of termlib.listing) stands
     still, or None. ``link``: the chat's link (last_active, last_stop);
     ``waiting_since``: when the oldest message waiting for the agent was
     sent (None: none waits); ``processes(since[, until])``: live processes
     started in that window (turn_processes); ``offline_since``: when the
-    server's network check began to fail (None: it does not)."""
+    server's network check began to fail (None: it does not); ``display``:
+    the process table of the list this row is in."""
     agent = str(item.get("agent_id") or item.get("remembered_agent") or "")
     state = str(item.get("state") or "")
     if not agent or state in ("ended", "asleep"):
@@ -357,7 +352,7 @@ def reason(item: dict[str, Any], *, link: dict[str, Any] | None, now: float,
                 left_at_stop = {}
             known = (stop_mark, left_at_stop, None)
         left, gone = known[1], known[2]
-        if left and gone is None and not _alive(left):
+        if left and gone is None and not (_alive(left) if display is None else _alive(left, display)):
             gone = now
         _LEFT[key] = (stop_mark, left, gone)
     if turn_live or (left and gone is None):
@@ -437,6 +432,7 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
             processes=proc_fn,
             root=str(data_root),
             has_pending_spool=pending_spool,
+            display=display,
         )
         if got:
             item["stall"] = got

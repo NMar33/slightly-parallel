@@ -152,10 +152,13 @@ def test_team(server):
     copy = item(ids, "Sol", "wait", type="worktree", branch="feat/sol", path="Sol")
     rights = {"scope": {"projects": ["app"]}}
 
-    with step(1, "05", "a coordinator starts agents and creates copies only within granted rights"):
+    with step(1, "05", "a coordinator receives default rights, and revoking/narrowing them enforces bounds"):
+        auto_grant, = [r for r in e.objects().values() if r["type"] == "Grant" and r["agent_id"] == ATLAS]
+        assert set(auto_grant["actions"]) == set(c.COORDINATOR_ACTIONS) and auto_grant["expires_at"] is None
+        e.http("ops_access", to=ATLAS, revoke_id=auto_grant["id"], expected_version=auto_grant["version"])
         with pytest.raises(mcp.ApiError, match="403"):
             e.agent(ATLAS, "Atlas", "ops_spawn", team_id=team, items=[copy])
-        e.http("ops_access", to=ATLAS, grant=rights | {"actions": ["spawn", "connect"]})
+        e.http("ops_access", to=ATLAS, grant=rights | {"actions": ["spawn"]})
         denied, = e.agent(ATLAS, "Atlas", "ops_spawn", team_id=team, items=[copy])["items"]
         assert denied["error"] == "forbidden" and not e.cli.opened and not (e.trees / "Sol").exists()
         e.http("ops_access", to=ATLAS, grant=rights | {"actions": ["create_resource"]})

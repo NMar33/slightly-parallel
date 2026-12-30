@@ -69,6 +69,13 @@ def outside(settings, field: str, name: str) -> dict:
     return {"notice": notice, **reasons.named("notice", notice)}
 
 
+def default_name(field: str, values: dict[str, str | None]) -> str:
+    """Zero-config worktree branch and folder names when no project template is set."""
+    team = _part(values.get("team")) or "team"
+    leaf = _part(values.get("task")) or _part(values.get("agent")) or "work"
+    return f"batch/{team}/{leaf}" if field == "branch" else f"{team}-{leaf}"
+
+
 def fill(settings, request, values):
     """The launch's folder request with the names nobody typed, and what to say about each
     name. The preview and the launch both come here, so they agree on the name."""
@@ -76,7 +83,14 @@ def fill(settings, request, values):
     said, used = {}, {}
     for field in fields:
         typed = getattr(request, field)
-        about = outside(settings, field, typed) if typed else suggest(settings, field, values)
+        if typed:
+            about = outside(settings, field, typed)
+        elif getattr(settings, TEMPLATES[field], None):
+            about = suggest(settings, field, values)
+        elif request.type == "worktree":
+            about = {"name": default_name(field, values)}
+        else:
+            about = {}
         if about:
             said[field] = about
         if "name" in about:

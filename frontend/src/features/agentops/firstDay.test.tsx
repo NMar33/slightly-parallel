@@ -8,13 +8,11 @@ import { Affected } from './GraphReview'
 import type { LaunchDraft } from './LaunchForm'
 import { projectView } from './snapshot'
 import { TeamActions } from './TeamActions'
-import { TeamGraph } from './TeamGraph'
 import type { ProjectView, Values } from './view'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 const team = fixture.objects.find(o => o.type === 'Team')!
-const hub = fixture.objects.find(o => o.type === 'Hub')!
 const role = fixture.objects.find(o => o.type === 'Role' && o.name === 'Worker')!
 const seats = fixture.objects.filter(o => o.type === 'Participation')
 const holder = fixture.agents.find(a => a.agent_id === seats[0]!.agent_id)!
@@ -31,29 +29,24 @@ function show(page: (view: ProjectView) => ReactNode, extra: object[] = []) {
     if (!path.includes('/api/agentops/')) return Response.json({ groups: [] })
     const body = JSON.parse(String(init.body))
     calls.push(body)
-    return Response.json({ preview: body.preview, items: (body.items ?? []).map((item: Values) => ({ ...item, stage: body.preview ? undefined : 'ready',
-      expected: { version: 1 }, parameters: item })) })
+    return Response.json({ items: (body.items ?? []).map((item: Values) => ({ ...item, stage: 'ready', parameters: item })) })
   })
   render(<QueryClientProvider client={new QueryClient()}>{page(view)}</QueryClientProvider>)
   return calls
 }
 
-it('says in words what a grant covers and who gave it, and that others have none', () => {
-  show(view => <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />, [grant])
-  fireEvent.click(screen.getByRole('radio', { name: 'Permissions' }))
+it('says in words what a grant covers and saves a role directly in one step', async () => {
+  const close = vi.fn()
+  const calls = show(view => <Access agent={view.agents.find(a => a.id === holder.agent_id)!} view={view} close={close} />, [grant])
   expect(screen.getByText('Granted by · operator')).toBeVisible()
   expect(screen.getByText(`Projects · app / Teams · ${team.name} · ${team.id}`)).toBeVisible()
   expect(screen.queryByText(/[{}]|null/)).toBeNull()
-  expect(screen.getAllByText('Permissions · —').length).toBe(new Set(seats.map(s => s.id)).size - 1)
-})
-
-it('does not call the first step of a role «save»', async () => {
-  const calls = show(view => <Access agent={view.agents.find(a => a.id === holder.agent_id)!} view={view} close={() => {}} />)
-  expect(screen.queryByRole('button', { name: 'Save role' })).toBeNull()
   fireEvent.click(within(screen.getByRole('radiogroup', { name: 'Role' })).getByRole('radio', { name: role.name }))
-  click('Review changes')
+  click('Save role')
   await waitFor(() => expect(calls).toHaveLength(1))
-  expect(calls[0]).toMatchObject({ preview: true, to: holder.agent_id, role_id: role.id })
+  expect(calls[0]).not.toHaveProperty('preview')
+  expect(calls[0]).toMatchObject({ to: holder.agent_id, role_id: role.id })
+  await waitFor(() => expect(close).toHaveBeenCalledOnce())
 })
 
 /** The page as far as a launch goes: another section takes the actions of the team away. */
@@ -66,7 +59,7 @@ function Page({ view }: { view: ProjectView }) {
   </>
 }
 
-it('keeps what was typed when the launch window is closed, until it is launched', async () => {
+it('keeps what was typed when the launch window is closed, until it is launched directly', async () => {
   const calls = show(view => <Page view={view} />)
   const dialog = () => within(screen.getByRole('dialog'))
   const fill = (input: HTMLElement, value: string) => fireEvent.change(input, { target: { value } })
@@ -83,15 +76,11 @@ it('keeps what was typed when the launch window is closed, until it is launched'
   expect(dialog().getAllByLabelText('Name')).toHaveLength(3)
   fireEvent.click(dialog().getAllByRole('button', { name: 'Remove' })[2])
   fireEvent.click(dialog().getAllByRole('button', { name: 'Remove' })[0])
-  fill(dialog().getByLabelText('Hub'), hub.id)
   fill(dialog().getByLabelText('Role'), role.id)
-  fireEvent.click(dialog().getByRole('radio', { name: 'Wait' }))
-  click('Preview')
-  const launch = await waitFor(() => dialog().getByRole('button', { name: 'Launch' }))
-  fireEvent.click(launch)
-  await waitFor(() => expect(calls).toHaveLength(2))
-  await waitFor(() => expect(dialog().getAllByRole('button')).toHaveLength(1))
-  click('Close')
+  fireEvent.click(dialog().getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).not.toHaveProperty('preview')
   click('Launch')
   expect(dialog().getByLabelText('Name')).toHaveValue('')
 })

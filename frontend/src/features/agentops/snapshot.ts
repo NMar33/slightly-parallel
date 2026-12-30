@@ -80,6 +80,7 @@ export function projectView(data: Snapshot): ProjectView {
         if (job.status === 'open') active.push({
           id: String(a.id), from: hub, work: String(job.id), goal: String(job.goal),
           version: Number(job.version), revision: job.revision,
+          hasWorkspace: Boolean(workspace?.id), repository: word(workspace?.repository),
         })
         jobs.push({ id: String(a.id), version: Number(a.version), goal: String(job.goal), status: String(a.status),
           goAt: word(a.go_at), startedAt: word(a.started_at), untaken: a.untaken === true })

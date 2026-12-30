@@ -26,7 +26,7 @@ class CLI:
         if self.fail == "check":
             raise Unavailable("Unsupported")
 
-    def open(self, sid, project, name, directory, cli, model):
+    def open(self, sid, project, name, directory, cli, model, reasoning=""):
         if self.fail == "open":
             raise Unavailable("CLI missing")
         self.opened.append((sid, directory))
@@ -383,19 +383,73 @@ def test_a_launch_without_its_cli_can_take_another(setup, monkeypatch, absent):
 
 
 @pytest.mark.parametrize("kind", ["directory", "worktree", "existing"])
-def test_antigravity_requires_project_before_preparation(setup, kind):
+def test_external_antigravity_sets_up_worktree_hooks_and_mcp(setup, kind):
+    import json
+    from unittest.mock import Mock
+
+    from backend import setup_work
+    from backend.agentops import spawn_mcp
+    from backend.agentops.spawn_terminal import Terminal
+
     e = setup
-    place = dict(type=kind, path="Vega", root=str(e.trees))
-    if kind == "existing":
-        place.update(access="reader", purpose="Vega")
-    e.spec.update(cli="antigravity", workspace=place)
-    for row in (e.run(preview=True), e.run()):
-        assert row["error"] == "cli_unavailable" and not row.get("retry")
-        assert row["reason"] == spawn.reasons.text("antigravity_outside_project")
-    assert not e.cli.opened and not e.records(c.Workspace) and not e.records(c.Resource)
-    assert not list(e.trees.iterdir())
-    e.spec.update(workspace={"type": "project"})
-    assert e.run(request_id="L8")["stage"] == "ready"
+    if kind == "worktree":
+        worktree(e)
+        place = dict(type="worktree", branch="feat/agy", path="Vega")
+    elif kind == "directory":
+        place = dict(type="directory", path="Vega", root=str(e.trees))
+    else:
+        (e.trees / "Vega").mkdir()
+        place = dict(type="existing", path="Vega", root=str(e.trees), access="writer", purpose="Vega")
+    e.spec.update(cli="antigravity", reasoning="high", workspace=place)
+    preview = e.run(preview=True)
+    assert "error" not in preview and "failure" not in preview
+    assert preview["parameters"]["reasoning"] == "high"
+
+    url = "http://127.0.0.1:8123"
+    opened_cmds = []
+    hub = Mock()
+    hub.open_agent.side_effect = lambda *args, **kw: opened_cmds.append(args[-1])
+    adapter = Terminal(e.view, hub, url)
+    e.cli.open = lambda sid, project, name, directory, cli, model, reasoning="": (
+        e.cli.opened.append((sid, directory)),
+        adapter.open(sid, project, name, directory, cli, model, reasoning),
+    )
+
+    ready = e.run()
+    assert ready["stage"] == "ready", ready
+    target = e.trees / "Vega"
+    assert opened_cmds and opened_cmds[0].startswith("agy --no-server --effort ")
+    assert "high" in opened_cmds[0] and "--prompt-interactive " in opened_cmds[0]
+    hooks_file = target / ".agents" / "hooks.json"
+    mcp_file = target / ".agents" / "mcp_config.json"
+    assert hooks_file.is_file() and mcp_file.is_file()
+    assert not (e.repo / ".agents").exists()
+
+    mcp_cfg = json.loads(mcp_file.read_text(encoding="utf-8"))
+    sp_entry = mcp_cfg["mcpServers"]["slightly-parallel"]
+    assert sp_entry["cwd"] == str(target)
+    assert sp_entry["env"]["SP_MCP_TOOL"] == "antigravity"
+    assert sp_entry["env"]["SP_API"] == url
+    assert setup_work.is_setup_artifact(target, ".agents/hooks.json")
+    assert setup_work.is_setup_artifact(target, ".agents/mcp_config.json")
+
+    # Idempotent re-run preserves other MCP servers and refuses conflicting project hooks.
+    mcp_cfg["mcpServers"]["custom"] = {"command": "echo"}
+    mcp_file.write_text(json.dumps(mcp_cfg), encoding="utf-8")
+    command = termlib.start_command("antigravity", None, reasoning="medium", launch_sid="Vega")
+    assert spawn_mcp.command_for(e.root, "app", target, command, url) == (command, "")
+    assert "custom" in json.loads(mcp_file.read_text(encoding="utf-8"))["mcpServers"]
+    assert spawn_mcp.command_for(e.root, "app", e.repo, command, url) == (command, "")
+    assert not (e.repo / ".agents").exists()
+
+    original_hooks = hooks_file.read_text(encoding="utf-8")
+    hooks_file.write_text(original_hooks.replace("--project app", "--project nova"), encoding="utf-8")
+    with pytest.raises(Unavailable) as conflict:
+        adapter.open("Vega", "app", "Vega", target, "antigravity", "", "high")
+    assert spawn.reasons.of(str(conflict.value)) == {
+        "reason_code": "hooks_conflict",
+        "reason_args": {"cli": "Antigravity"},
+    }
 
 
 def test_external_opencode_has_its_own_setup(setup, monkeypatch):
@@ -840,14 +894,107 @@ def test_disabled_mode_and_registry_make_no_changes_to_git(setup, monkeypatch):
     worktree(e)
     with Store.open(e.root, "operator", write=True) as store:
         store.edit(store.all(c.ProjectSettings)[0], "disable", registry=False)
+    e.spec["workspace"] = {"type": "directory", "path": "Vega"}
     with pytest.raises(HTTPException) as error:
         e.run()
     assert error.value.status_code == 409 and "Registry is off" in str(error.value.detail)
+    assert not (e.trees / "Vega").exists()
+    worktree(e)
     monkeypatch.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: False})
     with pytest.raises(HTTPException):
         e.run(request_id="L8")
     assert not e.records(c.Item) and not e.records(c.Resource)
     assert not git(e.repo, "branch", "--list", "feat/vega") and not e.cli.opened
+
+
+def test_zero_config_worktree_auto_enables_registry_and_defaults(tmp_path, monkeypatch):
+    from backend.agentops import spawn_repository, spawn_terminal
+
+    root = tmp_path / "data"
+    root.mkdir()
+    repo = tmp_path / "app"
+    repo.mkdir()
+    git(repo, "init", "-b", "master")
+    git(repo, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid",
+        "commit", "--allow-empty", "-m", "Initial master")
+    master_sha = git(repo, "rev-parse", "master")
+    assert spawn_repository.default_base(repo) == "master"
+
+    monkeypatch.setattr(spawn.roles.msgdeliver, "chat_meta",
+                        lambda *_: {"agent_id": VEGA, "session_ref": "session-Vega"})
+    monkeypatch.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: True, "terminal.agent": "codex"})
+    monkeypatch.setattr(spawn.access, "member", lambda *_: {"session_ref": "session-Atlas"})
+    monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": repo})
+    monkeypatch.setattr(spawn_terminal, "launchable", lambda name: name in ("claude-code", "codex"))
+    cli = CLI()
+    monkeypatch.setattr(spawn, "Terminal", lambda *_: cli)
+    view = SimpleNamespace(data_root=root)
+
+    with Store.open(root, "operator", write=True) as store:
+        team = store.add(c.Team, "team", name="Atlas", projects=["app"])
+        lead = store.add(c.Hub, "hub", team_id=team.id, name="Atlas", purpose="coordinate")
+        store.add(c.Participation, "join", hub_id=lead.id, agent_id=ATLAS, session_ref="session-Atlas",
+                  joined_at=c.timestamp())
+
+    # Zero ProjectSettings, zero work hubs in the team, no .worktrees folder on disk,
+    # and minimal item (no hub_id/mode/start/cli/branch/path/base/root).
+    default_trees = repo.parent / ".worktrees"
+    assert not default_trees.exists()
+    body = {
+        "project": "app",
+        "team_id": team.id,
+        "request_id": "zero-cfg",
+        "items": [{
+            "key": "w1",
+            "name": "Vega",
+            "role_id": "worker",
+            "goal": "Zero Config Feature",
+            "workspace": {"type": "worktree"},
+        }],
+    }
+    preview = spawn.run(view, "operator", body | {"preview": True}, hub=None)["items"][0]
+    assert not default_trees.exists()
+    assert preview["parameters"]["cli"] == "codex"
+    assert preview["parameters"]["mode"] == "new" and preview["parameters"]["start"] == "go"
+    assert preview["names"] == {
+        "branch": {"name": "batch/atlas/zero-config-feature"},
+        "path": {"name": "atlas-zero-config-feature"},
+    }
+    assert preview["base_sha"] == master_sha
+
+    launched = spawn.run(view, "operator", body, hub=None)["items"][0]
+    assert launched["stage"] == "ready", launched
+    assert launched["hub_id"] and launched["hub_id"] != lead.id
+    assert default_trees.is_dir()
+    wt_dir = default_trees / "atlas-zero-config-feature"
+    assert git(wt_dir, "branch", "--show-current") == "batch/atlas/zero-config-feature"
+    assert git(wt_dir, "rev-parse", "HEAD") == master_sha
+
+    with Store.open(root, "operator") as store:
+        work_hubs = [h for h in store.all(c.Hub) if h.purpose == "work"]
+        assert len(work_hubs) == 1 and work_hubs[0].id == launched["hub_id"] and work_hubs[0].manager_id == lead.id
+        cfg, = store.all(c.ProjectSettings)
+        assert cfg.registry is True and cfg.create_roots == [str(default_trees)]
+        resources = {r.kind: r for r in store.all(c.Resource)}
+        assert set(resources) == {"branch", "worktree"}
+        assert resources["branch"].address == "refs/heads/batch/atlas/zero-config-feature"
+        assert resources["worktree"].address == str(wt_dir)
+        assert all(r.owner == VEGA for r in resources.values())
+        seat = next(p for p in store.all(c.Participation) if p.agent_id == VEGA)
+        assert seat.hub_id == work_hubs[0].id
+        assert seat.availability == "available" and seat.idle_since is not None
+        job, = store.all(c.Assignment)
+        assert job.start == "go" and job.go_at is not None
+
+    # A second spawn without hub_id reuses the existing compatible work hub instead of creating a duplicate.
+    second_preview = spawn.run(view, "operator", {
+        "project": "app",
+        "team_id": team.id,
+        "request_id": "zero-cfg-2",
+        "preview": True,
+        "items": [{"key": "w2", "name": "Sirius", "role_id": "worker"}],
+    }, hub=None)["items"][0]
+    assert second_preview["parameters"]["hub_id"] == launched["hub_id"]
 
 
 def test_capture_and_brief_with_real_ledger(setup, monkeypatch):
@@ -1043,7 +1190,7 @@ def test_nested_branch_conflict_is_not_an_exact_match(setup):
     ("claude-code", "claude", ""),
     ("codex", "codex --no-daemon", ""),
     ("opencode", "opencode", "--prompt "),
-    ("antigravity", "agy", "--prompt-interactive "),
+    ("antigravity", "agy --no-server", "--prompt-interactive "),
 ])
 def test_task_and_new_commands(monkeypatch, tool, exe, flag):
     monkeypatch.setattr(termlib, "codex_in_terminal", lambda: "codex --no-daemon")
@@ -1054,6 +1201,11 @@ def test_task_and_new_commands(monkeypatch, tool, exe, flag):
     assert termlib.start_command(tool, task, "bash") == f"{exe} {flag}{brief}"
     assert termlib.start_command(tool, None, "bash") == f"{exe} {flag}{wait}"
     assert termlib.start_command(tool, None, "bash", model="Vega") == f"{exe} --model {model} {flag}{wait}"
+    if tool == "antigravity":
+        effort = termlib.quote_for("bash", "high")
+        assert termlib.start_command(tool, None, "bash", model="Vega", reasoning="high") == (
+            f"{exe} --model {model} --effort {effort} {flag}{wait}"
+        )
 
 
 def test_a_launch_can_bring_its_first_assignment_and_grants(setup, monkeypatch):

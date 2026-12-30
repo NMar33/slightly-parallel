@@ -93,12 +93,16 @@ def test_atomic_history_and_replay(world):
 
 
 def test_pinned_role_and_session(world):
+    from backend.agent_roles import current_role
+
+    app_settings.save(world.data_root, {SETTING: True})
     with Store.open(world.data_root, "operator", world, write=True) as store:
         role = store.add(c.Role, "role", name="Worker", fields={"tier": "dev", "count": 2})
         pinned = roles.assign(store, ATLAS, "Atlas", role.id, {"count": 0, "enabled": False})
-        store.edit(role, "template", fields={"tier": "new"})
-        fields, sources = roles.effective(store.get(c.Role, role.id, pinned.role_version), pinned.overrides)
-        assert fields == {"tier": "dev", "count": 0, "enabled": False}
+        store.edit(role, "template", name="Worker v2", fields={"tier": "new", "purpose": "Ship"})
+        latest = store.get(c.Role, role.id)
+        fields, sources = roles.effective(latest, pinned.overrides)
+        assert fields == {"tier": "new", "purpose": "Ship", "count": 0, "enabled": False}
         assert sources["count"] == "agent" and sources["tier"] == "role"
         with pytest.raises(HTTPException):
             roles.assign(store, ATLAS, "Nova", role.id, {})
@@ -110,6 +114,8 @@ def test_pinned_role_and_session(world):
                 roles.assign(store, ATLAS, "Atlas", role.id, {"enabled": True}, expected_version=expected)
             assert exc.value.status_code == 409
         assert store.all(c.Grant) == []
+    card = current_role(world.data_root, ATLAS, "app", "Atlas")
+    assert card["name"] == "Worker v2" and card["purpose"] == "Ship"
 
 
 def test_grants_checked_again_after_reopen(world, monkeypatch):
@@ -127,7 +133,6 @@ def test_grants_checked_again_after_reopen(world, monkeypatch):
               scope=scope, actions=["spawn"], parent_id=parent.id)
     with Store.open(root, NOVA, world) as s:
         access.require(s, "app", "spawn", model="dev")
-        access.require(s, "app", "manage")
     with Store.open(root, "operator", world, write=True) as s:
         narrower = s.edit(parent, "restrict", scope=c.Scope(projects=["app"], models=[]))
     with Store.open(root, NOVA, world) as s:
@@ -301,3 +306,48 @@ def test_added_duties_follow_the_role(world):
     with Store.open(world.data_root, "operator", world, write=True) as store:
         roles.assign(store, ATLAS, "Atlas", role.id, {"added_duties": None, "duties": None}, expected_version=bound.version)
     assert duties() == ("Read twice",)
+
+
+def test_legacy_dead_actions_in_journal_stay_readable(world):
+    import csv
+    from typing import get_args
+    from backend.agentops.journal import COLUMNS, encode, journal
+
+    assert "manage" not in get_args(c.Action)
+    assert "cli_answer" not in get_args(c.Action)
+    assert "answer_classes" not in c.Scope.model_fields
+
+    path = world.data_root / "agentops" / "commands.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_grant = {
+        "id": "aog_00000001", "version": 1, "agent_id": ATLAS, "session_ref": "Atlas",
+        "issuer": "operator",
+        "scope": {"projects": ["app"], "answer_classes": ["trust", "permission"]},
+        "actions": ["manage", "spawn", "cli_answer"],
+        "delegable": ["manage", "cli_answer"],
+    }
+    only_dead = {
+        "id": "aog_00000002", "version": 1, "agent_id": NOVA, "session_ref": "Nova",
+        "issuer": "operator",
+        "scope": {"projects": ["app"], "answer_classes": []},
+        "actions": ["manage", "cli_answer"],
+        "delegable": [],
+    }
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(COLUMNS)
+        changes = [
+            ["aoe_00000001", "Grant", legacy_grant, "granted"],
+            ["aoe_00000002", "Grant", only_dead, "granted"],
+        ]
+        writer.writerow(("operator", "2030-01-01T00:00:00+00:00", "ops_access", "legacy", "a" * 64,
+                         encode({"grant_id": "aog_00000001"}), encode(changes), "granted"))
+    journal.cache_clear()
+    app_settings.save(world.data_root, {SETTING: True})
+    with Store.open(world.data_root, ATLAS, world) as store:
+        first = store.get(c.Grant, "aog_00000001")
+        second = store.get(c.Grant, "aog_00000002")
+        assert first.actions == ["spawn"] and first.delegable == []
+        assert "answer_classes" not in first.scope.model_dump()
+        assert second.actions == []
+        assert access.require(store, "app", "spawn") == first

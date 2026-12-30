@@ -17,17 +17,15 @@ const objects = [resource('own', { owner: agent, status: 'review' }), resource('
 function mount(registry: boolean) {
   const view = projectView({ ...fixture, registry, objects: [...fixture.objects.filter(o => !['Resource', 'Use'].includes(o.type)), ...objects] } as never)
   render(<QueryClientProvider client={new QueryClient()}><TeamGraph view={view} team={view.teams[0]!} open={() => {}} /></QueryClientProvider>)
-  expect(screen.queryByText('Responsible for')).toBeNull()
-  fireEvent.click(within(screen.getByRole('radiogroup', { name: 'Layer' })).getByRole('radio', { name: 'Resources' }))
 }
 
-it('shows what a participant answers for apart from what they use', () => {
+it('shows owned and used resources right inside the Who works where table', () => {
   mount(true)
-  const card = within(document.querySelector<HTMLElement>(`[data-direction="${seat.hub_id}"]`)!)
-  const list = (title: string) => within(card.getByText(title).parentElement!)
-  expect(list('Responsible for').getByText(/refs\/heads\/own/)).toHaveTextContent('Branch · refs/heads/ownNeeds reviewExpires · ∞')
-  expect(list('Responsible for').queryByText(/shared|Sol|gone/)).toBeNull()
-  expect(list('Uses').getByText(/app\/one\/Sol/)).toBeVisible()
+  const table = within(screen.getByRole('table', { name: 'Who works where' }))
+  const row = within(table.getByText(agent).closest('tr')!)
+  expect(row.getByText(/refs\/heads\/own/)).toBeVisible()
+  expect(row.getByText(/Uses · Directory · app\/one\/Sol/)).toBeVisible()
+  expect(row.queryByText(/gone/)).toBeNull()
 })
 
 it('counts the resources that nobody in the team answers for', () => {
@@ -37,8 +35,8 @@ it('counts the resources that nobody in the team answers for', () => {
   expect(screen.queryByText(/refs\/heads\/gone/)).toBeNull()
 })
 
-it('says that the Registry is off instead of showing an empty layer', () => {
+it('omits unowned resources notice when Registry is off', () => {
   mount(false)
-  expect(screen.getByText('Registry is off')).toBeVisible()
+  expect(screen.queryByText('Registry is off')).toBeNull()
   expect(screen.queryByText(/No one responsible/)).toBeNull()
 })

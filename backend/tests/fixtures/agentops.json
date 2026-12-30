@@ -90,13 +90,11 @@
         "team_ids": null,
         "role_ids": null,
         "models": null,
-        "limits": {},
-        "answer_classes": []
+        "limits": {}
       },
       "actions": [
         "graph",
         "spawn",
-        "manage",
         "create_resource",
         "connect"
       ],
@@ -126,8 +124,7 @@
         ],
         "role_ids": null,
         "models": null,
-        "limits": {},
-        "answer_classes": []
+        "limits": {}
       },
       "delivery": "soft",
       "enabled": true

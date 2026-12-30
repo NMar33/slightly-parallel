@@ -240,6 +240,19 @@ def stop_proof_projects(data_root: Any, agent_id: str, proof: str) -> tuple[str,
     return tuple(matched)
 
 
+def hook_projects_of(request: Any, data_root: Any, agent_id: str) -> tuple[str, ...]:
+    """Verified project codes owned by ``agent_id``'s local capture-hook Stop proof."""
+    if _shared.mcp_marked(request.headers.raw):
+        return ()
+    cached = getattr(request.state, "sp_hook_memory_projects", None)
+    if isinstance(cached, tuple) and cached:
+        return cached
+    proof = request.headers.get(STOP_PROOF_HEADER, "").strip()
+    if not proof:
+        return ()
+    return stop_proof_projects(data_root, agent_id, proof)
+
+
 LedgerDamaged = messagedb.LedgerDamaged
 LedgerReadUnavailable = messagedb.LedgerReadUnavailable
 LedgerBusy = messagedb.LedgerBusy

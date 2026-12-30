@@ -124,12 +124,15 @@ def test_story(story):
             "expected_result": "Findings", "trigger": "manual", "max_rounds": 2, "escalation_hub_id": "lead"}},
         {"op": "connect", "key": "edge", "from_hub": "work", "to_hub": "review", "type_id": "rule"}])
     team, ids = graph["team_id"], graph["ids"]
+    auto_grant, = [r for r in e.objects().values() if r["type"] == "Grant" and r["agent_id"] == ATLAS]
+    assert set(auto_grant["actions"]) == set(c.COORDINATOR_ACTIONS) and auto_grant["expires_at"] is None
+    e.http("ops_access", to=ATLAS, revoke_id=auto_grant["id"], expected_version=auto_grant["version"])
     with pytest.raises(mcp.ApiError, match="^403: An active spawn grant is required$"):
         e.agent(ATLAS, "Atlas", "ops_spawn", team_id=team, items=[
             {"key": "v", "name": "Vega", "hub_id": ids["work"], "role_id": "worker", "mode": "new", "cli": "codex",
              "start": "go", "workspace": {"type": "project"}}])
     assert not e.cli.opened
-    e.http("ops_access", to=ATLAS, grant={"actions": ["spawn", "connect"], "scope": {"projects": ["app"]}})
+    e.http("ops_access", to=ATLAS, grant={"actions": ["spawn"], "scope": {"projects": ["app"]}})
     denied, = e.agent(ATLAS, "Atlas", "ops_spawn", team_id=team, items=[
         {"key": "s", "name": "Sol", "hub_id": ids["work"], "role_id": "worker", "mode": "new", "cli": "codex",
          "start": "wait", "workspace": {"type": "worktree", "branch": "feat/sol", "path": "Sol"}}])["items"]
@@ -285,7 +288,7 @@ def test_the_switch_keeps_every_team_as_it_was(story):
     works, ids = create("Atlas")
     assert e.team(works)["status"] == "active"
     with pytest.raises(mcp.ApiError, match="^403: An active spawn grant is required$"):
-        e.agent(ATLAS, "Atlas", "ops_spawn", team_id=works, items=[
+        e.agent(NOVA, "Nova", "ops_spawn", team_id=works, items=[
             {"key": "v", "name": "Vega", "hub_id": ids["work"], "role_id": "worker", "mode": "new", "cli": "codex",
              "start": "go", "workspace": {"type": "project"}}])
     paused, _ = create("Paused")

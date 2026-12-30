@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
 import { projectView } from './snapshot'
@@ -31,18 +31,12 @@ function mount(patch: Values, extra: Values[] = [], summary: Values = {}, allowe
   vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     calls.push({ path, body })
-    const reason = body.action === 'replace' ? 'replacement' : body.action === 'decide' ? 'decision'
-      : body.action === 'handover' ? 'transfer' : body.action === 'cancel' ? 'withdrawn' : 'submitted'
-    const status = body.action === 'cancel' ? 'cancelled' : body.action === 'decide' ? 'completed' : 'queued'
-    const id = body.action === 'replace' || !body.action ? 'second' : request.id
-    const after = { ...request, id, status, revision: body.revision ?? request.revision,
-      reason: body.action === 'decide' ? 'Decision: ' + body.reason : null }
-    return Response.json({ preview: body.preview, changes: [{ type: 'Request', id, version: 5, reason, after }] })
+    return Response.json({ version: 5 })
   })
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
   </QueryClientProvider>)
-  fireEvent.click(screen.getByText(/^Review( · One-time requests)?$/))
+  fireEvent.click(screen.getByText(/^Review/, { selector: 'summary span' }))
   return calls
 }
 
@@ -60,7 +54,6 @@ it('keeps withdrawn attempts, late evidence and the link to their replacement ap
   expect(screen.queryByText(/^Receiver ·/)).toBeNull()
   await click(/Replacement · second/)
   expect(screen.getByText(/^Vega · queued$/).closest('article')).toHaveFocus()
-  fireEvent.click(screen.getByRole('radio', { name: 'Activity' }))
   fireEvent.click(screen.getByText(/Queue ·/))
   const queued = screen.getByText(/Vega · queued · No available participant/)
   expect(queued.querySelector('code')).toHaveTextContent('second')
@@ -69,39 +62,65 @@ it('keeps withdrawn attempts, late evidence and the link to their replacement ap
 
 it.each([
   ['Withdraw request', 'cancel'], ['Replace request', 'replace'], ['Transfer request', 'handover'],
-])('previews %s against the request version and cancels without a write', async (name, action) => {
+])('executes %s directly in one step against the request version', async (name, action) => {
   const calls = mount({ status: 'handover' }, [], {}, [action])
   expect(screen.queryByText('Required checks')).toBeNull()
   await click(name)
-  await click('Review changes')
-  await click('Cancel')
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(calls).toHaveLength(1)
-  expect(calls[0]?.body).toMatchObject({ request: request.id, preview: true, action, expected_version: 4 })
+  expect(calls[0]?.body).toMatchObject({ request: request.id, action, expected_version: 4 })
+  expect(calls[0]?.body).not.toHaveProperty('preview')
   if (action === 'replace') expect(calls[0]?.body.revision).toEqual(work.revision)
 })
 
-it('sends the explicitly declared revision only on resubmission, with the work version', async () => {
+it('sends the explicitly declared revision directly on resubmission, with the work version', async () => {
   const calls = mount({ status: 'completed', reason: 'changes' }, [], {}, ['resubmit'])
   await click('Submit next round')
-  await click('Review changes')
-  await click('Send request')
-  await waitFor(() => expect(calls).toHaveLength(2))
-  expect(calls[1]?.body).toMatchObject({ action: 'resubmit', request: request.id, work: work.id, assignment: job.id, expected_version: work.version,
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Submit next round' }))
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]?.body).toMatchObject({ action: 'resubmit', request: request.id, work: work.id, assignment: job.id, expected_version: work.version,
     revision: work.revision, type_id: rules.id, trigger: 'manual' })
-  expect(calls[1]?.body).not.toHaveProperty('preview')
+  expect(calls[0]?.body).not.toHaveProperty('preview')
 })
 
-it('records a decision at the limit without crediting a pass', async () => {
+it('allows omitting revision on resubmit when sender has a workspace and accepts short SHA or note ID', async () => {
+  const calls = mount({ status: 'completed', reason: 'changes' }, [], { revision: null }, ['resubmit'])
+  await click('Submit next round')
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByText(/Leave empty to use current workspace HEAD/)).toBeVisible()
+  fireEvent.click(dialog.getByRole('button', { name: 'Submit next round' }))
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]?.body).not.toHaveProperty('revision')
+  cleanup()
+  const replaceCalls = mount({ status: 'handover' }, [], {}, ['replace'])
+  await click('Replace request')
+  const rDialog = within(screen.getByRole('dialog'))
+  fireEvent.change(rDialog.getByLabelText('Revision'), { target: { value: 'nt_abc123' } })
+  fireEvent.click(rDialog.getByRole('button', { name: 'Replace request' }))
+  await waitFor(() => expect(replaceCalls).toHaveLength(1))
+  expect(replaceCalls[0]?.body.revision).toEqual({ kind: 'note', note_id: 'nt_abc123', version: 1 })
+  cleanup()
+  const branchCalls = mount({ status: 'handover' }, [], {}, ['replace'])
+  await click('Replace request')
+  const bDialog = within(screen.getByRole('dialog'))
+  fireEvent.change(bDialog.getByLabelText('Revision'), { target: { value: 'nt_feature-branch' } })
+  fireEvent.click(bDialog.getByRole('button', { name: 'Replace request' }))
+  await waitFor(() => expect(branchCalls).toHaveLength(1))
+  expect(branchCalls[0]?.body.revision).toEqual({ kind: 'code', repository: 'app', sha: 'nt_feature-branch' })
+})
+
+it('records a decision at the limit directly without crediting a pass', async () => {
   const calls = mount({ status: 'escalated' }, [], {}, ['decide'])
   expect(screen.queryByText('Submit next round')).toBeNull()
   await click('Record decision')
   fireEvent.change(screen.getByLabelText('Decision'), { target: { value: 'Sol' } })
-  await click('Review changes')
-  await click('Save changes')
-  await waitFor(() => expect(calls).toHaveLength(2))
-  expect(calls[1]).toMatchObject({ path: '/api/agentops/ops_work',
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Record decision' }))
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]).toMatchObject({ path: '/api/agentops/ops_work',
     body: { action: 'decide', request: request.id, reason: 'Sol', expected_version: 4 } })
-  expect(calls[1]?.body).not.toHaveProperty('outcome')
+  expect(calls[0]?.body).not.toHaveProperty('outcome')
+  expect(calls[0]?.body).not.toHaveProperty('preview')
 })
 
 it('does not offer a historical changes request after another round passed', () => {
@@ -111,7 +130,7 @@ it('does not offer a historical changes request after another round passed', () 
   expect(screen.queryByText('Submit next round')).toBeNull()
 })
 
-it('uses current route rules and preserves the version named in the attempt history', async () => {
+it('uses current route rules and sends Request now directly', async () => {
   const calls = mount({ connection_id: 'route', status: 'completed', reason: 'pass' }, [
     { type: 'Connection', id: 'route', type_id: rules.id, type_version: 1, enabled: true,
       from_hub: request.from_hub, to_hub: request.to_hub },
@@ -121,8 +140,9 @@ it('uses current route rules and preserves the version named in the attempt hist
   expect(screen.getByText('Sender · Submit')).toBeVisible()
   fireEvent.click(screen.getAllByRole('button', { name: 'Request now' }).at(-1)!)
   fireEvent.click(screen.getByRole('radio', { name: 'Vega · ' + job.id }))
-  await click('Review changes')
-  await waitFor(() => expect(calls[0]?.body).toMatchObject({ connection_id: 'route', preview: true }))
+  await click('Send request')
+  await waitFor(() => expect(calls[0]?.body).toMatchObject({ connection_id: 'route' }))
+  expect(calls[0]?.body).not.toHaveProperty('preview')
 })
 
 it('shows a consultation result without a readiness verdict when no checks were required', () => {
@@ -132,11 +152,9 @@ it('shows a consultation result without a readiness verdict when no checks were 
   expect(screen.queryByText(/Required checks|Ready|Not ready/)).toBeNull()
 })
 
-it('requires per-request actions and rechecks them in an open confirmation', async () => {
+it('requires per-request actions and rechecks them while the modal is open', async () => {
   const client = new QueryClient()
-  const send = vi.fn(async () => Response.json({ preview: true, changes: [{
-    id: request.id, type: 'Request', reason: 'withdrawn', after: { ...request, status: 'cancelled' },
-  }] }))
+  const send = vi.fn(async () => Response.json({ version: 5 }))
   vi.stubGlobal('fetch', send)
   function graph(allowed: string[], blocked = {}) {
     const view = projectView({ ...fixture, objects: [...fixture.objects, request], actions: {
@@ -152,11 +170,10 @@ it('requires per-request actions and rechecks them in an open confirmation', asy
   expect(screen.queryByText('Withdraw request')).toBeNull()
   rendered.rerender(graph(['cancel']))
   await click('Withdraw request')
-  await click('Review changes')
-  expect(await screen.findByRole('button', { name: 'Save changes' })).toBeEnabled()
+  const dialog = within(screen.getByRole('dialog'))
+  expect(dialog.getByRole('button', { name: 'Withdraw request' })).toBeEnabled()
   rendered.rerender(graph([], { cancel: { reason: 'Access revoked' } }))
-  expect(screen.getByRole('alert')).toHaveTextContent('Access revoked')
-  expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull()
-  expect(screen.getByRole('button', { name: 'Withdraw request' })).toBeDisabled()
-  expect(send).toHaveBeenCalledTimes(1)
+  expect(dialog.getByRole('alert')).toHaveTextContent('Access revoked')
+  expect(dialog.getByRole('button', { name: 'Withdraw request' })).toBeDisabled()
+  expect(send).not.toHaveBeenCalled()
 })

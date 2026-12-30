@@ -7,11 +7,13 @@ import { waitAge, waitingCount, waitingReason, type WaitingMessage } from '../..
 import { DAY_MS } from '../../utils/dateUtils'
 import { duration } from '../../utils/format'
 import { STALL_WORD, stallFor, stallLine } from '../terminal/stall'
+import { Access } from './Access'
 import { Jobs } from './Assignments'
 import { Intake } from './Availability'
 import { MessageAgent } from './MessageAgent'
 import { memberGroups, agentName } from './graphData'
-import type { HubView, Member, Overview, ProjectView, TeamView, Wait } from './view'
+import { heldBy } from './registryData'
+import type { AgentOption, HubView, Member, Overview, ProjectView, TeamView, Wait } from './view'
 import type { ReviewRequest } from './graphData'
 
 export function requestStatus(r: ReviewRequest) {
@@ -88,16 +90,6 @@ export function routeStatus(requests: ReviewRequest[]) {
   }))].join(', ')
 }
 
-function sourceLabel(source: string) {
-  switch (source) {
-    case 'cli': return t('CLI data')
-    case 'agent': return t('Agent report')
-    case 'timer': return t('Elapsed time')
-    case 'server': return t('Server data')
-    default: return label(source)
-  }
-}
-
 /** One line for a quiet fact. What explains a problem opens under it. */
 function More({ line, children }: { line: ReactNode; children: ReactNode }) {
   return <details><summary className="cursor-pointer">{line}</summary>{children}</details>
@@ -110,38 +102,27 @@ function Head({ facts }: { facts: Overview }) {
   const short = (ref: string) => ref.replace(/^refs\/heads\//, '')
   return <>
     <div>{branch ? short(branch) : t('Unknown')}</div>
-    {head?.value ? <code title={head.value}>{head.value.slice(0, 7)}</code> : t('SHA unknown')}
+    {head?.value && <code title={head.value}>{head.value.slice(0, 7)}</code>}
     {branch && place?.value && place.value !== branch && <div className="text-secondary">{t('Workspace')} · {t('Branch')} · {short(place.value)}</div>}
-  </>
-}
-
-/** Silence past the server's threshold replaces the time of the last event, which stays in the tooltip. */
-function Activity({ facts }: { facts: Overview }) {
-  const { last_event: last, quiet_s: quiet, error } = facts
-  const silent = typeof quiet?.value === 'number'
-  return <>
-    {!last?.at ? t('Unknown') : silent
-      ? <span title={[localTime(last.at), sourceLabel(last.source)].join(' · ')}>{t('No new events for {time}', { time: duration(quiet.value!) })}</span>
-      : <Stamp at={last.at} ago />}
-    {last?.at && <div className="text-secondary">{sourceLabel(silent ? quiet.source : last.source)}</div>}
-    {error?.value && <div>{t('Known error')} · {label(error.value)}{error.at && <> · <Stamp at={error.at} ago /></>}</div>}
   </>
 }
 
 function Reviews({ reviews }: { reviews: NonNullable<Overview['reviews']> }) {
   return <More line={`${label('review')} · ${reviews.length}`}>
-    {reviews.map((r, i) => <div key={i}>R{r.round} · {r.value ? label(r.value) : t('Unknown')} · {sourceLabel(r.source)}<Revision value={r.revision} /></div>)}
+    {reviews.map((r, i) => <div key={i}>R{r.round} · {r.value ? label(r.value) : t('Unknown')}<Revision value={r.revision} /></div>)}
   </More>
 }
 
 function Target({ wait }: { wait: Wait }) {
-  return <>{wait.hidden ? t('Recipient hidden') : wait.target ?? t('Unknown')}
-    {wait.reason && <div>{wait.reason}</div>}
-    {wait.since && <div className="text-secondary"><Stamp at={wait.since} ago />{wait.source && ' · ' + sourceLabel(wait.source)}</div>}</>
+  return <div>
+    <span>{wait.hidden ? t('Recipient hidden') : wait.target ?? t('Unknown')}</span>
+    {wait.reason && <div className="text-secondary">{wait.reason}</div>}
+    {wait.since && <div className="text-secondary"><Stamp at={wait.since} ago /></div>}
+  </div>
 }
 
 function Undelivered({ fact }: { fact: NonNullable<Overview['delivery']> }) {
-  if (!fact.value) return <>{fact.value ?? t('Unknown')}</>
+  if (!fact.value) return null
   const age = fact.oldest_at ? waitAge((Date.now() - Date.parse(fact.oldest_at)) / 1000) : ''
   return <More line={[waitingCount(fact.value), age].filter(Boolean).join(' · ')}>
     {waitingReason((fact.reason ?? 'pending') as WaitingMessage['reason'])}
@@ -158,22 +139,18 @@ function Write({ member }: { member: Member }) {
 }
 
 function TerminalFact({ fact, agent }: { fact: NonNullable<Overview['terminal']>; agent: string }) {
-  if (!fact.value) return <>{t('Not checked recently')}</>
-  if (fact.value === 'no_known_stall') return <>{t('No known stalls')}</>
+  if (!fact.value || fact.value === 'no_known_stall') return null
   const since = fact.since ?? ''
   return <More line={<span className="font-medium">{[STALL_WORD[fact.value], stallFor(since)].filter(Boolean).join(' · ')}</span>}>
     <p className="whitespace-pre-wrap">{stallLine({ code: fact.value, since, screen: fact.text ?? '', question: fact.question ?? undefined, agent_id: agent })}</p>
   </More>
 }
 
-type Cell = ReactNode[]
-interface Column { title: string; source?: string; wide?: boolean; cells: (seats: Member[]) => Cell; shown?: (m: Member) => unknown }
-
 export function WorkTable({ team, open, view }: { team: TeamView; open?: (session: string) => void; view?: ProjectView }) {
+  const [accessAgent, setAccessAgent] = useState<AgentOption>()
   const groups = memberGroups(team)
   if (!groups.length) return null
   const members = groups.flat()
-  const observed = members.some(m => m.overview)
   const sharing = new Map<string, Set<string>>()
   for (const m of members) {
     if (m.workspaceKind !== 'project' || !m.workspace) continue
@@ -181,68 +158,96 @@ export function WorkTable({ team, open, view }: { team: TeamView; open?: (sessio
     users.add(m.id)
     sharing.set(m.workspace, users)
   }
-  const unknown = t('Unknown')
-  // Null is a known nothing and stays blank. Undefined is unknown and says so.
-  const waits = (seats: Member[], cell: (w: Wait) => ReactNode) => {
-    const all = seats.flatMap(m => m.waits ?? [])
-    return all.length ? all.map(cell) : [seats.every(m => m.overview?.waiting) ? null : undefined]
-  }
-  const columns: Column[] = [
-    { title: t('Agent and ID'), cells: ([m]) => [m!.terminal && open
-      ? <Button variant="link" size="bare" className="font-semibold" onClick={() => open(m!.terminal!)}>{m!.name}</Button> : m!.name,
-    replacementLabel(m!.replacement), m!.id].filter(Boolean) },
-    { title: t('CLI and model'), shown: m => (m.cli && m.cli !== 'unknown') || m.model, cells: ([m]) => [m!.cli, m!.model] },
-    { title: t('Working folder'), shown: m => m.workspace, cells: seats => seats.map(m => {
-      if (!m.workspace) return
-      const kind = placeLabel(m.workspaceKind, sharing.get(m.workspace)?.size)
-      return kind ? <><span>{kind}</span><div>{m.workspace}</div></> : m.workspace
-    }) },
-    // Neither the workspace base nor the submitted revision describes current HEAD.
-    { title: t('Branch'), source: observed ? 'server' : undefined, shown: m => m.branch || m.overview?.head,
-      cells: seats => seats.map(m => m.overview?.head ? <Head facts={m.overview} /> : m.branch) },
-    { title: t('Current work'), shown: m => m.work || m.overview?.reviews?.length, cells: seats => seats.flatMap(m => {
-      const reviews = m.overview?.reviews
-      return [view && m.jobs?.length ? <Jobs member={m} team={team} view={view} /> : m.work || (reviews ? null : undefined), ...(reviews?.length ? [<Reviews reviews={reviews} />] : [])]
-    }) },
-    { title: t('State'), shown: m => m.state, cells: ([m]) => !m!.state ? [] : m!.overview
-      ? [label(m!.state.status), <span className="text-secondary"><Stamp at={m!.state.at} ago /> · {sourceLabel(m!.state.source)}</span>]
-      : [label(m!.state.status), sourceLabel(m!.state.source), <Stamp at={m!.state.at} />] },
-    ...(observed ? [
-      { title: t('Last activity'), cells: seats => seats.map(m => m.overview && <>
-        <Activity facts={m.overview} />
-        {/* The server reports silence only past its own threshold. */}
-        {typeof m.overview.quiet_s?.value === 'number' && m.jobs?.some(job => job.untaken) &&
-          <div>{t('The assignment is not accepted. Check access to SP tools.')}</div>}
-      </>) },
-      { title: t('Waiting for'), shown: m => m.waits?.length, cells: seats => waits(seats, w => <Target wait={w} />) },
-    ] satisfies Column[] : [
-      { title: t('Wait reason'), shown: m => m.waits?.some(w => w.reason), cells: seats => waits(seats, w => w.reason) },
-      { title: t('Waiting for'), shown: m => m.waits?.some(w => w.target), cells: seats => waits(seats, w => w.target) },
-    ] satisfies Column[]),
-  ]
-  // These facts belong to the agent, so its seats share them.
-  if (observed) columns.push(
-    { title: t('Messages'), source: 'server', wide: true, cells: ([m]) => [m!.overview?.delivery && <Undelivered fact={m!.overview.delivery} />,
-      ...(view ? [<Write member={m!} />] : [])] },
-    { title: t('Terminal'), source: 'cli', wide: true, cells: ([m]) => [m!.overview?.terminal && <TerminalFact fact={m!.overview.terminal} agent={m!.id} />] })
-  const present = columns.filter(c => !c.shown || members.some(c.shown))
-  const missing = [...columns.filter(c => !present.includes(c) && !(observed && c.title === t('Waiting for'))).map(c => c.title),
-    ...(observed ? [] : ['SHA'])]
-  return <div className="overflow-x-auto mt-16">
+  const canEditGraph = view ? view.permission(team.id, 'ops_graph').allowed : false
+  return <div className="overflow-x-auto">
     <table className="w-full text-12 tabular text-left">
-      <caption className="text-13 text-left font-medium">{t('Who works where')}</caption>
-      <thead className={TH}><tr>{present.map(c => <th key={c.title} className="px-10 py-6" title={c.source && sourceLabel(c.source)}>{c.title}
-        {c.source && <span className="block font-normal text-tertiary">{sourceLabel(c.source)}</span>}</th>)}</tr></thead>
-      <tbody>{groups.map(group => <tr key={group[0]!.id} className="border-t border-border-subtle align-top">
-        {present.map(c => {
-          const values = c.cells(group)
-          return <td key={c.title} className={`px-10 py-6 ${c.wide ? 'min-w-[150px] max-w-[260px]' : 'min-w-96'} [overflow-wrap:anywhere]`}>
-            {(values.length ? values : [undefined]).map((value, i) => <div key={i}>{value === null ? null
-              : value && value !== 'unknown' ? value : <span title={unknown} aria-label={unknown}>—</span>}</div>)}
+      <caption className="text-13 text-left font-medium mb-4">{t('Who works where')}</caption>
+      <thead className={TH}><tr>
+        <th className="px-8 py-6">{t('Agent')}</th>
+        <th className="px-8 py-6">{t('Role')} · CLI</th>
+        <th className="px-8 py-6">{t('Working folder')}</th>
+        <th className="px-8 py-6">{t('Branch')}</th>
+        <th className="px-8 py-6">{t('Current work')}</th>
+        <th className="px-8 py-6">{t('Status')}</th>
+        <th className="px-8 py-6">{t('Actions')}</th>
+      </tr></thead>
+      <tbody>{groups.map(group => {
+        const m = group[0]!
+        const roleCli = [m.role, m.cli && m.cli !== 'unknown' ? m.cli : undefined, m.model].filter(Boolean).join(' · ')
+        const folders = group.map((s, i) => {
+          if (!s.workspace) return null
+          const kind = placeLabel(s.workspaceKind, sharing.get(s.workspace)?.size)
+          return <div key={`${s.seat?.id ?? s.workspace}-${i}`}>{kind && <span className="text-secondary">{kind} · </span>}<code className="text-11">{s.workspace}</code></div>
+        }).filter(Boolean)
+        const branches = group.map((s, i) => s.overview?.head
+          ? <div key={`${s.seat?.id ?? 'head'}-${i}`}><Head facts={s.overview} /></div>
+          : s.branch ? <div key={`${s.seat?.id ?? 'branch'}-${i}`}><code className="text-11">{s.branch}</code></div> : null).filter(Boolean)
+        const held = heldBy(view?.registry, m.id)
+        const resources = [...held.owned.map(r => ({ r, owned: true })), ...held.used.map(r => ({ r, owned: false }))]
+        const workItems: ReactNode[] = []
+        group.forEach((s, i) => {
+          if (view && s.jobs?.length) workItems.push(<Jobs key={`jobs-${s.seat?.id ?? s.id}-${i}`} member={s} team={team} view={view} />)
+          else if (s.work) workItems.push(<div key={`work-${s.seat?.id ?? s.id}-${i}`}>{s.work}</div>)
+          if (s.overview?.reviews?.length) workItems.push(<Reviews key={`rev-${s.seat?.id ?? s.id}-${i}`} reviews={s.overview.reviews} />)
+        })
+        if (resources.length) {
+          workItems.push(<div key="resources" className="text-11 text-secondary mt-2">
+            {resources.map(({ r, owned }) => <div key={r.id}>{!owned && `${t('Uses')} · `}{label(r.kind)} · {r.address}</div>)}
+          </div>)
+        }
+        const waits = group.flatMap(s => s.waits ?? [])
+        const quietSeat = group.find(s => typeof s.overview?.quiet_s?.value === 'number')
+        const errorSeat = group.find(s => s.overview?.error?.value)
+        const statusItems: ReactNode[] = []
+        if (m.state) {
+          statusItems.push(<div key="state"><span className="font-medium">{label(m.state.status)}</span> <span className="text-secondary"><Stamp at={m.state.at} ago /></span></div>)
+        } else if (m.overview?.last_event?.at && !quietSeat) {
+          statusItems.push(<div key="last" className="text-secondary"><Stamp at={m.overview.last_event.at} ago /></div>)
+        }
+        if (quietSeat?.overview?.quiet_s?.value != null) {
+          const lastAt = quietSeat.overview.last_event?.at
+          statusItems.push(<div key="quiet" title={lastAt ? localTime(lastAt) : undefined}>
+            {t('No new events for {time}', { time: duration(quietSeat.overview.quiet_s.value) })}
+          </div>)
+          if (quietSeat.jobs?.some(job => job.untaken)) {
+            statusItems.push(<div key="untaken" className="text-secondary">{t('The assignment is not accepted. Check access to SP tools.')}</div>)
+          }
+        }
+        if (errorSeat?.overview?.error?.value) {
+          statusItems.push(<div key="error">{t('Known error')} · {label(errorSeat.overview.error.value)}{errorSeat.overview.error.at && <> · <Stamp at={errorSeat.overview.error.at} ago /></>}</div>)
+        }
+        if (m.overview?.terminal) {
+          const fact = <TerminalFact key="term" fact={m.overview.terminal} agent={m.id} />
+          if (m.overview.terminal.value && m.overview.terminal.value !== 'no_known_stall') statusItems.push(fact)
+        }
+        if (m.overview?.delivery?.value) {
+          statusItems.push(<Undelivered key="delivery" fact={m.overview.delivery} />)
+        }
+        waits.forEach((w, i) => statusItems.push(<Target key={`wait-${i}`} wait={w} />))
+        const agentOption = view?.agents.find(a => a.id === m.id)
+        return <tr key={m.id} className="border-t border-border-subtle align-top">
+          <td className="px-8 py-6 min-w-96 [overflow-wrap:anywhere]">
+            <div>{m.terminal && open
+              ? <Button variant="link" size="bare" className="font-semibold text-left" onClick={() => open(m.terminal!)}>{m.name}</Button>
+              : <strong>{m.name}</strong>}</div>
+            {m.replacement && <div className="text-11 text-secondary">{replacementLabel(m.replacement)}</div>}
+            {m.name !== m.id && <code className="text-11 text-tertiary">{m.id}</code>}
           </td>
-        })}
-      </tr>)}</tbody>
+          <td className="px-8 py-6 min-w-96 [overflow-wrap:anywhere]">{roleCli || '—'}</td>
+          <td className="px-8 py-6 min-w-96 [overflow-wrap:anywhere]">{folders.length ? folders : '—'}</td>
+          <td className="px-8 py-6 min-w-80 [overflow-wrap:anywhere]">{branches.length ? branches : '—'}</td>
+          <td className="px-8 py-6 min-w-[160px] [overflow-wrap:anywhere]">{workItems.length ? workItems : '—'}</td>
+          <td className="px-8 py-6 min-w-[140px] [overflow-wrap:anywhere]">{statusItems.length ? statusItems : '—'}</td>
+          <td className="px-8 py-6 min-w-[120px]">
+            <div className="flex flex-wrap gap-4">
+              {view && <Write member={m} />}
+              {view && m.seat && canEditGraph && <Intake member={m} seat={m.seat} team={team} view={view} />}
+              {view && agentOption && <Button size="sm" onClick={() => setAccessAgent(agentOption)}>{t('Role and permissions')}</Button>}
+            </div>
+          </td>
+        </tr>
+      })}</tbody>
     </table>
-    {!!missing.length && <p className="text-12 text-secondary">{t('Server has not supplied {fields}', { fields: missing.join(', ') })}</p>}
+    {view && accessAgent && <Access view={view} agent={accessAgent} close={() => setAccessAgent(undefined)} />}
   </div>
 }

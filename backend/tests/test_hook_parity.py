@@ -240,6 +240,28 @@ def test_the_braces_and_the_membership_fold_are_one_copy() -> None:
     assert sessions.task_hit("#task {a} x #now {b} y").group(1) == "now"
 
 
+def test_team_tags_share_one_parser_across_hook_and_server() -> None:
+    from backend import hookshared
+    from backend.agentops import team_tags
+
+    capture = _hook()
+    assert set(hookshared.TEAM_COMMANDS) <= set(capture._COMMANDS)
+    assert team_tags.TEAM_COMMANDS == hookshared.TEAM_COMMANDS
+    assert capture.shared.parse_team_tag.__code__.co_code == hookshared.parse_team_tag.__code__.co_code
+    assert team_tags.parse_team_tag is hookshared.parse_team_tag
+    assert capture.shared.team_tag_only.__code__.co_code == hookshared.team_tag_only.__code__.co_code
+
+    assert hookshared.parse_team_tag("#team {Atlas}") == {"cmd": "team", "team_name": "Atlas"}
+    assert hookshared.parse_team_tag("#team Atlas") == {"cmd": "team", "team_name": "Atlas"}
+    assert hookshared.parse_team_tag("check status #team in this chat") == {"cmd": "team", "team_name": ""}
+    assert hookshared.parse_team_tag("join #team {Atlas} please") == {"cmd": "team", "team_name": "Atlas"}
+    assert hookshared.parse_team_tag("#team-role") == {"cmd": "team-role", "team_name": ""}
+    assert hookshared.parse_team_tag("#team-permissions") == {"cmd": "team-permissions", "team_name": ""}
+    assert hookshared.team_tag_only("#team {Atlas}") is True
+    assert hookshared.team_tag_only("#team Atlas") is True
+    assert hookshared.team_tag_only("join #team {Atlas} please") is False
+
+
 def test_the_shared_module_needs_nothing_but_python() -> None:
     """The hooks load them by path with the operator's own Python: no package
     around them, no third-party import (hookshared; chatstore, where every

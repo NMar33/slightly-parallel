@@ -13,19 +13,19 @@ def assigned(root, agent_id, session, store=None):
         assignment = json.loads(raw)
         if assignment["agent_id"] != agent_id or assignment["session_ref"] != session:
             continue
-        key = assignment["role_id"]
-        version = assignment["role_version"]
+        key = assignment.get("role_id") or ""
+        if not key:
+            return None
         card = None
         if key in state.latest.get("Role", {}):
-            historical = state.history.get(key, ())
-            card = json.loads(historical[version - 1] if version <= len(historical)
-                              else state.latest["Role"][key])
+            card = json.loads(state.latest["Role"][key])
         return assignment, card
     return None
 
 
 def holders(store):
-    return {json.loads(raw)["agent_id"] for raw in store._state.latest.get("AgentRole", {}).values()}
+    return {row["agent_id"] for raw in store._state.latest.get("AgentRole", {}).values()
+            if (row := json.loads(raw)).get("role_id")}
 
 
 def lines(value):

@@ -56,6 +56,20 @@ def record_enabled(root, view, waited):
             store.add(c.Observation, ENABLED, source="cli", at=at, external_id=team, fact=f"{ENABLED}:{count}")
 
 
+def save_settings(root, view, updates, *, trace=None):
+    """Save app settings while recording the AgentOps enablement observation when turned on."""
+    run = (lambda fn, *args: trace(fn, *args)) if trace is not None else (lambda fn, *args: fn(*args))
+    waited = run(before_enabling, root, view, updates)
+    values = app_settings.save(root, updates)
+    run(record_enabled, root, view, waited)
+    return values
+
+
+def enable(root, view):
+    """Enable multi-agent development and record any released waiting count."""
+    return save_settings(root, view, {SETTING: True})
+
+
 def last_enabled(store, teams):
     """The last time the mode was turned on, for the teams on the page: what waited then and what waits now."""
     from collections import Counter

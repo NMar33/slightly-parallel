@@ -16,15 +16,6 @@ import type { ProjectView, TeamView, Values } from './view'
 
 type Context = { view: ProjectView; team: TeamView }
 
-/** What the project's templates say about the branch and the folder of a launch. */
-export function TemplateNames({ names = {} }: Pick<LaunchItem, 'names'>) {
-  return ([['branch', t('Branch')], ['path', t('Relative path')]] as const).map(([key, field]) => {
-    const row = names[key]
-    return row && <p key={key} className="break-words">{[field, ...row.name ? [t('Name by the template'), row.name]
-      : [namedText(row, 'notice')]].join(' · ')}</p>
-  })
-}
-
 /** What can be done about a failed launch: check its terminal, open it, or start it again. */
 export function RetryItem({ item, view, team }: Context & { item: LaunchItem }) {
   const command = useCommand(view.project)

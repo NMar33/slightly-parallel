@@ -45,36 +45,75 @@ const connect = (view: ProjectView) => <GraphEditor view={view} team={view.teams
 const graph = (view: ProjectView) => <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
 const without = (...types: string[]) => all.filter(o => !types.includes(String(o.type)))
 
-it('leads from a missing connection type to the step that makes one', () => {
+it('prioritizes built-in review/consult types from server, defaults to review, and leads to custom type creation when empty', async () => {
+  const consult = { type: 'ConnectionType', id: 'consult', version: 1, purpose: 'Consult', trigger: 'manual' }
+  const review = { type: 'ConnectionType', id: 'review', version: 1, purpose: 'Review', trigger: 'manual' }
+  const custom = { type: 'ConnectionType', id: 'custom', version: 1, purpose: 'Audit', trigger: 'manual' }
+  const calls = show(connect, { objects: [...without('ConnectionType'), custom, consult, review] })
+  const purposeGroup = within(screen.getByRole('radiogroup', { name: 'Purpose' }))
+  expect(purposeGroup.getAllByRole('radio').map(r => r.textContent)).toEqual(['Review', 'Consult', 'Audit'])
+  expect(purposeGroup.getByRole('radio', { name: 'Review' })).toHaveAttribute('aria-checked', 'true')
+  pick('Destination', String(to.name))
+  click('Save changes')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]!.body.changes).toEqual([{ op: 'connect', key: 'route', from_hub: from.id, to_hub: to.id, type_id: 'review' }])
+  cleanup()
   show(connect, { objects: without('ConnectionType') })
   expect(screen.getByText(/Create a connection type first\./)).toBeVisible()
   click('Create connection type')
   expect(screen.getByLabelText('Expected result')).toBeVisible()
 })
 
-it('asks for a route before a request, and takes the request where the hub allows it once', () => {
+it('asks for a route before a custom request, allows built-in review/consult within the same team without a route, and takes inbound requests', async () => {
   const objects = [...without('ConnectionType', 'Connection'), type]
   show(connect, { objects })
   pick('Destination', String(to.name))
   pick('Purpose', 'Review')
   pick('Connection', 'Request now')
   expect(screen.getByRole('alert')).toHaveTextContent('Set up a route between these hubs first.')
-  expect(screen.getByRole('button', { name: 'Review changes' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Send request' })).toBeDisabled()
   click('Configure route')
   expect(screen.queryByRole('alert')).toBeNull()
-  expect(screen.getByRole('button', { name: 'Review changes' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
   cleanup()
   show(connect, { objects: objects.map(o => o.id === to.id ? { ...o, inbound: ['aoct_1'] } : o) })
   pick('Destination', String(to.name))
   pick('Purpose', 'Review')
   pick('Connection', 'Request now')
   expect(screen.queryByText(/Set up a route/)).toBeNull()
+  cleanup()
+  const builtinReview = { type: 'ConnectionType', id: 'review', version: 1, purpose: 'Review', trigger: 'manual' }
+  const builtinCalls = show(view => <GraphEditor view={view} team={view.teams[0]!} initial={{ from: String(to.id), to: '' }} close={() => {}} />,
+    { objects: [...without('ConnectionType', 'Connection'), builtinReview] })
+  pick('Destination', String(from.name))
+  pick('Connection', 'Request now')
+  expect(screen.queryByText(/Set up a route/)).toBeNull()
+  expect(screen.getByRole('button', { name: 'Send request' })).toBeEnabled()
+  click('Send request')
+  await waitFor(() => expect(builtinCalls).toHaveLength(1))
+  expect(builtinCalls[0]!.body).toMatchObject({ from_hub: to.id, to_hub: from.id, type_id: 'review' })
 })
 
-it('says who sets the revision when no assignment has one', () => {
-  show(connect, { objects: [...without('ConnectionType', 'Work', 'Assignment'), type] })
-  pick('Connection', 'Request now')
-  expect(screen.getByText('The one who does the work sets its revision when handing it in.')).toBeVisible()
+it('allows omitting revision when sender has a workspace, and requires explicit revision when it has none', async () => {
+  const baseObjects: Row[] = [...without('ConnectionType', 'Connection'), type,
+    { type: 'Connection', id: 'c1', from_hub: to.id, to_hub: from.id, type_id: type.id, enabled: true }]
+    .map(o => o.type === 'Work' ? { ...o, revision: null } : o)
+  const calls = show(view => <GraphEditor view={view} team={view.teams[0]!} initial={{ from: String(to.id), to: String(from.id), requestType: type.id, route: 'c1' }} close={() => {}} />, { objects: baseObjects })
+  expect(screen.getByText(/Leave empty to use current workspace HEAD/)).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Send request' })).toBeEnabled()
+  click('Send request')
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]!.body).not.toHaveProperty('revision')
+  cleanup()
+  const noWorkspace = baseObjects.map(o => o.type === 'Participation' && o.hub_id === to.id ? { ...o, workspace_id: null } : o)
+  const manualCalls = show(view => <GraphEditor view={view} team={view.teams[0]!} initial={{ from: String(to.id), to: String(from.id), requestType: type.id, route: 'c1' }} close={() => {}} />, { objects: noWorkspace })
+  expect(screen.getByRole('alert')).toHaveTextContent(/no bound workspace/)
+  expect(screen.getByRole('button', { name: 'Send request' })).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('Revision'), { target: { value: 'abc1234' } })
+  expect(screen.getByRole('button', { name: 'Send request' })).toBeEnabled()
+  click('Send request')
+  await waitFor(() => expect(manualCalls).toHaveLength(1))
+  expect(manualCalls[0]!.body.revision).toEqual({ kind: 'code', repository: 'app', sha: 'abc1234' })
 })
 
 const waiting = { type: 'Request', id: 'aoq_1', version: 1, author: 'operator', status: 'queued', from_hub: from.id, to_hub: to.id,
@@ -82,7 +121,6 @@ const waiting = { type: 'Request', id: 'aoq_1', version: 1, author: 'operator', 
 const taking = (availability: string, blocked = {}) => ({ objects: [...without('Request', 'Attempt'), waiting]
   .map(o => o.type === 'Participation' ? { ...o, availability } : o), ...blocked })
 function queue() {
-  fireEvent.click(screen.getByRole('radio', { name: 'Activity' }))
   return within(document.querySelector<HTMLElement>(`[data-direction="${to.id}"]`)!)
 }
 
@@ -93,6 +131,7 @@ it('offers to accept requests right where a request waits because nobody does', 
   fireEvent.click(card.getByRole('button', { name: /^Accept requests · / }))
   await waitFor(() => expect(calls).toHaveLength(1))
   expect(calls[0]!.body.changes).toMatchObject([{ op: 'availability', participation_id: seat.id, availability: 'available' }])
+  expect(calls[0]!.body).not.toHaveProperty('preview')
 })
 
 it('offers nothing when the critic is only busy, and no button without the right to it', () => {
@@ -155,7 +194,8 @@ it('says nothing of work going on in an archived team', () => {
   const at = (status: string) => {
     const view = projectView({ ...fixture, states: state } as never)
     render(<QueryClientProvider client={new QueryClient()}>{page(status)(view)}</QueryClientProvider>)
-    return screen.queryAllByText(/^started · /).length
+    const card = within(document.querySelector<HTMLElement>(`[data-direction="${to.id}"]`)!)
+    return card.queryAllByText('started').length
   }
   expect(at('active')).toBe(1)
   cleanup()
@@ -225,24 +265,18 @@ it('stops the previous agent from the replacement and looks again', async () => 
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop the agent' })).toBeNull())
 })
 
-it.each([['all', 2, false], ['some', 1, true]] as const)('offers a launch only while an agent can start: %s refused', async (_, refusals, offered) => {
+it('shows failed item results inline when launch returns item errors', async () => {
   const calls = show(view => <TeamActions view={view} team={view.teams[0]!} pick={() => {}} />, {
-    actions: { [String(team.id)]: { allowed: ['spawn', 'preview_spawn'], blocked: {} } },
-    answer: body => ({ preview: body.preview, items: (body.items as Values[] ?? []).map((item, i) => ({ ...item, parameters: item, expected: { version: 1 },
-      ...(i < refusals && { error: 'cli_unavailable', reason: 'CLI unavailable' }) })) }) })
+    actions: { [String(team.id)]: { allowed: ['spawn'], blocked: {} } },
+    answer: body => ({ items: (body.items as Values[] ?? []).map(item => ({ ...item, parameters: item,
+      error: 'cli_unavailable', reason: 'CLI unavailable' })) }) })
   click('Launch')
-  click('Add agent')
   const dialog = within(screen.getByRole('dialog'))
   const role = all.find(o => o.type === 'Role')!
-  dialog.getAllByLabelText('Name').forEach((field, i) => fireEvent.change(field, { target: { value: ['Vega', 'Nova'][i] } }))
-  fireEvent.change(dialog.getAllByLabelText('Hub')[0]!, { target: { value: from.id } })
-  fireEvent.change(dialog.getAllByLabelText('Role')[0]!, { target: { value: role.id } })
-  fireEvent.click(dialog.getAllByRole('radio', { name: 'Wait' })[0]!)
-  click('Preview')
-  expect(await dialog.findAllByText(/CLI unavailable$/)).toHaveLength(refusals)
+  fireEvent.change(dialog.getByLabelText('Name'), { target: { value: 'Vega' } })
+  fireEvent.change(dialog.getByLabelText('Role'), { target: { value: String(role.id) } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Launch' }))
+  expect(await dialog.findByText(/CLI unavailable$/)).toBeVisible()
   expect(calls).toHaveLength(1)
-  expect(!!dialog.queryByRole('button', { name: 'Launch' })).toBe(offered)
-  if (offered) return
-  fireEvent.click(dialog.getByRole('button', { name: 'Back' }))
-  expect(dialog.getAllByLabelText('Name')[1]).toHaveValue('Nova')
+  expect(calls[0]!.body).not.toHaveProperty('preview')
 })

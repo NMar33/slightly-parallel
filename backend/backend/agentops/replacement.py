@@ -161,14 +161,14 @@ def registry_api():
 def authorize(store, project, old, target=None):
     hub = pool.address(store, project, old.hub_id, issuing=False)
     team = store.get(c.Team, hub.team_id)
-    access.require_all(store, project, team.id, "graph", replacing=old)
+    access.require(store, project, "graph", team_id=team.id, replacing=old)
     if hub.purpose == "coordinate" and store.actor != "operator":
         manager = pool.address(store, project, hub.manager_id) if hub.manager_id else None
         if (not manager or store.actor in (old.agent_id, target)
                 or not pool.eligible(store, project, manager, store.actor)):
             refuse(c.ErrorCode.FORBIDDEN, "Only the managing hub or operator may replace a coordinator")
     old_role = roles.visible(store, project, old.agent_id, old.session_ref) if old.session_ref else None
-    access.require_all(store, project, team.id, "graph", replacing=old, role_id=old_role.role_id if old_role else "")
+    access.require(store, project, "graph", team_id=team.id, replacing=old, role_id=old_role.role_id if old_role else "")
     if old.left_at:
         raise HTTPException(409, "Participation ended")
     return hub, team, old_role
@@ -233,7 +233,7 @@ def replace(store, data, terminal, frozen_sid=None):
     role = roles.visible(store, project, target, session)
     if data.get("role_id"):
         role = promote(store, data, team, role, session, old)
-    access.require_all(store, project, team.id, "graph", replacing=old, role_id=role.role_id if role else "")
+    access.require(store, project, "graph", team_id=team.id, replacing=old, role_id=role.role_id if role else "")
     if hub.role_ids and (not role or role.role_id not in hub.role_ids):
         raise HTTPException(409, "Role incompatible with hub")
     shared = project_place(store, old, project)
@@ -253,7 +253,7 @@ def replace(store, data, terminal, frozen_sid=None):
     for binding in (old_role, role):
         role_id = binding.role_id if binding else ""
         if unfinished or reviewing:  # The work may lie in any project of the team, the workspace only in this one.
-            access.require_all(store, project, team.id, "transfer", replacing=old, role_id=role_id, work_only=True)
+            access.require(store, project, "transfer", team_id=team.id, replacing=old, role_id=role_id, work_only=True)
         if moving:
             access.require(store, project, "transfer", team_id=team.id, replacing=old, role_id=role_id)
     separate = reasons.text("use_separate_copy")
@@ -295,9 +295,9 @@ def replace(store, data, terminal, frozen_sid=None):
 def promote(store, data, team, previous, session, old):
     project, target = data["project"], data["to"]
     key = data["role_id"]
-    access.require_all(store, project, team.id, "graph", replacing=old, role_id=key)
+    access.require(store, project, "graph", team_id=team.id, replacing=old, role_id=key)
     if previous:
-        access.require_all(store, project, team.id, "graph", replacing=old, role_id=previous.role_id)
+        access.require(store, project, "graph", team_id=team.id, replacing=old, role_id=previous.role_id)
         store.expect(previous, data.get("role_version"))
     if not previous or previous.role_id != key:
         seats = {s.id for s in store.all(c.Participation) if s.agent_id == target and not s.left_at}

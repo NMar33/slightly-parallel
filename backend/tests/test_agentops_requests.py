@@ -289,7 +289,7 @@ def test_private_instructions(world):  # noqa: F811
         other = store.add(c.ConnectionType, "rules", project="site",
                           **(fields | {"receiver_instruction": "Sirius"}))
         legacy = store.add(c.ConnectionType, "rules", **fields)
-        assert connections.visible_rule(store, "app", legacy) is None
+        assert connections.visible_rule(store, "app", legacy) == legacy
         assert connections.visible_rule(store, "app", other) is None
         team = store.all(c.Team)[0]
     change = dict(op="connect", from_hub=ids["Vega"], to_hub=ids["Sol"], type_id=other.id)
@@ -297,14 +297,14 @@ def test_private_instructions(world):  # noqa: F811
         with pytest.raises(HTTPException) as exc:
             call(world, "ops_graph", "foreign", changes=[change], team_id=team.id,
                  expected_version=team.version, preview=preview)
-        assert exc.value.status_code == 404 and "Sirius" not in str(exc.value.detail)
+        assert exc.value.status_code == 403 and "Sirius" not in str(exc.value.detail)
     preview = call(world, "ops_request", "preview-review", ATLAS, **data, preview=True)
-    assert "Read revision" not in json.dumps(preview) and "Send revision" in json.dumps(preview)
+    assert "Read revision" in json.dumps(preview) and "Send revision" in json.dumps(preview)
     call(world, "ops_request", "review", ATLAS, **data)
-    for agent, session, allowed, hidden in ((ATLAS, "Atlas", "Send revision", "Read revision"),
-                                            (NOVA, "Nova", "Read revision", "Send revision")):
+    for agent, session in ((ATLAS, "Atlas"), (NOVA, "Nova")):
         visible = json.dumps(commands.read_own(world, agent, {"project": "app", "session_id": session}))
-        assert allowed in visible and hidden not in visible and other.id not in visible and legacy.id not in visible
+        assert "Send revision" in visible and "Read revision" in visible
+        assert legacy.id in visible and other.id not in visible
 
 
 def test_shared_capacity(world):  # noqa: F811
@@ -325,7 +325,10 @@ def test_shared_capacity(world):  # noqa: F811
         data = commands.read_own(world, ATLAS, {"project": "app", "session_id": "Atlas"})
         assert all(token not in json.dumps(data) for token in ("site", "Sirius", "Astra", team.id, hub.id, peer.id))
         row = next(r for r in data["objects"] if r["id"] == local.id)
-        assert "workspace_id" not in row and "session_ref" not in row
+        assert "workspace_id" in row and "availability" in row and "idle_since" in row
+        assert "session_ref" not in row
+        names = {a["agent_id"]: a["name"] for a in data["agents"]}
+        assert names[NOVA] == "Nova" and names[ATLAS] == "Atlas"
         return row["busy"], row["capacity"]
 
     assert usage() == (2, 3)
@@ -489,3 +492,170 @@ def test_a_review_nobody_can_take_yet_is_previewed_and_queued(world):  # noqa: F
     sent = call(world, "ops_request", "send", **body)
     with Store.open(world.data_root, "operator", world) as store:
         assert store.get(c.Request, sent["request"]).status == "queued"
+    # The critic in the destination hub sees queued requests in their own hub via ops_read.
+    nova_view = commands.read_own(world, NOVA, {"project": "app", "session_id": "Nova"})
+    queued = [r for r in nova_view["objects"] if r["type"] == "Request" and r["id"] == sent["request"]]
+    assert len(queued) == 1 and queued[0]["status"] == "queued"
+
+
+def test_zero_config_builtins_direct_transitions_and_short_sha(world, tmp_path, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from backend import termlib
+    from backend.agentops import snapshot, workspace
+
+    world.view_mtime = 1
+    world.projects = [SimpleNamespace(code="app")]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    workspace.git(repo, "init", "-b", "master")
+    commits = []
+    for n in range(1, 5):
+        workspace.git(repo, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid",
+                      "commit", "--allow-empty", "-m", f"Commit {n}")
+        commits.append(workspace.git(repo, "rev-parse", "HEAD"))
+    workspace.git(repo, "branch", "feat/clean", commits[1])
+    monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": repo})
+
+    app_settings.save(world.data_root, {SETTING: True})
+    # Zero connection_type, zero connect/inbound, zero availability edits!
+    graph = call(world, "ops_graph", "team", name="ZeroCfg", changes=[
+        {"op": "hub", "key": "coord", "purpose": "coordinate"},
+        {"op": "hub", "key": "work", "purpose": "work", "manager_id": "coord"},
+        {"op": "hub", "key": "critics", "purpose": "review", "manager_id": "coord"},
+        {"op": "join", "hub_id": "work", "to": ATLAS},
+        {"op": "join", "hub_id": "critics", "to": NOVA},
+    ])
+    ids = graph["ids"]
+
+    # Both built-in ConnectionTypes ("review" and "consult") appear in snapshot and ops_read,
+    # and joined seats default to availability="available".
+    snap = snapshot.read(world, "app")
+    snap_types = {r["id"]: r for r in snap.objects if r["type"] == "ConnectionType"}
+    assert {"review", "consult"} <= set(snap_types)
+    assert snap_types["review"]["max_rounds"] == 3 and snap_types["review"]["expected_result"] == "pass"
+    assert snap_types["consult"]["max_rounds"] is None and snap_types["consult"]["expected_result"] == "answer"
+
+    own = commands.read_own(world, ATLAS, {"project": "app", "session_id": "Atlas"})
+    own_types = {r["id"] for r in own["objects"] if r["type"] == "ConnectionType"}
+    assert {"review", "consult"} <= own_types
+    seats = {r["agent_id"]: r for r in own["objects"] if r["type"] == "Participation"}
+    assert seats[ATLAS]["availability"] == "available" and seats[NOVA]["availability"] == "available"
+
+    # ops_work(create) defaults start="go" and resolves a short 7-char git SHA to full 40-char SHA.
+    job = call(world, "ops_work", "create-1", action="create", participation_id=seats[ATLAS]["id"],
+               goal="Ship zero-config", revision={"kind": "code", "repository": "app", "sha": commits[0][:7]})
+    with Store.open(world.data_root, "operator", world) as store:
+        saved_work = store.get(c.Work, job["work"])
+        saved_job = store.get(c.Assignment, job["assignment"])
+        assert saved_work.revision.sha == commits[0]
+        assert saved_job.start == "go" and saved_job.go_at is not None and saved_job.status == "sent"
+
+    # Consult directly without accept -> start on either side, using a branch name in revision.
+    consult = call(world, "ops_request", "consult-1", ATLAS, work=job["work"],
+                   from_hub=ids["work"], to_hub=ids["critics"], type_id="consult",
+                   revision={"kind": "code", "repository": "app", "sha": "feat/clean"})
+    assert consult["status"] == "assigned" and consult["executor"] == NOVA
+    consult_done = call(world, "ops_result", "consult-ans", NOVA, request=consult["request"],
+                        outcome="answer", evidence="Use built-in rules")
+    assert consult_done["status"] == "completed" and consult_done["credited"] is True
+
+    # Built-in review: 3 rounds of changes -> automatic escalation to team's coordinate hub!
+    prev_req = None
+    for idx, full_sha in enumerate(commits[:3], 1):
+        extra = {"action": "resubmit", "request": prev_req} if prev_req else {}
+        rev_input = "master" if idx == 3 else full_sha[:8]
+        if idx == 3:
+            workspace.git(repo, "branch", "-f", "round3", full_sha)
+            rev_input = "round3"
+        req = call(world, "ops_request", f"rev-{idx}", ATLAS, work=job["work"],
+                   from_hub=ids["work"], to_hub=ids["critics"],
+                   revision={"kind": "code", "repository": "app", "sha": rev_input}, **extra)
+        assert req["round"] == idx and req["executor"] == NOVA
+        with Store.open(world.data_root, "operator", world) as store:
+            req_record = store.get(c.Request, req["request"])
+            assert req_record.revision.sha == full_sha
+            assert req_record.rules.escalation_hub_id == ids["coord"]
+        ans = call(world, "ops_result", f"res-{idx}", NOVA, request=req["request"],
+                   action="result", outcome="changes", evidence=f"Round {idx}", findings=["Fix edge"])
+        prev_req = req["request"]
+        if idx < 3:
+            assert ans["status"] == "completed"
+        else:
+            assert ans["status"] == "escalated"
+
+    # Worker can also submit ops_request omitting revision (auto-reads HEAD of sender's git workspace),
+    # and complete a fresh start="go" assignment directly without accept -> start.
+    wt = tmp_path / "wt-atlas"
+    workspace.git(repo, "worktree", "add", "-b", "batch/zerocfg/quick", str(wt), commits[2])
+    workspace.git(wt, "-c", "user.name=Atlas", "-c", "user.email=atlas@example.invalid",
+                  "commit", "--allow-empty", "-m", "Worktree HEAD commit")
+    wt_head = workspace.git(wt, "rev-parse", "HEAD")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        ws = store.add(c.Workspace, "planned", project="app", workspace_type="worktree",
+                       directory=str(wt), repository=str(repo), writer_id=ATLAS)
+        store.edit(store.get(c.Participation, seats[ATLAS]["id"]), "workspace", workspace_id=ws.id)
+
+    job2 = call(world, "ops_work", "create-2", action="create", participation_id=seats[ATLAS]["id"],
+                goal="Quick task")
+    # Operator sending ops_request does NOT mark an unread participant assignment as started.
+    op_preview = call(world, "ops_request", "op-req-preview", "operator", work=job2["work"],
+                      from_hub=ids["work"], to_hub=ids["critics"], preview=True)
+    assert op_preview["preview"] is True
+    op_req = call(world, "ops_request", "op-req", "operator", work=job2["work"],
+                  from_hub=ids["work"], to_hub=ids["critics"], type_id="consult")
+    with Store.open(world.data_root, "operator", world) as store:
+        still_untaken = store.get(c.Assignment, job2["assignment"])
+        assert still_untaken.status == "sent" and still_untaken.accepted_at is None
+    call(world, "ops_result", "op-req-ans", NOVA, request=op_req["request"],
+         outcome="answer", evidence="Operator consult")
+
+    # Verify workspace.git is NEVER invoked while commands.csv.lock is held (neither read nor write).
+    from backend import csvio, file_safety
+    real_git = workspace.git
+    lock_checks = []
+
+    def assert_unlocked_git(*args, **kwargs):
+        lock_file = csvio.lock_path(world.data_root / "agentops" / "commands.csv")
+        with file_safety.acquire_flock(lock_file, mode="a", timeout_s=0):
+            lock_checks.append(True)
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(workspace, "git", assert_unlocked_git)
+    call(world, "ops_request", "auto-rev-preview", ATLAS, work=job2["work"],
+         from_hub=ids["work"], to_hub=ids["critics"], preview=True)
+    auto_req = call(world, "ops_request", "auto-rev-req", ATLAS, work=job2["work"],
+                    from_hub=ids["work"], to_hub=ids["critics"])
+    assert lock_checks, "Expected workspace.git to run outside commands.csv.lock"
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Request, auto_req["request"]).revision.sha == wt_head
+        assert store.get(c.Assignment, job2["assignment"]).status == "started"
+    call(world, "ops_result", "auto-rev-pass", NOVA, request=auto_req["request"],
+         outcome="pass", evidence="HEAD verified")
+    done2 = call(world, "ops_work", "complete-2", ATLAS, action="complete",
+                 assignment=job2["assignment"], result="Done directly")
+    assert done2["status"] == "completed"
+
+    # Customizing built-in "review" in one project creates a project-scoped rule without mutating global built-ins.
+    with Store.open(world.data_root, "operator", world) as store:
+        team_v = store.get(c.Team, graph["team_id"]).version
+    custom = call(world, "ops_graph", "custom-review", team_id=graph["team_id"], expected_version=team_v,
+                  changes=[{"op": "connection_type", "key": "local_rev", "type_id": "review", "expected_version": 1,
+                            "rules": {"max_rounds": 5}}])
+    custom_id = custom["ids"]["local_rev"]
+    assert custom_id != "review"
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.ConnectionType, custom_id).project == "app"
+        assert store.find(c.ConnectionType, "review") is None
+
+    # When revision is omitted AND no git workspace exists, return a clear 422.
+    monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": tmp_path / "not-git"})
+    (tmp_path / "not-git").mkdir()
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        store.edit(store.get(c.Participation, seats[ATLAS]["id"]), "no-ws", workspace_id=None)
+    job3 = call(world, "ops_work", "create-3", action="create", participation_id=seats[ATLAS]["id"],
+                goal="Non-git task")
+    with pytest.raises(HTTPException) as no_git_err:
+        call(world, "ops_request", "no-git-rev", ATLAS, work=job3["work"],
+             from_hub=ids["work"], to_hub=ids["critics"])
+    assert no_git_err.value.status_code == 422 and "Git workspace" in str(no_git_err.value.detail)

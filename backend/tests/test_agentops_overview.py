@@ -102,14 +102,31 @@ def test_waiting(world, teams, monkeypatch):  # noqa: F811
     start = clocktime.now()
     monkeypatch.setattr(c, "timestamp", lambda: (start + timedelta(minutes=10)).isoformat())
     run(world, "ops_work", "wait", NOVA, action="wait", assignment=job.assignment, expected_version=3,
-        waiting_for={"kind": "agent", "id": ATLAS}, reason="Needs the schema")
-    shown = seats(own(world, ATLAS, overview=True))[NOVA]["overview"]
+        waiting_for={"kind": "hub", "id": teams[VEGA].ids["work"]}, reason="Needs the schema")
+    lead_view = own(world, ATLAS, overview=True)
+    shown = seats(lead_view)[NOVA]["overview"]
     waiting, = shown["waiting"]
-    assert waiting["value"] == {"kind": "agent", "id": ATLAS} and waiting["reason"] == "Needs the schema"
+    assert waiting["value"] == {"kind": "hub", "id": teams[VEGA].ids["work"]} and waiting["reason"] == "Needs the schema"
+    nova_job, = [r for r in lead_view["objects"] if r["type"] == "Assignment" and r["id"] == job.assignment]
+    assert nova_job["waiting_for"] == {"kind": "hub", "id": teams[VEGA].ids["work"]}
+    assert nova_job["reason"] == "Needs the schema"
     assert waiting["source"] == "agent" and waiting["at"] == (start + timedelta(minutes=10)).isoformat()
     assert (shown["last_event"]["value"], shown["last_event"]["source"]) == ("command", "agent")
     assert "quiet_s" not in shown
-    monkeypatch.setattr(clocktime, "now", lambda: start + timedelta(minutes=10, seconds=stall.QUIET_S))
+    # Activity by NOVA in a neighboring team is reflected in last_event rather than hidden.
+    monkeypatch.setattr(c, "timestamp", lambda: (start + timedelta(minutes=15)).isoformat())
+    call(world, "ops_graph", "neighbor-join", team_id=teams[VEGA].team, expected_version=1,
+         changes=[{"op": "join", "hub_id": teams[VEGA].ids["work"], "to": NOVA}])
+    with Store.open(world.data_root, "operator", world) as store:
+        neighbor_seat, = [p for p in store.all(c.Participation)
+                          if p.agent_id == NOVA and p.hub_id == teams[VEGA].ids["work"]]
+    other_job = call(world, "ops_work", "neighbor-work", action="create", participation_id=neighbor_seat.id,
+                     goal="Neighbor goal", start="go")
+    run(world, "ops_work", "neighbor-accept", NOVA, action="accept", assignment=other_job["assignment"],
+        expected_version=1)
+    updated_last = seats(own(world, ATLAS, overview=True))[NOVA]["overview"]["last_event"]
+    assert updated_last["at"] == (start + timedelta(minutes=15)).isoformat()
+    monkeypatch.setattr(clocktime, "now", lambda: start + timedelta(minutes=15, seconds=stall.QUIET_S))
     quiet = seats(own(world, ATLAS, overview=True))[NOVA]["overview"]["quiet_s"]
     assert (quiet["value"], quiet["source"]) == (stall.QUIET_S, "timer")
 
@@ -154,9 +171,9 @@ def test_messages(world, teams):  # noqa: F811
 
     answer = own(world, ATLAS, overview=True)
     team = delivery(answer)
-    assert (team["value"], team["scope"], team["reason"]) == (2, "team", "inbox")
+    assert (team["value"], team["scope"], team["reason"]) == (5, "all", "inbox")
     age = clocktime.now() - datetime.fromisoformat(team["oldest_at"])
-    assert timedelta(days=2) <= age < timedelta(days=2, minutes=5)
+    assert timedelta(days=3) <= age < timedelta(days=3, minutes=5)
     mine = delivery(own(world, NOVA, overview=True))
     everything = delivery({"objects": snapshot.read(world, "app", overview=True).objects})
     assert (mine["value"], mine["scope"]) == (everything["value"], everything["scope"]) == (5, "all")  # with her assignment

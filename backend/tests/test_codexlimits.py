@@ -464,7 +464,7 @@ def test_antigravity_resume_start_and_running_refs(monkeypatch: pytest.MonkeyPat
     assert termlib.resume_command("antigravity", "--dangerously-skip-permissions") == ""
     assert termlib.resume_command("antigravity", "abc; rm -rf /") == ""
     cmd = termlib.start_command("antigravity", {"id": "tk_1", "title": "Fix restore"}, "bash")
-    assert cmd.startswith("agy --prompt-interactive ") and "tk_1" in cmd
+    assert cmd.startswith("agy --no-server --prompt-interactive ") and "tk_1" in cmd
 
     procs = [
         SimpleNamespace(info={"cmdline": ["/home/u/.local/bin/agy", "--conversation", "ref-1"], "status": "running"}),

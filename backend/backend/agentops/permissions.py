@@ -7,11 +7,11 @@ from .. import clocktime
 from . import access, roles
 from . import contract as c
 from .graph import name
-from .store import refuse
+from .store import missing, refuse
 
 
 def subset(child: c.Scope, parent: c.Scope):
-    for key in ("projects", "team_ids", "role_ids", "models", "answer_classes"):
+    for key in ("projects", "team_ids", "role_ids", "models"):
         limit = getattr(parent, key)
         value = getattr(child, key)
         if limit is not None and (value is None or not set(value) <= set(limit)):
@@ -26,12 +26,15 @@ def propose(store, project, target, session, spec):
     if seconds is not None and (type(seconds) is not int or seconds <= 0):
         raise HTTPException(422, "Choose a positive duration")
     until = now + timedelta(seconds=seconds) if seconds is not None else None
-    scope = c.Scope.model_validate(spec.get("scope"))
+    raw_scope = spec.get("scope")
+    if isinstance(raw_scope, dict) and "answer_classes" in raw_scope:
+        raise ValueError("answer_classes is no longer supported")
+    scope = c.Scope.model_validate(raw_scope)
     if scope.projects != [project] or any(n < 0 for n in scope.limits.values()):
         raise HTTPException(422, "Choose this project and nonnegative limits")
     for key in scope.team_ids or []:
         if project not in store.get(c.Team, key).projects:
-            raise HTTPException(404, "Object unavailable")
+            missing(f"Team {key} is not in project {project}", fields=["team_id"])
     grant = c.Grant.model_validate(dict(
         id="preview", agent_id=target, session_ref=session, issuer=store.actor, scope=scope,
         actions=spec.get("actions"), delegable=spec.get("delegable", []), expires_at=until,
@@ -51,11 +54,64 @@ def propose(store, project, target, session, spec):
     return grant
 
 
-def issue(store, project, target, session, spec):
+def issue(store, project, target, session, spec, *, transition: str = "granted"):
     grant = propose(store, project, target, session, spec)
     if not access.live(store, grant, project, clocktime.now(), proposed=True):
         refuse(c.ErrorCode.FORBIDDEN, "Inactive grant or participation")
-    return store.add(c.Grant, "granted", **grant.model_dump(exclude={"id", "version"}))
+    return store.add(c.Grant, transition, **grant.model_dump(exclude={"id", "version"}))
+
+
+def coordinator_spec(project: str, *, participation_id: str | None = None) -> dict:
+    actions = list(c.COORDINATOR_ACTIONS)
+    spec: dict = {"actions": actions, "delegable": actions, "scope": {"projects": [project]}}
+    if participation_id:
+        spec["participation_id"] = participation_id
+    return spec
+
+
+def has_coordinator_grant(store, project: str, target: str) -> c.Grant | None:
+    now = clocktime.now()
+    needed = set(c.COORDINATOR_ACTIONS)
+    for grant in store.all(c.Grant):
+        if (grant.agent_id == target and grant.expires_at is None
+                and grant.scope.team_ids is None and grant.scope.role_ids is None
+                and grant.scope.models is None and not grant.scope.limits
+                and needed <= set(grant.actions) and needed <= set(grant.delegable)
+                and access.live(store, grant, project, now)):
+            return grant
+    return None
+
+
+def ensure_coordinator_grant(store, project: str, target: str, session: str, *,
+                             participation_id: str | None = None,
+                             respect_existing: bool = False) -> c.Grant | None:
+    if store.actor != "operator":
+        return None
+    now = clocktime.now()
+    if respect_existing and any(g.agent_id == target and access.live(store, g, project, now)
+                                for g in store.all(c.Grant)):
+        return None
+    existing = has_coordinator_grant(store, project, target)
+    if existing is not None:
+        return existing
+    return issue(store, project, target, session,
+                 coordinator_spec(project, participation_id=participation_id),
+                 transition="coordinator defaults")
+
+
+def supersede_default_grants(store, project: str, target: str, session: str) -> None:
+    if store.actor != "operator":
+        return
+    auto_ids = {key for _, key, version, _, _, reason in store._state.events
+                if version == 1 and reason == "coordinator defaults"}
+    auto_ids.update(row["id"] for _, kind, row, reason in store._pending
+                    if kind == "Grant" and row["version"] == 1 and reason == "coordinator defaults")
+    now = clocktime.now()
+    for grant in store.all(c.Grant):
+        if (grant.id in auto_ids and not grant.revoked_at
+                and grant.agent_id == target and grant.session_ref == session
+                and project in grant.scope.projects):
+            store.edit(grant, "superseded", revoked_at=now)
 
 
 def dependents(store, key):
@@ -77,7 +133,7 @@ def change(store, body):
     if old:
         if (body.get("to", old.agent_id) != old.agent_id or project not in old.scope.projects
                 or store.actor not in ("operator", old.issuer)):
-            raise HTTPException(404, "Object unavailable")
+            missing(f"Grant {old.id} cannot be revoked in project {project}", fields=["revoke_id"])
         if {"grant", "role_id", "overrides"} & body.keys():
             raise HTTPException(422, "Revoke separately")
 
@@ -96,7 +152,6 @@ def change(store, body):
     session = meta["session_ref"]
     previous = roles.visible(store, project, target, session)
     role_id = body.get("role_id")
-    pinned_version = previous.role_version if previous and not role_id else None
     if role_id or "overrides" in body:
         role_id = name(role_id or (previous and previous.role_id))
         team = body.get("team_id")
@@ -120,24 +175,35 @@ def change(store, body):
     def apply():
         result = {}
         if role_id:
-            if "expected_role_version" in body:
+            if body.get("expected_role_version") is not None:
                 card = next((r for r in roles.catalog(store) if r.id == role_id), None)
                 if not card:
                     raise HTTPException(404, "Role unavailable")
                 store.expect(card, body["expected_role_version"])
-            if previous:
-                store.expect(previous, body.get("expected_version"))
-            elif body.get("expected_version") is not None:
-                refuse(c.ErrorCode.VERSION_CONFLICT, "Assignment changed", 409)
+            check_ver = "expected_version" in body
+            if check_ver:
+                if previous:
+                    store.expect(previous, body.get("expected_version"))
+                elif body.get("expected_version") is not None:
+                    refuse(c.ErrorCode.VERSION_CONFLICT, "Assignment changed", 409)
             if previous and previous.id.startswith("legacy_"):
                 # Keep the imported version so a stale editor cannot win again at v1.
                 store.add(c.AgentRole, "imported", agent_id=target, session_ref=session,
                           role_id=previous.role_id, role_version=previous.role_version)
-            pinned = roles.assign(store, target, session, role_id, patch, pinned_version=pinned_version,
-                                  expected_version=body.get("expected_version"))
+            pinned = roles.assign(store, target, session, role_id, patch,
+                                  expected_version=body.get("expected_version"),
+                                  check_expected=check_ver)
             result.update(role_id=pinned.role_id, version=pinned.version)
         if spec:
+            if store.actor == "operator" and not spec.get("parent_id"):
+                supersede_default_grants(store, project, target, session)
             result["grant_id"] = issue(store, project, target, session, spec).id
+        elif "grant" in body:
+            supersede_default_grants(store, project, target, session)
+        elif role_id == "coordinator":
+            auto = ensure_coordinator_grant(store, project, target, session)
+            if auto is not None:
+                result["grant_id"] = auto.id
         return result
 
     if body.get("preview"):
@@ -147,8 +213,6 @@ def change(store, body):
             role = next((r for r in roles.catalog(store) if r.id == role_id), None)
             if not role:
                 raise HTTPException(404, "Role unavailable")
-            if pinned_version and role.version != pinned_version:
-                role = store.get(c.Role, role.id, pinned_version)
             fields, sources = roles.effective(role, overrides)
         return c.AccessPreview.model_validate(dict(effective=fields, sources=sources,
                                grants=[store.get(c.Grant, granted)] if granted else [],

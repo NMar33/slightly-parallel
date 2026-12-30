@@ -85,11 +85,26 @@ export function useCommand(project: string) {
     command.reset()
   }
   const error = command.error
-  const body = error instanceof ApiError
-    ? error.body as Reasoned & Advised & { detail?: { reason?: unknown; next_step?: unknown } } | null : null
-  const { reason, next_step: next } = body?.detail ?? {}
-  const refusal = error && [reasonText({ ...body, reason: typeof reason === 'string' ? reason : error.message }),
-    nextStep({ ...body, next_step: next })].filter(Boolean).join(' · ')
+  const body = error instanceof ApiError ? error.body as Reasoned & Advised & {
+    detail?: string | { reason?: unknown; next_step?: unknown }
+    fields?: unknown
+  } | null : null
+  const detailObj = body?.detail && typeof body.detail === 'object' ? body.detail : undefined
+  const detailStr = typeof body?.detail === 'string' ? body.detail.trim() : ''
+  const rawReason = typeof detailObj?.reason === 'string' ? detailObj.reason
+    : typeof body?.reason === 'string' ? body.reason : error?.message
+  const translated = error ? reasonText({ ...body, reason: rawReason }) : ''
+  const extraDetail = detailStr && detailStr !== rawReason && detailStr !== translated
+    ? (rawReason && detailStr.startsWith(rawReason + ': ') ? detailStr.slice(rawReason.length + 2).trim() : detailStr)
+    : ''
+  const fields = Array.isArray(body?.fields)
+    ? body.fields.filter((f): f is string => typeof f === 'string' && !!f.trim()) : []
+  const refusal = error && [
+    translated,
+    extraDetail,
+    fields.join(', '),
+    nextStep({ ...body, next_step: detailObj?.next_step ?? body?.next_step }),
+  ].filter(Boolean).join(' · ')
   return { ...command, reset, refusal }
 }
 

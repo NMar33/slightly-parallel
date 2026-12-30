@@ -11,8 +11,6 @@ afterEach(cleanup)
 function show(extra: Values[] = [], cwd: string | null = null) {
   const view = projectView({ ...fixture, sessions: fixture.sessions.map(s => ({ ...s, cwd })), objects: [...fixture.objects, ...extra] })
   render(<QueryClientProvider client={new QueryClient()}><TeamGraph view={view} team={view.teams[0]!} open={() => {}} /></QueryClientProvider>)
-  expect(screen.queryByRole('table')).toBeNull()
-  fireEvent.click(screen.getByRole('radio', { name: 'Activity' }))
 }
 
 const [atlas, vega] = fixture.objects.filter(o => o.type === 'Hub')
@@ -20,25 +18,32 @@ const rules = { type: 'ConnectionType', id: 'review', purpose: 'Review', version
 const path = { type: 'Connection', id: 'route', type_id: rules.id, enabled: true, from_hub: atlas!.id, to_hub: vega!.id }
 const item = { type: 'Request', id: 'review1', rules, from_hub: atlas!.id, to_hub: vega!.id, status: 'assigned', round: 2 }
 
-it('groups visible participations without converting declared revisions or base commits into HEAD', () => {
+it('renders the compact work table immediately without source labels or missing-fields footer', () => {
   const seat = fixture.objects.find(o => o.type === 'Participation')!
   show([{ ...seat, id: 'extra', hub_id: vega!.id, workspace_id: 'extra-place' },
     { type: 'Workspace', id: 'extra-place', directory: 'app/Sol', ref: 'Sol' }], 'app/Nova')
+  expect(screen.queryByRole('radiogroup', { name: 'Layer' })).toBeNull()
   const table = within(screen.getByRole('table', { name: 'Who works where' }))
   expect(table.getAllByRole('row')).toHaveLength(4)
   const atlasRow = table.getByText('app/atlas').closest('tr')
   expect(atlasRow).toHaveTextContent('app/Sol')
   expect(atlasRow).not.toHaveTextContent('app/Nova')
-  expect(table.getByText('CLI data')).toBeVisible()
-  expect(table.getAllByText('Agent report')).toHaveLength(2)
+  expect(table.queryByText(/Server data|CLI data|Agent report/)).toBeNull()
+  expect(screen.queryByText(/Server has not supplied/)).toBeNull()
   expect(table.getByText('refs/heads/Vega')).toBeVisible()
-  expect(screen.getByText(/Server has not supplied/)).toHaveTextContent('SHA')
-  expect(table.getAllByTitle('Unknown')[0]).toHaveTextContent('—')
   expect(table.queryByText(/[ab]{40}/)).toBeNull()
   expect(table.getByText('wait for go').closest('tr')).toHaveTextContent('Atlas')
 })
 
-it('labels unused and active routes and leaves a late PASS in history', () => {
+it('shows agent details directly on the graph card without hidden Current work details', () => {
+  show()
+  expect(screen.queryByText('Current work', { selector: 'summary' })).toBeNull()
+  expect(screen.queryByText('What it is doing is unknown')).toBeNull()
+  const card = within(document.querySelector<HTMLElement>(`[data-direction="${vega!.id}"]`)!)
+  expect(card.getByText(/refs\/heads\/Vega/)).toBeVisible()
+})
+
+it('labels unused and active routes directly on the main view and leaves a late PASS in history', () => {
   show([rules, path, { ...path, id: 'used', from_hub: vega!.id, to_hub: atlas!.id },
     { ...item, from_hub: vega!.id, to_hub: atlas!.id, connection_id: 'used' },
     { ...item, from_hub: vega!.id, to_hub: atlas!.id, connection_id: 'used', id: 'other', status: 'queued', round: null },

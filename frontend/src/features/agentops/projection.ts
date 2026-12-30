@@ -43,9 +43,9 @@ function parse(raw: string | null): Record<string, string> {
 }
 
 /** Keep all layout choices on this browser, alongside the existing Aqua window layout. */
-export function useTeamStrip(project: string) {
-  const [overview, watch] = useState(false)
-  const { mode, view: data } = useProjectView(project, false, overview)
+export function useTeamStrip(project: string, overview = false) {
+  const [watching, watch] = useState(false)
+  const { mode, view: data } = useProjectView(project, false, overview || watching)
   const enabled = !!project && data?.enabled === true && data.project === project
   const teams = enabled ? data.teams : []
   const [prefs, save] = useWindowPref('sp-aqua-window-layout-teams', parse, JSON.stringify)

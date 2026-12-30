@@ -52,8 +52,12 @@ export function TeamActions({ view, team, pick, adding, left, keep }: {
     const value = (key: string) => String(fields.get(key) ?? '').trim()
     const changes: Record<string, string>[] = []
     if (action === 'add_current') {
-      changes.push({ op: 'hub', key: 'place', name: value('place'), purpose: value('purpose') })
-      changes.push({ op: 'join', hub_id: 'place', agent_id: value('agent') })
+      const agentId = value('agent')
+      const purpose = value('purpose') || 'coordinate'
+      const chosen = view.agents.find(a => a.id === agentId)
+      const hubName = chosen?.name || chosen?.roleName || (purpose === 'coordinate' ? t('Coordination') : t('Work'))
+      changes.push({ op: 'hub', key: 'place', name: hubName, purpose })
+      changes.push({ op: 'join', hub_id: 'place', agent_id: agentId })
     }
     const body = creating ? { name: value('team'), changes } : { team_id: team.id, expected_version: version, changes }
     command.mutate({ op: 'ops_graph', body }, {
@@ -97,8 +101,6 @@ export function TeamActions({ view, team, pick, adding, left, keep }: {
             <option value="work">{t('Work')}</option>
           </select></label>
         </>}
-        {(action === 'add_current') &&
-          <label className={FIELD_LABEL}>{t('Hub name')} <input className={FIELD} {...validation.field('place')} required pattern=".*\S.*" /></label>}
         {validation.error}
         {changed && <span role="alert">{t('Team changed. Select the action again.')}</span>}
         <Button type="submit" variant="primary" disabled={changed || command.isPending}>

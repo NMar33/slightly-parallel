@@ -134,11 +134,27 @@ def execute(view, actor, operation, body, *, hub=None):
             modules = {"registry_branch": registry_branch, "registry_candidate": registry_candidate,
                        "registry_scan": registry_scan}
             return modules[outside].run(view, actor, body)
-        if "revision" in body:
-            requests.revision(body["revision"])
+        resolved_revisions = {}
+        auto_revision = None
+        if body.get("revision") is not None:
+            pre_settings = None
+            if Store.exists(root):
+                with Store.open(root, actor, view) as reader:
+                    pre_settings = registry.settings(reader, body["project"])
+            pre_rev = requests.revision(body["revision"], view=view, project=body["project"], settings=pre_settings)
+            if isinstance(pre_rev, c.Code) and isinstance(body["revision"], dict):
+                resolved_revisions[("code", body["revision"].get("repository"), body["revision"].get("sha"))] = pre_rev
+        elif operation == "ops_request" and body.get("action", "submit") in ("submit", "resubmit", "replace"):
+            folders = []
+            if Store.exists(root):
+                with Store.open(root, actor, view) as reader:
+                    folders = requests.sender_workspace_folders(reader, body["project"], body)
+            auto_revision = requests.resolve_head_revision(folders)
         guard = (replacement.barrier(view, actor, body, hub)
                  if operation == "ops_replace" and not body.get("preview") else nullcontext())
         with guard as token, memberships.locked(root), Store.open(root, actor, view, write=not body.get("preview")) as current:
+            current._resolved_revisions = resolved_revisions
+            current._auto_revision = auto_revision
             if token is not None:
                 current.input_guard = token
             check_actor(current, body)
@@ -166,12 +182,12 @@ def execute(view, actor, operation, body, *, hub=None):
                        "ops_access": catalog if "catalog" in body else permissions.change}[operation]
             result = handler(store, body)
             return store.response(result, body["project"]) if isinstance(store, preview.Preview) else result
-    except (ValidationError, TypeError, OverflowError, KeyError) as exc:
-        raise HTTPException(422, "Invalid command parameters") from exc
+    except (ValidationError, ValueError, TypeError, OverflowError, KeyError) as exc:
+        raise HTTPException(422, preview.validation_problem("Invalid command parameters", exc)) from exc
 
 
 def read_own(view, actor, body):
-    from .snapshot import seated, summarize, wire, with_membership
+    from .snapshot import said_name, seated, summarize, wire, with_membership
     from .overview import Overview, coordinated_teams
     project, team = body["project"], body.get("team_id")
     facts = None
@@ -197,46 +213,61 @@ def read_own(view, actor, body):
         if enabled:
             if not binding or project not in binding.members:
                 refuse(c.ErrorCode.NO_MEMBERSHIP, "Current project member required")
-            current = c.Agent(agent_id=actor, session_ref=body["session_id"], home=binding.home)
+            actor_meta = access.member(view, actor, project)
+            current = c.Agent(agent_id=actor, session_ref=body["session_id"], home=binding.home,
+                              name=said_name(actor_meta) if actor_meta else None)
             agents.append(with_membership(store, project, current))
+            seen_agents = {actor}
             teams = {t.id: t for t in store.all(c.Team) if project in t.projects and (not team or team == t.id)}
             hubs = {h.id: h for h in store.all(c.Hub) if h.team_id in teams}
             seats = [p for p in access.active_seats(store, actor, body["session_id"]) if p.hub_id in hubs]
             visible = {hubs[p.hub_id].team_id for p in seats}
+            leading = coordinated_teams(store, project, actor) & visible
             records.extend(t.model_copy(update={"projects": [project]}) for t in teams.values() if t.id in visible)
             records.extend(h for h in hubs.values() if h.team_id in visible)
             records.extend(seats)
+            records.extend(g for g in store.all(c.Grant)
+                           if g.agent_id == actor and g.session_ref == body["session_id"]
+                           and project in g.scope.projects)
             own = {p.id for p in seats}
             works = {w.id: w for w in store.all(c.Work) if w.project == project}
             jobs = [j for j in store.all(c.Assignment) if j.participation_id in own and j.work_id in works]
             records.extend(jobs)
             records.extend(observations.records(store, {j.work_id for j in jobs}, {actor}))
             records.extend(works[j.work_id] for j in jobs)
-            addresses = {seat.hub_id for seat in seats}
-            records.extend(review_records(store, project, addresses, works, actor))
+            addresses = {seat.hub_id for seat in seats} | {h.id for h in hubs.values() if h.team_id in leading}
+            records.extend(review_records(store, project, addresses, works, actor, leading=leading))
             role = roles.visible(store, project, actor, body["session_id"])
             if role:
                 records.append(role)
             objects = [wire(r) for r in records]
             from . import pool
             shown = list(seats)
-            leading = coordinated_teams(store, project, actor) & visible if body.get("overview") else ()
+            team_seats = set(own)
             for peer in store.all(c.Participation):
                 hub = hubs.get(peer.hub_id)
                 if (hub and hub.team_id in visible and peer.agent_id != actor
                         and pool.valid(store, project, peer)):
-                    if hub.team_id in leading:
+                    if teams[hub.team_id].status != "archived":
+                        team_seats.add(peer.id)
+                    if body.get("overview") and hub.team_id in leading:
                         shown.append(peer)
                     objects.append({"type": "Participation", **peer.model_dump(
-                        mode="json", include={"id", "version", "agent_id", "hub_id", "capacity"})})
+                        mode="json", exclude={"session_ref"})})
+                    if peer.agent_id not in seen_agents:
+                        seen_agents.add(peer.agent_id)
+                        peer_binding = access.member_binding(view, peer.agent_id, project)
+                        peer_meta = peer_binding[0] if peer_binding else None
+                        home = (peer_meta.get("project") if peer_meta else None) or project
+                        agents.append(c.Agent(agent_id=peer.agent_id, session_ref="", home=home,
+                                              name=said_name(peer_meta) if peer_meta else None,
+                                              active_member=True))
             if body.get("overview"):
                 facts = Overview(store, project, shown, hubs)
                 known = {str(row["id"]) for row in objects}
                 for job in store.all(c.Assignment):
-                    if job.participation_id in facts.seats and job.work_id in works and job.id not in known:
-                        # The address and reason of a wait are in the overview, with its mask.
-                        objects.append({"type": "Assignment", **job.model_dump(
-                            mode="json", exclude={"waiting_for", "reason", "result"})})
+                    if job.participation_id in team_seats and job.work_id in works and job.id not in known:
+                        objects.append(wire(job))
                         if job.work_id not in known:
                             known.add(job.work_id)
                             objects.append(wire(works[job.work_id]))
@@ -256,14 +287,14 @@ def read_own(view, actor, body):
                       cursor=cursor, actions=actions, objects=objects, agents=agents).model_dump(mode="json")
 
 
-def review_records(store, project, hubs, works, actor=None):
+def review_records(store, project, hubs, works, actor=None, *, leading: set[str] | frozenset[str] = frozenset()):
     routes = [edge for edge in store.all(c.Connection) if edge.from_hub in hubs or edge.to_hub in hubs]
     types = {edge.type_id for edge in routes}
     types.update(key for hub in hubs for key in store.get(c.Hub, hub).inbound)
     yield from routes
-    for rule in store.all(c.ConnectionType):
+    for rule in connections.catalog(store):
         visible = connections.visible_rule(store, project, rule, addresses=hubs)
-        if visible and (rule.id in types or rule.project == project):
+        if visible and (rule.id in types or rule.project in (None, project)):
             yield visible
     from . import pool
     tried = pool.attempts_by_request(store)
@@ -273,7 +304,11 @@ def review_records(store, project, hubs, works, actor=None):
         if not hubs.intersection((request.from_hub, request.to_hub, request.rules.escalation_hub_id)):
             continue
         attempts = tried.get(request.id, [])
+        in_target = request.to_hub in hubs
+        coordinated = in_target and store.get(c.Hub, request.to_hub).team_id in leading
+        queued_for_hub = in_target and (request.status == "queued" or not attempts)
         if (actor and request.from_hub not in hubs and request.rules.escalation_hub_id not in hubs
+                and not coordinated and not queued_for_hub
                 and not any(a.executor == actor for a in attempts)):
             continue
         visible = connections.visible_rule(store, project, request.rules, addresses=hubs, route=request)

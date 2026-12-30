@@ -496,6 +496,8 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "memory-off": ("", "chat memory is now OFF for this chat"),
     "inherit": ("", "nothing to write: the hook links the named parent chat(s) in lineage.json"),
     "inherit-off": ("", "nothing to write: the hook removes inherited parent link(s) from lineage.json"),
+    # Teams, roles and permissions: settled on the server (backend/agentops/team_tags.py).
+    **{k: ("", "nothing to do: the server answered") for k in shared.TEAM_COMMANDS},
 }
 # Built from the table, so a command is added in one place. Longest first,
 # so `#important-task` is not read as `#important`; a space in a command
@@ -899,6 +901,26 @@ def _usage_setting(data_root: Path, key: str):
     except (OSError, json.JSONDecodeError, AttributeError):
         return default
     return v if isinstance(v, type(default)) else default
+
+
+def bind_first_turn_spawn(
+    meta: dict,
+    user_text: str,
+    session_ref: str,
+    *,
+    team_enabled: bool,
+    spawn_sid: str | None = None,
+) -> bool:
+    """Bind ``_spawn_origin`` on turn 1 when ``user_text`` matches the terminal's launch prompt."""
+    if not team_enabled or "_spawn_origin" in meta:
+        return False
+    before = meta.get("_spawn_origin")
+    try:
+        sid = shared.spawn_terminal(meta, user_text) if spawn_sid is None else spawn_sid
+        shared.bind_spawn(meta, user_text, session_ref, sid)
+    except Exception:  # noqa: BLE001 — optional launch evidence must not interrupt capture
+        return False
+    return meta.get("_spawn_origin") != before
 
 
 def _atomic_write_json(path: Path, obj: dict) -> None:
@@ -2588,11 +2610,14 @@ class TurnCapture:
             meta["pending_codex_pos"] = meta["transcript_pos"]
         meta["pending_user_text"] = text_key
         meta["pending_session_ref"] = session_ref
-        if turn == 1 and not (quiet or helper) and settings.get("team_enabled"):
-            try:
-                shared.bind_spawn(meta, user_text, session_ref or spawn_ref, spawn_sid)
-            except Exception:  # noqa: BLE001 — a missing launch binding must not interrupt capture
-                pass
+        if turn == 1 and not (quiet or helper):
+            bind_first_turn_spawn(
+                meta,
+                user_text,
+                session_ref or spawn_ref,
+                team_enabled=bool(settings.get("team_enabled")),
+                spawn_sid=spawn_sid,
+            )
         meta["pending_started"] = started
         meta.pop("pending_dirty", None)
         if not (quiet or helper) and pre.get("dirty_before") is not None:
@@ -3346,9 +3371,8 @@ class TurnCapture:
         except RestoreStateError:
             return True  # Route the damaged document through the visible failure path.
 
-    def _post_memory_endpoint(self, suffix: str, body: dict[str, Any], *, timeout_s: float) -> tuple[int, Any]:
+    def _post_hook(self, url: str, body: dict[str, Any], *, timeout_s: float) -> tuple[int, Any]:
         from urllib.error import HTTPError, URLError
-        from urllib.parse import quote
         from urllib.request import ProxyHandler, Request, build_opener
 
         self._ensure_folder()
@@ -3356,9 +3380,8 @@ class TurnCapture:
             token = _stop_token(self.folder)
         except OSError:
             return 0, None
-        if not token or chatstore is None:
+        if not token:
             return 0, None
-        url = f"{server_url()}{chatstore.CHATS_API_PREFIX}{quote(self.agent_name, safe='')}/memory/{suffix}"
         raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = Request(
             url,
@@ -3382,6 +3405,14 @@ class TurnCapture:
             return status, json.loads(text)
         except ValueError:
             return status, None
+
+    def _post_memory_endpoint(self, suffix: str, body: dict[str, Any], *, timeout_s: float) -> tuple[int, Any]:
+        from urllib.parse import quote
+
+        if chatstore is None:
+            return 0, None
+        url = f"{server_url()}{chatstore.CHATS_API_PREFIX}{quote(self.agent_name, safe='')}/memory/{suffix}"
+        return self._post_hook(url, body, timeout_s=timeout_s)
 
     def _send_memory_ack(self, body: dict[str, Any]) -> None:
         if os.environ.get("SP_CHAT_SIGNAL") == "0" and not (os.environ.get("SP_PORT") or "").strip():
@@ -4921,6 +4952,111 @@ class TurnCapture:
         answer = str(opened.get("usage_answer") or "")
         if opened.get("spooled"):
             answer = self.usage_answer(commands, str(self._load_meta().get("tool") or ""))
+        self.complete_turn(answer, close_if_missing=True)
+        return answer
+
+    def has_pending_team_ask(self) -> bool:
+        if not self.meta_path.exists():
+            return False
+        ask = self._load_meta().get("pending_team_ask")
+        return isinstance(ask, dict) and bool(ask.get("kind"))
+
+    def may_intercept_team(self, user_text: str) -> bool:
+        if not shared.operator_wrote(user_text) or msgs.MARKER_RE.match(user_text or ""):
+            return False
+        has_tag_hint = "#team" in (user_text or "").lower()
+        if not has_tag_hint and not self.has_pending_team_ask():
+            return False
+        meta = self._load_meta()
+        ask = meta.get("pending_team_ask")
+        has_ask = isinstance(ask, dict) and bool(ask.get("kind"))
+        if not has_tag_hint:
+            return has_ask
+        turn_no = int(meta.get("message_count", 0)) + 1
+        found_quotes = self._find_quote_spans(user_text or "", turn=turn_no, meta=meta)
+        raw_spans = tuple((sp.start, sp.end) for sp in found_quotes)
+        if shared.team_tag_only(user_text or "", quote_spans=raw_spans):
+            return True
+        if shared.parse_team_tag(user_text or "", quote_spans=raw_spans) is not None:
+            return False
+        return has_ask
+
+    def _post_team_tag(self, body: dict[str, Any], *, timeout_s: float = DONE_LOOKUP_TIMEOUT_S) -> tuple[int, Any]:
+        return self._post_hook(f"{server_url()}/api/agentops/capture_tag", body, timeout_s=timeout_s)
+
+    @_with_meta_lock
+    def _update_pending_team_ask(self, pending: dict[str, Any] | None) -> None:
+        meta = self._load_meta()
+        wanted = pending if isinstance(pending, dict) and pending.get("kind") else None
+        current = meta.get("pending_team_ask")
+        if wanted is None:
+            if "pending_team_ask" in meta:
+                meta.pop("pending_team_ask", None)
+                _atomic_write_json(self.meta_path, meta)
+            return
+        if current != wanted:
+            meta["pending_team_ask"] = wanted
+            _atomic_write_json(self.meta_path, meta)
+
+    def settle_team_turn(
+        self,
+        user_text: str,
+        *,
+        turn_number: int,
+        session_ref: str = "",
+        quote_spans: Sequence[tuple[int, int]] = (),
+    ) -> dict[str, Any]:
+        if not shared.operator_wrote(user_text) or msgs.MARKER_RE.match(user_text or ""):
+            return {"handled": False, "answer": "", "command": ""}
+        tag = shared.parse_team_tag(user_text or "", quote_spans=quote_spans)
+        if tag is None and not self.has_pending_team_ask():
+            return {"handled": False, "answer": "", "command": ""}
+        meta = self._load_meta()
+        eff_session = session_ref.strip() or str(meta.get("session_ref") or "")
+        status, resp = self._post_team_tag({
+            "agent_id": self.agent_name,
+            "project": self.project,
+            "session_id": eff_session,
+            "turn": max(1, int(turn_number or 1)),
+            "text": user_text or "",
+            "capture_root": str(self.data_root.resolve()),
+            "quote_spans": [list(sp) for sp in quote_spans],
+        })
+        if status == 200 and isinstance(resp, dict):
+            next_pending = resp.get("pending") if isinstance(resp.get("pending"), dict) else None
+            self._update_pending_team_ask(next_pending)
+            cmd_name = tag["cmd"] if tag is not None else "team"
+            return {
+                "handled": bool(resp.get("handled")),
+                "answer": str(resp.get("answer") or ""),
+                "command": cmd_name,
+            }
+        if tag is not None:
+            cmd_name = tag["cmd"]
+            fallback = (
+                f"[slightly-parallel] #{cmd_name} — the Slightly Parallel server is unreachable at "
+                f"{server_url()}; start it to manage teams, roles and permissions."
+            )
+            return {"handled": True, "answer": fallback, "command": cmd_name}
+        return {"handled": False, "answer": "", "command": ""}
+
+    def answer_team(self, user_text: str, *, session_ref: str = "") -> str | None:
+        """Intercept a standalone #team* command or direct pending_team_ask reply on Claude Code."""
+        self.drain_spool()
+        meta = self._load_meta()
+        turn_no = int(meta.get("message_count", 0)) + 1
+        found_quotes = self._find_quote_spans(user_text or "", turn=turn_no, meta=meta)
+        raw_spans = tuple((sp.start, sp.end) for sp in found_quotes)
+        settled = self.settle_team_turn(
+            user_text, turn_number=turn_no, session_ref=session_ref, quote_spans=raw_spans,
+        )
+        if not settled.get("handled") or not settled.get("answer"):
+            return None
+        answer = str(settled["answer"])
+        if self._load_meta().get("pending_turn") is not None:
+            self._keep_deferred(user_text, answer, session_ref.strip())
+            return answer
+        self.open_turn(user_text, quiet=True, session_ref=session_ref)
         self.complete_turn(answer, close_if_missing=True)
         return answer
 
@@ -6636,6 +6772,30 @@ def _open_turn_with_memory_tag(
             )
             if inherit_notes:
                 signals["inherit_notices"] = inherit_notes
+        if (
+            not signals.get("message_in")
+            and not msgs.MARKER_RE.match(user_text or "")
+            and shared.operator_wrote(user_text or "")
+            and (any(c in shared.TEAM_COMMANDS for c in cmds) or self.has_pending_team_ask())
+        ):
+            if quote_spans is None:
+                quote_spans = tuple(
+                    (sp.start, sp.end)
+                    for sp in self._find_quote_spans(
+                        user_text or "",
+                        turn=int(signals.get("turn_number") or 0),
+                        meta=self._load_meta(),
+                    )
+                )
+            team_out = self.settle_team_turn(
+                user_text or "",
+                turn_number=int(signals.get("turn_number") or 0),
+                session_ref=str(kwargs.get("session_ref") or ""),
+                quote_spans=quote_spans or (),
+            )
+            if team_out.get("handled") and team_out.get("answer"):
+                signals["team_answer"] = team_out["answer"]
+                signals["team_command"] = team_out.get("command") or "team"
         if deliver and not defer_restore and self._has_pending_restore_file():
             turn_no = int(signals.get("turn_number") or 0)
             restored = self.run_pending_memory_restore(via="prompt", turn_number=turn_no if turn_no > 0 else None)
@@ -6666,6 +6826,7 @@ def format_signals(
             "MCP tools stamp these for you; they are here for reference."
         )
     usage_told = False
+    team_told = False
     for name in signals.get("commands") or []:
         skill, start = _COMMANDS[name]
         if name in _USAGE_COMMANDS:
@@ -6675,6 +6836,13 @@ def format_signals(
                 notes.append(
                     f"[slightly-parallel] #{name} — the hook's answer is below; show it to the user as it is "
                     "and add nothing to it.\n" + str(signals["usage_answer"]))
+            continue
+        if name in shared.TEAM_COMMANDS:
+            if not team_told and signals.get("team_answer"):
+                team_told = True
+                notes.append(
+                    f"[slightly-parallel] #{name} — the server's answer is below; show it to the user as it is "
+                    "and add nothing to it.\n" + str(signals["team_answer"]))
             continue
         if name == "carry-brief" and (signals.get("briefs_owed") or signals.get("suppress_carry_brief")):
             continue  # briefs_owed names this message, or chat memory is on so #carry-brief needs no brief
@@ -6749,6 +6917,12 @@ def format_signals(
         where = (signals.get("task_where") or {}).get("task" if name == "task" else "now")
         if (name == "task" or name.startswith("now")) and where:
             notes[-1] += " " + where_notice(where)
+    if not team_told and signals.get("team_answer"):
+        tag_name = signals.get("team_command") or "team"
+        notes.append(
+            f"[slightly-parallel] #{tag_name} — the server's answer is below; show it to the user as it is "
+            "and add nothing to it.\n" + str(signals["team_answer"])
+        )
     owed = [] if signals.get("suppress_carry_brief") else (signals.get("briefs_owed") or [])
     if owed:
         named = ", ".join(f"\"{t}\"" for t in owed[:8])

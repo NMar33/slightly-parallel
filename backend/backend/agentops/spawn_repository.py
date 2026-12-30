@@ -10,6 +10,31 @@ from . import contract as c, reasons, registry, spawn_directory, workspace
 from .store import refuse
 
 
+def default_worktrees_root(repository: Path) -> Path:
+    return workspace.checked(repository.parent) / ".worktrees"
+
+
+def default_base(repository: Path) -> str:
+    repo = workspace.checked(repository)
+    try:
+        origin = workspace.git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    except subprocess.CalledProcessError:
+        origin = ""
+    candidates: list[str] = []
+    if origin.startswith("refs/remotes/origin/"):
+        candidates.append(origin.removeprefix("refs/remotes/origin/"))
+    for branch in ("master", "main"):
+        if branch not in candidates:
+            candidates.append(branch)
+    for branch in candidates:
+        try:
+            workspace.git(repo, "rev-parse", "--verify", "--end-of-options", f"refs/heads/{branch}^{{commit}}")
+            return branch
+        except subprocess.CalledProcessError:
+            continue
+    return "HEAD"
+
+
 def creation_root(settings: c.ProjectSettings | None, request):
     if not settings or not settings.registry or not settings.create_roots:
         raise workspace.InvalidWorkspace("Enable Registry and choose a creation root")
@@ -17,6 +42,29 @@ def creation_root(settings: c.ProjectSettings | None, request):
     if root not in settings.create_roots:
         raise workspace.InvalidWorkspace("Unknown creation root")
     return settings, root
+
+
+def worktree_root(settings: c.ProjectSettings | None, request, repository: Path) -> tuple[str, bool]:
+    if settings and settings.create_roots:
+        root = request.root or settings.create_roots[0]
+        if root not in settings.create_roots:
+            raise workspace.InvalidWorkspace("Unknown creation root")
+        return root, False
+    default_root = str(default_worktrees_root(repository))
+    if request.root and request.root != default_root:
+        raise workspace.InvalidWorkspace("Unknown creation root")
+    return default_root, True
+
+
+def ensure_worktree_settings(store, project: str, settings: c.ProjectSettings | None, root: str) -> c.ProjectSettings:
+    if settings is None:
+        return store.add(c.ProjectSettings, "configured", project=project, registry=True, create_roots=[root])
+    updates: dict[str, Any] = {}
+    if not settings.registry:
+        updates["registry"] = True
+    if not settings.create_roots:
+        updates["create_roots"] = [root]
+    return store.edit(settings, "configured", **updates) if updates else settings
 
 
 def selected(runner, settings):
@@ -30,7 +78,7 @@ def selected(runner, settings):
     return workspace.checked(repo)
 
 
-def plan(repository, root, request, base):
+def plan(repository, root, request, base, *, allow_missing_root: bool = False):
     from . import registry_branch
 
     if not base:
@@ -45,7 +93,8 @@ def plan(repository, root, request, base):
         raise
     except (OSError, ValueError, RuntimeError, gitmirror.MirrorError) as exc:
         raise workspace.InvalidWorkspace("Cannot verify repository metadata") from exc
-    return workspace.Worktree.plan(repository, root, request.path, branch, base)
+    return workspace.Worktree.plan(repository, root, request.path, branch, base,
+                                   allow_missing_root=allow_missing_root)
 
 
 def project_folder(root, project):
@@ -85,13 +134,15 @@ def preview(runner, settings, snapshot):
         return {}
     try:
         project_folder(runner.root, runner.command.project)
-        settings, root = creation_root(settings, request)
         if request.type == "directory":
+            settings, root = creation_root(settings, request)
             path = spawn_directory.destination(Path(root), request)
             spawn_directory.check_free(snapshot, path)
             return {}
         repo = selected(runner, settings)
-        tree = plan(repo, Path(root), request, request.base or settings.base)
+        root, auto_root = worktree_root(settings, request, repo)
+        base = request.base or (settings.base if settings and settings.base else "") or default_base(repo)
+        tree = plan(repo, Path(root), request, base, allow_missing_root=auto_root)
         check_free(snapshot, tree)
         return facts(tree)
     except workspace.Occupied as error:
@@ -104,6 +155,7 @@ def preview(runner, settings, snapshot):
         return {"failure": c.LaunchFailure.INVALID_WORKSPACE, "reason": reason}
     except HTTPException as error:
         detail: Any = error.detail
-        if isinstance(detail, dict):
+        if isinstance(detail, dict) and "code" in detail:
             return {"error": detail["code"], "reason": detail["reason"]}
-        return {"failure": c.LaunchFailure.INVALID_WORKSPACE, "reason": str(error.detail)}
+        text = detail.get("reason", str(detail)) if isinstance(detail, dict) else str(detail)
+        return {"failure": c.LaunchFailure.INVALID_WORKSPACE, "reason": text}

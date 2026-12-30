@@ -20,10 +20,7 @@ function mount(rows: object[], allowed = ['ops_graph']) {
   vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body))
     calls.push(body)
-    const [change] = body.changes
-    const row = change.op === 'subscribe' ? { id: 'aos_2', reason: 'subscribed', after: { recipient: change.recipient, events: change.events, enabled: true } }
-      : { id: change.subscription_id, reason: 'unsubscribed', after: { ...subscription, enabled: false } }
-    return Response.json(body.preview ? { preview: true, changes: [{ type: 'Subscription', version: 1, ...row }] } : { version: 2 })
+    return Response.json({ version: 2 })
   })
   render(<QueryClientProvider client={new QueryClient()}><TeamGraph view={view} team={view.teams[0]!} open={() => {}} /></QueryClientProvider>)
   return calls
@@ -37,33 +34,35 @@ it('lists the live subscriptions of this team by name', () => {
   expect(screen.queryByRole('button', { name: /subscribe/i })).toBeNull()
 })
 
-it('subscribes a hub to the chosen events after a review', async () => {
+it('subscribes a hub to the chosen events directly in one step', async () => {
   const calls = mount([])
   section(0)
   click('Subscribe')
   expect(screen.getByText(/Past reviews are not reported/)).toBeVisible()
-  fireEvent.click(within(screen.getByRole('radiogroup', { name: 'Recipient' })).getByRole('radio', { name: 'Hub · ' + hub.name }))
-  expect(screen.getByRole('button', { name: 'Review changes' })).toBeDisabled()
-  fireEvent.click(screen.getByRole('switch', { name: 'Coordinator decision required' }))
-  fireEvent.click(screen.getByRole('switch', { name: 'Review completed' }))
-  const delivery = within(screen.getByRole('radiogroup', { name: 'Delivery' }))
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.click(dialog.getByRole('radio', { name: 'Hub · ' + hub.name }))
+  expect(dialog.getByRole('button', { name: 'Subscribe' })).toBeDisabled()
+  fireEvent.click(dialog.getByRole('switch', { name: 'Coordinator decision required' }))
+  fireEvent.click(dialog.getByRole('switch', { name: 'Review completed' }))
+  const delivery = within(dialog.getByRole('radiogroup', { name: 'Delivery' }))
   expect(delivery.getByRole('radio', { name: 'Without waking (Soft)' })).toBeChecked()
   expect(delivery.queryByRole('radio', { name: /Hard/ })).toBeNull()
   fireEvent.click(delivery.getByRole('radio', { name: 'Ordinary' }))
-  click('Review changes')
-  expect(await screen.findByText('Review completed, Coordinator decision required')).toBeVisible()
-  click('Save changes')
-  await waitFor(() => expect(calls).toHaveLength(2))
-  expect(calls[1]).toMatchObject({ team_id: team.id, expected_version: team.version,
+  fireEvent.click(dialog.getByRole('button', { name: 'Subscribe' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).not.toHaveProperty('preview')
+  expect(calls[0]).toMatchObject({ team_id: team.id, expected_version: team.version,
     changes: [{ op: 'subscribe', recipient: { kind: 'hub', id: hub.id }, events: ['completed', 'escalated'], delivery: 'normal' }] })
 })
 
-it('unsubscribes one recipient after a review', async () => {
+it('unsubscribes one recipient directly in one step', async () => {
   const calls = mount([subscription])
   section(1)
   click('Unsubscribe')
-  click('Review changes')
-  fireEvent.click(await screen.findByRole('button', { name: 'Save changes' }))
-  await waitFor(() => expect(calls).toHaveLength(2))
-  expect(calls[1]).toMatchObject({ changes: [{ op: 'unsubscribe', subscription_id: 'aos_1' }] })
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Unsubscribe' }))
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).not.toHaveProperty('preview')
+  expect(calls[0]).toMatchObject({ changes: [{ op: 'unsubscribe', subscription_id: 'aos_1' }] })
 })

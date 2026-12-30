@@ -20,7 +20,10 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-from capture import TurnCapture, _COMMAND_RE, _atomic_write_json, format_signals, msgs, record_failure, shared, spquotes, terminal_types
+from capture import (
+    TurnCapture, _COMMAND_RE, _atomic_write_json, _load_settings,
+    bind_first_turn_spawn, format_signals, msgs, record_failure, shared, spquotes, terminal_types,
+)
 
 
 def _unwrap_prompt(text: str) -> str:
@@ -157,9 +160,10 @@ def _prompt_hash(text: str) -> str:
 def _pre_turn_signals(
     cap: TurnCapture, prompt: str, root: Path, project: str, agent: str, *,
     unanswered: list[tuple[int, str]] | None = None, transcript_path: str = "",
-    is_helper: bool = False,
+    is_helper: bool = False, session_ref: str = "",
 ) -> dict:
     ident = None
+    team_enabled = bool(_load_settings(root).get("team_enabled"))
     with cap._meta_lock():
         meta = cap._load_meta()
         changed = False
@@ -264,6 +268,13 @@ def _pre_turn_signals(
                 if meta.get("capture") == "import" and not meta.get("live_from"):
                     meta["live_from"] = turn_number
                     changed = True
+                if turn_number == 1 and bind_first_turn_spawn(
+                    meta,
+                    operator_prompt,
+                    session_ref or str(meta.get("session_ref") or ""),
+                    team_enabled=team_enabled,
+                ):
+                    changed = True
             elif meta.pop("inflight_prompt", None) is not None:
                 changed = True
         if changed:
@@ -287,6 +298,18 @@ def _pre_turn_signals(
     restore_notice = ""
     if operator_prompt and not same_active_signal and cap._has_pending_restore_file():
         restore_notice = cap.run_pending_memory_restore(via="prompt", turn_number=turn_number)
+    team_answer = ""
+    team_command = ""
+    if operator_prompt and (any(c in shared.TEAM_COMMANDS for c in commands) or cap.has_pending_team_ask()):
+        settled = cap.settle_team_turn(
+            operator_prompt,
+            turn_number=turn_number,
+            session_ref=session_ref,
+            quote_spans=raw_quote_spans,
+        )
+        if settled.get("handled") and settled.get("answer"):
+            team_answer = str(settled["answer"])
+            team_command = str(settled.get("command") or "team")
     task_cmd = any(c == "task" or c.startswith("now") for c in commands)
     where_sig = cap._task_where(said) if task_cmd else None
     waiting = msgs.claim_for_hook(root, agent, folder=cap.folder) if operator_prompt else []
@@ -297,6 +320,8 @@ def _pre_turn_signals(
         "turn_number": turn_number,
         "identity": ident,
         "commands": commands,
+        "team_answer": team_answer or None,
+        "team_command": team_command or None,
         "task_where": where_sig,
         "messages": waiting,
         "memory_reminder": memory_rem or None,
@@ -421,7 +446,8 @@ def handle(
             prompt = _unwrap_prompt(str(raw_input or "")).encode("utf-8", "replace").decode("utf-8")
             signals = _pre_turn_signals(
                 cap, prompt, root, project, agent,
-                unanswered=unanswered, transcript_path=resolved_str, is_helper=is_helper,
+                unanswered=unanswered, transcript_path=resolved_str,
+                is_helper=is_helper, session_ref=conversation,
             )
             notice = format_signals(signals, "antigravity", cap=cap)
             if notice:

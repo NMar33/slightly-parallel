@@ -1,6 +1,5 @@
 """Read the published project Registry inside the caller's snapshot transaction."""
 from collections import defaultdict
-from functools import cache
 
 from fastapi import HTTPException
 
@@ -36,10 +35,6 @@ def options(store, item, places, uses, count, can_stop):
 def project_records(store, project, objects, actions):
     from .snapshot import wire
     from . import registry_branch, registry_scan
-
-    @cache
-    def visible(agent):
-        return access.visible_agent(store.view_store, agent, project)
 
     operator = store.actor == "operator"
     resources = {r.id: r for r in store.all(c.Resource) if r.project == project}
@@ -88,12 +83,12 @@ def project_records(store, project, objects, actions):
                 if resource and resource.kind == "worktree":
                     row["base_sha"] = registry.worktree_facts(resource, managed[key])["base_sha"]
                     break
-        row["writer_id"] = visible(place.writer_id)
+        row["writer_id"] = place.writer_id
         row["owned"] = [key for key in place.owned if key in resources]
         row["shared"] = [key for key in place.shared if key in resources]
     for use in uses:
         active[use.resource_id].append(use)
-        if not visible(use.agent_id) or (use.workspace_id and use.workspace_id not in places):
+        if use.workspace_id and use.workspace_id not in places:
             continue
         objects.append(wire(use))
         if operator or store.actor == use.agent_id:
@@ -111,10 +106,8 @@ def project_records(store, project, objects, actions):
         if item.kind == "worktree":
             row.update(registry.worktree_facts(item, managed[item.id]))
         row.pop("notification_key", None)
-        if item.owner and not visible(item.owner):
-            row["purpose"] = None
         count = counts.get(item.id, 0)
-        row.update(owner=visible(item.owner), creator=visible(item.creator),
+        row.update(owner=item.owner, creator=item.creator,
                    work_ids=[key for key in item.work_ids if key in work],
                    remaining_users=count, history=store.owner_history(item))
         objects.append(row)

@@ -51,45 +51,56 @@ it('shows all three actions, the server refusal and the next step on an empty pr
   }))
 })
 
-it.each([true, false])('keeps the five-hour grant separate from role assignment (grant %s)', async grant => {
-  const id = fixture.agents[0]!.agent_id
-  const view = projectView({ ...fixture, actions: { [id]: { allowed: ['ops_access'], blocked: {} } } })
-  const agent = view.agents[0]!
-  const commands = mount(<Access agent={agent} view={view} close={() => {}} />)
-  if (grant) {
-    fireEvent.click(screen.getByRole('checkbox'))
-    fireEvent.change(screen.getByLabelText(/Duration/), { target: { value: 'limited' } })
-    fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '5' } })
-  }
-  fireEvent.click(screen.getByRole('button', { name: grant ? 'Confirm role and permissions' : 'Save role' }))
-  await waitFor(() => expect(commands[0]).toMatchObject({
-    path: '/api/agentops/ops_access', body: { project: 'app', to: id, role_id: agent.role, expected_version: agent.roleVersion },
-  }))
-  if (grant) expect(commands[0]!.body.grant).toEqual({
-    scope: { projects: ['app'] }, actions: ['graph', 'spawn', 'manage', 'create_resource', 'connect'], duration_seconds: 18000,
+it('auto-creates a hub without asking for manual Hub name when adding an existing agent', async () => {
+  const view = projectView({ ...fixture, actions: { project } })
+  const commands = mount(<TeamActions team={view.teams[0]} view={view} pick={() => {}} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Add current agent' }))
+  expect(screen.queryByLabelText('Hub name')).toBeNull()
+  fireEvent.change(screen.getByLabelText('Agent'), { target: { value: fixture.agents[0]!.agent_id } })
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
+  await waitFor(() => expect(commands).toHaveLength(1))
+  expect(commands[0]).toMatchObject({
+    path: '/api/agentops/ops_graph',
+    body: { team_id: view.teams[0]!.id, changes: [
+      { op: 'hub', key: 'place', name: fixture.agents[0]!.name, purpose: 'coordinate' },
+      { op: 'join', hub_id: 'place', agent_id: fixture.agents[0]!.agent_id },
+    ] },
   })
-  else expect(commands[0]!.body).not.toHaveProperty('grant')
 })
 
-it('requires a start instruction and retries an unconfirmed launch with the same request ID', async () => {
+it('auto-enables coordinator grant when selecting Coordinator role by id and saves directly', async () => {
+  const id = fixture.agents[1]!.agent_id
+  const objects = fixture.objects.map(o => o.type === 'Role' && o.name === 'Coordinator' ? { ...o, id: 'coordinator' } : o)
+  const view = projectView({ ...fixture, objects, actions: { [id]: { allowed: ['ops_access'], blocked: {} } } })
+  const agent = view.agents[1]!
+  const commands = mount(<Access agent={agent} view={view} close={() => {}} />)
+  fireEvent.click(screen.getByRole('radio', { name: 'Coordinator' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm role and permissions' }))
+  await waitFor(() => expect(commands[0]).toMatchObject({
+    path: '/api/agentops/ops_access',
+    body: {
+      project: 'app', to: id, role_id: 'coordinator',
+      grant: { scope: { projects: ['app'] }, actions: ['graph', 'spawn', 'create_resource', 'transfer', 'catalog', 'delegate', 'hard'] },
+    },
+  }))
+  expect(commands[0]!.body).not.toHaveProperty('preview')
+})
+
+it('defaults launch Start to go and retries an unconfirmed launch with the same request ID', async () => {
   const view = projectView({ ...fixture, actions: { project: { allowed: ['spawn'], blocked: {} } } })
   const team = view.teams[0]!
   const commands = mount(<TeamActions team={team} view={view} pick={() => {}} />, fixture, [500])
   fireEvent.click(screen.getByRole('button', { name: 'Launch' }))
-  for (const [name, value] of [['Hub', team.hubs[0]!.id], ['Name', 'Sol'], ['Role', view.roles[0]!.id], ['CLI', 'codex']] as const) {
-    fireEvent.change(screen.getByLabelText(name), { target: { value } })
-  }
-  fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
-  expect(commands).toHaveLength(0)
-  expect(screen.getByRole('radio', { name: 'Start now' })).toHaveFocus()
-  fireEvent.click(screen.getByRole('radio', { name: 'Wait' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
+  const dialog = within(screen.getByRole('dialog'))
+  fireEvent.change(dialog.getByLabelText('Name'), { target: { value: 'Sol' } })
+  fireEvent.change(dialog.getByLabelText('Role'), { target: { value: view.roles[0]!.id } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Launch' }))
   await waitFor(() => expect(commands[0]).toMatchObject({
-    path: '/api/agentops/ops_spawn', body: { team_id: team.id, items: [{ name: 'Sol', mode: 'new', start: 'wait' }] },
+    path: '/api/agentops/ops_spawn', body: { team_id: team.id, items: [{ name: 'Sol', mode: 'new', start: 'go' }] },
   }))
-  expect(await screen.findByRole('alert')).toHaveTextContent('Unconfirmed')
-  fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
-  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  expect(await dialog.findByRole('alert')).toHaveTextContent('Unconfirmed')
+  fireEvent.click(dialog.getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(commands).toHaveLength(2))
   expect(commands[0]!.body.request_id).toEqual(expect.any(String))
   expect(commands).toEqual([commands[0], commands[0]])
 })

@@ -18,32 +18,10 @@ class Source:
     detail: str = ""
 
 
-def subordinate(store, command, aid, session):
-    team = command.team_id
-    caller = access.member(store.view_store, store.actor, command.project)
-    seats = [s for s in store.all(c.Participation) if not s.left_at]
-    hubs = {h.id: h.manager_id for h in store.all(c.Hub) if h.team_id == team}
-    leads = {s.hub_id for s in seats if s.agent_id == store.actor and s.hub_id in hubs
-             and caller and s.session_ref == caller["session_ref"]}
-    for seat in seats:
-        if seat.agent_id != aid or seat.session_ref != session:
-            continue
-        parent = hubs.get(seat.hub_id)
-        seen = set()
-        while parent and parent not in seen:
-            if parent in leads:
-                return True
-            seen.add(parent)
-            parent = hubs.get(parent)
-    return False
-
-
 def permitted(store, command, aid):
     meta = access.member(store.view_store, aid, command.project)
     if (not meta or meta.get("helper") or meta.get("project") != command.project
-            or meta.get("agent_id") != aid or not isinstance(meta.get("session_ref"), str)
-            or (store.actor not in ("operator", aid)
-                and not subordinate(store, command, aid, meta["session_ref"]))):
+            or meta.get("agent_id") != aid or not isinstance(meta.get("session_ref"), str)):
         refuse(c.ErrorCode.FORBIDDEN, "Context source unavailable")
     return meta
 

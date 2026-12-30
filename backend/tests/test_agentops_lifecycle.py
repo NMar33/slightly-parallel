@@ -373,7 +373,7 @@ def test_mcp_surrender(page, world, monkeypatch):  # noqa: F811
     from tests.test_codex_identity import _Api
 
     ids, seat = setup_team(world)
-    job = call(world, "ops_work", "create", action="create", goal="Atlas", participation_id=seat)
+    job = call(world, "ops_work", "create", action="create", goal="Atlas", participation_id=seat, start="wait")
     call(world, "ops_work", "accept", ATLAS, action="accept", assignment=job["assignment"], expected_version=1)
     with Store.open(world.data_root, "operator", world, write=True) as store:
         place = store.add(c.Workspace, "place", project="app", directory="Vega", writer_id=ATLAS, owned=["Sol"])

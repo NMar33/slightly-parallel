@@ -58,7 +58,9 @@ def edit(store, data):
     action = data.get("action")
     handler = HANDLERS.get(action) if isinstance(action, str) else None
     if not handler:
-        raise HTTPException(422, "Unknown resource action")
+        raise HTTPException(422, {"reason": "Unknown resource action",
+                                  "detail": f"Unknown resource action: {action}",
+                                  "fields": ["action"]})
     return handler(store, data)
 
 
