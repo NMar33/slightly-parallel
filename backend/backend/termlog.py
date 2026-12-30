@@ -34,6 +34,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import sys
@@ -73,6 +74,7 @@ MAX_EVENTS = 20_000
 #: A row is small: a minute of counters.
 MAX_ROW_BYTES = 64_000
 MAX_TEXT = 120
+MAX_MINUTE_S = 32_503_680_000
 #: Frame-time buckets, in ms: a frame falls in the first bucket whose edge is
 #: above it; the last bucket is "over 1000". The page uses the same edges.
 EDGES = (8, 12, 17, 20, 25, 34, 50, 75, 100, 150, 200, 300, 500, 1000)
@@ -276,30 +278,49 @@ def _clean(v: Any, depth: int = 0) -> Any:
 
 
 ROW_KEYS = ("t", "src", "page", "where", "frames", "longtasks", "terms", "scroll", "paste", "sock",
-            "errors", "fetch", "mem", "findings", "self", "keys", "inputs", "terminal")
+            "errors", "mem", "findings", "self", "keys", "inputs", "terminal")
+_FETCH_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+
+def _number(raw: Any) -> int | float | None:
+    got = _clean(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else None
+    return got if isinstance(got, (int, float)) else None
 
 
 def _numbers(raw: Any, keys: tuple[str, ...]) -> dict[str, Any]:
     """Of an object, the counters that have one of these names and are numbers."""
     if not isinstance(raw, dict):
         return {}
-    return {k: _clean(raw[k]) for k in keys if isinstance(raw.get(k), (int, float)) and not isinstance(raw[k], bool)}
+    return {k: v for k in keys if (v := _number(raw.get(k))) is not None}
 
 
-def _by_name(raw: Any, name_of: Callable[[str], str], counts: tuple[str, ...], limit: int) -> dict[str, dict[str, Any]]:
+def _by_name(raw: Any, name_of: Callable[[str], str], counts: tuple[str, ...] | None, limit: int) -> dict[str, Any]:
     """Counters by a name of a closed list. Two names that are one in the list are one here."""
     out: dict[str, dict[str, Any]] = {}
     for sent, value in list(raw.items())[:200] if isinstance(raw, dict) else ():
-        numbers = _numbers(value, counts)
+        numbers = ({"": v} if (v := _number(value)) is not None else {}) if counts is None else _numbers(value, counts)
         if not numbers:
             continue
-        name = name_of(sent[:MAX_TEXT])
+        name = name_of(str(sent)[:MAX_TEXT])
         if name not in out and len(out.keys() - {OTHER}) >= limit:
             name = OTHER
         into = out.setdefault(name, {})
         for k, v in numbers.items():
             into[k] = max(into.get(k, 0), v) if k in _HIGHEST else round(into.get(k, 0) + v, 1)
-    return out
+    return {k: v[""] for k, v in out.items()} if counts is None else out
+
+
+def _fetch_route(api_route: Callable[[str], str]) -> Callable[[str], str]:
+    def name_of(sent: str) -> str:
+        parts = sent.split(" ")
+        if len(parts) != 3:
+            return OTHER
+        method, address, status = parts
+        method_name = method.upper() if method.upper() in _FETCH_METHODS else OTHER
+        status_name = str(int(status)) if status.isascii() and status.isdigit() and int(status) < 600 else OTHER
+        return f"{method_name} {api_route(address)} {status_name}"
+
+    return name_of
 
 
 def _page_route(sent: str) -> str:
@@ -314,11 +335,12 @@ def _row(raw: Any, default_page: str = "", api_route: Callable[[str], str] = _no
     if not isinstance(raw, dict):
         raise ValueError("a row is an object")
     t = raw.get("t")
-    if not isinstance(t, (int, float)) or isinstance(t, bool):
+    if not isinstance(t, (int, float)) or isinstance(t, bool) or not math.isfinite(t) or not (0 <= t <= MAX_MINUTE_S):
         raise ValueError("a row needs its minute, t")
     row = {k: _clean(raw[k]) for k in ROW_KEYS if k in raw}
     for key, got in (("routes", _by_name(raw.get("routes"), _page_route, _PAGE_COUNTS, MAX_PAGE_ROUTES)),
-                     ("api", _by_name(raw.get("api"), api_route, _API_COUNTS, MAX_API_ROUTES))):
+                     ("api", _by_name(raw.get("api"), api_route, _API_COUNTS, MAX_API_ROUTES)),
+                     ("fetch", _by_name(raw.get("fetch"), _fetch_route(api_route), None, MAX_API_ROUTES))):
         if got:
             row[key] = got
     if "page" not in row and default_page:
@@ -333,7 +355,7 @@ def client_record(row: dict[str, Any]) -> dict[str, Any]:
     """An accepted row as the ultra-log keeps it: numbers under names of closed lists.
     Not the row's terminals, findings or failed addresses: those hold a project's code
     and an error's own words."""
-    out: dict[str, Any] = {"schema": CLIENT_SCHEMA, "t": row["t"]}
+    out: dict[str, Any] = {"schema": CLIENT_SCHEMA, "t": int(row["t"])}
     if row.get("where") in _WHERE:
         out["where"] = row["where"]
     frames = {}

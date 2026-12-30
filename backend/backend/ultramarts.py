@@ -59,6 +59,8 @@ SLOW_MS = 300
 EDGE_MIN_MS, CHAIN_DEPTH_MAX, ROOT_PASSES_AT_MOST = 20, 8, 0.2
 SCALE_MIN_POINTS, SCALE_MIN_SPAN, SCALE_LIMIT_MS = 8, 2, 1000
 BURST_MIN = 3
+CLIENT_STALL_MS, CLIENT_LONGTASK_MIN_MS = 200, 500
+SERVER_FAST_P95_MS, SERVER_FAST_MAX_MS = 500, 2000
 PAGE_BYTES = 4096
 S = 1_000_000                   # microseconds
 
@@ -84,6 +86,11 @@ CREATE OR REPLACE TEMP VIEW snapshots AS SELECT * FROM now_server_snapshots WHER
 CREATE OR REPLACE TEMP VIEW changes AS SELECT *, at_us//60000000 AS minute FROM now_fs_events WHERE at_us>=getvariable('from_us') AND at_us<getvariable('until_us');
 CREATE OR REPLACE TEMP VIEW logged AS SELECT minute FROM changes UNION SELECT at_us//60000000 FROM snapshots
   UNION SELECT ended_at_us//60000000 FROM works UNION SELECT ended_at_us//60000000 FROM own_children;
+CREATE OR REPLACE TEMP VIEW client_pages AS SELECT minute_us//60000000 AS minute, route, sum(coalesce(active_ms, 0)) AS active_ms,
+    CAST(sum(coalesce(frames_count, 0)) AS BIGINT) AS frames_count, CAST(sum(coalesce(frames_over_50_count, 0)) AS BIGINT) AS frames_over_50_count,
+    CAST(sum(coalesce(frames_over_200_count, 0)) AS BIGINT) AS frames_over_200_count, max(frame_max_ms) AS frame_max_ms,
+    CAST(sum(coalesce(longtasks_count, 0)) AS BIGINT) AS longtasks_count, sum(coalesce(longtask_ms, 0)) AS longtask_ms, max(longtask_max_ms) AS longtask_max_ms
+  FROM now_client_routes WHERE minute_us>=getvariable('from_us') AND minute_us<getvariable('until_us') GROUP BY 1, 2;
 -- Every life up to the end of the period, the running one too.
 CREATE OR REPLACE TEMP VIEW lives AS SELECT server_pid, started_at_us, least(coalesce(lead(started_at_us) OVER (ORDER BY started_at_us), getvariable('until_us')),
   getvariable('until_us')) AS ended_at_us, code_version, cpu_count FROM ({schema.starts_sql('now_server_starts')}) WHERE started_at_us<getvariable('until_us');
@@ -367,6 +374,35 @@ _STACKS = """WITH s AS (SELECT owner, stack_id, count(*) AS windows, sum(weight_
 SELECT owner AS owner_key, round(owner_ms/1000, 1) AS owner_s, round(ms/1000, 1) AS stack_s, windows, frames[-1] AS innermost, array_to_string(frames, ' > ') AS stack
 FROM ranked JOIN now_stack_texts USING (stack_id) WHERE place<=3 ORDER BY owner_ms DESC, owner, place LIMIT 30"""
 
+_M_US = 60 * S
+
+
+def _client_server(minutes_cte: str) -> str:
+    return f"""bounds AS (SELECT min(minute) AS first_m, max(minute) AS last_m FROM {minutes_cte}),
+  srv AS (SELECT minute, quantile_disc(ms, 0.95) AS p95_ms, max(ms) AS max_ms FROM (
+      SELECT unnest(range(greatest(began_us//{_M_US}, first_m), least(greatest(began_us, ended_at_us-1)//{_M_US}, last_m)+1)) AS minute, ms
+      FROM (SELECT ended_at_us, ms, greatest(0, ended_at_us-CAST(round(least(greatest(ms, 0), 3.25e13)*1000) AS BIGINT)) AS began_us FROM requests), bounds
+      WHERE first_m IS NOT NULL AND ended_at_us>=first_m*{_M_US} AND began_us<(last_m+1)*{_M_US})
+    WHERE minute IN (SELECT minute FROM {minutes_cte}) GROUP BY 1),
+  api AS (SELECT minute_us//{_M_US} AS minute, max(max_ms) AS max_ms, sum(coalesce(failed_count, 0)) AS failed_count
+    FROM now_client_api WHERE minute_us>=getvariable('from_us') AND minute_us<getvariable('until_us') GROUP BY 1)"""
+
+
+_CLIENT_STALLED = f"(coalesce(frames_over_200_count, 0)>=1 OR coalesce(longtask_max_ms, 0)>={CLIENT_STALL_MS} OR coalesce(longtask_ms, 0)>={CLIENT_LONGTASK_MIN_MS})"
+_CLIENT_STALL_MS_EXPR = (f"greatest(coalesce(longtask_ms, 0), coalesce(frames_over_200_count, 0)*{CLIENT_STALL_MS}, "
+                         f"CASE WHEN coalesce(frames_over_200_count, 0)>=1 THEN coalesce(frame_max_ms, 0) ELSE 0 END)")
+_SERVER_FAST = (f"coalesce(srv.max_ms<{SERVER_FAST_MAX_MS} AND srv.p95_ms<{SERVER_FAST_P95_MS} "
+                f"AND coalesce(api.failed_count, 0)=0 AND coalesce(api.max_ms, 0)<{SERVER_FAST_MAX_MS}, false)")
+_CLIENT_STALLS = f"""WITH {_client_server('client_pages')},
+  joined AS (SELECT p.*, {_SERVER_FAST} AS server_fast, {_CLIENT_STALLED} AS stalled, {_CLIENT_STALL_MS_EXPR} AS stall_ms
+    FROM client_pages p LEFT JOIN srv USING (minute) LEFT JOIN api USING (minute))
+SELECT route, count(*) AS active_minutes, count(*) FILTER (stalled) AS stall_minutes, count(*) FILTER (stalled AND server_fast) AS fast_server_stall_minutes,
+  CAST(sum(frames_over_200_count) FILTER (stalled AND server_fast) AS BIGINT) AS frames_over_200,
+  round(max(frame_max_ms) FILTER (stalled AND server_fast), 1) AS worst_frame_ms, round(max(longtask_max_ms) FILTER (stalled AND server_fast), 1) AS worst_longtask_ms,
+  round(coalesce(sum(longtask_ms) FILTER (stalled AND server_fast), 0)/1000, 1) AS fast_server_longtask_s,
+  round(coalesce(sum(stall_ms) FILTER (stalled AND server_fast), 0)/1000, 1) AS fast_server_stall_s
+FROM joined GROUP BY route HAVING count(*) FILTER (stalled)>0 ORDER BY fast_server_stall_s DESC, stall_minutes DESC, route"""
+
 MARTS = GUARDS + (
     Mart("age_guard_hindsight", "minutes with a request open for as long, found from its length once it had ended: for records without open works", _AGE_HINDSIGHT),
     Mart("decomposition", f"works of {SLOW_MS} ms or more by owner: the share of each measured part and of the works inside it; unnamed is the rest, the interpreter's lock and uncounted reads", _DECOMPOSITION),
@@ -384,6 +420,8 @@ MARTS = GUARDS + (
     Mart("census_fires", f"the first minute of a life when memory grows {CENSUS_MB_PER_H} MB an hour over {CENSUS_WINDOW_MINUTES} minutes, or reaches {CENSUS_CEILING_MB} MB", _CENSUS),
     Mart("screen_wait", "seconds a screen route was open, and open alone: that much waiting goes if it takes no time", _SCREEN_WAIT),
     Mart("stacks", "the heaviest stacks of the owners with the most sampled time", _STACKS),
+    Mart("client_stalls", f"pages whose frames or long tasks reached {CLIENT_STALL_MS} ms (or {CLIENT_LONGTASK_MIN_MS} ms of long tasks in a minute) while the server answered quickly",
+         _CLIENT_STALLS),
 )
 
 # ---------------------------------------------------------------- the issue
@@ -460,6 +498,14 @@ FROM bursts JOIN requests USING (work_id) WHERE owner_key IN {quoted(SCREEN_ROUT
 SELECT 'the writer of the catalogue' AS candidate, 'open' AS state, NULL::BIGINT AS since_us, n/days AS number, 0 AS critical_h, days FROM v, d WHERE n>0"""),
     Part("rebuilds in 24 h of log", "the old records have no edge from a request to the rebuild it waited for", f"""WITH {_LOGGED_ONCE} SELECT 'rebuilds of the views' AS candidate, 'open' AS state, NULL::BIGINT AS since_us,
   count(*)/{_DAYS} AS number, NULL::DOUBLE AS critical_h, {_DAYS} AS days FROM works WHERE owner_key='rebuild:views' HAVING count(*)>0"""),
+    Part("s of page stall", f"a page stalled ({CLIENT_STALL_MS} ms frame or long task, or {CLIENT_LONGTASK_MIN_MS} ms of long tasks in a minute) while the server's p95 stayed under {SERVER_FAST_P95_MS} ms and no call reached {SERVER_FAST_MAX_MS} ms or failed",
+         f"""WITH {_LOGGED_ONCE},
+  c AS (SELECT min(minute_us) AS since FROM now_client_minutes WHERE minute_us>=getvariable('from_us') AND minute_us<getvariable('until_us')),
+  d AS (SELECT count(*)/1440 AS days FROM logged, c WHERE c.since IS NOT NULL AND minute*60000000+60000000>c.since),
+  stalled AS (SELECT minute, route, {_CLIENT_STALL_MS_EXPR} AS stall_ms FROM client_pages WHERE {_CLIENT_STALLED}),
+  {_client_server('stalled')}
+SELECT 'page ' || route AS candidate, 'open' AS state, NULL::BIGINT AS since_us, sum(stall_ms)/1000 AS number, sum(stall_ms)/3.6e6 AS critical_h, any_value(d.days) AS days
+FROM stalled LEFT JOIN srv USING (minute) LEFT JOIN api USING (minute), d WHERE {_SERVER_FAST} AND d.days>0 GROUP BY route HAVING sum(stall_ms)>0"""),
 )
 
 # ---------------------------------------------------------------- asking

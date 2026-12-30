@@ -411,6 +411,8 @@ def test_a_work_has_the_version_of_its_own_life_while_that_is_still_open(tmp_pat
 
 def test_records_of_the_later_waves_have_their_tables(tmp_path):
     root, path = tmp_path / "ultralog", tmp_path / "index/index.duckdb"
+    hist = [0] * 15
+    hist[2], hist[11] = 40, 2
     write(root, 1, 11, [
         {"kind": "open_works", "ts": START, "works": [{"work": A, "owner": "m:f", "age_ms": 70000, "waiting_kind": "lock", "waiting_on_work": B}], "works_cut_count": 0},
         {"kind": "ws", "ts": START, "work": A, "phase": "first_frame", "route": "/ws/terminal/{sid}", "first_frame_ms": 80},
@@ -418,19 +420,64 @@ def test_records_of_the_later_waves_have_their_tables(tmp_path):
          "threads": [{"name": "sysmon", "thread_kind": "own", "cpu_ms": 4, "in_work_cpu_ms": 1}]},
         {"kind": "cpu", "ts": START, "span_s": 10, "samples_count": 5, "mode": "cpu", "lag_ms": {"p50": 1, "p95": 2, "max": 3}, "frames": {"1": "a:b", "2": "c:d"},
          "stacks": [{"work": A, "owner": "m:f", "frames": ["1", "2"], "weight_ms": 9}]},
+        {"kind": "client", "schema": 1, "ts": START + 4, "t": int(START // 60 * 60), "where": "window",
+         "routes": {"/kanban": {"active_ms": 5000, "frames": 300, "frames_over_50": 4, "frames_over_200": 2, "frame_max_ms": 340,
+                                "longtasks": 3, "longtask_ms": 620, "longtask_max_ms": 280}},
+         "api": {"/api/tasks/{task_id}": {"n": 3, "ms": 90, "max": 60, "failed": 1}},
+         "longtasks": {"n": 3, "max": 280, "ms": 620}, "frames": {"scroll": {"h": hist, "max": 240}},
+         "errors": {"js": 0, "fetch": 1}, "mem": {"heap": 1000, "heap_limit": 9000, "app_kb": 70}, "self": {"ms": 1.5, "events": 0}},
         {"kind": "reread", "ts": START, "span_s": 10, "rows": [{"work_owner": "m:f", "file": "chat.md", "opens_count": 3, "unchanged_opens_count": 2, "files_count": 1, "unchanged_bytes": 10}]},
         {"kind": "subprocess", "ts": START, "work": A, "executable": "git", "operation": "status", "phase": "exit", "ms": 5, "exit_code": 0, "cpu_user_ms": 2, "io_missed": True},
     ])
+    write(root, 2, 11, [
+        {"kind": "client", "schema": 1, "ts": START + 65, "t": int(START // 60 * 60) + 60, "where": "browser",
+         "routes": {"/term": {"active_ms": 1200, "frames": 80, "frame_max_ms": 30}}},
+    ], sealed=False)
     ultraindex.update(root, path)
+    assert schema.VERSION == 6
     a, b = int(A[:16], 16), int(B[:16], 16)
+    minute_us = int(START // 60 * 60) * 1_000_000
     assert rows(path, "SELECT work_id, age_ms, waiting_kind, waiting_on_work_id, cpu_ms FROM open_works") == [(a, 70000, "lock", b, None)]
     assert rows(path, "SELECT work_id, phase, first_frame_ms, ms FROM ws_events") == [(a, "first_frame", 80.0, None)]
     assert rows(path, "SELECT code_version, span_ms, chats_count, gc_collections_count, threads_count FROM server_snapshots") == [("v7", 60000.0, 7, [3, 2, 1], None)]
     assert rows(path, "SELECT record_kind, name, cpu_ms, in_work_cpu_ms FROM thread_cpu") == [("snapshot", "sysmon", 4.0, 1.0)]
     assert rows(path, "SELECT s.work_id, t.frames, s.weight_ms FROM cpu_stacks s JOIN stack_texts t USING (stack_id)") == [(a, ["a:b", "c:d"], 9.0)]
     assert rows(path, "SELECT lag_p95_ms FROM cpu_windows") == [(2.0,)]
+    assert rows(path, "SELECT minute_us, surface, longtasks_count, longtask_ms, longtask_max_ms, fetch_errors_count, xterm_errors_count, app_bytes, self_ms FROM client_minutes") == [
+        (minute_us, "window", 3, 620.0, 280.0, 1, None, 70 * 1024, 1.5)]
+    assert rows(path, "SELECT route, frames_count, frames_over_200_count, frame_max_ms, longtasks_count, longtask_ms, longtask_max_ms FROM client_routes") == [
+        ("/kanban", 300, 2, 340.0, 3, 620.0, 280.0)]
+    assert rows(path, "SELECT route, calls_count, ms, max_ms, failed_count FROM client_api") == [("/api/tasks/{task_id}", 3, 90.0, 60.0, 1)]
+    assert rows(path, "SELECT doing, frames_hist, frame_max_ms FROM client_frames") == [("scroll", hist, 240.0)]
+    with ultraindex.fresh(root, path) as db:
+        assert db.execute("SELECT route FROM now_client_routes ORDER BY minute_us").fetchall() == [("/kanban",), ("/term",)]
     assert rows(path, "SELECT file, unchanged_opens_count FROM file_rereads") == [("chat.md", 2)]
     assert rows(path, "SELECT work_id, operation, exit_code, cpu_user_ms, cpu_system_ms, is_io_missed FROM child_runs") == [(a, "status", 0, 2.0, None, True)]
+
+
+def test_out_of_range_client_numbers_in_a_raw_segment_do_not_stall_the_index(tmp_path):
+    root, path = tmp_path / "ultralog", tmp_path / "index/index.duckdb"
+    good_min = int(START // 60 * 60)
+    hist = [0] * 15
+    write(root, 1, 11, [
+        {"kind": "client", "schema": 1, "ts": START + 1, "t": 10**13, "where": "window",
+         "routes": {"/kanban": {"active_ms": 1000, "frames": 60}}, "api": {"/api/x": {"n": 1, "ms": 10}},
+         "frames": {"scroll": {"h": hist, "max": 20}}},
+        {"kind": "client", "schema": 1, "ts": START + 2, "t": -60, "where": "window",
+         "routes": {"/notes": {"active_ms": 1000, "frames": 60}}, "api": {"/api/x": {"n": 1, "ms": 10}},
+         "frames": {"scroll": {"h": hist, "max": 20}}},
+        {"kind": "client", "schema": 1, "ts": START + 3, "t": good_min, "where": "window",
+         "mem": {"heap": 2048, "app_kb": 10**17}, "routes": {"/term": {"active_ms": 5000, "frames": 300}}},
+        {"kind": "client", "schema": 1, "ts": START + 64, "t": good_min + 60, "where": "browser",
+         "mem": {"heap": 4096, "app_kb": 80}, "routes": {"/agent": {"active_ms": 2000, "frames": 120}}},
+    ])
+    done = ultraindex.update(root, path)
+    assert len(done.added) == 1
+    assert rows(path, "SELECT minute_us, heap_bytes, app_bytes FROM client_minutes ORDER BY minute_us") == [
+        (good_min * 1_000_000, 2048, None), ((good_min + 60) * 1_000_000, 4096, 80 * 1024)]
+    assert rows(path, "SELECT route FROM client_routes ORDER BY minute_us") == [("/term",), ("/agent",)]
+    assert rows(path, "SELECT count(*) FROM client_api") == [(0,)]
+    assert rows(path, "SELECT count(*) FROM client_frames") == [(0,)]
 
 
 def test_todays_records_fill_the_tables(tmp_path):
