@@ -316,9 +316,9 @@ def test_compute_units_skips_non_claude_tools_and_old_mtime_and_matches_full_par
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
         uf = ch / usagelib.USAGE_FILE
         uf.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
-        if age_days is not None:
-            old_ts = (ref - timedelta(days=age_days)).timestamp()
-            os.utime(uf, (old_ts, old_ts))
+        # Stamp mtime against ref (time-machine moves the process clock, not kernel st_mtime).
+        ts = (ref - timedelta(days=age_days or 0)).timestamp()
+        os.utime(uf, (ts, ts))
         return uf
 
     # Recent claude-code chat ($4) + legacy empty-tool chat ($4) -> $8 total in window.
