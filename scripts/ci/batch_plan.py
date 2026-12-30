@@ -20,6 +20,11 @@ Systems: ubuntu, windows, macos (also linux, mac and the -latest names),
 as a JSON list or separated by white space or commas.
 
     BATCH_TESTS='backend/tests/test_a.py::test_b' BATCH_SYSTEMS='ubuntu macos' python3 scripts/ci/batch_plan.py
+
+Quick jobs use `--pytest-only INPUT` to read one dispatch input from
+GITHUB_EVENT_PATH, using QUICK_TESTS if that input is absent. The output
+is a pytest argument file, one test per line. Local runs can read
+QUICK_TESTS directly with `--pytest-only`.
 """
 
 from __future__ import annotations
@@ -46,13 +51,16 @@ RUNNERS = (
     ("node", re.compile(r"desktop/(?!e2e/|node_modules/).+\.test\.[cm]?js"), "desktop", False),
 )
 LINE = re.compile(r"(.+):(\d+)")
+CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
 class PlanError(ValueError):
     """The inputs name something this workflow cannot run."""
 
 
-def items(text: str, *, commas: bool = False) -> list[str]:
+def items(text: str, *, commas: bool = False, strict: bool = False) -> list[str]:
+    if strict and CONTROL_CHAR.search(text):
+        raise PlanError("a control character in the test selection")
     text = text.strip()
     if text.startswith("["):
         try:
@@ -61,6 +69,8 @@ def items(text: str, *, commas: bool = False) -> list[str]:
             raise PlanError(f"not a JSON list: {exc}") from None
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise PlanError("a JSON list of strings is expected")
+        if strict and any(not item.strip() or CONTROL_CHAR.search(item) for item in value):
+            raise PlanError("an empty test or a control character in the JSON list")
         found = [item.strip() for item in value]
     else:
         found = (text.replace(",", " ") if commas else text).split()
@@ -114,8 +124,53 @@ def plan(tests: list[str], systems: list[str], root: Path) -> dict[str, list[dic
                         for kind in KINDS if kind in by_kind for system in chosen]}
 
 
-def main() -> None:
+def quick_pytest_args(text: str, root: Path) -> list[str]:
+    tests = items(text, strict=True)
+    if not tests:
+        raise PlanError("no tests given")
+    test_dir = root.resolve() / "backend" / "tests"
+    selected = []
+    for item in tests:
+        path, separator, node = item.partition("::")
+        if "\\" in item or (separator and not node):
+            raise PlanError(f"{item}: expected a backend test file with an optional pytest node ID")
+        kind, arg = argument(item, root)
+        if (kind != "pytest" or not arg.startswith("tests/")
+                or not (root / path).resolve().is_relative_to(test_dir)):
+            raise PlanError(f"{item}: expected a file in backend/tests")
+        selected.append(arg)
+    return selected
+
+
+def quick_input(field: str) -> str:
+    # The event file avoids putting a potentially large input into a Windows
+    # environment variable or passing it as a process argument.
+    event_path = os.environ.get("GITHUB_EVENT_PATH")
+    if event_path:
+        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        inputs = event.get("inputs") if isinstance(event, dict) else None
+        if isinstance(inputs, dict) and field in inputs:
+            value = inputs[field]
+            if not isinstance(value, str):
+                raise PlanError(f"{field}: expected a dispatch input string")
+            return value
+    return os.environ.get("QUICK_TESTS", "")
+
+
+def main(argv: list[str] | None = None) -> None:
     root = Path(__file__).resolve().parents[2]
+    if argv and argv[0] == "--pytest-only":
+        if len(argv) > 2:
+            sys.exit("usage: batch_plan.py --pytest-only [INPUT]")
+        try:
+            text = quick_input(argv[1]) if len(argv) == 2 else os.environ.get("QUICK_TESTS", "")
+            selected = quick_pytest_args(text, root)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"Quick plan: {exc}")
+        print("\n".join(selected))
+        return
+    if argv:
+        sys.exit("usage: batch_plan.py [--pytest-only [INPUT]]")
     try:
         matrix = plan(items(os.environ.get("BATCH_TESTS", "")),
                       items(os.environ.get("BATCH_SYSTEMS", ""), commas=True), root)
@@ -135,4 +190,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

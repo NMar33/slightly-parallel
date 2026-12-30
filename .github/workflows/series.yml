@@ -47,7 +47,7 @@ permissions:
 
 # GitHub has no master: a schedule runs on the default branch (main, the
 # release export). The nightly run tests master's newest work instead: the
-# train candidate (ci-candidate-* or ci-try) whose head is the newest
+# train candidate (ci-candidate-*, ci-try or ci-pre-release) whose head is the newest
 # «Train …» commit; main when there is none. A run by hand tests its branch.
 env:
   SERIES_PICK_TREE: |
@@ -59,10 +59,10 @@ env:
         repo, newest = os.environ["REPO"], None
         for branch in api(f"repos/{repo}/branches?per_page=100"):
             name = branch["name"]
-            if not (name.startswith("ci-candidate-") or name == "ci-try"):
+            if not (name.startswith("ci-candidate-") or name in {"ci-try", "ci-pre-release"}):
                 continue
             commit = api(f"repos/{repo}/commits/{branch['commit']['sha']}")["commit"]
-            if commit["message"].startswith("Train ") and (newest is None or commit["committer"]["date"] > newest[0]):
+            if commit["message"].startswith(("Train ", "test hub ladder:")) and (newest is None or commit["committer"]["date"] > newest[0]):
                 newest = (commit["committer"]["date"], name)
         ref = newest[1] if newest else "main"
     print(f"the series tests branch {ref}")

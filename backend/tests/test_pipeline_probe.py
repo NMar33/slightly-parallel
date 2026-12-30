@@ -397,7 +397,7 @@ def test_called_only_workflows_are_called_and_never_dispatched():
     assert series["uses"] == "./.github/workflows/series.yml"
     assert "inputs.expect_failure" in series["if"] and "inputs.probe_id == 'series'" in series["if"]
     assert series["with"]["expect_failure"] == "${{ inputs.expect_failure == true }}"
-    others = [job for job_id, job in weekly["jobs"].items() if job_id not in {"series", "batch", "coverage"}]
+    others = [job for job_id, job in weekly["jobs"].items() if job_id not in {"series", "batch", "coverage", "quick"}]
     assert others and all("inputs.probe_id != 'series'" in job["if"] for job in others)
     callers = {job["uses"].removeprefix("./.github/workflows/") for job in weekly["jobs"].values() if "uses" in job}
     assert callers == pp.CALLED_ONLY
@@ -405,6 +405,88 @@ def test_called_only_workflows_are_called_and_never_dispatched():
         if "uses" in job:
             assert "inputs.expect_failure" in job["if"]
             assert job["with"]["expect_failure"] == "${{ inputs.expect_failure == true }}"
+
+
+def test_quick_dispatch_reaches_all_fast_jobs_and_keeps_their_reports():
+    import yaml
+
+    root = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+    weekly = yaml.load((root / "weekly.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    quick = yaml.load((root / "quick.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    fields = ("macos_tests", "windows_tests", "compat_tests")
+    inputs = weekly["on"]["workflow_dispatch"]["inputs"]
+    assert all(inputs[key]["type"] == "string" and inputs[key]["default"] == "" for key in ("quick_label", *fields))
+    assert "format('Quick {0}', inputs.quick_label)" in weekly["run-name"]
+    assert all("!inputs.quick_label && !inputs.coverage_map" in weekly["jobs"][key]["if"]
+               for key in ("heavy", "properties", "codex-latest", "claude-latest"))
+    caller = weekly["jobs"]["quick"]
+    assert caller["if"] == "${{ inputs.quick_label != '' || inputs.expect_failure }}"
+    assert caller["uses"] == "./.github/workflows/quick.yml"
+    assert caller["with"] == {**{field: f"${{{{ inputs.{field} }}}}" for field in fields},
+                               "expect_failure": "${{ inputs.expect_failure == true }}"}
+
+    jobs = quick["jobs"]
+    assert {name: job["runs-on"] for name, job in jobs.items()} == {
+        "macos-fast": "macos-latest", "windows-fast": "windows-latest", "linux-compat-fast": "ubuntu-latest",
+        "frontend-fast": "ubuntu-latest", "playwright-fast": "ubuntu-latest", "window-plain-fast": "ubuntu-latest",
+    }
+    assert jobs["linux-compat-fast"]["strategy"] == {
+        "fail-fast": "false", "matrix": {"python": ["3.11", "3.14"]},
+    }
+    assert pp.WORKFLOWS["weekly.yml"] == (13, 7, 7)
+    assert quick["permissions"] == {"contents": "read"}
+    families = {
+        "macos-fast": "backend-junit-macos-latest-py3.12",
+        "windows-fast": "backend-junit-windows-latest-py3.12",
+        "linux-compat-fast": "backend-junit-ubuntu-latest-py${{ matrix.python }}",
+        "frontend-fast": "junit-vitest-node22",
+        "playwright-fast": "junit-e2e-linux",
+        "window-plain-fast": "junit-terminal-window-ubuntu-latest-plain",
+    }
+    attempt = "-attempt-${{ github.run_attempt }}"
+    for name, job in jobs.items():
+        assert "needs" not in job and int(job["timeout-minutes"]) > 0
+        upload = next(step for step in job["steps"] if step.get("name") == "Upload JUnit reports")
+        assert upload["uses"] == "actions/upload-artifact@v7"
+        assert upload["with"]["name"] == families[name] + attempt
+        assert upload["if"] == "${{ !cancelled() && !inputs.expect_failure }}"
+        assert upload["with"]["retention-days"] == "90"
+        assert upload["with"]["if-no-files-found"] == "ignore"
+
+    for name, field in zip(("macos-fast", "windows-fast", "linux-compat-fast"), fields, strict=True):
+        assert jobs[name]["if"] == f"${{{{ inputs.expect_failure || inputs.{field} != 'none' }}}}"
+        steps = jobs[name]["steps"]
+        setup = next(index for index, step in enumerate(steps) if step.get("uses") == "actions/setup-python@v7")
+        validate = steps[setup + 1]
+        assert validate["run"] == f"python scripts/ci/batch_plan.py --pytest-only {field} > backend/quick-tests.txt"
+        fallback = validate["env"]["QUICK_TESTS"]
+        assert "github.event_name != 'workflow_dispatch'" in fallback and f"inputs.{field}" in fallback
+        index = next(i for i, step in enumerate(steps) if step.get("id") == "tests")
+        first, rerun, report = steps[index:index + 3]
+        assert first["run"] == "python -m pytest -vv -rs -n 4 --durations=25 --junitxml=pytest.xml @quick-tests.txt"
+        assert "PYTHONUTF8" not in first.get("env", {})
+        assert rerun.get("env", {}) == first.get("env", {})
+        assert rerun["id"] == "rerun" and rerun["timeout-minutes"] == "8"
+        assert rerun["if"] == "${{ failure() && !inputs.expect_failure && steps.tests.outcome == 'failure' }}"
+        assert rerun["run"] == "python ../scripts/ci/rerun_failed.py pytest.xml pytest-rerun.xml"
+        assert report["uses"] == "actions/upload-artifact@v7"
+        assert report["with"]["name"] == families[name].replace("backend-junit", "backend-rerun") + attempt
+        assert report["with"]["path"] == "backend/pytest-rerun.xml"
+        assert report["if"] == "${{ !cancelled() && !inputs.expect_failure && steps.rerun.outcome != 'skipped' }}"
+
+    budgets = next(step for step in jobs["frontend-fast"]["steps"] if step.get("name") == "Refactoring budgets")
+    assert budgets["run"].splitlines() == [
+        "git fetch --no-tags --depth=1 origin refs/heads/main",
+        "python3 scripts/ci/refactoring_budget.py --base FETCH_HEAD",
+    ]
+    for name, directory in (
+        ("playwright-fast", "frontend/test-results"),
+        ("window-plain-fast", "desktop/e2e/test-results"),
+    ):
+        traces = jobs[name]["steps"][-1]
+        assert traces["if"] == "${{ !inputs.expect_failure && failure() }}"
+        assert traces["uses"] == "actions/upload-artifact@v7"
+        assert directory in traces["with"]["path"].splitlines()
 
 
 @pytest.mark.parametrize("workflow,job_id", [("ci.yml", "codex"), ("weekly.yml", "codex-latest")])

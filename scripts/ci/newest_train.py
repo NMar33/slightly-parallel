@@ -1,8 +1,8 @@
 """Which branch a scheduled Weekly job tests: the newest train, else main.
 
 GitHub runs a schedule on the default branch, main, the release export. The
-newest work is on a train candidate (ci-candidate-* or ci-try) whose head is
-the newest «Train …» commit; main when there is none. A run started by hand
+newest work is on a candidate (ci-candidate-*, ci-try, or ci-pre-release)
+whose head is the newest train or ladder commit; main when there is none. A run started by hand
 tests its own commit (OWN, the run's SHA). The same rule as series.yml's
 SERIES_PICK_TREE (that one runs before any checkout, so it stays inline).
 
@@ -20,7 +20,7 @@ from collections.abc import Callable
 
 
 def is_candidate(name: str) -> bool:
-    return name.startswith("ci-candidate-") or name == "ci-try"
+    return name.startswith("ci-candidate-") or name in {"ci-try", "ci-pre-release"}
 
 
 def pick(event: str, own: str, branches: list[dict], commit: Callable[[str], dict]) -> str:
@@ -33,7 +33,7 @@ def pick(event: str, own: str, branches: list[dict], commit: Callable[[str], dic
             continue
         head = commit(branch["commit"]["sha"])
         date = head["committer"]["date"]
-        if head["message"].startswith("Train ") and (newest is None or date > newest[0]):
+        if head["message"].startswith(("Train ", "test hub ladder:")) and (newest is None or date > newest[0]):
             newest = (date, branch["name"])
     return newest[1] if newest else "main"
 

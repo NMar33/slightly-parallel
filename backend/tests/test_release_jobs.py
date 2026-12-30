@@ -216,19 +216,19 @@ def test_a_monday_weekly_run_passes_whatever_the_coverage_map_did(conclusion):
     assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha) == ""
 
 
-def test_a_release_weekly_run_passes_with_batch_and_the_coverage_map_skipped():
-    """A plain dispatch on the release branch: nothing asks for Batch or the map."""
+def test_a_release_weekly_run_passes_with_optional_jobs_skipped():
     module = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "ci" / "release_jobs.py"))
     sha = "b" * 40
-    jobs = _weekly(module, sha, series=[_skipped(name, sha) for name in ("Store series", "Batch", COVERAGE_MAP)])
+    jobs = _weekly(module, sha, series=[_skipped(name, sha) for name in ("Store series", "Batch", "Quick", COVERAGE_MAP)])
     assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha) == ""
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "success"])
-def test_batch_is_excused_only_when_skipped(conclusion):
+@pytest.mark.parametrize("name", ["Batch", "Quick"])
+def test_optional_called_jobs_are_excused_only_when_skipped(conclusion, name):
     module = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "ci" / "release_jobs.py"))
     sha = "b" * 40
-    jobs = _weekly(module, sha, series=[_skipped("Store series", sha), _ran("Batch", sha, conclusion)])
+    jobs = _weekly(module, sha, series=[_skipped("Store series", sha), _ran(name, sha, conclusion)])
     assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha)
 
 
@@ -250,6 +250,6 @@ def test_the_excused_names_are_weekly_job_names():
     weekly = yaml.load((root / ".github/workflows/weekly.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     names = {job.get("name") for job in weekly["jobs"].values()}
     excused = {*module["OPTIONAL_CALLED"]["weekly.yml"], *module["OPTIONAL_ANY"]["weekly.yml"]}
-    assert excused == {"Store series", "Batch", COVERAGE_MAP} and excused <= names
-    callers = {weekly["jobs"][job_id]["name"] for job_id in ("series", "batch")}
+    assert excused == {"Store series", "Batch", "Quick", COVERAGE_MAP} and excused <= names
+    callers = {weekly["jobs"][job_id]["name"] for job_id in ("series", "batch", "quick")}
     assert set(module["OPTIONAL_CALLED"]["weekly.yml"]) == callers

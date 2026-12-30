@@ -22,8 +22,9 @@ WORKFLOWS = {
     "terminal.yml": (3, 1, 1),
     # The four weekly jobs, «Store series» (series.yml, called): 1 Linux, 1 macOS,
     # 1 Windows, «Batch» (batch.yml, called): the plan and a row per system, and
-    # «Coverage map»: 1 Linux.
-    "weekly.yml": (8, 6, 6),
+    # «Coverage map»: 1 Linux, and «Quick»: 5 Linux (two Python versions),
+    # 1 macOS and 1 Windows.
+    "weekly.yml": (13, 7, 7),
     "agents.yml": (7, 3, 3),
     "machine.yml": (4, 1, 1),
     "user-profiles.yml": (1, 1, 2),
@@ -32,7 +33,7 @@ WORKFLOWS = {
 }
 # Workflows only other workflows call (on: workflow_call): the probe reaches
 # their jobs through the caller, never dispatches them.
-CALLED_ONLY = {"series.yml", "batch.yml"}
+CALLED_ONLY = {"series.yml", "batch.yml", "quick.yml"}
 MACOS_MATRIX_JOBS = {
     "ci.yml": {
         "backend-macos": "Backend (",

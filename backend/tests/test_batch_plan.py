@@ -69,6 +69,55 @@ def test_inputs_are_a_json_list_or_words():
             bp.items(bad)
 
 
+@pytest.mark.parametrize("value", [
+    "", " ", "[]", "[broken", "[1]", '[""]',
+    '["backend/tests/test_alpha.py", ""]',
+    '["backend/tests/test_alpha.py::a\\nb"]',
+    '["backend/tests/test_alpha.py::a\\u2028--rootdir=/"]',
+    "backend/tests/test_alpha.py\nbackend/tests/test_alpha.py",
+    "--rootdir=/", "backend/tests/../tests/test_alpha.py",
+    r"backend\tests\test_alpha.py", "backend/tests/test_alpha.py::",
+    "scripts/tests/test_beta.py", "frontend/src/lib/gamma.test.ts",
+    "backend/tests/test_alpha.py backend/tests/test_missing.py",
+])
+def test_quick_pytest_rejects_the_entire_selection_when_any_entry_is_invalid(root, value):
+    with pytest.raises(bp.PlanError):
+        bp.quick_pytest_args(value, root)
+
+
+def test_quick_pytest_keeps_the_full_event_input(root, monkeypatch, capsys):
+    first = "backend/tests/test_alpha.py::t[a b]"
+    last = "backend/tests/test_alpha.py::last"
+    selection = [first] * 1200 + [last]
+    event = root / "event.json"
+    event.write_text(json.dumps({"inputs": {"macos_tests": json.dumps(selection)}}), encoding="utf-8")
+    assert event.stat().st_size > 32767
+    monkeypatch.setattr(bp, "__file__", str(root / "scripts/ci/batch_plan.py"))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    bp.main(["--pytest-only", "macos_tests"])
+    assert capsys.readouterr().out.splitlines() == [test.removeprefix("backend/") for test in selection]
+    assert bp.quick_pytest_args(f"{last} backend/tests/test_alpha.py", root) == [
+        "tests/test_alpha.py::last", "tests/test_alpha.py",
+    ]
+
+
+def test_quick_uses_call_inputs_only_when_the_dispatch_list_is_absent(root, monkeypatch, capsys):
+    event = root / "event.json"
+    monkeypatch.setattr(bp, "__file__", str(root / "scripts/ci/batch_plan.py"))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("QUICK_TESTS", "backend/tests/test_alpha.py::fallback")
+    event.write_text("{}", encoding="utf-8")
+    bp.main(["--pytest-only", "macos_tests"])
+    assert capsys.readouterr().out == "tests/test_alpha.py::fallback\n"
+
+    event.write_text('{"inputs":{"macos_tests":""}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="no tests given"):
+        bp.main(["--pytest-only", "macos_tests"])
+    event.write_text('{"inputs":{"macos_tests":false}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="expected a dispatch input string"):
+        bp.main(["--pytest-only", "macos_tests"])
+
+
 @pytest.mark.parametrize(("item", "reason"), [
     ("--rootdir=/", "an option"),
     ("/etc/passwd", "inside the repository"),
@@ -135,7 +184,7 @@ def test_the_workflow_runs_every_planned_runner_and_probes_each_system():
     assert caller["if"] == "${{ inputs.batch_tests || inputs.expect_failure }}"
     for job_id, job in weekly["jobs"].items():
         # The called jobs and the coverage map run only when asked themselves.
-        if job_id not in {"batch", "series", "coverage"}:
+        if job_id not in {"batch", "series", "coverage", "quick"}:
             assert "!inputs.batch_tests" in job["if"], job_id
     plan, run = workflow["jobs"]["plan"], workflow["jobs"]["run"]
     step = next(step for step in plan["steps"] if step.get("id") == "plan")

@@ -1,0 +1,509 @@
+name: Quick candidate checks
+
+on:
+  workflow_call:
+    inputs:
+      macos_tests:
+        type: string
+        default: ''
+      windows_tests:
+        type: string
+        default: ''
+      compat_tests:
+        type: string
+        default: ''
+      expect_failure:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos-fast:
+    if: ${{ inputs.expect_failure || inputs.macos_tests != 'none' }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
+      - name: Validate the backend test list
+        if: ${{ !inputs.expect_failure }}
+        env:
+          PYTHONUTF8: "1"
+          QUICK_TESTS: ${{ github.event_name != 'workflow_dispatch' && inputs.macos_tests || '' }}
+        run: python scripts/ci/batch_plan.py --pytest-only macos_tests > backend/quick-tests.txt
+      - name: Git identity for tests
+        if: ${{ !inputs.expect_failure }}
+        run: git config --global user.email ci@example.com && git config --global user.name CI
+      - name: Install tmux
+        if: ${{ !inputs.expect_failure }}
+        run: brew install tmux
+      - name: Install dependencies
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m pip install -r requirements.lock -r requirements-dev.txt
+      - name: Ruff
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m ruff check backend tests ../scripts ../sp.py
+      - name: Run the selected backend tests
+        id: tests
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m pytest -vv -rs -n 4 --durations=25 --junitxml=pytest.xml @quick-tests.txt
+      - name: Rerun the failed tests once, as data (the job stays red)
+        id: rerun
+        if: ${{ failure() && !inputs.expect_failure && steps.tests.outcome == 'failure' }}
+        timeout-minutes: 8
+        working-directory: backend
+        run: python ../scripts/ci/rerun_failed.py pytest.xml pytest-rerun.xml
+      - name: Upload the rerun's JUnit report
+        if: ${{ !cancelled() && !inputs.expect_failure && steps.rerun.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-rerun-macos-latest-py3.12-attempt-${{ github.run_attempt }}
+          path: backend/pytest-rerun.xml
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-junit-macos-latest-py3.12-attempt-${{ github.run_attempt }}
+          path: backend/pytest.xml
+          retention-days: 90
+          if-no-files-found: ignore
+
+  windows-fast:
+    if: ${{ inputs.expect_failure || inputs.windows_tests != 'none' }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
+      - name: Validate the backend test list
+        if: ${{ !inputs.expect_failure }}
+        env:
+          PYTHONUTF8: "1"
+          QUICK_TESTS: ${{ github.event_name != 'workflow_dispatch' && inputs.windows_tests || '' }}
+        run: python scripts/ci/batch_plan.py --pytest-only windows_tests > backend/quick-tests.txt
+      - name: Git identity for tests
+        if: ${{ !inputs.expect_failure }}
+        run: git config --global user.email ci@example.com && git config --global user.name CI
+      - name: Install dependencies
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m pip install -r requirements.lock -r requirements-dev.txt
+      - name: Ruff
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m ruff check backend tests ../scripts ../sp.py
+      - name: Run the selected backend tests
+        id: tests
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m pytest -vv -rs -n 4 --durations=25 --junitxml=pytest.xml @quick-tests.txt
+      - name: Rerun the failed tests once, as data (the job stays red)
+        id: rerun
+        if: ${{ failure() && !inputs.expect_failure && steps.tests.outcome == 'failure' }}
+        timeout-minutes: 8
+        working-directory: backend
+        run: python ../scripts/ci/rerun_failed.py pytest.xml pytest-rerun.xml
+      - name: Upload the rerun's JUnit report
+        if: ${{ !cancelled() && !inputs.expect_failure && steps.rerun.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-rerun-windows-latest-py3.12-attempt-${{ github.run_attempt }}
+          path: backend/pytest-rerun.xml
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-junit-windows-latest-py3.12-attempt-${{ github.run_attempt }}
+          path: backend/pytest.xml
+          retention-days: 90
+          if-no-files-found: ignore
+
+  linux-compat-fast:
+    if: ${{ inputs.expect_failure || inputs.compat_tests != 'none' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
+      - name: Validate the backend test list
+        if: ${{ !inputs.expect_failure }}
+        env:
+          PYTHONUTF8: "1"
+          QUICK_TESTS: ${{ github.event_name != 'workflow_dispatch' && inputs.compat_tests || '' }}
+        run: python scripts/ci/batch_plan.py --pytest-only compat_tests > backend/quick-tests.txt
+      - name: Git identity for tests
+        if: ${{ !inputs.expect_failure }}
+        run: git config --global user.email ci@example.com && git config --global user.name CI
+      - name: Install tmux
+        if: ${{ !inputs.expect_failure }}
+        run: sudo apt-get install -y -qq tmux
+      - name: Install dependencies
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m pip install -r requirements.lock -r requirements-dev.txt
+      - name: Ruff
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m ruff check backend tests ../scripts ../sp.py
+      - name: Pyright
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m pyright
+      - name: Run the selected backend tests
+        id: tests
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m pytest -vv -rs -n 4 --durations=25 --junitxml=pytest.xml @quick-tests.txt
+      - name: Rerun the failed tests once, as data (the job stays red)
+        id: rerun
+        if: ${{ failure() && !inputs.expect_failure && steps.tests.outcome == 'failure' }}
+        timeout-minutes: 8
+        working-directory: backend
+        run: python ../scripts/ci/rerun_failed.py pytest.xml pytest-rerun.xml
+      - name: Upload the rerun's JUnit report
+        if: ${{ !cancelled() && !inputs.expect_failure && steps.rerun.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-rerun-ubuntu-latest-py${{ matrix.python }}-attempt-${{ github.run_attempt }}
+          path: backend/pytest-rerun.xml
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-junit-ubuntu-latest-py${{ matrix.python }}-attempt-${{ github.run_attempt }}
+          path: backend/pytest.xml
+          retention-days: 90
+          if-no-files-found: ignore
+
+  frontend-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Check for case collisions
+        if: ${{ !inputs.expect_failure }}
+        run: python3 scripts/ci/case_clash_check.py
+      - name: Install dependencies
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm ci
+      - name: Refactoring budgets
+        if: ${{ !inputs.expect_failure }}
+        run: |
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          python3 scripts/ci/refactoring_budget.py --base FETCH_HEAD
+      - name: Lint
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm run lint
+      - name: Colors come from tokens.css
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: bash ../scripts/check-no-raw-hex.sh
+      - name: Build (typecheck-gated)
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm run build
+      - name: Types of the Node-side files
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npx tsc -p tsconfig.node.json
+      - name: Unit tests in UTC
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        env:
+          TZ: UTC
+          SP_JUNIT_DIR: ${{ github.workspace }}/junit/vitest-utc
+        run: npx vitest run
+      - name: Unit tests in Los Angeles
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        env:
+          TZ: America/Los_Angeles
+          SP_JUNIT_DIR: ${{ github.workspace }}/junit/vitest-la
+        run: npx vitest run
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-vitest-node22-attempt-${{ github.run_attempt }}
+          path: junit/
+          retention-days: 90
+          if-no-files-found: ignore
+
+  playwright-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Backend environment
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m venv .venv && .venv/bin/pip install -r requirements.lock -r requirements-dev.txt
+      - name: Install and build frontend
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Install Chromium
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+      - name: Browser tests
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npx playwright test
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-e2e-linux-attempt-${{ github.run_attempt }}
+          path: frontend/test-results/*/playwright.xml
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Upload browser traces after a failure
+        if: ${{ !inputs.expect_failure && failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: quick-playwright-traces-attempt-${{ github.run_attempt }}
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+          retention-days: 90
+          if-no-files-found: ignore
+
+  window-plain-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+      - name: Check for case collisions
+        if: ${{ !inputs.expect_failure }}
+        run: python3 scripts/ci/case_clash_check.py
+      - name: Backend environment
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        run: python -m venv .venv && .venv/bin/pip install -r requirements.lock -r requirements-dev.txt
+      - name: Install and build frontend
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Install and test the window
+        if: ${{ !inputs.expect_failure }}
+        working-directory: desktop
+        run: npm ci && npm test
+      - name: Plain terminals in headless Electron
+        if: ${{ !inputs.expect_failure }}
+        working-directory: desktop
+        env:
+          SP_E2E_NO_BUILD: "1"
+          SP_E2E_KEEP: plain
+          SP_E2E_HEADLESS: "1"
+        run: npm run e2e -- --output=e2e/test-results/plain
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-terminal-window-ubuntu-latest-plain-attempt-${{ github.run_attempt }}
+          path: |
+            desktop/e2e/test-results/**/electron.xml
+            desktop/test-results/*/node.xml
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Upload window traces after a failure
+        if: ${{ !inputs.expect_failure && failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: quick-window-plain-traces-attempt-${{ github.run_attempt }}
+          path: |
+            desktop/playwright-report
+            desktop/e2e/test-results
+          retention-days: 90
+          if-no-files-found: ignore

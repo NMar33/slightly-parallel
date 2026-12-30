@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -141,6 +142,32 @@ def test_monday_maps_the_newest_train_and_a_run_by_hand_its_own_commit():
     assert nt.pick("schedule", "sha", branches, COMMITS.__getitem__) == "ci-try"
     assert nt.pick("schedule", "sha", [branch("ci-candidate-2", "3")], COMMITS.__getitem__) == "main"
     assert nt.pick("workflow_dispatch", "sha", branches, COMMITS.__getitem__) == "sha"
+
+
+@pytest.mark.parametrize("message", ["Train 26: full checks", "test hub ladder: abc full candidate"])
+def test_both_schedulers_pick_the_newest_pre_release(tmp_path, monkeypatch, message):
+    import yaml
+
+    branches = [branch("ci-pre-release", "5"), branch("ci-try", "2"), branch("ci-hub", "6")]
+    commits = {
+        **COMMITS,
+        "5": {"message": message, "committer": {"date": "2026-12-07T13:00:00Z"}},
+        "6": {"message": message, "committer": {"date": "2026-12-07T14:00:00Z"}},
+    }
+    assert nt.pick("schedule", "sha", branches, commits.__getitem__) == "ci-pre-release"
+
+    def api(argv, **_kwargs):
+        path = argv[-1]
+        data = branches if "/branches?" in path else {"commit": commits[path.rsplit("/", 1)[-1]]}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(data))
+
+    output = tmp_path / "output"
+    for name, value in {"OWN": "sha", "EVENT": "schedule", "REPO": "owner/repo", "GITHUB_OUTPUT": str(output)}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(subprocess, "run", api)
+    series = yaml.load((ROOT / ".github/workflows/series.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    exec(series["env"]["SERIES_PICK_TREE"], {})
+    assert output.read_text(encoding="utf-8") == "ref=ci-pre-release\n"
 
 
 def test_the_weekly_job_runs_on_monday_or_when_asked_and_alone_when_asked():

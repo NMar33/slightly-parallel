@@ -125,11 +125,12 @@ def required_jobs(workflow: str) -> dict[str, tuple[str, ...]]:
 
 #: Called jobs that run only when an input asks for them (weekly.yml
 #: «Store series»: the nightly cron, probe_id "series", or the probe;
-#: «Batch»: batch_tests, or the probe). On a release run nothing asks, so
+#: «Batch»: batch_tests, or the probe; «Quick»: quick_label, or the probe).
+#: On a release run nothing asks, so
 #: GitHub lists the caller once, skipped, with no steps: that and only that
 #: is not required. Run (any other conclusion) it is an extra job and fails
 #: the count like any other.
-OPTIONAL_CALLED = {"weekly.yml": ("Store series", "Batch")}
+OPTIONAL_CALLED = {"weekly.yml": ("Store series", "Batch", "Quick")}
 #: Jobs that are no evidence either way, excused whatever their conclusion:
 #: weekly.yml «Coverage map» is data for the test hub (Monday's cron runs it
 #: inside the run titled «Weekly»); a red map is read, never a gate.

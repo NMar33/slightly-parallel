@@ -1,5 +1,5 @@
 name: Weekly
-run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Weekly', inputs.probe_id) || (inputs.probe_id == 'series' || github.event.schedule == '41 17 * * *') && 'Store series' || (inputs.batch_tests && format('Batch {0}', inputs.batch_label) || (inputs.coverage_map && 'Coverage map' || 'Weekly')) }}
+run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Weekly', inputs.probe_id) || inputs.quick_label && format('Quick {0}', inputs.quick_label) || (inputs.probe_id == 'series' || github.event.schedule == '41 17 * * *') && 'Store series' || (inputs.batch_tests && format('Batch {0}', inputs.batch_label) || (inputs.coverage_map && 'Coverage map' || 'Weekly')) }}
 
 # The checks too slow for every push on every system, once a week on all
 # three, by hand (Actions → Weekly → Run workflow, once this file is on the
@@ -35,6 +35,22 @@ on:
         description: "Coverage map: which backend files each test runs (the other weekly jobs skip)"
         type: boolean
         default: false
+      quick_label:
+        description: Label for the fast candidate checks
+        type: string
+        default: ''
+      macos_tests:
+        description: Backend tests for the macOS fast runner
+        type: string
+        default: ''
+      windows_tests:
+        description: Backend tests for the Windows fast runner
+        type: string
+        default: ''
+      compat_tests:
+        description: Backend tests for the Linux Python compatibility runners
+        type: string
+        default: ''
       series_faults:
         description: Store series, Linux failures, comma-separated (empty = series.yml's list)
         type: string
@@ -61,7 +77,7 @@ defaults:
 
 jobs:
   heavy:
-    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.coverage_map }}
+    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.quick_label && !inputs.coverage_map }}
     # The write fuzzer and the hooks at once (marker "heavy"), on each system.
     name: Heavy tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -124,7 +140,7 @@ jobs:
         run: python ../scripts/ci/check_skips.py pytest.xml --minimum 2
 
   properties:
-    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.coverage_map }}
+    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.quick_label && !inputs.coverage_map }}
     # The transcript and JSONL readers' property tests with many more
     # examples than a push tries, from a new seed each week.
     name: Property tests, deep (${{ matrix.os }})
@@ -182,7 +198,7 @@ jobs:
           python ../scripts/ci/check_skips.py properties.xml --minimum 5
 
   codex-latest:
-    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.coverage_map }}
+    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.quick_label && !inputs.coverage_map }}
     # The newest Codex, not the pinned one (ci.yml pins 0.167.0): a release
     # that changes the answer codexlimits reads shows here before users meet
     # it. Logged in with the API key, as in ci.yml; it spends no tokens.
@@ -249,7 +265,7 @@ jobs:
         run: python scripts/ci/codex_server_check.py --expect-signed-out
 
   claude-latest:
-    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.coverage_map }}
+    if: ${{ github.event.schedule != '41 17 * * *' && inputs.probe_id != 'series' && !inputs.batch_tests && !inputs.quick_label && !inputs.coverage_map }}
     # The newest Claude Code against the stub model: a release that renames a
     # hook event, a payload field or the MCP loading shows here first.
     name: Real Claude Code latest against a stub model (${{ matrix.os }})
@@ -345,6 +361,16 @@ jobs:
     with:
       tests: ${{ inputs.batch_tests }}
       systems: ${{ inputs.batch_systems }}
+      expect_failure: ${{ inputs.expect_failure == true }}
+
+  quick:
+    name: Quick
+    if: ${{ inputs.quick_label != '' || inputs.expect_failure }}
+    uses: ./.github/workflows/quick.yml
+    with:
+      macos_tests: ${{ inputs.macos_tests }}
+      windows_tests: ${{ inputs.windows_tests }}
+      compat_tests: ${{ inputs.compat_tests }}
       expect_failure: ${{ inputs.expect_failure == true }}
 
   coverage:
