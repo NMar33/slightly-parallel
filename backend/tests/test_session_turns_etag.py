@@ -1,12 +1,13 @@
 """The history's turns answer 304 while the requested chats stay as they were."""
 
+import json
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from tests.conftest import make_chat
-import json
 from backend import gitwork
+from tests.conftest import make_chat
 from tests.test_gitwork import _commit, _repo
 
 ASKED, OTHER = "cc-0000aaaa", "cc-0000bbbb"
@@ -57,17 +58,16 @@ def test_the_turns_keep_the_sessions_table_order(client: TestClient, data_root: 
 
 
 # From the critic (6 Dec): another chat's stamps change this chat's work.
-STAMP_TURNS = [("2026-09-01T10:00:00", "first question", "first answer"),
-         ("2026-09-01T10:10:00", "second question", "second answer")]
-
-
+STAMP_DAY = (datetime.now().date() - timedelta(days=10)).isoformat()
+STAMP_TURNS = [(f"{STAMP_DAY}T10:00:00", "first question", "first answer"),
+               (f"{STAMP_DAY}T10:10:00", "second question", "second answer")]
 
 
 def test_a_new_stamp_of_the_asked_chat_moves_the_tag(client: TestClient, data_root: Path, tmp_path: Path) -> None:
     gitwork.forget()
     store = client.app.state.store  # type: ignore[attr-defined]
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "one", {"a.py": "1\n"})
+    _commit(repo, f"{STAMP_DAY}T10:03:00", "one", {"a.py": "1\n"})
     make_chat(data_root, "ALPHA", ASKED, STAMP_TURNS)
     d = data_root / "projects" / "ALPHA" / "chats" / ASKED
     meta = json.loads((d / "meta.json").read_text())
@@ -86,7 +86,7 @@ def test_a_new_stamp_of_the_asked_chat_moves_the_tag(client: TestClient, data_ro
     assert _turns(client, ids, tag).status_code == 304
     # The hook stamps turn 2 after the answer: an uncommitted edit.
     (d / "work.jsonl").write_text(json.dumps({
-        "turn": 2, "at": "2026-09-01T10:12:00", "head": "", "commits": [],
+        "turn": 2, "at": f"{STAMP_DAY}T10:12:00", "head": "", "commits": [],
         "dirty": {"files": 1, "add": 4, "del": 1, "paths": [{"path": "c.py", "add": 4, "del": 1}]},
     }) + "\n", encoding="utf-8")
     store.rebuild()
@@ -103,7 +103,7 @@ def test_another_chats_stamp_that_claims_the_commit_moves_the_tag(client: TestCl
     monkeypatch.setattr(gitwork, "OWNERS_RECHECK_S", 0.0)
     store = client.app.state.store  # type: ignore[attr-defined]
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "one", {"a.py": "1\n"})
+    _commit(repo, f"{STAMP_DAY}T10:03:00", "one", {"a.py": "1\n"})
     sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
     for agent in (ASKED, OTHER):
         make_chat(data_root, "ALPHA", agent, STAMP_TURNS)
@@ -123,7 +123,7 @@ def test_another_chats_stamp_that_claims_the_commit_moves_the_tag(client: TestCl
     assert _turns(client, ids, tag).status_code == 304
     # The other chat's hook stamps its turn and lists the commit as its own.
     (data_root / "projects" / "ALPHA" / "chats" / OTHER / "work.jsonl").write_text(json.dumps({
-        "turn": 1, "at": "2026-09-01T10:05:00", "started": "2026-09-01T10:00:00", "head": sha, "commits": [sha],
+        "turn": 1, "at": f"{STAMP_DAY}T10:05:00", "started": f"{STAMP_DAY}T10:00:00", "head": sha, "commits": [sha],
         "dirty": {"files": 0, "add": 0, "del": 0, "paths": []},
     }) + "\n", encoding="utf-8")
     store.rebuild()

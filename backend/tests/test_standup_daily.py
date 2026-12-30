@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend import standuplib
-from tests.conftest import git_repo
+from tests.conftest import git_env, git_repo
 
 _HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
 
@@ -160,26 +160,30 @@ def test_a_days_numbers_are_counted_from_the_ledgers_and_git(client: TestClient,
 
     store = client.app.state.store
     root = Path(store.data_root)
-    day = "2609-21"
+    anchor = datetime.now().date() - timedelta(days=10)
+    day = anchor.strftime("%y%m-%d")
+    next_day = (anchor + timedelta(days=1)).strftime("%y%m-%d")
+    day_iso = anchor.isoformat()
+    month = anchor.strftime("%Y-%m")
     repo = git_repo(data_root.parent / "dayrepo")
     (repo / "a.py").write_text("1\n2\n", encoding="utf-8")
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "first", "--date", "2026-09-21T10:00:00"], cwd=repo, check=True,
-                   env={**__import__("os").environ, "GIT_COMMITTER_DATE": "2026-09-21T10:00:00"})
+    subprocess.run(["git", "commit", "-q", "-m", "first", "--date", f"{day_iso}T10:00:00"], cwd=repo, check=True,
+                   env=git_env(GIT_COMMITTER_DATE=f"{day_iso}T10:00:00"))
     append_row(root / "integrations.csv", ("project", "path"), {"project": "ALPHA", "path": str(repo)})
     chat = root / "projects" / "ALPHA" / "chats" / "cc-day00001"
     chat.mkdir(parents=True, exist_ok=True)
     (chat / "meta.json").write_text(json.dumps({"agent_id": "cc-day00001"}), encoding="utf-8")
     (chat / "chat.md").write_text(
-        "# Chat log\n\n---\n\n## Turn 1 · 2026-09-21T09:00:00\n**User**: hi\n**Agent**: hello\n\n---\n\n"
-        "## Turn 2 · 2026-09-21T09:30:00\n**User**: go\n**Agent**: done\n", encoding="utf-8")
+        f"# Chat log\n\n---\n\n## Turn 1 · {day_iso}T09:00:00\n**User**: hi\n**Agent**: hello\n\n---\n\n"
+        f"## Turn 2 · {day_iso}T09:30:00\n**User**: go\n**Agent**: done\n", encoding="utf-8")
     tid = client.post("/api/tasks", json={"project": "ALPHA", "title": "Made today", "actor": "operator",
                                           "created_date": day}).json()["metadata"]["id"]
     client.post(f"/api/tasks/{tid}/update", json={"status": "done", "actor": "operator"})
     client.post(f"/api/tasks/{tid}/update", json={"position": 3, "actor": "operator"})
     client.post("/api/decisions", json={"created_date": day, "created_time": "10:00", "project": "ALPHA",
                                         "agent_id": "cc-x", "decision": "Yes.", "why": "Because."})
-    client.post("/api/standups", json={"created_date": "2609-22", "created_time": "09:00", "project": "ALPHA",
+    client.post("/api/standups", json={"created_date": next_day, "created_time": "09:00", "project": "ALPHA",
                                        "agent_id": "cc-x", "summary": "A day.", "for_date": day})
     store.rebuild()
     gitwork.forget()
@@ -190,12 +194,12 @@ def test_a_days_numbers_are_counted_from_the_ledgers_and_git(client: TestClient,
     assert n["messages_n"] == 2 and n["agents"] == ["cc-day00001"] and n["chats_n"] == 1
     assert n["tasks_created_n"] == 1 and n["decisions_n"] == 1 and n["standup_id"].startswith("st_")
     assert n["commits_n"] == 1 and n["files_n"] == 1 and n["lines_add"] == 2
-    # The status change happened today, not on the 21st; the drag never counts.
+    # Only the status change counts as a task change today.
     moved_today = daynumbers.day(store, "ALPHA", today)
     assert [c["field"] for t in moved_today["tasks"] for c in t["changes"]] == ["status"]
     assert moved_today["tasks_done_n"] == 1
 
-    got = client.get("/api/standups/calendar?project=ALPHA&month=2026-09").json()
+    got = client.get(f"/api/standups/calendar?project=ALPHA&month={month}").json()
     assert got["days"][day]["commits_n"] == 1 and "tasks" not in got["days"][day]
     assert client.get("/api/standups/calendar?project=ALPHA&month=nope").status_code == 422
     mat = client.get(f"/api/standups/material?project=ALPHA&date={day}").json()

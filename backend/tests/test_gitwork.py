@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +13,12 @@ import pytest
 
 from backend import gitwork
 from tests.conftest import git_env, git_repo
+
+# Keep the fixture commits within gitwork's rolling history window.
+ANCHOR = datetime.now().date() - timedelta(days=10)
+DAY_ISO = ANCHOR.isoformat()
+NEXT_DAY_ISO = (ANCHOR + timedelta(days=1)).isoformat()
+DAY_SP = ANCHOR.strftime("%y%m-%d")
 
 
 def _repo(tmp: Path) -> Path:
@@ -34,14 +40,14 @@ def _commit(repo: Path, at: str, subject: str, files: dict[str, str]) -> None:
 def test_commits_land_in_the_turn_whose_window_holds_them(tmp_path):
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "first thing", {"a.py": "1\n2\n"})
-    _commit(repo, "2026-09-01T10:12:00", "second thing", {"a.py": "1\n", "b.py": "x\n"})
-    _commit(repo, "2026-09-01T10:40:00", "after the session, still mine", {"c.py": "y\n"})
-    _commit(repo, "2026-09-01T12:00:00", "somebody else's afternoon", {"d.py": "z\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "first thing", {"a.py": "1\n2\n"})
+    _commit(repo, f"{DAY_ISO}T10:12:00", "second thing", {"a.py": "1\n", "b.py": "x\n"})
+    _commit(repo, f"{DAY_ISO}T10:40:00", "after the session, still mine", {"c.py": "y\n"})
+    _commit(repo, f"{DAY_ISO}T12:00:00", "somebody else's afternoon", {"d.py": "z\n"})
 
     turns = [{"n": 1, "at": "10:00"}, {"n": 2, "at": "10:10"}, {"n": 3, "at": "10:20"}]
-    stamps = gitwork.turn_stamps("2609-01", turns)
-    per = gitwork.attribute(gitwork.commits(repo), stamps, datetime(2026, 9, 1, 10, 25))
+    stamps = gitwork.turn_stamps(DAY_SP, turns)
+    per = gitwork.attribute(gitwork.commits(repo), stamps, datetime(ANCHOR.year, ANCHOR.month, ANCHOR.day, 10, 25))
 
     assert [c.subject for c in per[0]] == ["first thing"]
     assert [c.subject for c in per[1]] == ["second thing"]
@@ -60,7 +66,7 @@ def test_a_session_across_midnight_keeps_its_turns_in_order():
 def test_the_log_is_read_once_per_head(tmp_path, monkeypatch):
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "one", {"a.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "one", {"a.py": "1\n"})
     calls = {"n": 0}
     real = gitwork.git
 
@@ -73,7 +79,7 @@ def test_the_log_is_read_once_per_head(tmp_path, monkeypatch):
     gitwork.commits(repo)
     gitwork.commits(repo)
     assert calls["n"] == 1
-    _commit(repo, "2026-09-01T10:04:00", "two", {"b.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:04:00", "two", {"b.py": "1\n"})
     assert len(gitwork.commits(repo)) == 2
     assert calls["n"] == 2
 
@@ -85,8 +91,8 @@ def _shape(cs):
 def test_a_new_head_reads_only_the_new_commits_and_matches_a_full_read(tmp_path, monkeypatch):
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "one", {"a.py": "1\n"})
-    _commit(repo, "2026-09-01T10:05:00", "two", {"b.py": "1\n2\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "one", {"a.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:05:00", "two", {"b.py": "1\n2\n"})
     ranges: list[tuple[str, ...]] = []
     real = gitwork.git
 
@@ -97,7 +103,7 @@ def test_a_new_head_reads_only_the_new_commits_and_matches_a_full_read(tmp_path,
 
     monkeypatch.setattr(gitwork, "git", recording)
     gitwork.commits(repo)
-    _commit(repo, "2026-09-01T10:09:00", "three", {"a.py": "1\n2\n3\n", "c.py": "x\n"})
+    _commit(repo, f"{DAY_ISO}T10:09:00", "three", {"a.py": "1\n2\n3\n", "c.py": "x\n"})
     grown = gitwork.commits(repo)
     assert ranges[-1] and ranges[-1][0].endswith(".." + gitwork.head(repo))   # only the new commit's diff
     gitwork.forget()
@@ -108,14 +114,14 @@ def test_a_new_head_reads_only_the_new_commits_and_matches_a_full_read(tmp_path,
 def test_a_head_that_does_not_descend_reads_the_whole_log_again(tmp_path):
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "one", {"a.py": "1\n"})
-    _commit(repo, "2026-09-01T10:05:00", "two", {"b.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "one", {"a.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:05:00", "two", {"b.py": "1\n"})
     assert len(gitwork.commits(repo)) == 2
     subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=repo, check=True)
-    _commit(repo, "2026-09-01T10:07:00", "two again", {"c.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:07:00", "two again", {"c.py": "1\n"})
     assert [c.subject for c in gitwork.commits(repo)] == ["two again", "one"]
     # A commit dated before the newest one held goes where a full read puts it.
-    _commit(repo, "2026-09-01T10:06:00", "back-dated", {"d.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:06:00", "back-dated", {"d.py": "1\n"})
     got = gitwork.commits(repo)
     gitwork.forget()
     assert _shape(got) == _shape(gitwork.commits(repo))
@@ -124,14 +130,14 @@ def test_a_head_that_does_not_descend_reads_the_whole_log_again(tmp_path):
 def test_session_work_from_the_chats_own_cwd(tmp_path):
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "first thing", {"a.py": "1\n2\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "first thing", {"a.py": "1\n2\n"})
     chat_dir = tmp_path / "chats" / "cc-1"
     chat_dir.mkdir(parents=True)
     (chat_dir / "meta.json").write_text(json.dumps({"cwd": str(repo)}), encoding="utf-8")
     chat = chat_dir / "chat.md"
     chat.write_text("# x\n", encoding="utf-8")
 
-    work, total = gitwork.session_work(chat, "2609-01", "10:20", [
+    work, total = gitwork.session_work(chat, DAY_SP, "10:20", [
         {"n": 1, "at": "10:00", "user": "do it", "agent": "done"},
         {"n": 2, "at": "10:10", "user": "thanks", "agent": "ok"},
     ])
@@ -148,7 +154,7 @@ def test_no_repo_no_work(tmp_path):
     (chat_dir / "meta.json").write_text(json.dumps({"cwd": str(tmp_path / "nowhere")}), encoding="utf-8")
     chat = chat_dir / "chat.md"
     chat.write_text("# x\n", encoding="utf-8")
-    work, total = gitwork.session_work(chat, "2609-01", "10:20", [{"n": 1, "at": "10:00"}])
+    work, total = gitwork.session_work(chat, DAY_SP, "10:20", [{"n": 1, "at": "10:00"}])
     assert work == [None] and total["commits"] == 0
 
 
@@ -169,7 +175,7 @@ def test_git_reads_leave_the_index_and_a_writers_lock_alone(tmp_path, reader):
     from backend.routers import setup, timelapse
 
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "base", {"same.txt": "same\n", "edit.txt": "before\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "base", {"same.txt": "same\n", "edit.txt": "before\n"})
     # A real textual edit plus a touched, otherwise unchanged entry: reads
     # were rewriting the cached stat for same.txt and taking index.lock.
     os.utime(repo / "same.txt", (1_700_000_000, 1_700_000_000))
@@ -185,7 +191,7 @@ def test_git_reads_leave_the_index_and_a_writers_lock_alone(tmp_path, reader):
         "timer": lambda: timeauto.AutoTimer(SimpleNamespace(data_root=tmp_path))._files_changed_at("test", repo),
         "project": lambda: projectfacts._repo_facts(repo, 1),
         "diagnostics": lambda: diagnostics.machine(repo)[0],
-        "timelapse": lambda: timelapse._git_log(str(repo), "2026-09-01", "2026-09-02"),
+        "timelapse": lambda: timelapse._git_log(str(repo), DAY_ISO, NEXT_DAY_ISO),
         "setup": lambda: setup._is_git_repo(str(repo)),
     }
 
@@ -202,14 +208,14 @@ def test_git_reads_leave_the_index_and_a_writers_lock_alone(tmp_path, reader):
 
 def test_the_hook_stamps_head_new_commits_and_the_dirty_tree(tmp_path):
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "first", {"a.py": "1\n2\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "first", {"a.py": "1\n2\n"})
     first = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
 
     stamp = _capture.work_stamp(str(repo), prev_head="")
     assert stamp["head"] == first and stamp["commits"] == [], "nothing since a first stamp"
     assert stamp["dirty"] == {"files": 0, "add": 0, "del": 0, "paths": []}
 
-    _commit(repo, "2026-09-01T10:12:00", "second", {"b.py": "x\n"})
+    _commit(repo, f"{DAY_ISO}T10:12:00", "second", {"b.py": "x\n"})
     (repo / "a.py").write_text("1\n2\n3\n", encoding="utf-8")       # tracked, edited
     (repo / "notes.md").write_text("one\ntwo\n", encoding="utf-8")   # untracked
     second = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
@@ -229,8 +235,8 @@ def test_the_hook_stamps_head_new_commits_and_the_dirty_tree(tmp_path):
 def test_a_stamped_turn_is_exact_and_an_unstamped_one_falls_back_to_the_clock(tmp_path):
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "clocked in", {"a.py": "1\n"})
-    _commit(repo, "2026-09-01T10:11:00", "stamped", {"b.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "clocked in", {"a.py": "1\n"})
+    _commit(repo, f"{DAY_ISO}T10:11:00", "stamped", {"b.py": "1\n"})
     shas = subprocess.run(["git", "rev-list", "--reverse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.split()
 
     chat_dir = tmp_path / "chats" / "cc-1"
@@ -240,11 +246,11 @@ def test_a_stamped_turn_is_exact_and_an_unstamped_one_falls_back_to_the_clock(tm
     chat.write_text("# x\n", encoding="utf-8")
     # Only turn 2 was stamped; it claims the second commit and carries an edit.
     (chat_dir / "work.jsonl").write_text(_json.dumps({
-        "turn": 2, "at": "2026-09-01T10:12:00", "head": shas[1], "commits": [shas[1]],
+        "turn": 2, "at": f"{DAY_ISO}T10:12:00", "head": shas[1], "commits": [shas[1]],
         "dirty": {"files": 1, "add": 4, "del": 1, "paths": [{"path": "c.py", "add": 4, "del": 1}]},
     }) + "\n", encoding="utf-8")
 
-    work, total = gitwork.session_work(chat, "2609-01", "10:20", [
+    work, total = gitwork.session_work(chat, DAY_SP, "10:20", [
         {"n": 1, "at": "10:00"}, {"n": 2, "at": "10:10"}, {"n": 3, "at": "10:15"},
     ])
     assert work[0]["exact"] is False and [c["subject"] for c in work[0]["commits"]] == ["clocked in"]
@@ -257,8 +263,8 @@ def test_a_stamped_turn_is_exact_and_an_unstamped_one_falls_back_to_the_clock(tm
 def test_the_diff_behind_a_work_line(tmp_path):
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "first", {"a.py": "1\n2\n"})
-    _commit(repo, "2026-09-01T10:12:00", "second", {"a.py": "1\n", "b.py": "x\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "first", {"a.py": "1\n2\n"})
+    _commit(repo, f"{DAY_ISO}T10:12:00", "second", {"a.py": "1\n", "b.py": "x\n"})
     sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
 
     one = gitwork.diff(repo, sha, "a.py")
@@ -283,9 +289,9 @@ def test_a_commit_made_after_the_stamp_still_belongs_to_its_turn(tmp_path):
     """The stamp is written when the turn opens; the work comes after it."""
     gitwork.forget()
     repo = _repo(tmp_path)
-    _commit(repo, "2026-09-01T10:03:00", "before the stamp", {"a.py": "1\n2\n"})
+    _commit(repo, f"{DAY_ISO}T10:03:00", "before the stamp", {"a.py": "1\n2\n"})
     early = gitwork.commits(repo)[0].sha
-    _commit(repo, "2026-09-01T10:08:00", "after the stamp", {"b.py": "x\n"})
+    _commit(repo, f"{DAY_ISO}T10:08:00", "after the stamp", {"b.py": "x\n"})
 
     chat_dir = tmp_path / "chats" / "cc-late"
     chat_dir.mkdir(parents=True)
@@ -297,7 +303,7 @@ def test_a_commit_made_after_the_stamp_still_belongs_to_its_turn(tmp_path):
         json.dumps({"turn": 1, "commits": [early]}) + "\n", encoding="utf-8")
 
     gitwork.forget()
-    work, total = gitwork.session_work(chat, "2609-01", "10:20", [
+    work, total = gitwork.session_work(chat, DAY_SP, "10:20", [
         {"n": 1, "at": "10:00", "user": "do it", "agent": "done"},
     ])
     subjects = [c["subject"] for c in work[0]["commits"]]

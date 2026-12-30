@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -25,11 +26,16 @@ from tests.conftest import git_env, git_repo, make_chat
 
 A = "cc-aaaa1111"
 B = "cc-bbbb2222"
-TURNS_A = [("2026-11-20T10:00:00", "start the work on tk_alpha_auth", "started"),
-           ("2026-11-20T10:05:00", "go on", "done")]
-TURNS_B = [("2026-11-20T11:00:00", "beta work", "ok"),
-           ("2026-11-20T11:20:00", "more", "ok")]
-RANGE = {"from": "2026-11-19", "to": "2026-11-21"}
+# Keep the fixture inside git history and older than the recent activity window.
+ANCHOR = datetime.now().date() - timedelta(days=35)
+D0 = ANCHOR.isoformat()
+D_PREV = (ANCHOR - timedelta(days=1)).isoformat()
+D_NEXT = (ANCHOR + timedelta(days=1)).isoformat()
+TURNS_A = [(f"{D0}T10:00:00", "start the work on tk_alpha_auth", "started"),
+           (f"{D0}T10:05:00", "go on", "done")]
+TURNS_B = [(f"{D0}T11:00:00", "beta work", "ok"),
+           (f"{D0}T11:20:00", "more", "ok")]
+RANGE = {"from": D_PREV, "to": D_NEXT}
 
 
 def tree(root: Path, part: str = "") -> dict[str, str]:
@@ -45,7 +51,7 @@ def root(data_root: Path, tmp_path: Path) -> Path:
     # A's chat ran in a repository with one commit inside its session.
     repo = git_repo(tmp_path / "repo-a")
     (repo / "f.txt").write_text("x\n", encoding="utf-8")
-    env = git_env(GIT_AUTHOR_DATE="2026-11-20T10:02:00", GIT_COMMITTER_DATE="2026-11-20T10:02:00")
+    env = git_env(GIT_AUTHOR_DATE=f"{D0}T10:02:00", GIT_COMMITTER_DATE=f"{D0}T10:02:00")
     subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True, env=env)
     subprocess.run(["git", "commit", "-q", "-m", "work"], cwd=repo, check=True, env=env)
     meta = data_root / "projects" / "ALPHA" / "chats" / A / "meta.json"
@@ -206,7 +212,6 @@ def test_many_member_blocks_never_push_the_projects_own_out(op: TestClient, root
     """The bundle lists at most 500 blocks; members' blocks are newer than
     the project's own here and more than 500, and still the minutes and the
     last activity (ACCOUNT) are the project's own."""
-    from datetime import datetime, timedelta
     now = datetime.now().replace(microsecond=0, second=0, minute=0)
     own_at = now - timedelta(days=25)
     make_chat(root, "ALPHA", "cc-own00001", [(own_at.isoformat(), "own work", "ok"),
@@ -250,7 +255,7 @@ def _projects_everywhere(op: TestClient) -> list[tuple[str, str, str, str]]:
 def test_an_empty_ledger_changes_no_list(op: TestClient, root: Path) -> None:
     """A chat with folders in two projects lists each folder's rows where
     they are, as before the ledger: every row's projects is its own project."""
-    make_chat(root, "BETA", A, [("2026-11-21T09:00:00", "resumed elsewhere", "ok")])
+    make_chat(root, "BETA", A, [(f"{D_NEXT}T09:00:00", "resumed elsewhere", "ok")])
     op.app.state.store.rebuild()
     op.post("/api/pins", json={"chat_agent": A, "turn": 1, "project": "BETA"})
     beta = op.get("/api/sessions", params={"project": "BETA"}).json()["sessions"]
@@ -266,7 +271,7 @@ def test_an_empty_ledger_changes_no_list(op: TestClient, root: Path) -> None:
 def test_a_member_of_two_folders_carries_its_folder_and_its_joins(op: TestClient, root: Path) -> None:
     """With a join, each folder's rows carry their own project and the joined
     one — never the other folder's project."""
-    make_chat(root, "BETA", A, [("2026-11-21T09:00:00", "resumed elsewhere", "ok")])
+    make_chat(root, "BETA", A, [(f"{D_NEXT}T09:00:00", "resumed elsewhere", "ok")])
     (root / "projects" / "GAMMA").mkdir(parents=True)
     op.app.state.store.rebuild()
     r = op.post(f"/api/agents/{A}/membership", json={"op": "join", "project": "GAMMA"})
