@@ -18,6 +18,7 @@ Design notes
 from __future__ import annotations
 
 import errno
+import importlib.util
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, cast
 
 import duckdb
 
@@ -42,6 +43,26 @@ from . import chatstore, membership_fold, memberships
 from .data_root import home_data_root, named_data_root
 from .entities import ENTITIES, KNOWN_FILES, LEDGERS, Entity
 from .hookshared import BOARD_LANES_FILE
+
+
+def _cache_missing_pandas() -> None:
+    """Cache an absent pandas module per Python Language Reference §5.3.1.
+
+    DuckDB's C++ parameter binder calls PyImport_ImportModule("pandas") twice
+    per bound SQL parameter; without a negative entry in sys.modules, every
+    bind walks sys.path with os.stat under the GIL. Environments with pandas
+    installed are left untouched.
+    """
+    if "pandas" not in sys.modules:
+        try:
+            spec = importlib.util.find_spec("pandas")
+        except (ImportError, ValueError):
+            return
+        if spec is None:
+            sys.modules.setdefault("pandas", cast(Any, None))
+
+
+_cache_missing_pandas()
 
 log = logging.getLogger("sp.db")
 

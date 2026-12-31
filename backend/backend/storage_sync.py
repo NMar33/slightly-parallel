@@ -182,13 +182,21 @@ class StorageSync:
             copies = set()
             for folder, directories, files in os.walk(self.root):
                 base = Path(folder)
+                top = base == self.root
                 # The copies of the projects' git repositories (gitmirror.py) are git's own files, none of
                 # them a record: the real folder of that name at the top of the data folder, and only that.
+                # Because _physical skips symlinks and Windows junctions at every level, own_store can only
+                # match direct children of self.root (avoiding per-subdirectory Path.resolve() calls).
                 directories[:] = [
                     name for name in directories
                     if name not in EXCLUDED and self._physical(base / name)
-                    and not own_store(self.root, base / name, GIT_BACKUP_FOLDER)
-                    and not own_store(self.root, base / name, DATA_BACKUP_FOLDER)
+                    and (
+                        not top
+                        or (
+                            not own_store(self.root, base / name, GIT_BACKUP_FOLDER)
+                            and not own_store(self.root, base / name, DATA_BACKUP_FOLDER)
+                        )
+                    )
                 ]
                 for name in files:
                     path = base / name

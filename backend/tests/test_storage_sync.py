@@ -136,3 +136,110 @@ def test_dropbox_account_paths_are_checked_after_resolving_a_link(tmp_path, monk
         link = sync
     got = storage_sync.synced_folder(link / "future-records")
     assert got == {"provider": "Dropbox", "root": str(sync.resolve())}
+
+
+def test_refresh_checks_own_store_only_at_top_level_and_preserves_exclusion_semantics(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+
+    # Top-level own stores must be excluded from conflict scanning.
+    top_git = root / storage_sync.GIT_BACKUP_FOLDER
+    top_data = root / storage_sync.DATA_BACKUP_FOLDER
+    (top_git / "repo").mkdir(parents=True)
+    (top_data / "snap").mkdir(parents=True)
+    (top_git / "repo" / "tasks (1).csv").write_text("x", encoding="utf-8")
+    (top_git / "repo" / "tasks.csv").write_text("x", encoding="utf-8")
+    (top_data / "snap" / "tasks.sync-conflict-20261230-010101-A.csv").write_text("x", encoding="utf-8")
+
+    # Nested directories with the same names inside projects must still be scanned.
+    nested_git = root / "projects" / "ALPHA" / storage_sync.GIT_BACKUP_FOLDER
+    nested_data = root / "projects" / "ALPHA" / storage_sync.DATA_BACKUP_FOLDER
+    nested_git.mkdir(parents=True)
+    nested_data.mkdir(parents=True)
+    nested_git_conflict = nested_git / "notes.sync-conflict-20261230-020202-B.md"
+    nested_data_conflict = nested_data / "tasks (1).csv"
+    nested_git_conflict.write_text("x", encoding="utf-8")
+    (nested_data / "tasks.csv").write_text("x", encoding="utf-8")
+    nested_data_conflict.write_text("x", encoding="utf-8")
+
+    # Deep tree of chat folders to verify own_store is never called below root.
+    for idx in range(25):
+        chat_dir = root / "projects" / "ALPHA" / "chats" / f"chat-{idx:02d}" / "sub"
+        chat_dir.mkdir(parents=True)
+        (chat_dir / "meta.json").write_text("{}", encoding="utf-8")
+
+    # Symlink directories at top and nested levels must still be skipped.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_conflict = outside / "leaked.sync-conflict-20261230-030303-C.csv"
+    outside_conflict.write_text("x", encoding="utf-8")
+    try:
+        (root / "top-link").symlink_to(outside, target_is_directory=True)
+        (root / "projects" / "ALPHA" / "nested-link").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pass
+
+    own_store_calls: list[tuple[Path, Path, str]] = []
+    real_own_store = storage_sync.own_store
+
+    def spy_own_store(data_root: Path, candidate: Path, name: str) -> bool:
+        own_store_calls.append((data_root, candidate, name))
+        return real_own_store(data_root, candidate, name)
+
+    monkeypatch.setattr(storage_sync, "own_store", spy_own_store)
+
+    sync = storage_sync.StorageSync(root)
+    assert sync.report()["conflicts"] == sorted([
+        str(nested_git_conflict.resolve()),
+        str(nested_data_conflict.resolve()),
+    ])
+    # Every own_store call during refresh must have candidate.parent == sync.root.
+    assert own_store_calls, "expected top-level own_store checks"
+    assert all(candidate.parent == sync.root for _, candidate, _ in own_store_calls)
+    assert len(own_store_calls) <= 10  # only top-level physical dirs (projects, git-backup, backups)
+
+    # note_event keeps checking own_store on events inside top-level stores vs nested stores.
+    own_store_calls.clear()
+    top_ev = top_git / "repo" / "fresh.sync-conflict-20261230-040404-D.csv"
+    top_ev.write_text("x", encoding="utf-8")
+    sync.note_event(str(top_ev))
+    assert str(top_ev.resolve()) not in sync.report()["conflicts"]
+    assert own_store_calls, "expected note_event to consult own_store"
+
+    nested_ev = nested_git / "fresh.sync-conflict-20261230-040404-E.csv"
+    nested_ev.write_text("x", encoding="utf-8")
+    sync.note_event(str(nested_ev))
+    assert str(nested_ev.resolve()) in sync.report()["conflicts"]
+
+
+def test_refresh_skips_windows_junction_before_descending(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    root = tmp_path / "data"
+    junction = root / "projects" / "ALPHA" / "junction"
+    real_dir = root / "projects" / "ALPHA" / "real"
+    junction.mkdir(parents=True)
+    real_dir.mkdir(parents=True)
+    (junction / "hidden.sync-conflict-20261230-050505-F.csv").write_text("x", encoding="utf-8")
+    real_conflict = real_dir / "seen.sync-conflict-20261230-050505-G.csv"
+    real_conflict.write_text("x", encoding="utf-8")
+
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    resolved_junction = junction.resolve()
+    resolved_outside = outside.resolve()
+    real_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        res = real_resolve(self, strict=strict)
+        if res == resolved_junction:
+            return resolved_outside
+        return res
+
+    monkeypatch.setattr(storage_sync, "synced_folder", lambda _p: None)
+    monkeypatch.setattr(storage_sync, "os", SimpleNamespace(name="nt", walk=os.walk, environ=os.environ, path=os.path))
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    sync = storage_sync.StorageSync(root)
+    assert sync.report()["conflicts"] == [str(real_conflict.resolve())]

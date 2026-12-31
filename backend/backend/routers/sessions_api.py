@@ -72,8 +72,8 @@ def sessions_list(
             turns_by_session.setdefault(str(send["session_id"]), []).append(int(send["turn"]))
         if not turns_by_session:
             return json_response({"total": 0, "sessions": []}, etag, git_store=store)
-        clauses.append(f"id IN ({','.join('?' * len(turns_by_session))})")
-        params.extend(turns_by_session)
+        clauses.append(f"id IN ({JOINED_IDS})")
+        params.append(joined_ids(turns_by_session))
     if project:
         # A LIST reader: the project's own chats and the agents that joined
         # it (memberships.Listing), read per request.
@@ -87,8 +87,8 @@ def sessions_list(
         from ..sessions import helper_ids
         hidden = sorted(helper_ids(store))
         if hidden:
-            clauses.append(f"agent_id NOT IN ({','.join('?' * len(hidden))})")
-            params.extend(hidden)
+            clauses.append(f"agent_id NOT IN ({JOINED_IDS})")
+            params.append(joined_ids(hidden))
     if from_:
         clauses.append("created_date >= ?")
         params.append(from_)
@@ -270,10 +270,9 @@ def git_for_sessions(store: ViewStore, ids: list[str]) -> dict[str, dict[str, in
     """Per-session git totals for the given ids — the same cache the list uses."""
     if not ids:
         return {}
-    ph = ",".join("?" * len(ids))
     rows = store.query(
-        f"SELECT id, agent_id, created_date, start_time, end_time FROM sessions WHERE id IN ({ph})",
-        tuple(ids),
+        f"SELECT id, agent_id, created_date, start_time, end_time FROM sessions WHERE id IN ({JOINED_IDS})",
+        (joined_ids(ids),),
     )
     _attach_git(store, rows)
     return {str(r["id"]): r.get("git") for r in rows}

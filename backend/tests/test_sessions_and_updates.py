@@ -340,3 +340,183 @@ def test_sessions_kept_from_the_last_read_equal_a_full_one(tmp_path: Path, chang
     else:
         name = "cc-other"
     assert derive_sessions([("alpha", name, chat)], gap, built) == derive_sessions([("alpha", name, chat)], gap)
+
+
+def test_db_caches_missing_pandas_and_binds_all_parameter_types(monkeypatch) -> None:
+    """Negative cache marker stops DuckDB from walking sys.path on every bound parameter,
+    leaves environments with pandas installed untouched, and preserves every parameter type."""
+    import datetime as dt
+    import decimal
+    import importlib
+    import importlib.machinery
+    import importlib.util
+    import sys
+    import uuid
+
+    import duckdb
+
+    from backend import db
+
+    # 0. Import-time regression check: when pandas is absent in this environment,
+    #    importing backend.db must have already cached sys.modules["pandas"] = None.
+    if importlib.util.find_spec("pandas") is None:
+        assert "pandas" in sys.modules and sys.modules["pandas"] is None
+
+    # 1. When pandas is already present in sys.modules, _cache_missing_pandas does nothing.
+    sentinel = object()
+    find_calls: list[str] = []
+    monkeypatch.setitem(sys.modules, "pandas", sentinel)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: find_calls.append(name) or None)
+    db._cache_missing_pandas()
+    assert sys.modules["pandas"] is sentinel and find_calls == []
+
+    # 2. When pandas is installed (find_spec returns a ModuleSpec), do not insert None.
+    monkeypatch.delitem(sys.modules, "pandas", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: importlib.machinery.ModuleSpec("pandas", None))
+    db._cache_missing_pandas()
+    assert "pandas" not in sys.modules
+
+    # 3. When pandas is absent, _cache_missing_pandas sets sys.modules["pandas"] = None,
+    #    import pandas still raises ModuleNotFoundError, DuckDB binds all 16 parameter types
+    #    identically, and sys.meta_path is never searched during parameter binding.
+    #    Block "pandas" in sys.meta_path so this works even in environments where pandas IS installed.
+    meta_lookups: list[str] = []
+
+    class _BlockPandasFinder:
+        @staticmethod
+        def find_spec(fullname: str, *_args, **_kwargs):
+            if fullname == "pandas" or fullname.startswith("pandas."):
+                meta_lookups.append(fullname)
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            return None
+
+    monkeypatch.delitem(sys.modules, "pandas", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(sys, "meta_path", [_BlockPandasFinder, *sys.meta_path])
+
+    samples = [
+        None, True, False, 0, 42, -1, 3.14, "hello", b"bytes",
+        [1, 2, 3], (4, 5), {"a": 1},
+        dt.datetime(2026, 12, 30, 12, 34, 56),
+        dt.date(2026, 12, 30),
+        decimal.Decimal("12.34"),
+        uuid.UUID("12345678-1234-5678-1234-567812345678"),
+    ]
+    with duckdb.connect() as con:
+        expected = [con.execute("SELECT ?", [v]).fetchone() for v in samples]
+        assert meta_lookups, "expected DuckDB parameter binding to look up pandas before negative caching"
+
+        db._cache_missing_pandas()
+        assert "pandas" in sys.modules and sys.modules["pandas"] is None
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("pandas")
+
+        meta_lookups.clear()
+        actual = [con.execute("SELECT ?", [v]).fetchone() for v in samples]
+        assert actual == expected
+        assert meta_lookups == [], f"DuckDB parameter binding searched sys.meta_path for pandas: {meta_lookups}"
+
+
+def test_sessions_api_joined_ids_for_helpers_prompt_and_git(tmp_path: Path, monkeypatch) -> None:
+    """sessions_api uses JOINED_IDS for helper exclusion (100+ helpers, empty/NULL agent_id),
+    prompt filtering, and git_for_sessions instead of binding one ? placeholder per id."""
+    from backend.routers import sessions_api
+
+    root = tmp_path / "data"
+    proj = root / "projects" / "ALPHA"
+    chats = proj / "chats"
+    chats.mkdir(parents=True)
+    (proj / "project.json").write_text(json.dumps({"code": "ALPHA", "name": "Alpha"}), encoding="utf-8")
+
+    # 1 main chat + 105 helper chats.
+    main_dir = chats / "cc-main0001"
+    main_dir.mkdir()
+    (main_dir / "meta.json").write_text(json.dumps({"id": "cc-main0001", "project": "ALPHA", "tool": "claude-code"}), encoding="utf-8")
+    (main_dir / "chat.md").write_text(CHAT, encoding="utf-8")
+    for i in range(105):
+        hid = f"cc-hlp{i:04d}"
+        hd = chats / hid
+        hd.mkdir()
+        (hd / "meta.json").write_text(
+            json.dumps({"id": hid, "project": "ALPHA", "tool": "claude-code", "helper": True}),
+            encoding="utf-8",
+        )
+        (hd / "chat.md").write_text(CHAT, encoding="utf-8")
+
+    store = ViewStore(root)
+    # Record max bound params per SQL query executed against store.
+    max_params = 0
+    real_query = store.query
+
+    def spy_query(sql: str, params: tuple = ()):
+        nonlocal max_params
+        max_params = max(max_params, len(params))
+        return real_query(sql, params)
+
+    monkeypatch.setattr(store, "query", spy_query)
+
+    # 1. helpers=False with 105 hidden helpers: uses JOINED_IDS (<= 3 params), returns only main chat's sessions.
+    app = create_app(data_root=root, watch=False, run_monitor=False)
+    app.state.store = store
+    client = TestClient(app, base_url="http://127.0.0.1:8123")
+    resp = client.get("/api/sessions", params={"project": "ALPHA", "helpers": "false"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 2
+    assert {s["agent_id"] for s in body["sessions"]} == {"cc-main0001"}
+    assert max_params <= 5, f"expected JOINED_IDS single param, saw {max_params} params"
+
+    # 2. Check NOT IN (JOINED_IDS) exact SQL parity with NOT IN (?, ...) on empty/NULL agent_id
+    #    and when hidden itself contains "".
+    import duckdb
+
+    from backend.viewrows import JOINED_IDS, joined_ids
+
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE s (id VARCHAR, agent_id VARCHAR)")
+        con.executemany(
+            "INSERT INTO s VALUES (?, ?)",
+            [("ses_main", "cc-main0001"), ("ses_hlp", "cc-hlp0000"), ("ses_empty_ag", ""), ("ses_null_ag", None)],
+        )
+        for hidden in ([f"cc-hlp{i:04d}" for i in range(105)], ["", "cc-hlp0000"]):
+            old_rows = con.execute(
+                f"SELECT id FROM s WHERE agent_id NOT IN ({','.join('?' * len(hidden))}) ORDER BY id",
+                hidden,
+            ).fetchall()
+            new_rows = con.execute(
+                f"SELECT id FROM s WHERE agent_id NOT IN ({JOINED_IDS}) ORDER BY id",
+                [joined_ids(hidden)],
+            ).fetchall()
+            assert new_rows == old_rows
+        assert ("ses_empty_ag",) in con.execute(
+            f"SELECT id FROM s WHERE agent_id NOT IN ({JOINED_IDS})",
+            [joined_ids([f"cc-hlp{i:04d}" for i in range(105)])],
+        ).fetchall()
+        assert ("ses_null_ag",) not in con.execute(
+            f"SELECT id FROM s WHERE agent_id NOT IN ({JOINED_IDS})",
+            [joined_ids([f"cc-hlp{i:04d}" for i in range(105)])],
+        ).fetchall()
+
+    # 3. git_for_sessions with 100+ ids and empty ids.
+    all_ids = [r["id"] for r in real_query("SELECT id FROM sessions")]
+    assert len(all_ids) > 100
+    max_params = 0
+    git_map = sessions_api.git_for_sessions(store, all_ids)
+    assert set(git_map) == set(all_ids)
+    assert max_params == 1, f"expected 1 joined_ids param in git_for_sessions, saw {max_params}"
+    assert sessions_api.git_for_sessions(store, []) == {}
+
+    # 4. prompt filter with 100+ session ids via JOINED_IDS.
+    from backend import promptlib
+
+    monkeypatch.setattr(promptlib, "read_doc", lambda _r, _p: ({}, ["v1"]))
+    monkeypatch.setattr(promptlib, "sends", lambda _s, _v: [{"session_id": sid, "turn": 1} for sid in all_ids])
+    max_params = 0
+    resp_p = client.get("/api/sessions", params={"prompt": "pr_test", "helpers": "true", "limit": 500})
+    assert resp_p.status_code == 200 and resp_p.json()["total"] == len(all_ids)
+    assert max_params <= 5, f"expected JOINED_IDS in prompt filter, saw {max_params} params"
+
+    # 5. Empty hidden helpers (no helpers in store) still works cleanly.
+    monkeypatch.setattr("backend.sessions.helper_ids", lambda _s: set())
+    resp_all = client.get("/api/sessions", params={"project": "ALPHA", "helpers": "false", "limit": 500})
+    assert resp_all.status_code == 200 and resp_all.json()["total"] == len(all_ids)
