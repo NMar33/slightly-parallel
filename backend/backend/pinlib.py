@@ -27,10 +27,12 @@ A message is ``<agent_id>#<turn>`` (the operator's) or
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
-from .file_safety import given_path
+from .file_safety import given_path, read_changed
 from . import hookshared, limits, marklib, memberships, termlib
 from .actors import is_agent
 from .csvio import append_row
@@ -50,6 +52,16 @@ BRIEF_COLUMNS: tuple[str, ...] = ("id", "target", "project", "agent_id", "text",
 PREVIEW = 800
 _FORK_TAG_RE = re.compile(r"(?<![\w#])#fork-later(?![\w-])", re.IGNORECASE)
 
+_TurnsMap = Mapping[int, tuple[str, str, str]]
+_EMPTY_TURNS: _TurnsMap = MappingProxyType({})
+
+
+def _parse_chat_turns(path: Path) -> _TurnsMap:
+    return MappingProxyType({
+        t.number: (t.at.isoformat(), t.user_summary, t.agent_summary)
+        for t in parse_turns(path)
+    })
+
 
 def _chat_folder(agent: dict[str, Any]) -> Path | None:
     path = given_path(agent.get("_chat_path"))
@@ -62,16 +74,19 @@ class _Chats:
     def __init__(self, store: ViewStore) -> None:
         self.raw = {str(a.get("agent_id") or ""): a for a in store.agents()}
         self.public = agents_by_id(store)
-        self._turns: dict[str, dict[int, tuple[str, str, str]]] = {}
+        self._turns: dict[str, _TurnsMap] = {}
 
-    def turns(self, agent_id: str) -> dict[int, tuple[str, str, str]]:
+    def turns(self, agent_id: str) -> _TurnsMap:
         if agent_id not in self._turns:
             a = self.raw.get(agent_id) or {}
             path = given_path(a.get("_chat_path"))
-            self._turns[agent_id] = {
-                t.number: (t.at.isoformat(), t.user_summary, t.agent_summary)
-                for t in parse_turns(path)
-            } if path else {}
+            if path is None:
+                self._turns[agent_id] = _EMPTY_TURNS
+            else:
+                try:
+                    self._turns[agent_id] = read_changed(path, "pin turns", lambda p=path: _parse_chat_turns(p))
+                except OSError:
+                    self._turns[agent_id] = _EMPTY_TURNS
         return self._turns[agent_id]
 
     def deliveries(self, agent_id: str) -> list[dict[str, Any]]:

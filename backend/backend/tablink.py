@@ -1373,6 +1373,38 @@ def linked_by_turn(meta: Mapping[str, Any] | None) -> bool:
     return program_runs(dict(meta))
 
 
+def _screen_link_tid(meta: Mapping[str, Any] | None, by: str) -> str:
+    """Recorded terminal id when ``meta`` is an eligible non-helper link of kind ``by``, else ``""``."""
+    if by not in ("mark", "turn") or not meta or meta.get("terminal_by") != by or meta.get("helper"):
+        return ""
+    return str(meta.get("terminal") or "")
+
+
+def _program_line(meta: Mapping[str, Any], by: str, *, match_pid: int | None = None) -> frozenset[int] | None:
+    """PIDs of the live recorded program and its ancestors, or None if the link is not live.
+
+    When ``match_pid`` matches ``program.pid``, returns ``{program.pid}`` without walking
+    ``program.parents()`` so single-pane checks never open ancestor ``/proc`` files unnecessarily.
+    """
+    live = linked_by_mark(meta) if by == "mark" else linked_by_turn(meta)
+    if not live:
+        return None
+    import psutil
+
+    try:
+        program = psutil.Process(int(meta["tab_program"][0]))
+        if match_pid is not None and program.pid == match_pid:
+            return frozenset((program.pid,))
+        pids = {program.pid}
+        try:
+            pids.update(parent.pid for parent in program.parents())
+        except (psutil.Error, OSError):
+            pass
+        return frozenset(pids)
+    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
 def _proved_by_program(
     meta: Mapping[str, Any] | None,
     pane_pid: int,
@@ -1382,36 +1414,29 @@ def _proved_by_program(
     tid: str = "",
     panes: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
-    if by == "mark":
-        if not linked_by_mark(meta):
-            return False
-    elif by == "turn":
-        if not linked_by_turn(meta):
-            return False
-    else:
-        return False
-    assert meta is not None
-    linked_tid = str(meta.get("terminal") or "")
+    linked_tid = _screen_link_tid(meta, by)
     if not linked_tid or (tid and linked_tid != tid):
         return False
-    if not tid and (panes is not None or data_root is not None):
-        if panes is None:
-            from . import termlib
+    assert meta is not None
 
-            assert data_root is not None
-            panes = termlib.tmux_panes(data_root)
-        linked_pane = panes.get(linked_tid)
+    def _other_live_pane(panes_map: Mapping[str, Mapping[str, Any]]) -> bool:
+        linked_pane = panes_map.get(linked_tid)
         if linked_pane and not linked_pane.get("dead"):
             linked_pid = str(linked_pane.get("pid") or "")
-            if linked_pid.isdecimal() and int(linked_pid) != pane_pid:
-                return False
-    import psutil
-
-    try:
-        program = psutil.Process(int(meta["tab_program"][0]))
-        return program.pid == pane_pid or any(parent.pid == pane_pid for parent in program.parents())
-    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
+            return linked_pid.isdecimal() and int(linked_pid) != pane_pid
         return False
+
+    if not tid and panes is not None and _other_live_pane(panes):
+        return False
+    line = _program_line(meta, by, match_pid=pane_pid)
+    if line is None:
+        return False
+    if not tid and panes is None and data_root is not None:
+        from . import termlib
+
+        if _other_live_pane(termlib.tmux_panes(data_root)):
+            return False
+    return pane_pid in line
 
 
 def proved_by_mark(
@@ -1494,9 +1519,15 @@ class MarkSnapshot:
         self._root_key = os.path.normcase(str(data_root))
         self._candidates = candidates
         self._panes = panes
-        self._owners_cache: dict[tuple[int, str], list[str]] = {}
-        self._turn_owners_cache: dict[tuple[int, str], list[str]] = {}
+        self._owners_cache: dict[tuple[int, str], tuple[str, ...]] = {}
+        self._turn_owners_cache: dict[tuple[int, str], tuple[str, ...]] = {}
         self._by_agent: dict[str, dict[str, Any]] | None = None
+        self._by_tid: dict[str, dict[str, list[tuple[str, dict[str, Any]]]]] = {}
+        self._pid_buckets: dict[
+            str,
+            tuple[dict[int, list[tuple[str, dict[str, Any]]]], list[tuple[str, dict[str, Any]]]],
+        ] = {}
+        self._unpinned_ancestors: dict[tuple[str, int], frozenset[int] | None] = {}
         self.args_cache: dict[int, list[str]] = {}
 
     def matches_root(self, data_root: Path) -> bool:
@@ -1519,45 +1550,90 @@ class MarkSnapshot:
             self._by_agent = {aid: meta for aid, meta in self.candidates()}
         return self._by_agent.get(agent_id)
 
-    def owners_of(self, pane_pid: int, *, tid: str = "") -> list[str]:
+    def _tid_index(self, by: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+        idx = self._by_tid.get(by)
+        if idx is None:
+            idx = {}
+            for agent_id, meta in self.candidates():
+                linked_tid = _screen_link_tid(meta, by)
+                if linked_tid:
+                    idx.setdefault(linked_tid, []).append((agent_id, meta))
+            self._by_tid[by] = idx
+        return idx
+
+    def _pid_index(
+        self, by: str,
+    ) -> tuple[dict[int, list[tuple[str, dict[str, Any]]]], list[tuple[str, dict[str, Any]]]]:
+        cached = self._pid_buckets.get(by)
+        if cached is not None:
+            return cached
+        panes_map = self.panes()
+        by_pid: dict[int, list[tuple[str, dict[str, Any]]]] = {}
+        unpinned: list[tuple[str, dict[str, Any]]] = []
+        for linked_tid, entries in self._tid_index(by).items():
+            linked_pane = panes_map.get(linked_tid)
+            if linked_pane and not linked_pane.get("dead"):
+                linked_pid = str(linked_pane.get("pid") or "")
+                if linked_pid.isdecimal():
+                    by_pid.setdefault(int(linked_pid), []).extend(entries)
+                    continue
+            unpinned.extend(entries)
+        cached = (by_pid, unpinned)
+        self._pid_buckets[by] = cached
+        return cached
+
+    def _unpinned_matches(self, by: str, meta: dict[str, Any], pane_pid: int) -> bool:
+        key = (by, id(meta))
+        if key not in self._unpinned_ancestors:
+            self._unpinned_ancestors[key] = _program_line(meta, by)
+        ancestors = self._unpinned_ancestors[key]
+        return ancestors is not None and pane_pid in ancestors
+
+    def _owners_for(
+        self,
+        pane_pid: int,
+        tid: str,
+        *,
+        by: str,
+        cache: dict[tuple[int, str], tuple[str, ...]],
+    ) -> list[str]:
         if pane_pid <= 0:
             return []
         key = (pane_pid, tid)
-        hit = self._owners_cache.get(key)
+        hit = cache.get(key)
         if hit is not None:
-            return hit
+            return list(hit)
         cands = self.candidates()
         if not cands:
-            self._owners_cache[key] = []
+            cache[key] = ()
             return []
-        panes_map = self._panes if tid else self.panes()
-        owners = sorted({
-            agent_id
-            for agent_id, meta in cands
-            if proved_by_mark(meta, pane_pid, data_root=self.data_root, tid=tid, panes=panes_map)
-        })
-        self._owners_cache[key] = owners
-        return owners
+        prove = proved_by_mark if by == "mark" else proved_by_turn
+        matched: set[str] = set()
+        if tid:
+            shortlist = self._tid_index(by).get(tid)
+            if shortlist:
+                panes_map = self._panes
+                for agent_id, meta in shortlist:
+                    if prove(meta, pane_pid, data_root=self.data_root, tid=tid, panes=panes_map):
+                        matched.add(agent_id)
+        else:
+            panes_map = self.panes()
+            by_pid, unpinned = self._pid_index(by)
+            for agent_id, meta in by_pid.get(pane_pid, ()):
+                if prove(meta, pane_pid, data_root=self.data_root, tid="", panes=panes_map):
+                    matched.add(agent_id)
+            for agent_id, meta in unpinned:
+                if self._unpinned_matches(by, meta, pane_pid):
+                    matched.add(agent_id)
+        owners = tuple(sorted(matched))
+        cache[key] = owners
+        return list(owners)
+
+    def owners_of(self, pane_pid: int, *, tid: str = "") -> list[str]:
+        return self._owners_for(pane_pid, tid, by="mark", cache=self._owners_cache)
 
     def turn_owners_of(self, pane_pid: int, *, tid: str = "") -> list[str]:
-        if pane_pid <= 0:
-            return []
-        key = (pane_pid, tid)
-        hit = self._turn_owners_cache.get(key)
-        if hit is not None:
-            return hit
-        cands = self.candidates()
-        if not cands:
-            self._turn_owners_cache[key] = []
-            return []
-        panes_map = self._panes if tid else self.panes()
-        owners = sorted({
-            agent_id
-            for agent_id, meta in cands
-            if proved_by_turn(meta, pane_pid, data_root=self.data_root, tid=tid, panes=panes_map)
-        })
-        self._turn_owners_cache[key] = owners
-        return owners
+        return self._owners_for(pane_pid, tid, by="turn", cache=self._turn_owners_cache)
 
 
 def mark_snapshot(
@@ -1841,6 +1917,16 @@ def draft_ancestry(
     return []
 
 
+def _is_codex(meta: Mapping[str, Any], agent_id: str) -> bool:
+    return meta.get("tool") == "codex" or agent_id.startswith("codex-")
+
+
+def believes_recorded_tab(meta: Mapping[str, Any], agent_id: str) -> bool:
+    """Whether the chat's own words settle its tab in a live pane that no other chat marked. Codex and a chat
+    found by its screen need the programs that run there to say so too."""
+    return not _is_codex(meta, agent_id) and not has_recorded_screen_link(meta)
+
+
 def recorded_tab_holds(
     meta: Mapping[str, Any],
     agent_id: str,
@@ -1856,7 +1942,7 @@ def recorded_tab_holds(
     ``'mark'``, ``'process'``, ``'terminal'``, ``'turn'``, ``'remembered'``, or ``''``.
 
     Strength order on a live pane: ``mark > process/terminal > turn``."""
-    codex = meta.get("tool") == "codex" or agent_id.startswith("codex-")
+    codex = _is_codex(meta, agent_id)
     was_screen_linked = has_recorded_screen_link(meta)
     live_mark = linked_by_mark(meta)
     live_pane = pane is not None and not pane.get("dead")
@@ -1893,7 +1979,7 @@ def recorded_tab_holds(
     if data_root is not None and pid_int > 0:
         if mark_owners_of_pane(data_root, pid_int, tid=tid, marks=marks):
             return ""
-    if codex or was_screen_linked:
+    if not believes_recorded_tab(meta, agent_id):
         if pid_int > 0:
             cache = {} if helper_cache is None else helper_cache
             helper_fn = (lambda aid: _agent_is_helper(data_root, cache, aid)) if data_root is not None else None

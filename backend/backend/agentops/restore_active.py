@@ -33,11 +33,16 @@ def facts(store, row, refs, project=None, index=None):
 def annotate(view, items, refs=None, *, project=None, places=False):
     if not items or not mode.team_enabled(view.data_root):
         return
+    from .snapshot import seated
     try:
+        if refs is None:
+            refs = session_refs(view)
+        view = access.OneReading(view)
+        if members := seated(view.data_root):
+            view.ahead(members)      # Files before the lock: every command waits for it.
         with Store.open(view.data_root, "operator", view, timeout_s=0) as store:
-            if refs is None:
-                refs = session_refs(view)
             index = access.seat_index(store)
+            view.settle(frozenset(p.agent_id for seats in index.values() for p in seats if not p.left_at))
             memberships = [facts(store, row, refs, project, index) for row in items]
             bindings = [workspace_recovery.managed(store, row) for row in items] if places else []
     except (HTTPException, OSError, ValueError):

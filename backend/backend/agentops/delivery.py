@@ -1,4 +1,5 @@
 """Check the committed reservation again before placing or waking an SP message."""
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -136,20 +137,49 @@ def waiting(store, project):
             yield request.id, team(request.to_hub)
 
 
+def owed(store):
+    """Whether ``flush`` would send or record anything now. A request its agent works on, and one nobody is free
+    for, owe nothing: the tick used to take both write locks for them every three seconds."""
+    from . import contract as c, lifecycle, pool, work
+    from .preview import Preview
+
+    if (any(True for _ in work.pending(store, None)) or any(True for _ in lifecycle.notices(store, None))
+            or any(True for _ in responses(store, None))
+            or any(a.status == "reserved" for a in store.all(c.Attempt))):
+        return True
+    # An agent with a request may be gone, or a place free: the dispatch itself says so, on a copy.
+    trial = Preview(store)
+    pool.dispatch(trial, None)
+    return bool(trial._pending)
+
+
+@contextmanager
+def looking(view):
+    """The journal to look whether something is owed. The chats' files are read before its lock. Only a look: what
+    is written goes by the disk, in ``flush``."""
+    from . import access, contract as c
+    from .snapshot import seated
+    from .store import Store
+
+    once = access.OneReading(view)
+    if members := seated(view.data_root):
+        once.ahead(members)
+    with Store.open(view.data_root, "operator", once) as store:
+        once.settle(frozenset(p.agent_id for p in store.all(c.Participation) if not p.left_at))
+        yield store
+
+
 def retry(view):
     """Use the existing SP message tick after a restart or a change in membership."""
-    from . import contract as c
-    from . import brief_delivery, lifecycle
-    from .mode import team_enabled
+    from . import brief_delivery
+    from .mode import shown
     from .store import Store
 
     root = view.data_root
-    if not Store.exists(root) or not team_enabled(root):
+    if not Store.exists(root) or not shown(root):
         return
-    with Store.open(root, "operator", view) as store:
-        # Beside what waits: an agent with a request may be gone, and a coordinator may be back.
-        due = (any(waiting(store, None)) or any(r.status == "assigned" for r in store.all(c.Request))
-               or any(lifecycle.notices(store, None)))
+    with looking(view) as store:
+        due = owed(store)
         confirmed = brief_delivery.confirmations(store)
     brief_delivery.record(view, confirmed)
     if due:
@@ -168,13 +198,16 @@ def flush(view, project):
     if not team_enabled(root):
         return
     claims = {}
-    with memberships.locked(root), Store.open(root, "operator", view, write=True) as store:
-        if not team_enabled(root):
-            return
-        for key, request, *_ in responses(store, project):
-            lease = reserve_reply(store, key, request)
-            if lease:
-                claims[key] = lease
+    with looking(view) as store:
+        answered = any(True for _ in responses(store, project))
+    if answered:
+        with memberships.locked(root), Store.open(root, "operator", view, write=True) as store:
+            if not team_enabled(root):
+                return
+            for key, request, *_ in responses(store, project):
+                lease = reserve_reply(store, key, request)
+                if lease:
+                    claims[key] = lease
     with memberships.locked(root), Store.open(root, "operator", view, write=True) as store:
         if not team_enabled(root):
             return
@@ -247,10 +280,10 @@ def responses(store, project):
         team = store.get(c.Team, source.team_id)
         if team.status == "archived":
             continue
-        text = (f"{request.id} R{request.round} {request.status} {request.revision.model_dump_json()}\n"
-                f"{last.outcome} {last.evidence or ''}\n" + "\n".join(last.findings))
         recipients = []
         if last.outcome == "withdrawn":
+            if f"ao:withdrawn:{request.id}" in done:
+                continue
             prior = msgledger.find_return(root, PREFIX + last.id)
             if (prior and (prior.get("read_at") or prior.get("delivered_at"))
                     and access.member(store.view_store, last.executor, project_id)):
@@ -287,6 +320,8 @@ def responses(store, project):
                 target = seat.agent_id
             if not access.member(store.view_store, target, project_id):
                 continue
+            text = (f"{request.id} R{request.round} {request.status} {request.revision.model_dump_json()}\n"
+                    f"{last.outcome} {last.evidence or ''}\n" + "\n".join(last.findings))
             sender = request.author if last.outcome == "withdrawn" else last.executor
             body = f"{work.id}: all required reviews passed.\n{text}" if reason.endswith(":checks_passed") else text
             if reason == "response" and not known:
@@ -300,7 +335,7 @@ def reserve_reply(store, key, request):
     from .. import clocktime, msgledger
     from . import contract as c
 
-    for effect in store.all(c.Effect):
+    for effect in store.effects(key):
         if effect.operation != key or effect.status == "cancelled":
             continue
         if effect.status == "pending" and store.expire(effect):

@@ -1,6 +1,7 @@
 import { useEffect, useReducer, useState } from 'react'
+import { hashKey, useQueryClient } from '@tanstack/react-query'
 import { useSettingsValues } from '../../lib/settings'
-import type { WindowViews } from './windowViews'
+import type { WindowTab, WindowViews } from './windowViews'
 import { MODE, useProjectView } from './snapshot'
 import { useWindowPref } from '../../lib/uiPrefs'
 import { laneOf, type AquaSession, type Group } from '../aqua/app/model'
@@ -73,18 +74,45 @@ export function useTeamStrip(project: string, overview = false) {
   }
 }
 
+const SESSIONS_KEY = ['terminal', 'sessions']
+
 export function useWindowViews(sessions: AquaSession[], loaded: boolean) {
   const enabled = useSettingsValues()?.[MODE] === true
   const [views, setViews] = useState<WindowViews>()
   const [, update] = useReducer((n: number) => n + 1, 0)
+  const client = useQueryClient()
   useEffect(() => {
     if (!enabled) { setViews(undefined); return }
     let live = true
+    let made: WindowViews | undefined
     void import('./windowViews').then(({ WindowViews }) => {
-      if (live) setViews(new WindowViews(update))
+      if (live) setViews(made = new WindowViews(update))
     })
-    return () => { live = false }
+    return () => { live = false; made?.dispose() }
   }, [enabled])
   useEffect(() => { if (loaded) views?.prune(sessions) }, [views, loaded, sessions])
+  useEffect(() => {
+    if (!views) return
+    type List = { sessions: AquaSession[] }
+    const known = client.getQueryState<List>(SESSIONS_KEY)
+    if (known?.data) views.report(known.data.sessions, known.dataUpdatedAt)
+    // Each answer counts, also one that changes nothing here: another window may know less.
+    return client.getQueryCache().subscribe(event => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual
+        || event.query.queryHash !== hashKey(SESSIONS_KEY)) return
+      views.report((event.query.state.data as List).sessions)
+    })
+  }, [client, views])
   return enabled ? views : undefined
+}
+
+/**
+ * Which chats connect through a view: those with a seat in a team, and those open in another project.
+ * The others keep the plain connection, which costs the server no membership checks. A seat not known
+ * yet counts as one.
+ */
+export function useMirrored(views?: WindowViews) {
+  const enabled = useSettingsValues()?.[MODE] === true
+  return (tab: WindowTab) => enabled && (!!tab.mirror || !!views?.mirrored(tab.id)
+    || (views?.seated(tab) ?? tab.active_member ?? true))
 }

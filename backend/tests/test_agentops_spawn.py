@@ -71,7 +71,7 @@ def setup(tmp_path, monkeypatch):
     spec = dict(name="Vega", key="v", role_id=role.id, hub_id=hub.id, work=work.id,
                 start="go", mode="new", cli="claude-code", workspace={"type": "project"})
     body = dict(project="app", team_id=team.id, request_id="L7", items=[spec])
-    view = SimpleNamespace(data_root=root)
+    view = SimpleNamespace(data_root=root, agents=lambda: [])
     cli = CLI()
     monkeypatch.setattr(spawn, "Terminal", lambda *_: cli)
 
@@ -928,7 +928,7 @@ def test_zero_config_worktree_auto_enables_registry_and_defaults(tmp_path, monke
     monkeypatch.setattr(spawn_terminal, "launchable", lambda name: name in ("claude-code", "codex"))
     cli = CLI()
     monkeypatch.setattr(spawn, "Terminal", lambda *_: cli)
-    view = SimpleNamespace(data_root=root)
+    view = SimpleNamespace(data_root=root, agents=lambda: [])
 
     with Store.open(root, "operator", write=True) as store:
         team = store.add(c.Team, "team", name="Atlas", projects=["app"])

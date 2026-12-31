@@ -31,7 +31,7 @@
  */
 
 import type { WindowTab } from '../../agentops/windowViews'
-import { keyOf, useTeamStrip, useWindowViews } from '../../agentops/projection'
+import { keyOf, useMirrored, useTeamStrip, useWindowViews } from '../../agentops/projection'
 import { GraphTab, ViewSwitch } from '../../agentops/TeamTabs'
 import { Access } from '../../agentops/Access'
 import { TeamGraph } from '../../agentops/TeamGraph'
@@ -254,6 +254,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const canGroup = Array.isArray(groupsQ.data)
   const projects = useMemo(() => Object.keys(status.projects ?? {}), [status.projects])
   const views = useWindowViews(sessions, loaded)
+  const mirrored = useMirrored(views)
   const links = views?.links
   const mirrors = useMemo(() => views?.tabs(sessions, links) ?? [], [views, sessions, links])
   const workspaces = useMemo(() => deriveWorkspaces(mirrors.length ? [...sessions, ...mirrors] : sessions, projects, groups),
@@ -1226,7 +1227,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     const beside = x.id === right?.id && x.project === right.project
     const showing = on || beside
     const agentId = tabInfo?.[x.id]?.agent_id || x.agent_id || ''
-    const Pane = teamStrip.mirrors && agentId && x.project && roleOf(x) === 'chat' ? MirrorScreen : Screen
+    const Pane = agentId && x.project && roleOf(x) === 'chat' && mirrored(x) ? MirrorScreen : Screen
     return (
       <div key={x.mirror?.viewId ?? x.id} className={`absolute inset-0 min-w-0 flex flex-col ${on ? 'aqua-screen' : beside ? 'aqua-right-pane border-l border-border-default' : 'aqua-kept'}`}
         style={beside ? { left: '50%' } : on && right ? { right: '50%' } : showing ? undefined : { display: 'none' }}

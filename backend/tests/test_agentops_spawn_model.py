@@ -1,4 +1,6 @@
 """Model selection is shared by the read-only projection and the actual launch."""
+from types import SimpleNamespace
+
 import pytest
 from fastapi import HTTPException
 
@@ -146,6 +148,66 @@ def test_receipt_before_permissions_and_settings(setup):  # noqa: F811
         spawn.run(e.view, ATLAS, e.body | {"request_id": "Sol"}, hub=None)
     assert exc.value.status_code == 403
     assert len(e.cli.opened) == 1 and log.read_bytes() == before
+
+
+EFFORT = {"claude-code": ["low", "medium", "high", "xhigh", "max"],
+          "codex": ["low", "medium", "high", "xhigh", "max", "ultra"],
+          "antigravity": ["none", "low", "medium", "high", "xhigh", "max"], "opencode": []}
+
+
+@pytest.mark.parametrize("cli", EFFORT)
+def test_a_cli_takes_its_own_levels_only(setup, monkeypatch, cli):  # noqa: F811
+    from backend.agentops import spawn_terminal
+
+    monkeypatch.setattr(spawn_terminal.shutil, "which", lambda name: name)
+    terminal = spawn_terminal.Terminal(setup.view, None)
+    for level in {"", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "High", "low; ls"}:
+        if level in ("", *EFFORT[cli]):
+            terminal.check(cli, "Nova", level)
+        else:
+            with pytest.raises(spawn_terminal.Unavailable, match="reasoning"):
+                terminal.check(cli, "Nova", level)
+
+
+@pytest.mark.parametrize("place", ["the project's own folder", "a folder beside it"])
+@pytest.mark.parametrize("cli, option", [("claude-code", ["--effort", "high"]), ("codex", ["-c", 'model_reasoning_effort="high"']),
+                                         ("antigravity", ["--effort", "high"])])
+def test_the_level_reaches_the_program_wherever_it_starts(setup, monkeypatch, place, cli, option):  # noqa: F811
+    """A critic starts in the project's own folder, where Setup adds nothing to the command."""
+    import shlex
+
+    from backend import termlib
+    from backend.agentops import spawn_terminal
+
+    e, opened = setup, []
+    monkeypatch.setattr(termlib, "command_family", lambda *_: "bash")
+    monkeypatch.setattr(termlib, "codex_in_terminal", lambda: "codex --no-daemon")
+    monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": e.repo})
+    folder = e.repo
+    if place != "the project's own folder":
+        folder = e.trees / "Vega"
+        folder.mkdir()
+    terminal = spawn_terminal.Terminal(e.view, SimpleNamespace(open_agent=lambda *a, **k: opened.append(a[-1])), "http://127.0.0.1:8123")
+    for level in ("", "high"):
+        terminal.open("Vega", "app", "Vega", folder, cli, "Nova", level)
+    # ansi_quote writes $'...': the shell drops the dollar, shlex does not.
+    plain, chosen = (shlex.split(line.replace("$'", "'")) for line in opened)
+    at = next(i for i in range(len(chosen)) if chosen[i:i + 2] == option)
+    assert chosen[:at] + chosen[at + 2:] == plain and option[0] not in (plain if cli != "codex" else ())
+    assert plain[0] == termlib.TOOL_EXECUTABLE[cli] and "Nova" in plain
+
+
+@pytest.mark.parametrize("family, told", [("bash", "$'model_reasoning_effort=\"ultra\"'"),
+                                          ("powershell", "'model_reasoning_effort=" + "'" * 2 + "ultra" + "'" * 3),
+                                          ("cmd", "\"model_reasoning_effort='ultra'\"")])
+def test_codex_gets_its_level_as_toml_in_every_shell(monkeypatch, family, told):
+    from backend import termlib
+
+    monkeypatch.setattr(termlib, "codex_in_terminal", lambda: "codex --no-daemon")
+    line = termlib.start_command("codex", None, family, reasoning="ultra")
+    assert line.startswith(f"codex --no-daemon -c {told} ")
+    task = {"id": "tk_00000001", "title": "Atlas"}      # A task's own start keeps the operator's settings.
+    assert "effort" not in termlib.start_command("codex", task, family, reasoning="ultra")
 
 
 @pytest.mark.parametrize("reasoning", ["Nova", 0, False])

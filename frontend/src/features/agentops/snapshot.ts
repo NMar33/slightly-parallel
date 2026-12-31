@@ -1,8 +1,8 @@
 import { registryData, type Scan } from './registryData'
 import type { LaunchItem } from './commands'
-import { graphData, rowsByType, type AssignmentView } from './graphData'
-import { useQuery } from '@tanstack/react-query'
-import { postJson } from '../../lib/getJson'
+import { graphData, groupBy, rowsByType, type AssignmentView } from './graphData'
+import { useQuery, type QueryFunctionContext } from '@tanstack/react-query'
+import { answered, postJson } from '../../lib/getJson'
 import { useSettingsValues } from '../../lib/settings'
 import { helperRecords } from './helperRecords'
 import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
@@ -54,6 +54,18 @@ export function projectView(data: Snapshot): ProjectView {
     teams: [], pending: [], agents: [], roles: [] }
   const helpers = helperRecords(rows, project)
   const byId = new Map(objects.map(row => [row.id, row]))
+  const agentsById = groupBy(data.agents, a => a.agent_id)
+  const sessionsByAgent = groupBy(data.sessions, s => s.agent_id)
+  const rolesByAgent = groupBy(rows('AgentRole'), r => r.agent_id)
+  const templates = groupBy(rows('Role'), r => r.id)
+  const seatsByHub = groupBy(rows('Participation'), p => p.hub_id)
+  const assignmentsBySeat = groupBy(rows('Assignment'), a => a.participation_id)
+  const hubsByTeam = groupBy(rows('Hub'), h => h.team_id)
+  const itemsByHub = groupBy(rows('Item'), i => i.hub_id)
+  const itemsByLaunch = groupBy(rows('Item'), i => i.launch_id)
+  const grantsByAgent = groupBy(rows('Grant'), g => g.agent_id)
+  const worksById = groupBy(rows('Work'), w => w.id)
+  const roleOf = (agent: string, session: string) => rolesByAgent.get(agent)?.find(r => r.session_ref === session)
   function blocked(id: string, action = 'open_terminal') {
     const block = actions[id]?.blocked[action]
     if (block) return [reasonText(block), nextStep(block)].filter(Boolean).join(' · ')
@@ -61,18 +73,18 @@ export function projectView(data: Snapshot): ProjectView {
 
   const active: AssignmentView[] = []
   function members(hub: string): Member[] {
-    return rows('Participation').flatMap(p => {
-      if (p.hub_id !== hub || p.left_at) return []
-      const agent = data.agents.find(a => a.agent_id === p.agent_id)
+    return (seatsByHub.get(hub) ?? []).flatMap(p => {
+      if (p.left_at) return []
+      const agent = agentsById.get(String(p.agent_id))?.[0]
       if (!agent || (p.session_ref && p.session_ref !== agent.session_ref)) return []
       const id = agent.agent_id
-      const role = rows('AgentRole').find(r => r.agent_id === id && r.session_ref === agent.session_ref)
-      const template = rows('Role').find(r => r.id === role?.role_id && r.version === role?.role_version)
-      const session = data.sessions.find(s => s.agent_id === id)
+      const role = roleOf(id, agent.session_ref)
+      const template = templates.get(role?.role_id)?.find(r => r.version === role?.role_version)
+      const session = sessionsByAgent.get(id)?.[0]
       const place = byId.get(p.workspace_id)
       const workspace = place?.type === 'Workspace' && (!place.project || place.project === project) ? place : undefined
       const kind = WORKSPACE_KINDS.find(k => k === workspace?.workspace_type)
-      const assignments = rows('Assignment').filter(a => a.participation_id === p.id && a.status !== 'cancelled' && a.status !== 'completed')
+      const assignments = (assignmentsBySeat.get(p.id) ?? []).filter(a => a.status !== 'cancelled' && a.status !== 'completed')
       const jobs: Job[] = []
       const work = assignments.flatMap(a => {
         const job = byId.get(a.work_id)
@@ -90,7 +102,7 @@ export function projectView(data: Snapshot): ProjectView {
       const waiting: NonNullable<Overview['waiting']> = overview?.waiting ?? assignments.filter(a => a.status === 'waiting')
         .map(a => ({ value: a.waiting_for as { kind: string; id: string } | null, reason: reasonText(a), source: 'agent' }))
       const waits = waiting.map(({ value: address, reason, at, source }) => {
-        const name = address?.kind === 'agent' ? data.agents.find(a => a.agent_id === address.id)?.name
+        const name = address?.kind === 'agent' ? agentsById.get(address.id ?? '')?.[0]?.name
           : address?.id && word(byId.get(address.id)?.name)
         return { reason: reason ?? undefined, target: name || address?.id || undefined, hidden: !!address && !address.id,
           since: at ?? undefined, source }
@@ -111,9 +123,9 @@ export function projectView(data: Snapshot): ProjectView {
   }
 
   function hubs(team: string): HubView[] {
-    return rows('Hub').filter(h => h.team_id === team).map(h => {
+    return (hubsByTeam.get(team) ?? []).map(h => {
       const id = String(h.id)
-      const failures = rows('Item').filter(i => i.hub_id === id && i.stage === 'failed' && !i.later_ready).map(i => ({
+      const failures = (itemsByHub.get(id) ?? []).filter(i => i.stage === 'failed' && !i.later_ready).map(i => ({
         id: String(i.id), name: String(i.name), reason: blocked(String(i.id)) || [reasonText(i), nextStep(i)].filter(Boolean).join(' · ') || word(i.error) || word(i.failure) || '—',
       }))
       return {
@@ -124,8 +136,9 @@ export function projectView(data: Snapshot): ProjectView {
     })
   }
 
-  const launches = (team: unknown) => rows('Launch').filter(l => l.team_id === team && l.project === project)
-    .map(l => ({ id: String(l.id), items: rows('Item').filter(i => i.launch_id === l.id).map(i => ({
+  const launchesByTeam = groupBy(rows('Launch').filter(l => l.project === project), l => l.team_id)
+  const launches = (team: unknown) => (launchesByTeam.get(team) ?? [])
+    .map(l => ({ id: String(l.id), items: (itemsByLaunch.get(l.id) ?? []).map(i => ({
       ...i, assignment: word(byId.get(i.assignment_id)?.status), untaken: byId.get(i.assignment_id)?.untaken === true,
     } as unknown as LaunchItem)) })).filter(l => l.items.length)
   const teams = rows('Team').filter(team => Array.isArray(team.projects) && team.projects.includes(project))
@@ -133,36 +146,42 @@ export function projectView(data: Snapshot): ProjectView {
   const roles = rows('Role').map(r => ({ id: String(r.id), name: String(r.name),
     builtin: r.builtin === true, fields: (r.fields ?? {}) as Values, version: Number(r.version) }))
   const agents = data.agents.map(a => {
-    const role = rows('AgentRole').find(r => r.agent_id === a.agent_id && r.session_ref === a.session_ref)
+    const role = roleOf(a.agent_id, a.session_ref)
     return {
       id: a.agent_id, name: a.name || a.agent_id, sessionRef: a.session_ref,
-      grants: rows('Grant').filter(g => g.agent_id === a.agent_id && g.session_ref === a.session_ref && !g.revoked_at)
+      grants: (grantsByAgent.get(a.agent_id) ?? []).filter(g => g.session_ref === a.session_ref && !g.revoked_at)
         .map(g => ({ id: String(g.id), version: Number(g.version), parent: word(g.parent_id), issuer: word(g.issuer), scope: (g.scope ?? undefined) as Values | undefined,
           actions: Array.isArray(g.actions) ? g.actions.map(String) : [], expires: word(g.expires_at) })),
       effective: (role?.effective ?? {}) as Values, sources: (role?.sources ?? {}) as Values,
       overrides: (role?.overrides ?? {}) as Values, templateVersion: role ? Number(role.role_version) : undefined,
       roleName: word(role?.role_name), role: word(role?.role_id), roleVersion: role ? Number(role.version) : undefined,
-      terminal: data.sessions.find(s => s.agent_id === a.agent_id)?.session_id,
+      terminal: sessionsByAgent.get(a.agent_id)?.[0]?.session_id,
     }
   })
   const pending = objects.filter(o => (o.type === 'Item' && !['ready', 'failed'].includes(String(o.stage)))
     || (o.type === 'Request' && !['completed', 'cancelled', 'replaced'].includes(String(o.status))))
     .map(o => ({ id: String(o.id), status: String(o.stage ?? o.status),
-      name: String(o.name ?? rows('Work').find(w => w.id === o.work_id)?.goal ?? o.id) }))
+      name: String(o.name ?? worksById.get(o.work_id)?.[0]?.goal ?? o.id) }))
   return { project, cursor: data.cursor, enabled: true, settings, clis, registry, modeEnabled: data.mode_enabled, permission, graph: graphData(objects, active), pending, teams, roles, agents }
 }
 
 export const MODE = 'agents.multi_agent_development'
 const REFRESH_MS = 5000
 
+/** The server answers 304 while nothing changed: the view already read is then returned as it is, by reference. */
 export function projectQuery(project: string, overview = false) {
+  const queryKey = ['agentops', project, ...(overview ? ['overview'] : [])]
   return {
-    queryKey: ['agentops', project, ...(overview ? ['overview'] : [])],
+    queryKey,
     retry: false,
-    queryFn: async ({ signal }: { signal: AbortSignal }) => {
-      const data = await postJson<Snapshot>('/api/agentops/ops_read', { project, ...(overview && { overview }) }, signal)
+    queryFn: async ({ signal, client }: QueryFunctionContext): Promise<ProjectView> => {
+      const known = client.getQueryData<ProjectView>(queryKey)
+      const res = await answered('/api/agentops/ops_read', signal,
+        known?.etag ? { 'if-none-match': known.etag } : undefined, { project, ...(overview && { overview }) })
+      if (res.status === 304 && known) return known
+      const data = await res.json() as Snapshot
       if (data.project !== project) throw new Error('Project mismatch')
-      return projectView(data)
+      return { ...projectView(data), etag: res.headers.get('etag') ?? undefined }
     },
     refetchInterval: REFRESH_MS,
   }

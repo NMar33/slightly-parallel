@@ -12,7 +12,7 @@ from pathlib import Path
 from anyio import to_thread
 from fastapi import HTTPException, WebSocketDisconnect
 
-from .. import app_settings, chatstore, file_safety, hookshared, memberships, memory_index, termlib
+from .. import app_settings, chatstore, file_safety, hookshared, memberships, memory_index, tablink, termlib
 from ..terminal_pty import _size
 from . import contract as c, mode
 from .freeze import freeze as freeze, replacing as active_replacement
@@ -57,8 +57,8 @@ def tab_is_recorded(agent, meta):
     """The chat's own words name its tab, and nothing else decides it. For Codex and for a tab found by its
     screen the programs that run now decide too (``tablink.recorded_tab_holds``), and no file tells of them.
     Whatever is not known here counts as such: a new program or a new way to find a tab is looked into."""
-    return (meta.get("tool") == "claude-code" and hookshared.agent_tool_of(agent) != "codex"
-            and not meta.get("terminal_by"))
+    return (meta.get("tool") in termlib.TOOL_EXECUTABLE and not meta.get("terminal_by")
+            and tablink.believes_recorded_tab(meta, agent or ""))
 
 
 def facts_of(root, agent):
@@ -92,6 +92,20 @@ class Mirrors:
         self.change = 0
         self.changes = deque(maxlen=CHANGES_KEPT)      # what each change was: EVERY_VIEW, REGISTRY_ROW or a meta.json
         self.changes_lock = threading.Lock()
+        self.looks = count(1)
+        self.look_lock = threading.Lock()
+        self.looked = (0, None, {})      # when the last look at the terminals began, where, and who it saw in each
+
+    def holder(self, root, sid):
+        """Who holds the terminal by a look at them all that began after this was asked. One change makes every
+        open view ask: they share the look instead of each walking all the terminals and chats."""
+        asked = next(self.looks)
+        with self.look_lock:
+            if self.looked[0] < asked or self.looked[1] != root:
+                began = next(self.looks)
+                rows = self.hub.listing(root, fresh_links=True)
+                self.looked = began, root, {row["id"]: row.get("agent_id") for row in rows}
+            return self.looked[2].get(sid)
 
     def subscribe(self, app):
         root = app.state.store.data_root
@@ -316,9 +330,7 @@ class Peer:
             return False
 
     def check(self):
-        hub = self.room.service.hub
-        row = hub.listed(self.app.state.store.data_root, self.view.session_id, fresh_links=True)
-        agent = row.get("agent_id")
+        agent = self.room.service.holder(self.app.state.store.data_root, self.view.session_id)
         if not agent or self.agent not in (None, agent) or self.room.agent not in (None, agent):
             return False
         self.agent = agent

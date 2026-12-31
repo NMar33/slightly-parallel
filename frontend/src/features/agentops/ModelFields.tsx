@@ -27,9 +27,31 @@ export function validChoice(choice: ModelChoice) {
   return !(choice.model && choice.tier) && [choice.model, choice.tier, choice.cli].every(v => !v || FREE_CHOICE_RE.test(v))
 }
 
-export function ModelFields({ value, change, clis, tiers }: {
-  value: ModelChoice; change: (choice: ModelChoice) => void; clis: string[]; tiers?: string[]
+const COMMON_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
+/** What the server takes for each CLI (check_options in backend/agentops/spawn_terminal.py). */
+const EFFORTS = new Map([
+  ['claude-code', COMMON_EFFORTS], ['codex', [...COMMON_EFFORTS, 'ultra']], ['antigravity', ['none', ...COMMON_EFFORTS]], ['opencode', []],
+])
+/** Without a CLI the server picks one, so only what each of the three takes is offered. */
+const effortsOf = (cli?: string) => cli ? EFFORTS.get(cli) ?? [] : COMMON_EFFORTS
+
+/**
+ * The choice without a level its CLI does not take. A CLI is typed letter by letter:
+ * only a known one, or none, decides.
+ */
+export function fitReasoning(choice: ModelChoice, inheritedCli?: string): ModelChoice {
+  const cli = choice.cli ?? inheritedCli
+  if (!choice.reasoning || (cli && !EFFORTS.has(cli)) || effortsOf(cli).includes(String(choice.reasoning))) return choice
+  const { reasoning: _, ...rest } = choice
+  return rest
+}
+
+/** `inheritedCli` is the CLI of the launch defaults, used while this choice names none. */
+export function ModelFields({ value, change, clis, tiers, inheritedCli }: {
+  value: ModelChoice; change: (choice: ModelChoice) => void; clis: string[]; tiers?: string[]; inheritedCli?: string
 }) {
+  const reasoning = String(value.reasoning ?? '')
+  const efforts = effortsOf(value.cli ?? inheritedCli)
   function set(key: keyof ModelChoice, next: string) {
     const copy = { ...value }
     if (!next) delete copy[key]
@@ -38,14 +60,18 @@ export function ModelFields({ value, change, clis, tiers }: {
       if (key === 'tier') delete copy.model
       if (key === 'model') delete copy.tier
     }
-    change(copy)
+    change(key === 'cli' ? fitReasoning(copy, inheritedCli) : copy)
   }
   return <div className={`${FIELD_GRID} items-end`}>
     <FreeChoice label="CLI" options={clis} value={value.cli ?? ''} change={v => set('cli', v)} />
     <FreeChoice label={t('Model')} value={value.model ?? ''} change={v => set('model', v)} />
     {tiers && <FreeChoice label={t('Tier')} options={tiers} value={value.tier ?? ''} change={v => set('tier', v)} />}
     <label className={FIELD_LABEL}>{t('Reasoning')}
-      <input className={FIELD} value={String(value.reasoning ?? '')} onChange={e => set('reasoning', e.target.value)} />
+      <select className={FIELD} value={reasoning} onChange={e => set('reasoning', e.target.value)}>
+        <option value="">{t('CLI default')}</option>
+        {/* A saved value the CLI does not take stays visible, so it can be changed. */}
+        {[...new Set([...efforts, ...(reasoning ? [reasoning] : [])])].map(level => <option key={level} value={level}>{level}</option>)}
+      </select>
     </label>
   </div>
 }

@@ -1091,8 +1091,12 @@ def start_command(tool: str, task: dict[str, Any] | None, family: str | None = N
     else:
         executable = TOOL_EXECUTABLE.get(tool, "claude")
     option = " --model " + quote_for(shell, model) if task is None and model else ""
-    if task is None and tool == "antigravity" and reasoning:
-        option += " --effort " + quote_for(shell, reasoning)
+    if task is None and reasoning:
+        if tool in ("claude-code", "antigravity"):
+            option += " --effort " + quote_for(shell, reasoning)
+        elif tool == "codex":
+            # A TOML string. On Windows its quotes become single ones, which TOML takes as well.
+            option += " -c " + quote_for(shell, f'model_reasoning_effort="{reasoning}"')
     flag = {"opencode": "--prompt ", "antigravity": "--prompt-interactive "}.get(tool, "")
     return f"{executable}{option} {flag}{quote_for(shell, prompt)}"
 

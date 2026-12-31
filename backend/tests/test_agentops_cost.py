@@ -365,8 +365,21 @@ def with_registry_only(view):
     assert not own(view)["team_mode"]
 
 
-@pytest.mark.parametrize("read", [lambda view: snapshot.read(view, "app"), own, with_registry_only],
-                         ids=["a page", "an agent", "an agent, the mode off"])
+def answers_owed(view):
+    with delivery.looking(view) as store:
+        yield from delivery.responses(store, "app")
+
+
+def restored(view):
+    rows = [{"id": f"t{i:08x}", "agent_id": f"cc-{i:08x}", "project": "app"} for i in range(TABS)]
+    restore_active.annotate(view, rows)
+    assert sum(row["active_member"] for row in rows) == SEATS
+
+
+@pytest.mark.parametrize("read", [lambda view: snapshot.read(view, "app"), own, with_registry_only, restored, delivery.retry,
+                                  lambda view: list(answers_owed(view))],
+                         ids=["a page", "an agent", "an agent, the mode off", "the list to restore", "the message tick",
+                              "the look before a delivery"])
 def test_the_journal_is_not_locked_while_files_are_read(tmp_path, monkeypatch, read):
     """Every command waits for that lock, and one page for another. An agent's read opened 871 files of 435 chats
     under it: half a second alone, 15 s beside a rebuild of the tables, and the others got «storage unavailable»."""

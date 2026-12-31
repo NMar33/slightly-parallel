@@ -340,13 +340,13 @@ def test_mirror(story):
     sizes, writes, sid = [], [], "abcd1234"
     session = SimpleNamespace(subscribers=set(), buffer=bytearray(b"Atlas output"), fd=-1, closed=False, close=lambda: None,
                               resize=lambda *size: sizes.append(size), write=lambda data: writes.append(data) or "written")
-    row = dict(agent_id=ATLAS, backend="plain", project="app")
+    row = dict(id=sid, agent_id=ATLAS, backend="plain", project="app")
     hub = e.app.state.terminal_hub
     hub.sessions[sid] = session
     patch = e.monkeypatch.setattr
     patch(terminal, "enabled", lambda _: True)
     patch(terminal, "_run_plain", lambda *a, **k: None)
-    patch(hub, "listed", lambda *a, **k: row)
+    patch(hub, "listing", lambda *a, **k: [row])
     patch(hub, "attach", lambda *a: (row, sid, session, False, ""))
     patch(hub, "note_opened", lambda *a: None)
     patch(termlib, "get", lambda *a: row)

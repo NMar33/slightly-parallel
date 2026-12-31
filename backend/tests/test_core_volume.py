@@ -450,16 +450,12 @@ STATES_A_TAB = 1
 
 
 def _owner_reads(ties: Ties) -> dict[str, tuple[int, int]]:
-    """What the two questions of tablink.MarkSnapshot read of /proc in one request: the files, and the looks. Each
-    asks of every chat of its kind whether its program runs, and only then whether it is in this tab: the work
-    grows with the tabs times those chats. That is today's rate and not wanted: when the product asks for the tab
-    first, these fall, and the numbers here with them."""
+    """What the two questions of tablink.MarkSnapshot read of /proc in one request: the files, and the looks.
+    Each candidate is indexed by its recorded tab first, so only the live chat whose tab matches is checked:
+    linear in marked / prompted chats (one stat + two opens for program_runs, one open for parents)."""
     return {
-        # A tab that has Codex, or a chat found on its screen, asks this of every chat found by a mark. A program
-        # that runs is a look and two files, one that is gone a look; the chat of the tab itself is read once more.
-        "owners_of": (ties.asking * 2 * ties.marked + ties.marked, ties.asking * (ties.marked + ties.gone)),
-        # A tab whose chat was found by its prompt asks this of the others found so.
-        "turn_owners_of": (ties.prompted * 2 * ties.prompted + ties.prompted, ties.prompted * ties.prompted),
+        "owners_of": (3 * ties.marked, ties.marked),
+        "turn_owners_of": (3 * ties.prompted, ties.prompted),
     }
 
 
