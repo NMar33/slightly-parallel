@@ -659,3 +659,131 @@ def test_zero_config_builtins_direct_transitions_and_short_sha(world, tmp_path, 
         call(world, "ops_request", "no-git-rev", ATLAS, work=job3["work"],
              from_hub=ids["work"], to_hub=ids["critics"])
     assert no_git_err.value.status_code == 422 and "Git workspace" in str(no_git_err.value.detail)
+
+
+def writes(monkeypatch):
+    """The write transactions opened from now on."""
+    opened, real = [], Store.open.__func__
+
+    def noted(cls, *args, write=False, **kwargs):
+        if write:
+            opened.append(args)
+        return real(cls, *args, write=write, **kwargs)
+
+    monkeypatch.setattr(Store, "open", classmethod(noted))
+    return opened
+
+
+def test_a_tick_writes_nothing_while_a_critic_works_and_another_request_waits(world, monkeypatch):  # noqa: F811
+    """Every three seconds it took both write locks and checked the database twice, for as long as a review lasted."""
+    ids, seat = setup_team(world)
+    first = call(world, "ops_request", "one", ATLAS, **prepare(world, ids, seat, "Atlas"))
+    second = call(world, "ops_request", "two", ATLAS, **prepare(world, ids, seat, "Vega"))
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Attempt, first["attempt"]).status == "delivered"
+        waiting = store.get(c.Request, second["request"])
+        assert (waiting.status, waiting.reason) == ("queued", "No available participant")
+    opened, log = writes(monkeypatch), world.data_root / "agentops" / "commands.csv"
+    before = log.read_bytes()
+    for _ in range(3):
+        delivery.retry(world)
+    assert not opened and log.read_bytes() == before
+    # The place is free: the tick sends the waiting one.
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        store.edit(next(s for s in store.all(c.Participation) if s.agent_id == NOVA), "capacity", capacity=2)
+    opened.clear()
+    delivery.retry(world)      # Reserves it.
+    delivery.retry(world)      # Sends what is committed.
+    assert opened
+    with Store.open(world.data_root, "operator", world) as store:
+        attempt, = (a for a in store.all(c.Attempt) if a.request_id == second["request"])
+        assert attempt.status == "delivered"
+    opened.clear()
+    delivery.retry(world)
+    assert not opened
+
+
+def test_a_tick_takes_a_request_from_a_critic_who_left(world, monkeypatch):  # noqa: F811
+    import json
+
+    ids, seat = setup_team(world)
+    request = call(world, "ops_request", "one", ATLAS, **prepare(world, ids, seat, "Atlas"))
+    delivery.retry(world)
+    opened = writes(monkeypatch)
+    delivery.retry(world)
+    assert not opened
+    path = world.data_root / "projects" / "app" / "chats" / NOVA / "meta.json"
+    path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")) | {"session_ref": "Sol"}), encoding="utf-8")
+    delivery.retry(world)
+    assert opened
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Request, request["request"]).status == "queued"
+        assert store.get(c.Attempt, request["attempt"]).outcome == "lost"
+
+
+def test_effects_are_found_by_name_as_by_a_look_at_all(world):  # noqa: F811
+    from datetime import timedelta
+
+    from backend import clocktime
+
+    def lease(store, key, operation):
+        effect = c.Effect(id=store._id(c.Effect), object_id=key, operation=operation, status="claimed", lease_owner="reply",
+                          lease_until=clocktime.now() + timedelta(seconds=30))
+        store.claim(effect)
+        return effect
+
+    def check(store, names):
+        everything = store.all(c.Effect)
+        for name in names:
+            assert store.effects(name) == [e for e in everything if name in (e.id, e.object_id, e.operation)]
+        return len(everything)
+
+    with Store.open(world.data_root, "operator", write=True) as store:
+        works = [store.add(c.Work, "work", goal=goal, project="app") for goal in ("Vega", "Sol")]
+    with Store.open(world.data_root, "operator", write=True) as store:
+        saved = [lease(store, work.id, operation) for work in works for operation in ("ao:one", "ao:two")]
+        store.finish(saved[0], "done", "Nova")
+        names = ["ao:one", "ao:two", "ao:three", *(w.id for w in works), *(e.id for e in saved)]
+        assert check(store, names) == 4                # Not written yet.
+    with Store.open(world.data_root, "operator", write=True) as store:
+        assert check(store, names) == 4                # From the journal.
+        store.finish(saved[1], "cancelled", None)
+        assert check(store, names) == 4                # Both.
+        with pytest.raises(HTTPException):
+            lease(store, works[1].id, "ao:one")
+        assert lease(store, works[0].id, "ao:two")     # A cancelled one leaves its place.
+
+
+def test_a_command_rewrites_only_the_projection_it_changed(world, monkeypatch):  # noqa: F811
+    from backend import file_safety
+    from backend.agentops import journal, mode
+
+    written, real = [], file_safety.edit_json
+    monkeypatch.setattr(file_safety, "edit_json", lambda path, *a, **k: (written.append(path.name), real(path, *a, **k))[1])
+    root = world.data_root
+    app_settings.save(root, {SETTING: True})
+
+    def add(model, **fields):
+        written.clear()
+        with Store.open(root, "operator", write=True) as store:
+            return store.add(model, "create", **fields)
+
+    add(c.Team, projects=["app"], name="Atlas")
+    assert written == ["teams.json"]
+    add(c.Work, goal="Vega", project="app")
+    assert not written
+    add(c.ProjectSettings, project="app", registry=True)
+    assert written == ["settings.json"]
+    # One that could not be written is due at the next command, whatever that changes.
+    with monkeypatch.context() as broken, pytest.raises(HTTPException):
+        broken.setattr(file_safety, "edit_json", lambda *a, **k: (_ for _ in ()).throw(OSError("full")))
+        add(c.Team, projects=["app"], name="Nova")
+    add(c.Work, goal="Sol", project="app")
+    assert written == ["teams.json"]
+    assert {t["name"] for t in journal.read_projection(root / "agentops", "Team")} == {"Atlas", "Nova"}
+    # A server that starts writes them all: it cannot know what the last one left.
+    (root / "agentops" / "teams.json").unlink()
+    written.clear()
+    mode.recover(root, world)
+    assert written == ["teams.json", "settings.json"]

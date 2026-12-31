@@ -49,7 +49,22 @@ export function buildRevision(input: string, initial: unknown, repository: strin
   return { kind: 'code', repository: repo, sha: trimmed }
 }
 
-export const rowsByType = (objects: Row[]) => (kind: string) => objects.filter(o => o.type === kind)
+/** One pass over the rows. A group keeps their order, so its first row is what `find` would return. */
+export function groupBy<T, K>(rows: readonly T[], key: (row: T) => K) {
+  const groups = new Map<K, T[]>()
+  for (const row of rows) {
+    const id = key(row)
+    const group = groups.get(id)
+    if (group) group.push(row)
+    else groups.set(id, [row])
+  }
+  return groups
+}
+
+export function rowsByType(objects: Row[]) {
+  const groups = groupBy(objects, o => o.type)
+  return (kind: string): readonly Row[] => groups.get(kind) ?? []
+}
 
 export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
   const rows = rowsByType(objects)
@@ -60,7 +75,8 @@ export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
     escalation: text(o.escalation_hub_id),
   })
   const types = rows('ConnectionType').map(rule)
-  const attempts = rows('Attempt')
+  const typesById = groupBy(types, r => r.id)
+  const attempts = groupBy(rows('Attempt'), a => a.request_id)
   const works = rows('Work').map(w => ({
     id: text(w.id), goal: text(w.goal), task: text(w.task_id), revision: w.revision,
     checks: (w.checks ?? {}) as Record<string, string>,
@@ -72,28 +88,29 @@ export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
     work: text(r.work_id), assignment: text(r.assignment_id), revision: r.revision,
     connection: text(r.connection_id), round: Number(r.round) || undefined, replacement: text(r.replacement_id),
     rules: r.rules && typeof r.rules === 'object' ? rule(r.rules as Row) : undefined,
-    attempts: attempts.filter(a => a.request_id === r.id).map(a => ({
+    attempts: (attempts.get(r.id) ?? []).map(a => ({
       id: text(a.id), executor: text(a.executor), round: Number(a.round), revision: a.revision,
       status: text(a.status), outcome: text(a.outcome), evidence: text(a.evidence),
       findings: Array.isArray(a.findings) ? a.findings.map(String) : [],
       late: Array.isArray(a.late_results) ? a.late_results as Row[] : [],
     })),
   }))
+  const histories = groupBy(requests, r => r.connection)
   const connections = rows('Connection').flatMap(o => {
-    const rules = types.find(r => r.id === o.type_id)
-    const history = requests.filter(r => r.connection === o.id)
+    const rules = typesById.get(String(o.type_id))?.[0]
+    const history = histories.get(String(o.id)) ?? []
     if (!o.enabled && !history.length) return []
     return [{
       from: text(o.from_hub), to: text(o.to_hub), id: String(o.id), rules, enabled: !!o.enabled,
       requests: history,
     }]
   })
-  const loose = requests.filter(r => !connections.some(c => c.id === r.connection))
-  for (const r of loose) {
-    const id = JSON.stringify([r.connection, r.from, r.to, r.rules?.id])
-    const line = connections.find(c => c.id === id)
-    if (line) line.requests.push(r)
-    else connections.push({ id, from: r.from, to: r.to, rules: r.rules, enabled: false, requests: [r] })
+  const known = new Set(connections.map(c => c.id))
+  const loose = groupBy(requests.filter(r => !known.has(r.connection)),
+    r => JSON.stringify([r.connection, r.from, r.to, r.rules?.id]))
+  for (const [id, group] of loose) {
+    const { from, to, rules } = group[0]!
+    connections.push({ id, from, to, rules, enabled: false, requests: group })
   }
   const subscriptions = rows('Subscription').filter(s => s.enabled).map(s => ({
     id: text(s.id), recipient: s.recipient as { kind: string; id: string }, events: (s.events as string[] | undefined) ?? [],

@@ -125,7 +125,8 @@ export function AdvancedLaunchFields({ view, team, value, change, defaults, shar
         value={value.start ?? defaults?.start ?? 'go'} clearable={!!value.start}
         change={start => change({ ...value, start: start || undefined })} />
     </div>
-    {value.mode !== 'fork' && <ModelFields value={value.model} change={model => change({ ...value, model })} clis={view.clis} tiers={Object.keys(view.settings.tiers ?? {})} />}
+    {value.mode !== 'fork' && <ModelFields value={value.model} change={model => change({ ...value, model })} clis={view.clis}
+      tiers={Object.keys(view.settings.tiers ?? {})} inheritedCli={defaults?.model.cli} />}
     <PillGroup label={t('Directory')} value={place && !PRIMARY_KINDS.includes(place.type) ? place.type : ''} clearable
       onChange={type => change({ ...value, workspace: type ? { type: type as WorkspaceKind } : { type: 'project' } })}
       options={WORKSPACE_KINDS.filter(kind => !PRIMARY_KINDS.includes(kind) && (!shared || kind !== 'existing')).map(kind => [kind, kinds[kind]] as const)} />

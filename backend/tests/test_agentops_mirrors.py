@@ -3,6 +3,7 @@ import json
 import os
 import time
 from contextlib import contextmanager
+from itertools import count
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -35,14 +36,14 @@ def screen(tmp_path, monkeypatch):
         monkeypatch.setattr(mirrors.mode, "team_enabled", lambda _: True)
         monkeypatch.setattr(mirrors.memberships, "current", lambda _: state)
         hub = app.state.terminal_hub
-        row = dict(agent_id="ag-00000001", backend="plain", project="Atlas")
+        row = dict(id=sid, agent_id="ag-00000001", backend="plain", project="Atlas")
         hub.sessions[sid] = session
         calls = []
         handler = watcher.DebouncedHandler(lambda: None, root=root)
         monkeypatch.setattr(handler, "_schedule", lambda: None)
         monkeypatch.setattr(handler, "_chat_meta_changed", lambda _: None)
         app.state.watchers.append(SimpleNamespace(_handler=handler))
-        monkeypatch.setattr(hub, "listed", lambda *a, **k: calls.append(k["fresh_links"]) or row)
+        monkeypatch.setattr(hub, "listing", lambda *a, **k: calls.append(k["fresh_links"]) or [row])
         monkeypatch.setattr(hub, "attach", lambda *a: (row, sid, session, False, ""))
         monkeypatch.setattr(hub, "note_opened", lambda *a: None)
         monkeypatch.setattr(mirrors.termlib, "get", lambda *a: row)
@@ -417,7 +418,7 @@ def test_access_revision_changes_in_flight(screen, monkeypatch):
         event = focus(view, 80)
         peer, = e.session.subscribers
         peer.input_generation = event["generation"]
-        listed = e.hub.listed
+        listed = e.hub.listing
         changes = [True]
 
         def concurrent(*args, **kwargs):
@@ -426,7 +427,7 @@ def test_access_revision_changes_in_flight(screen, monkeypatch):
                 memory_index.bump_access_epoch(e.root)
             return listed(*args, **kwargs)
 
-        monkeypatch.setattr(e.hub, "listed", concurrent)
+        monkeypatch.setattr(e.hub, "listing", concurrent)
         memory_index.bump_access_epoch(e.root)
         peer.guarded(e.session.write)(b"Sol")
         assert e.writes == [b"Sol"] and not changes
@@ -507,7 +508,7 @@ def other_chat(e, text="{}"):
 def test_other_terminals_do_not_restart_the_check(screen, monkeypatch):
     """The page called the connection lost while each write of any chat began the check again."""
     e = screen
-    listed, writes = e.hub.listed, iter(range(5))
+    listed, writes = e.hub.listing, iter(range(5))
 
     def busy(*args, **kwargs):
         if next(writes, None) is not None:
@@ -516,7 +517,7 @@ def test_other_terminals_do_not_restart_the_check(screen, monkeypatch):
             changed(e, mirrors.termlib.FOLDER, mirrors.termlib.REGISTRY)
         return listed(*args, **kwargs)
 
-    monkeypatch.setattr(e.hub, "listed", busy)
+    monkeypatch.setattr(e.hub, "listing", busy)
     with e.connect(e.first) as view:
         assert receive(view)["type"] == "terminal-ready"
         receive(view)
@@ -605,6 +606,98 @@ def test_a_turn_of_the_agent_does_not_walk_the_tabs(screen, chat):
             chat.write(**fields)
             shows(view, peer)
         assert e.calls == [True]
+
+
+@pytest.mark.parametrize("tool", ["antigravity", "opencode"])
+def test_a_turn_of_another_recorded_program_does_not_walk_the_tabs_either(screen, chat, tool):
+    e = screen
+    chat.write(told=False, tool=tool)
+    os.utime(chat.path, (9e8, 9e8))
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        for fields in (PROMPT, STOP):
+            chat.write(tool=tool, **fields)
+            shows(view, peer)
+        assert e.calls == [True]
+        chat.write(tool=tool, session_ref="Vega")
+        shows(view, peer)
+        assert e.calls == [True, True]
+
+
+def test_the_former_viewer_of_a_codex_tab_gets_nothing_while_its_new_holder_is_looked_up(screen, chat, monkeypatch):
+    """No file tells that another chat took the tab: the check the turn starts is the first to see it."""
+    e, gate, began, listing = screen, Event(), Event(), screen.hub.listing
+    chat.write(told=False, tool="codex")
+    os.utime(chat.path, (9e8, 9e8))
+
+    def slow(*args, **kwargs):
+        began.set()
+        assert gate.wait(8)
+        return listing(*args, **kwargs)
+
+    with e.connect(e.first) as view:
+        receive(view)
+        receive(view)
+        peer, = e.session.subscribers
+        sent, send = [], peer.socket.send_bytes
+
+        async def noted(data):
+            sent.append(data)
+            await send(data)
+
+        monkeypatch.setattr(peer.socket, "send_bytes", noted)
+        monkeypatch.setattr(e.hub, "listing", slow)
+        e.row["agent_id"] = "ag-00000002"
+        chat.write(tool="codex", **PROMPT)
+        output = Thread(target=lambda: pytest.raises(WebSocketDisconnect, view.portal.call, peer.send_bytes, b"Sol"))
+        output.start()
+        try:
+            assert began.wait(3)
+            time.sleep(0.2)
+            assert output.is_alive() and not sent
+        finally:
+            gate.set()
+            output.join(5)
+        with pytest.raises(WebSocketDisconnect) as refused:
+            receive(view)
+        assert refused.value.code == 4403 and not sent
+
+
+def test_views_that_ask_together_share_a_look(tmp_path):
+    """One change makes every view ask. Whoever asked before a look began is answered by it, nobody by an older one."""
+    gate, began, seen = Event(), Event(), []
+
+    def listing(root, *, fresh_links):
+        assert fresh_links
+        seen.append(len(seen))
+        number = seen[-1]
+        began.set()
+        assert gate.wait(8)
+        return [{"id": "Vega", "agent_id": number}]
+
+    class Looks:
+        given, numbers = 0, count(1)
+
+        def __next__(self):
+            self.given = next(self.numbers)
+            return self.given
+
+    service, answers = mirrors.Mirrors(SimpleNamespace(listing=listing), 8), []
+    service.looks = Looks()
+    views = [Thread(target=lambda: answers.append(service.holder(tmp_path, "Vega")))]
+    views[0].start()
+    assert began.wait(3)
+    views += [Thread(target=lambda: answers.append(service.holder(tmp_path, "Vega"))) for _ in range(20)]
+    for view in views[1:]:
+        view.start()
+    assert soon(lambda: service.looks.given == 22)      # The first asked and began, the others asked and wait.
+    gate.set()
+    for view in views:
+        view.join(5)
+    assert sorted(answers) == [0] + [1] * 20 and seen == [0, 1]
+    assert service.holder(tmp_path, "Vega") == 2 and service.holder(tmp_path, "Sol") is None
 
 
 @pytest.mark.parametrize("fields", [
@@ -703,7 +796,7 @@ def test_a_tab_found_by_its_screen_later_is_checked_from_then_on(screen, chat):
 @pytest.mark.parametrize("first", [True, False], ids=["the first check", "a later check"])
 def test_a_chat_written_during_the_check_is_not_taken_for_seen(screen, chat, monkeypatch, first):
     """The check read the chat before the write, and the watcher tells of the write after the check."""
-    e, listed, writes = screen, screen.hub.listed, []
+    e, listed, writes = screen, screen.hub.listing, []
 
     def busy(*args, **kwargs):
         row = listed(*args, **kwargs)
@@ -711,7 +804,7 @@ def test_a_chat_written_during_the_check_is_not_taken_for_seen(screen, chat, mon
             chat.write(told=False, **writes.pop())
         return row
 
-    monkeypatch.setattr(e.hub, "listed", busy)
+    monkeypatch.setattr(e.hub, "listing", busy)
     moved = {"terminal": "abcd9999"}
     if first:
         writes.append(moved)
@@ -737,7 +830,7 @@ def test_a_row_changed_during_the_check_and_put_back_is_checked_again(screen, mo
         receive(view)
         peer, = e.session.subscribers
         service = peer.room.service
-        listed, unrelated, turns = e.hub.listed, service.unrelated, []
+        listed, unrelated, turns = e.hub.listing, service.unrelated, []
 
         def between(*args, **kwargs):
             if not turns:
@@ -752,7 +845,7 @@ def test_a_row_changed_during_the_check_and_put_back_is_checked_again(screen, mo
                 e.row["project"] = "Atlas"
             return unrelated(*args)
 
-        monkeypatch.setattr(e.hub, "listed", between)
+        monkeypatch.setattr(e.hub, "listing", between)
         monkeypatch.setattr(service, "unrelated", back)
         e.calls.clear()
         changed(e, mirrors.app_settings.SETTINGS_FILENAME)

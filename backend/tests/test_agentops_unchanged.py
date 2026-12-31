@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -12,6 +13,8 @@ from backend.agent_roles import SETTING
 from backend.agentops import commands, contract as c, mode, runtime, snapshot
 from backend.agentops.store import Store
 from backend.server import create_app
+from tests.test_agentops_commands import page  # noqa: F401
+from tests.test_agentops_org import ATLAS, NOVA, world  # noqa: F401
 
 
 def settle(path):
@@ -175,3 +178,141 @@ def test_a_command_reads_the_file_whatever_the_page_keeps(member, monkeypatch):
             {"op": "hub", "key": "lead", "purpose": "coordinate", "name": "Lead"},
             {"op": "join", "hub_id": "lead", "to": "cc-00000001"}]})
     assert refused.value.status_code in (403, 409)
+
+
+@pytest.fixture
+def asked(page, world, monkeypatch):  # noqa: F811
+    """The operator's page asks for the project. ``made`` counts the answers that were put together."""
+    made, links, real = [], {"t1": {"agent_id": ATLAS}}, snapshot.read
+    monkeypatch.setattr(snapshot.termlib, "agent_links", lambda *a, **k: links)
+    monkeypatch.setattr(snapshot.spawn_terminal, "clis", lambda: ["codex"])
+    monkeypatch.setattr(snapshot.time, "time", lambda: 9e8)
+    monkeypatch.setattr(snapshot, "read", lambda *a, **k: (made.append(1), real(*a, **k))[1])
+    app_settings.save(world.data_root, {SETTING: True})
+
+    def ask(tag=None, **body):
+        return page.post("/api/agentops/ops_read", json={"project": "app", **body},
+                         headers={"If-None-Match": tag} if tag else {})
+
+    return SimpleNamespace(ask=ask, made=made, links=links, page=page, root=world.data_root)
+
+
+def command(client, key, op="ops_graph", **body):
+    answer = client.post("/api/agentops/" + op, json={"project": "app", "request_id": key, **body})
+    assert answer.is_success, answer.text
+    return answer.json()
+
+
+def test_a_page_that_has_the_answer_is_told_so_and_nothing_is_made(asked):
+    command(asked.page, "Atlas", name="Atlas")
+    first = asked.ask()
+    tag = first.headers["ETag"]
+    assert first.status_code == 200 and tag.startswith('"ao-') and first.json()["team_mode"]
+    asked.made.clear()
+    same = asked.ask(tag)
+    assert (same.status_code, same.content, same.headers["ETag"]) == (304, b"", tag) and not asked.made
+    assert asked.ask('"ao-other"').status_code == 200
+    assert asked.ask().json() == first.json()
+
+
+@pytest.mark.parametrize("change", ["journal", "mode", "members", "chats", "terminal", "clis", "time", "server"])
+def test_whatever_the_answer_is_made_of_changes_its_tag(asked, monkeypatch, change):
+    command(asked.page, "Atlas", name="Atlas")
+    tag = asked.ask().headers["ETag"]
+    assert asked.ask(tag).status_code == 304
+    if change == "journal":
+        command(asked.page, "Nova", name="Nova")
+    elif change == "mode":
+        app_settings.save(asked.root, {SETTING: False})
+    elif change == "members":
+        snapshot.memberships.ledger(asked.root).write_text("id,at,agent_id,op,project,value,actor\n", encoding="utf-8")
+    elif change == "chats":
+        path = asked.root / "projects" / "app" / "chats" / ATLAS / "meta.json"
+        path.write_text(path.read_text(encoding="utf-8").replace('"name": "Atlas"', '"name": "Sol"'), encoding="utf-8")
+        asked.page.app.state.store.rebuild()
+    elif change == "terminal":
+        asked.links["t1"] = {"agent_id": NOVA}
+    elif change == "clis":
+        monkeypatch.setattr(snapshot.spawn_terminal, "clis", lambda: [])
+    elif change == "time":
+        monkeypatch.setattr(snapshot.time, "time", lambda: 9e8 + snapshot.TAG_LIVES_S)
+    else:
+        monkeypatch.setattr(snapshot, "RUN", "Vega")
+    after = asked.ask(tag)
+    assert after.status_code == 200 and after.headers["ETag"] != tag
+    if change == "chats":
+        assert "Sol" in {agent["name"] for agent in after.json()["agents"]}
+
+
+@pytest.mark.parametrize("told", [{"session_ref": "Other"}, {"helper": True}, {"project": "site"}, None])
+def test_a_members_file_changes_the_tag_before_the_list_is_rebuilt(asked, told):
+    """The answer reads the members of teams from their files, so the tag must as well."""
+    command(asked.page, "Atlas", name="Atlas", changes=[
+        {"op": "hub", "key": "Vega", "name": "Vega", "purpose": "work"}, {"op": "join", "hub_id": "Vega", "to": ATLAS}])
+
+    def active(answer):
+        return any(a["agent_id"] == ATLAS and a["active_member"] for a in answer.json()["agents"])
+
+    first = asked.ask()
+    tag = first.headers["ETag"]
+    assert active(first) and asked.ask(tag).status_code == 304
+    path = asked.root / "projects" / "app" / "chats" / ATLAS / "meta.json"
+    if told is None:
+        path.unlink()
+    else:
+        path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")) | told), encoding="utf-8")
+    after = asked.ask(tag)
+    assert after.status_code == 200 and after.headers.get("ETag") != tag and not active(after)
+
+
+def test_a_change_while_the_answer_is_made_is_not_taken_for_seen(asked, monkeypatch):
+    command(asked.page, "Atlas", name="Atlas")
+    real = snapshot.read
+
+    def late(*args, **kwargs):
+        answer = real(*args, **kwargs)
+        monkeypatch.setattr(snapshot, "read", real)
+        command(asked.page, "Nova", name="Nova")
+        return answer
+
+    monkeypatch.setattr(snapshot, "read", late)
+    first = asked.ask()
+    names = [o["name"] for o in asked.ask(first.headers["ETag"]).json()["objects"] if o["type"] == "Team"]
+    assert sorted(names) == ["Atlas", "Nova"]
+
+
+def test_an_answer_that_is_looked_up_each_time_has_no_tag(asked, monkeypatch):
+    command(asked.page, "Atlas", name="Atlas")
+    tag = asked.ask().headers["ETag"]
+    for body in ({"overview": True}, {"terminal_id": "t1"}, {"finish_terminal_id": "t1"}):
+        answer = asked.ask(tag, **body)
+        assert answer.status_code == 200 and "ETag" not in answer.headers
+    # The tag is no way around the access check.
+    asked.page.cookies.clear()
+    assert asked.ask(tag).status_code == 403
+
+
+def test_a_launch_that_waits_for_its_terminal_has_no_tag(asked, monkeypatch):
+    """Whether its terminal still stands is seen in no file."""
+    from backend.agentops import spawn_reconcile
+
+    team = command(asked.page, "Atlas", name="Atlas", changes=[
+        {"op": "hub", "key": "Vega", "name": "Vega", "purpose": "work"}])
+    with Store.open(asked.root, "operator", write=True) as store:
+        launch = store.add(c.Launch, "launch", request_id="Vega", team_id=team["team_id"], project="app", initiator="operator")
+        store.add(c.Item, "item", launch_id=launch.id, hub_id=team["ids"]["Vega"], name="Vega", key="Vega", parameters={},
+                  coordinator_id="operator", mode="new", start="wait", stage="failed")
+    assert "ETag" in asked.ask().headers
+    monkeypatch.setattr(spawn_reconcile, "candidate", lambda item: item.name == "Vega")
+    settle(asked.root / "agentops" / "commands.csv")
+    asked.ask()                                         # The file's stamp is new: this one reads it again.
+    assert "ETag" not in asked.ask().headers
+
+
+def test_a_journal_another_process_wrote_is_read_before_it_gets_a_tag(asked):
+    command(asked.page, "Atlas", name="Atlas")
+    tag = asked.ask().headers["ETag"]
+    os.utime(asked.root / "agentops" / "commands.csv", (8e8, 8e8))
+    answer = asked.ask(tag)
+    assert answer.status_code == 200 and "ETag" not in answer.headers
+    assert asked.ask().headers["ETag"] != tag

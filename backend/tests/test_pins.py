@@ -391,3 +391,110 @@ def test_carry_budget_whole_messages_or_named_omissions(tmp_path: Path):
             assert left and f"{AGENT}#1" in text and "pins" in text and "я" not in text
         else:
             assert not text and not given
+
+
+def test_pinlib_turns_cache_hits_invalidates_bounds_and_is_immutable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """pinlib reuses file_safety.read_changed for chat.md turns: settled files parse once,
+    fresh files follow STAMP_SETTLED_S, mid-read edits do not poison the cache, returned
+    mappings are immutable, deleted files return empty, and concurrent listings stay safe."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend import file_safety, pinlib
+    from backend.db import ViewStore
+
+    def settle(path: Path) -> None:
+        at = time.time() - 60
+        os.utime(path, (at, at))
+
+    file_safety._kept_reads.clear()
+    try:
+        root = tmp_path / "data"
+        chat_dir = _chat(root, [("first #pin", "reply-1")], agent=AGENT)
+        chat_path = chat_dir / "chat.md"
+        store = ViewStore(root)
+        store.rebuild()
+        marklib.adopt(store)
+
+        parse_calls = 0
+        real_parse = pinlib.parse_turns
+
+        def spy_parse(path: Path):
+            nonlocal parse_calls
+            parse_calls += 1
+            return real_parse(path)
+
+        monkeypatch.setattr(pinlib, "parse_turns", spy_parse)
+
+        # 1. Freshly written chat.md (within STAMP_SETTLED_S) is NOT cached prematurely.
+        r_fresh = pinlib.listing(store, "pin")
+        assert r_fresh["items"][0]["text"] == "first #pin"
+        assert parse_calls == 1
+        pinlib.listing(store, "pin")
+        assert parse_calls == 2
+
+        # 2. Once settled, repeated listings parse only once (cache hit in file_safety.read_changed).
+        settle(chat_path)
+        r1 = pinlib.listing(store, "pin")
+        r2 = pinlib.listing(store, "pin")
+        assert r1["items"][0]["text"] == "first #pin"
+        assert r2 == r1
+        assert parse_calls == 3
+
+        # 3. Returned mapping is immutable (MappingProxyType) — callers cannot corrupt cache.
+        turns_map = pinlib._Chats(store).turns(AGENT)
+        with pytest.raises(TypeError):
+            turns_map[999] = ("", "", "")  # type: ignore[index]
+
+        # 4. Appending a new turn invalidates immediately.
+        with chat_path.open("a", encoding="utf-8") as fh:
+            fh.write("\n## Turn 2 · 2026-11-16T10:02:00\n**User**: second #pin\n**Agent**: reply-2\n")
+        settle(chat_path)
+        store.rebuild()
+        marklib.adopt(store)
+        r3 = pinlib.listing(store, "pin")
+        assert parse_calls == 4
+        assert {i["text"] for i in r3["items"]} == {"first #pin", "second #pin"}
+
+        # 5. Mid-parse concurrent edit of a settled file (stamp_after != stamp_before) does NOT poison cache.
+        file_safety._kept_reads.clear()
+        mutated_once = False
+
+        def mutating_parse(path: Path):
+            nonlocal mutated_once, parse_calls
+            parse_calls += 1
+            res = real_parse(path)
+            if not mutated_once and path == chat_path:
+                mutated_once = True
+                with chat_path.open("a", encoding="utf-8") as fh:
+                    fh.write("\n## Turn 3 · 2026-11-16T10:03:00\n**User**: third #pin\n**Agent**: reply-3\n")
+                settle(chat_path)
+            return res
+
+        monkeypatch.setattr(pinlib, "parse_turns", mutating_parse)
+        mid_turns = pinlib._Chats(store).turns(AGENT)
+        assert 3 not in mid_turns
+        after_turns = pinlib._Chats(store).turns(AGENT)
+        assert 3 in after_turns and after_turns[3][1] == "third #pin"
+        before_hit = parse_calls
+        assert pinlib._Chats(store).turns(AGENT) is after_turns
+        assert parse_calls == before_hit
+
+        # 6. Deleting chat.md returns empty mapping cleanly (never stale cached turns).
+        chat_path.unlink()
+        assert dict(pinlib._Chats(store).turns(AGENT)) == {}
+
+        # 7. Concurrent listings across threads stay consistent and thread-safe.
+        file_safety._kept_reads.clear()
+        monkeypatch.setattr(pinlib, "parse_turns", real_parse)
+        for idx in range(4):
+            d = _chat(root, [(f"chat-{idx} #pin", "ok")], agent=f"cc-thr000{idx}")
+            settle(d / "chat.md")
+        store.rebuild()
+        marklib.adopt(store)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda i: pinlib._Chats(store).turns(f"cc-thr000{i % 4}")[1][1], range(40)))
+        assert len(results) == 40
+        assert all(results[i] == f"chat-{i % 4} #pin" for i in range(40))
+    finally:
+        file_safety._kept_reads.clear()

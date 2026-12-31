@@ -34,14 +34,20 @@ export async function getText(path: string, signal?: AbortSignal): Promise<strin
   return (await answered(path, signal)).text()
 }
 
-/** The response of a GET that answered 2xx; an ApiError otherwise. */
-export async function answered(path: string, signal?: AbortSignal, headers?: HeadersInit): Promise<Response> {
-  const res = await fetch(path, headers ? { signal, headers } : { signal })
-  if (!res.ok) {
+/**
+ * The response of a read that answered 2xx; an ApiError otherwise. A read
+ * with a `body` is a POST. A 304 comes back as it is: only a caller that
+ * sent If-None-Match itself ever sees one.
+ */
+export async function answered(path: string, signal?: AbortSignal, headers?: HeadersInit, body?: unknown): Promise<Response> {
+  const res = await fetch(path, body !== undefined
+    ? { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal }
+    : headers ? { signal, headers } : { signal })
+  if (!res.ok && res.status !== 304) {
     const text = await res.text().catch(() => '')
-    let body: unknown = text
-    try { body = JSON.parse(text) } catch { /* not JSON: the text is the body */ }
-    throw new ApiError(detailOf(body) || t('{path} answered {status}', { path, status: res.status }), res.status, body)
+    let data: unknown = text
+    try { data = JSON.parse(text) } catch { /* not JSON: the text is the body */ }
+    throw new ApiError(detailOf(data) || t('{path} answered {status}', { path, status: res.status }), res.status, data)
   }
   return res
 }

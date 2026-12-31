@@ -206,9 +206,7 @@ class Store:
     def needs_reconciliation(self, record):
         if record is None:
             return False
-        for intent in self.all(c.Effect):
-            if record.id not in (intent.object_id, intent.id):
-                continue
+        for intent in self.effects(record.id):
             if intent.status == "reconcile" or (
                     intent.status == "pending" and (self._lost(intent.id) or self._expired(intent.id))):
                 return True
@@ -230,14 +228,15 @@ class Store:
         if (effect.status != "claimed" or not effect.lease_owner or effect.lease_until is None
                 or effect.version != 1 or effect.result_id is not None):
             raise ValueError("Expected a new leased effect")
-        if any(i.object_id == effect.object_id and self.needs_reconciliation(i) for i in self.all(c.Effect)):
+        claimed = self.effects(effect.object_id)
+        if any(i.object_id == effect.object_id and self.needs_reconciliation(i) for i in claimed):
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Unsettled intent", 409)
         for model in (c.Item, c.Request):
             if self.needs_reconciliation(self.find(model, effect.object_id)):
                 refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Reconcile before retrying", 409)
-        if (effect.id in self._state.ids or any(
-                old.id == effect.id or (old.status != "cancelled" and old.object_id == effect.object_id
-                                        and old.operation == effect.operation) for old in self.all(c.Effect))
+        if (effect.id in self._state.ids or self.find(c.Effect, effect.id) or any(
+                old.status != "cancelled" and old.object_id == effect.object_id
+                and old.operation == effect.operation for old in claimed)
                 or self._db.execute("SELECT 1 FROM leases WHERE id=? OR (object_id=? AND operation=?)",
                                     (effect.id, effect.object_id, effect.operation)).fetchone()):
             refuse(c.ErrorCode.RECONCILIATION_REQUIRED, "Effect already claimed or settled", 409)
@@ -333,6 +332,13 @@ class Store:
             if kind == model.__name__:
                 rows[row["id"]] = encode(row)
         return [self._decoded(model, key, rows[key]) for key in sorted(rows)]
+
+    def effects(self, name: str) -> list[c.Effect]:
+        """The effects on this object, of this operation or with this id, without a look at all the others."""
+        keys = {name} | self._state.effects.get(name, set())
+        keys.update(row["id"] for _, kind, row, _ in self._pending
+                    if kind == "Effect" and name in (row["object_id"], row["operation"]))
+        return [effect for key in sorted(keys) if (effect := self.find(c.Effect, key))]
 
     def _decoded(self, model: type[R], key: str, text) -> R:
         """One record for all its readers, until its text changes. What this transaction has not written yet is

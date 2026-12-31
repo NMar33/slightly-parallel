@@ -405,3 +405,145 @@ def test_tabs_with_shared_agent_id_use_their_own_project_history(tmp_path, monke
             assert time.monotonic() < deadline
             time.sleep(.01)
     assert {sid: chat["rhythm"]["periods"][-1]["msgs"] for sid, chat in facts.items()} == {"alpha": 2, "beta": 4}
+
+
+def test_calculate_batches_repo_commit_slice_and_caches_work_stamps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One TabRhythm._calculate batch reads commit_metadata once per repo (not once per tab),
+    preserves exact commit list/order across signed, unsigned-by-task, unsigned-by-work.jsonl
+    (full and prefix SHA), rebased-old and empty-agent cases, and caches work.jsonl stamps
+    until work.jsonl changes or forget() is called."""
+    from backend.db import ViewStore
+
+    gitwork.forget()
+    rhythm.forget()
+    try:
+        root = tmp_path / "data"
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+
+        now = datetime.now().replace(microsecond=0)
+        since = rhythm.periods(now)[0]
+        h = lambda m: since + timedelta(minutes=m)  # noqa: E731
+
+        # Build commits with mixed ownership and ordering:
+        # 1. old commit before window
+        _commit(repo, 1, "old\n\nAgent: cc-a0000000", since - timedelta(hours=3))
+        # 2. unsigned commit matched by task
+        _commit(repo, 2, "task only\n\nTask: tk_shared01", h(10))
+        # 3. signed by agent 0
+        _commit(repo, 3, "mine0\n\nAgent: cc-a0000000", h(20))
+        # 4. signed by another agent naming agent 0's task (must NOT count for agent 0)
+        _commit(repo, 4, "other agent\n\nTask: tk_shared01\nAgent: cc-a0000001", h(30))
+        # 5. unsigned commit matched via work.jsonl full SHA
+        _commit(repo, 5, "stamped full", h(40))
+        sha5 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+        # 6. unsigned commit matched via work.jsonl 10-char prefix SHA
+        _commit(repo, 6, "stamped prefix", h(50))
+        sha6 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+        # 7. rebased commit with old author time
+        _commit(repo, 7, "rebased old\n\nAgent: cc-a0000000", since - timedelta(days=1), made=h(55))
+
+        batch = {}
+        folders = []
+        for i in range(15):
+            aid = f"cc-a{i:07d}"
+            folder = root / "projects" / "alpha" / "chats" / aid
+            _write(folder / "meta.json", json.dumps({
+                "agent_id": aid, "project": "alpha", "tool": "claude-code", "cwd": str(repo),
+                "created_date": "2611-18", "last_active": _iso(now), "session_ref": aid,
+            }))
+            _write(folder / "chat.md", f"# Chat log — {aid}\n")
+            if i == 0:
+                _write(folder / "work.jsonl", json.dumps({
+                    "turn": 1, "at": _iso(h(50)), "head": sha6, "commits": [sha5, sha6[:10]],
+                }) + "\n")
+            folders.append((aid, folder))
+            agent = {"agent_id": aid, "project": "alpha", "_chat_path": str(folder / "chat.md")}
+            tasks = {"tk_shared01"} if i == 0 else set()
+            batch[("alpha", aid, str(folder / "chat.md"))] = (agent, tasks)
+
+        monkeypatch.setattr(usagelib, "now", lambda: now)
+
+        # Verify commit_metadata is called ONCE per repo for the entire 15-tab batch.
+        meta_calls = 0
+        real_meta = gitwork.commit_metadata
+
+        def spy_meta(r: Path):
+            nonlocal meta_calls
+            meta_calls += 1
+            return real_meta(r)
+
+        monkeypatch.setattr(gitwork, "commit_metadata", spy_meta)
+        store = ViewStore(root)
+        worker = rhythm.TabRhythm(store)
+        values, failed = worker._calculate(store, batch)
+        assert failed == set()
+        assert len(values) == 15
+        assert meta_calls == 1, f"expected 1 commit_metadata call per batch, got {meta_calls}"
+
+        # Exact commit counts for agent 0 (4 commits: #2 task, #3 signed, #5 full sha, #6 prefix sha),
+        # agent 1 (1 commit: #4 signed), and agent 2 (0 commits).
+        assert sum(p["commits"] for p in values[("alpha", "cc-a0000000", str(folders[0][1] / "chat.md"))]["periods"]) == 4
+        assert sum(p["commits"] for p in values[("alpha", "cc-a0000001", str(folders[1][1] / "chat.md"))]["periods"]) == 1
+        assert sum(p["commits"] for p in values[("alpha", "cc-a0000002", str(folders[2][1] / "chat.md"))]["periods"]) == 0
+
+        # Direct _commits preserves exact order (newest first as git log returns: #6, #5, #3, #2) and empty aid.
+        got_order = rhythm._commits(folders[0][1] / "chat.md", "cc-a0000000", {"tk_shared01"}, since)
+        assert got_order == [h(50), h(40), h(20), h(10)]
+        assert rhythm._commits(folders[2][1] / "chat.md", "", set(), since) == []
+
+        # Work-stamps cache hits on identical read_stamps dict object, and updates when work.jsonl changes.
+        chat0 = folders[0][1] / "chat.md"
+        s1 = rhythm._stamped_shas(chat0)
+        s2 = rhythm._stamped_shas(chat0)
+        assert s1 == frozenset({sha5, sha6[:10]}) and s2 is s1
+
+        # Append a new stamp -> gitwork returns a new dict -> _stamped_shas updates immediately.
+        _write(folders[0][1] / "work.jsonl", json.dumps({
+            "turn": 1, "at": _iso(h(50)), "head": sha6, "commits": [sha5],
+        }) + "\n")
+        assert rhythm._stamped_shas(chat0) == frozenset({sha5})
+        rhythm.forget()
+        assert rhythm._stamped_shas(chat0) == frozenset({sha5})
+    finally:
+        gitwork.forget()
+        rhythm.forget()
+
+
+def test_closed_at_uses_joined_ids_for_many_tasks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """closed_at binds all task_ids via JOINED_IDS (constant parameter count) and keeps exact results."""
+    from backend.db import ViewStore
+
+    root = tmp_path / "data"
+    (root / "projects" / "alpha").mkdir(parents=True)
+    now = datetime(2026, 12, 30, 14, 0, 0)
+    since = rhythm.periods(now)[0]
+    rows = [
+        {"task_id": "tk_0001", "timestamp": _iso(since + timedelta(minutes=10)), "field": "status", "old_value": "doing", "new_value": "done"},
+        {"task_id": "tk_0001", "timestamp": _iso(since + timedelta(hours=2)), "field": "status", "old_value": "doing", "new_value": "done"},
+        {"task_id": "tk_0099", "timestamp": _iso(since + timedelta(minutes=30)), "field": "status", "old_value": "doing", "new_value": "done"},
+        {"task_id": "tk_other", "timestamp": _iso(since + timedelta(minutes=30)), "field": "status", "old_value": "doing", "new_value": "done"},
+    ]
+    with (root / "task_events.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=["task_id", "timestamp", "field", "old_value", "new_value"])
+        w.writeheader()
+        w.writerows(rows)
+
+    store = ViewStore(root)
+    store.rebuild()
+    max_params = 0
+    real_query = store.query
+
+    def spy_query(sql: str, params: tuple = ()):
+        nonlocal max_params
+        max_params = max(max_params, len(params))
+        return real_query(sql, params)
+
+    monkeypatch.setattr(store, "query", spy_query)
+    many_ids = [f"tk_{i:04d}" for i in range(120)]
+    got = rhythm.closed_at(store, many_ids, since)
+    assert set(got) == {"tk_0001", "tk_0099"}
+    assert len(got["tk_0001"]) == 2
+    assert max_params <= len(rhythm.DONE_STATUSES) + 2, f"expected JOINED_IDS, saw {max_params} params"
+    assert rhythm.closed_at(store, [], since) == {}

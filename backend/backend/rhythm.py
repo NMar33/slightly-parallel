@@ -36,7 +36,7 @@ from .app_settings import MAX_TERMINAL_SESSIONS
 from .db import ViewStore
 from .entities import DONE_STATUSES
 from .hookshared import ping_turn_numbers
-from .viewrows import rows_or_empty
+from .viewrows import JOINED_IDS, joined_ids, rows_or_empty
 
 #: How many periods, and how long each is.
 PERIODS = 6
@@ -45,6 +45,9 @@ PERIOD = timedelta(hours=1)
 _lock = threading.Lock()
 # folder → (file versions, [(kind, moment)]) — kind "msg" or "tok:<n>".
 _points: dict[str, tuple[tuple, list[tuple[str, datetime, int]]]] = {}
+# chat_path → (cached read_stamps dict object, frozenset of non-empty stamped SHAs).
+_stamped: dict[str, tuple[dict[int, dict[str, Any]], frozenset[str]]] = {}
+_RepoSlice = tuple[dict[str, list[tuple[int, datetime]]], list[tuple[int, str, frozenset[str], datetime]]]
 
 
 def _moment(v: Any) -> datetime | None:
@@ -123,27 +126,83 @@ def _folder_points(folder: Path) -> list[tuple[str, datetime, int]]:
     return pts
 
 
-def _commits(chat_path: Path, aid: str, tasks: set[str], since: datetime) -> list[datetime]:
+def _stamped_shas(chat_path: Path) -> frozenset[str]:
+    """Non-empty commit SHAs from ``work.jsonl``, cached by the identity of
+    ``gitwork.read_stamps(chat_path)``'s cached dict (0 extra stat() calls and
+    automatic invalidation on work.jsonl change, gitwork.forget(), or test stubs)."""
+    stamps = gitwork.read_stamps(chat_path)
+    key = str(chat_path)
+    with _lock:
+        hit = _stamped.get(key)
+        if hit is not None and hit[0] is stamps:
+            return hit[1]
+    shas = frozenset(
+        sha
+        for st in stamps.values()
+        for sha in (st.get("commits") or [])
+        if isinstance(sha, str) and sha
+    )
+    with _lock:
+        _stamped[key] = (stamps, shas)
+        if len(_stamped) > 2000:
+            _stamped.pop(next(iter(_stamped)))
+    return shas
+
+
+def _build_repo_slice(repo: Path, since: datetime) -> _RepoSlice:
+    by_agent: dict[str, list[tuple[int, datetime]]] = {}
+    unsigned: list[tuple[int, str, frozenset[str], datetime]] = []
+    for idx, c in enumerate(gitwork.commit_metadata(repo)):   # commit order can differ from author time
+        if c.at < since:
+            continue
+        if c.agent:
+            by_agent.setdefault(c.agent, []).append((idx, c.at))
+        else:
+            unsigned.append((idx, c.sha, frozenset(c.tasks), c.at))
+    return by_agent, unsigned
+
+
+def _commits(
+    chat_path: Path,
+    aid: str,
+    tasks: set[str],
+    since: datetime,
+    *,
+    repo_slices: dict[tuple[Path, datetime], _RepoSlice] | None = None,
+) -> list[datetime]:
     """When each commit tied to the chat was made, since ``since``."""
     repo = gitwork.repo_for_chat(chat_path)
     if repo is None:
         return []
-    stamped: set[str] = set()
-    for st in gitwork.read_stamps(chat_path).values():
-        for sha in st.get("commits") or []:
-            if isinstance(sha, str) and sha:
-                stamped.add(sha)
-    out: list[datetime] = []
-    for c in gitwork.commit_metadata(repo):   # commit order can differ from author time
-        if c.at < since:
+    if repo_slices is None:
+        by_agent, unsigned = _build_repo_slice(repo, since)
+    else:
+        slice_key = (repo, since)
+        sl = repo_slices.get(slice_key)
+        if sl is None:
+            sl = _build_repo_slice(repo, since)
+            repo_slices[slice_key] = sl
+        by_agent, unsigned = sl
+    signed = by_agent.get(aid, ())
+    if not unsigned:
+        return [at for _, at in signed]
+    matched = list(signed)
+    had_signed = bool(signed)
+    added_unsigned = False
+    stamped: frozenset[str] | None = None
+    for idx, sha, c_tasks, at in unsigned:
+        if tasks and not tasks.isdisjoint(c_tasks):
+            matched.append((idx, at))
+            added_unsigned = True
             continue
-        if c.agent:
-            mine = c.agent == aid
-        else:
-            mine = bool(tasks & set(c.tasks)) or any(c.sha.startswith(s) or s.startswith(c.sha) for s in stamped)
-        if mine:
-            out.append(c.at)
-    return out
+        if stamped is None:
+            stamped = _stamped_shas(chat_path)
+        if stamped and any(sha.startswith(s) or s.startswith(sha) for s in stamped):
+            matched.append((idx, at))
+            added_unsigned = True
+    if had_signed and added_unsigned:
+        matched.sort(key=lambda item: item[0])
+    return [at for _, at in matched]
 
 
 def closed_at(store: Any, task_ids: Iterable[str], since: datetime) -> dict[str, list[datetime]]:
@@ -151,14 +210,13 @@ def closed_at(store: Any, task_ids: Iterable[str], since: datetime) -> dict[str,
     ids = sorted({t for t in task_ids if t})
     if not ids:
         return {}
-    ph = ",".join("?" * len(ids))
     done = ",".join("?" * len(DONE_STATUSES))
     out: dict[str, list[datetime]] = {}
     for r in rows_or_empty(
         store,
         "SELECT task_id, timestamp FROM task_events_mutual WHERE field = 'status' "
-        f"AND lower(trim(new_value)) IN ({done}) AND timestamp >= ? AND task_id IN ({ph})",
-        (*DONE_STATUSES, since.strftime("%Y-%m-%dT%H:%M:%S"), *ids),
+        f"AND lower(trim(new_value)) IN ({done}) AND timestamp >= ? AND task_id IN ({JOINED_IDS})",
+        (*DONE_STATUSES, since.strftime("%Y-%m-%dT%H:%M:%S"), joined_ids(ids)),
     ):
         at = _moment(r.get("timestamp"))
         if at is not None:
@@ -166,7 +224,14 @@ def closed_at(store: Any, task_ids: Iterable[str], since: datetime) -> dict[str,
     return out
 
 
-def rhythm(agent: dict[str, Any], tasks: set[str], closed: dict[str, list[datetime]], now: datetime) -> dict[str, Any]:
+def rhythm(
+    agent: dict[str, Any],
+    tasks: set[str],
+    closed: dict[str, list[datetime]],
+    now: datetime,
+    *,
+    _repo_slices: dict[tuple[Path, datetime], _RepoSlice] | None = None,
+) -> dict[str, Any]:
     """``{period_min, periods: [{start, end, msgs, commits, tasks, tokens}] × 6}``, oldest first."""
     starts = periods(now)
     rows = [{"start": usagelib._iso(s), "end": usagelib._iso(s + PERIOD), "msgs": 0, "commits": 0, "tasks": 0, "tokens": 0}
@@ -181,7 +246,13 @@ def rhythm(agent: dict[str, Any], tasks: set[str], closed: dict[str, list[dateti
                 rows[i]["msgs"] += n
             else:
                 rows[i]["tokens"] += n
-        for at in _commits(folder / "chat.md", str(agent.get("agent_id") or ""), tasks, starts[0]):
+        for at in _commits(
+            folder / "chat.md",
+            str(agent.get("agent_id") or ""),
+            tasks,
+            starts[0],
+            repo_slices=_repo_slices,
+        ):
             i = slot(starts, at)
             if i is not None:
                 rows[i]["commits"] += 1
@@ -197,6 +268,7 @@ def forget() -> None:
     """Drop the cache — for tests."""
     with _lock:
         _points.clear()
+        _stamped.clear()
 
 
 log = logging.getLogger("backend.rhythm")
@@ -310,13 +382,14 @@ class TabRhythm:
         failed: set[_RhythmKey] = set()
         with store.read_request():
             closed = closed_at(store, {task for _, tasks in batch.values() for task in tasks}, since)
+            repo_slices: dict[tuple[Path, datetime], _RepoSlice] = {}
             for key, (agent, tasks) in batch.items():
                 if self._stopped.is_set() or store is not self._store:
                     break
                 if (values or failed) and time.monotonic() >= deadline:
                     break
                 try:
-                    values[key] = rhythm(agent, tasks, closed, now)
+                    values[key] = rhythm(agent, tasks, closed, now, _repo_slices=repo_slices)
                 except Exception:  # noqa: BLE001 — defer this chat and continue the batch
                     log.warning("terminal rhythm refresh failed for %s/%s", key[0], key[1], exc_info=True)
                     failed.add(key)

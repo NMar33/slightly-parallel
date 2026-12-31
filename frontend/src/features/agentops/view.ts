@@ -125,6 +125,8 @@ export interface ModeEnabled {
 }
 
 export interface ProjectView {
+  /** What the server called this answer. Sent back to ask whether anything changed. */
+  etag?: string
   cursor?: number
   enabled: boolean
   project: string

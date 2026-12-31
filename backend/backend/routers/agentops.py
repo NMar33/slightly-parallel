@@ -1,10 +1,10 @@
 """AgentOps HTTP entry points. The MCP translator stamps the captured session."""
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
 from ..actors import is_agent, operator_only
 from ..agentops import commands, snapshot
 from ..db import ViewStore
-from .deps import api_url, get_store, known_project
+from .deps import api_url, get_store, known_project, maybe_304
 
 router = APIRouter()
 
@@ -61,8 +61,9 @@ def caller(request: Request, body: dict) -> str:
     return "operator"
 
 
-@router.post("/api/agentops/ops_read")
-def ops_read(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+@router.post("/api/agentops/ops_read", response_model=dict)
+def ops_read(request: Request, response: Response, body: dict = Body(...),
+             store: ViewStore = Depends(get_store)) -> dict | Response:
     actor = caller(request, body)
     project = known_project(store, body.get("project"))
     terminal = body.get("terminal_id")
@@ -83,6 +84,12 @@ def ops_read(request: Request, body: dict = Body(...), store: ViewStore = Depend
         raise HTTPException(422, "Choose a team")
     if actor != "operator":
         return commands.read_own(store, actor, body | {"project": project})
+    # The page asks again every five seconds. The overview and a terminal's own facts are looked up each time.
+    etag = None if terminal or finish or body.get("overview") else snapshot.tag(store, project, team)
+    if etag:
+        if (same := maybe_304(request, etag)) is not None:
+            return same
+        response.headers["ETag"] = etag
     return snapshot.read(store, project, team, terminal_id=terminal,
                          terminal_hub=request.app.state.terminal_hub, finish_terminal_id=finish,
                          overview=body.get("overview", False)).model_dump(mode="json")

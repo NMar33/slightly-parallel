@@ -1,6 +1,7 @@
 """Check current SP identity and the complete grant chain at the point of use."""
 from datetime import timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from .. import chatstore, clocktime, file_safety, memberships, msgdeliver, msgledger
 from .mode import flags
@@ -112,9 +113,18 @@ class OneReading:
                 row for agent, chats in rows.items() for row in memberships.own_rows(agent, chats) or chats)
             for agent in self.exact:
                 self._look(agent, named, folders.get(agent, ()))
-            self._fold = memberships.fold_disk(self._view.data_root, self._origins)
+            self._fold = memberships.fold_disk(self._view.data_root, self._origins, self._ledger())
             self._named = named
         return self._named
+
+    def _ledger(self):
+        """The ledger's rows, read again when the file changed. None: there is no file, or ``fold_disk`` is to say why not."""
+        path = memberships.ledger(self._view.data_root)
+        try:
+            rows, cut = file_safety.read_changed(path, "memberships", lambda: memberships.mf.read(path))
+        except (OSError, UnicodeDecodeError):
+            return None
+        return SimpleNamespace(rows=rows, cut=cut)
 
     def _look(self, agent, named, folders):
         """A member's file, read once from where the list in memory has it: a walk through
