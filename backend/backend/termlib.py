@@ -43,6 +43,7 @@ import functools
 import hashlib
 import json
 import logging
+import operator
 import os
 import re
 import secrets
@@ -1561,12 +1562,15 @@ def _cells(line: str) -> _Row:
     return tuple((ch, dim) for ch, dim, _ in _styled_cells(line))
 
 
+_CELL_CHAR = operator.itemgetter(0)
+
+
 def _styled_text(cells: _StyledRow) -> str:
-    return "".join(ch for ch, _, _ in cells)
+    return "".join(map(_CELL_CHAR, cells))
 
 
 def _text(cells: _Row) -> str:
-    return "".join(c for c, _ in cells)
+    return "".join(map(_CELL_CHAR, cells))
 
 
 def _blank(ch: str) -> bool:
@@ -2701,6 +2705,36 @@ def screen_busy(display: str, tool: str) -> bool:
     return False
 
 
+_UNSET: Any = object()
+
+
+def _prompt_idle(
+    screen: str, tool: str, row: int, column: int, *,
+    form: str | None = None,
+    modal: Any = _UNSET,
+    input_state: Any = _UNSET,
+) -> bool | None:
+    if not isinstance(screen, str) or not screen or tool not in ("codex", "claude-code", "antigravity", "opencode"):
+        return None
+    if not (_is_int(row) and _is_int(column)):
+        return None
+    try:
+        question = (startup_question(screen, tool, row, column)
+                    if form is None else ("" if form == "wrapped_trust" else form))
+        if question:
+            return False
+        if tool == "antigravity":
+            found_modal = _antigravity_modal(screen) if modal is _UNSET else modal
+            if found_modal is not None:
+                return False
+        if screen_busy(screen, tool):
+            return False
+        state = _input_state(screen, tool, cursor_row=row, cursor_column=column) if input_state is _UNSET else input_state
+        return state is not None
+    except _SCREEN_PARSE_ERRORS:
+        return None
+
+
 def screen_prompt_idle(screen: str, tool: str, row: int, column: int) -> bool | None:
     """Positive proof that a live tool screen sits idle at its input prompt.
 
@@ -2709,20 +2743,7 @@ def screen_prompt_idle(screen: str, tool: str, row: int, column: int) -> bool | 
     (empty or holding a draft). Returns False when busy/modal/question/unframed,
     and None when the tool or screen cannot be judged.
     """
-    if not isinstance(screen, str) or not screen or tool not in ("codex", "claude-code", "antigravity", "opencode"):
-        return None
-    if not (_is_int(row) and _is_int(column)):
-        return None
-    try:
-        if startup_question(screen, tool, row, column):
-            return False
-        if tool == "antigravity" and _antigravity_modal(screen) is not None:
-            return False
-        if screen_busy(screen, tool):
-            return False
-        return _input_state(screen, tool, cursor_row=row, cursor_column=column) is not None
-    except _SCREEN_PARSE_ERRORS:
-        return None
+    return _prompt_idle(screen, tool, row, column)
 
 
 def startup_question(screen: str, tool: str, row: int, column: int) -> str:
@@ -2730,11 +2751,13 @@ def startup_question(screen: str, tool: str, row: int, column: int) -> str:
     return "" if kind == "wrapped_trust" else kind
 
 
-def _active_startup_form(screen: str, tool: str, row: int, column: int) -> str:
+def _active_startup_form(screen: str, tool: str, row: int, column: int, *,
+                         _input_empty: bool | None = None) -> str:
     """Which startup form the cursor sits in right now (``login``, ``trust``,
     ``update``), or ``""``. Decides by the active form at the cursor rather
     than any phrase in scrollback history or a fixed check order."""
-    if input_empty(screen, tool, cursor_row=row, cursor_column=column):
+    if (input_empty(screen, tool, cursor_row=row, cursor_column=column)
+            if _input_empty is None else _input_empty):
         return ""
     rows = [_text(_cells(line)) for line in screen.split("\n")]
     if not 0 <= row < len(rows):
@@ -2766,12 +2789,63 @@ _STARTUP_ANSWERS: dict[tuple[Path, str, str, str, float], str] = {}
 _PANE_ERRORS: dict[tuple[Path, str, str, str, float], str] = {}
 _PANE_PERMISSIONS: dict[tuple[Path, str, str, str, float], tuple[str, str] | None] = {}
 _PANE_PROMPT_IDLE: dict[tuple[Path, str, str, str, float], bool | None] = {}
+#: Per-pane (data_root, sid) recent cache keys (up to 3) and last parsed (tool, row, column, screen).
+_PANE_LAST_SEEN: dict[
+    tuple[Path, str],
+    tuple[list[tuple[Path, str, str, str, float]], tuple[str, str, str, str] | None],
+] = {}
+_PANE_KEYS_PER_SID = 3
 #: Screens read so soon after a redraw that they may have changed since under the same time. Read again.
 _PANES_UNSETTLED: set[tuple[Path, str, str, str, float]] = set()
 _STARTUP_ANSWERS_LOCK = threading.Lock()
 _STARTUP_ANSWERS_MAX_ENTRIES = 256
 #: Panes read by one tmux process. The argument list stays short.
 _STARTUP_BATCH_MAX_PANES = 32
+
+
+def _probe_screen(tool: str, row: str, column: str, screen: str) -> tuple[str, str, tuple[str, str] | None, bool | None]:
+    """Single-pass probe of one captured pane screen: startup form, error, permission, prompt_idle."""
+    valid = row.isdecimal() and column.isdecimal()
+    r, c = (int(row), int(column)) if valid else (-1, -1)
+    input_st = _input_state(screen, tool, cursor_row=r, cursor_column=c) if valid else None
+    answer = "" if (not valid or input_st is True) else _active_startup_form(screen, tool, r, c, _input_empty=False)
+    pane_error = ""
+    pane_permission: tuple[str, str] | None = None
+    if tool == "antigravity" and screen:
+        pane_permission = _antigravity_modal(screen)
+        pane_error = "" if pane_permission else _antigravity_error(screen)
+    elif tool == "codex" and row.isdecimal():
+        from .agentops.codex_forms import mcp_permission
+
+        pane_permission = mcp_permission(screen, int(row), lambda line: _text(_cells(line)), _MENU_OPTION_RE)
+    pane_prompt_idle = (
+        _prompt_idle(
+            screen, tool, r, c, form=answer,
+            modal=pane_permission if tool == "antigravity" else _UNSET,
+            input_state=input_st,
+        )
+        if screen and valid else None
+    )
+    return answer, pane_error, pane_permission, pane_prompt_idle
+
+
+def _drop_pane_key(old_key: tuple[Path, str, str, str, float]) -> None:
+    """Remove ``old_key`` from every pane-probe cache. Caller holds ``_STARTUP_ANSWERS_LOCK``."""
+    _STARTUP_ANSWERS.pop(old_key, None)
+    _PANE_ERRORS.pop(old_key, None)
+    _PANE_PERMISSIONS.pop(old_key, None)
+    _PANE_PROMPT_IDLE.pop(old_key, None)
+    _PANES_UNSETTLED.discard(old_key)
+    pane_id = (old_key[0], old_key[1])
+    seen = _PANE_LAST_SEEN.get(pane_id)
+    if seen is not None:
+        keys, fp = seen
+        dropped_latest = bool(keys) and keys[-1] == old_key
+        kept = [k for k in keys if k != old_key]
+        if kept:
+            _PANE_LAST_SEEN[pane_id] = (kept, None if dropped_latest else fp)
+        else:
+            _PANE_LAST_SEEN.pop(pane_id, None)
 
 
 def _read_startup_screens(data_root: Path, sids: list[str]) -> dict[str, tuple[str, str, str]] | None:
@@ -2821,6 +2895,7 @@ def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]
             if (answer := _STARTUP_ANSWERS.get(key)) is None or key in _PANES_UNSETTLED:
                 missing.append(pane)
             else:
+                _STARTUP_ANSWERS[key] = _STARTUP_ANSWERS.pop(key)
                 out[pane[0]] = answer
     for start in range(0, len(missing), _STARTUP_BATCH_MAX_PANES):
         batch = missing[start:start + _STARTUP_BATCH_MAX_PANES]
@@ -2831,38 +2906,48 @@ def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]
             # read the rest one by one, as a pane that does not answer has no question.
             got = read if read is not None else _read_startup_screens(data_root, [pane[0]]) or {}
             row, column, screen = got.get(pane[0], ("", "", ""))
-            answer = (_active_startup_form(screen, pane[1], int(row), int(column))
-                      if row.isdecimal() and column.isdecimal() else "")
-            pane_error = ""
-            pane_permission: tuple[str, str] | None = None
-            pane_prompt_idle: bool | None = None
-            if pane[1] == "antigravity" and screen:
-                pane_permission = _antigravity_modal(screen)
-                pane_error = "" if pane_permission else _antigravity_error(screen)
-            elif pane[1] == "codex" and row.isdecimal():
-                from .agentops.codex_forms import mcp_permission
-
-                pane_permission = mcp_permission(screen, int(row), lambda line: _text(_cells(line)), _MENU_OPTION_RE)
-            if screen and row.isdecimal() and column.isdecimal():
-                pane_prompt_idle = screen_prompt_idle(screen, pane[1], int(row), int(column))
+            pane_id = (data_root, pane[0])
+            fingerprint = (pane[1], row, column, screen)
+            reused: tuple[str, str, tuple[str, str] | None, bool | None] | None = None
+            with _STARTUP_ANSWERS_LOCK:
+                prior = _PANE_LAST_SEEN.get(pane_id)
+                if prior is not None and prior[1] == fingerprint and prior[0]:
+                    last_key = prior[0][-1]
+                    if (last_key in _STARTUP_ANSWERS and last_key in _PANE_ERRORS
+                            and last_key in _PANE_PERMISSIONS and last_key in _PANE_PROMPT_IDLE):
+                        reused = (
+                            _STARTUP_ANSWERS[last_key],
+                            _PANE_ERRORS[last_key],
+                            _PANE_PERMISSIONS[last_key],
+                            _PANE_PROMPT_IDLE[last_key],
+                        )
+            if reused is not None:
+                answer, pane_error, pane_permission, pane_prompt_idle = reused
+            else:
+                answer, pane_error, pane_permission, pane_prompt_idle = _probe_screen(pane[1], row, column, screen)
             out[pane[0]] = answer
             with _STARTUP_ANSWERS_LOCK:
                 key = (data_root, *pane)
+                prev = _PANE_LAST_SEEN.get(pane_id)
+                recent_keys = [k for k in (prev[0] if prev is not None else ()) if k != key and k in _STARTUP_ANSWERS]
+                recent_keys.append(key)
+                while len(recent_keys) > _PANE_KEYS_PER_SID:
+                    _drop_pane_key(recent_keys.pop(0))
+                _STARTUP_ANSWERS.pop(key, None)
                 _STARTUP_ANSWERS[key] = answer
                 _PANE_ERRORS[key] = pane_error
                 _PANE_PERMISSIONS[key] = pane_permission
                 _PANE_PROMPT_IDLE[key] = pane_prompt_idle
+                _PANE_LAST_SEEN.pop(pane_id, None)
+                _PANE_LAST_SEEN[pane_id] = (recent_keys, fingerprint)
                 if began - pane[3] > STAMP_SETTLED_S:
                     _PANES_UNSETTLED.discard(key)
                 else:
                     _PANES_UNSETTLED.add(key)
                 while len(_STARTUP_ANSWERS) > _STARTUP_ANSWERS_MAX_ENTRIES:
-                    evicted = next(iter(_STARTUP_ANSWERS))
-                    del _STARTUP_ANSWERS[evicted]
-                    _PANE_ERRORS.pop(evicted, None)
-                    _PANE_PERMISSIONS.pop(evicted, None)
-                    _PANE_PROMPT_IDLE.pop(evicted, None)
-                    _PANES_UNSETTLED.discard(evicted)
+                    _drop_pane_key(next(iter(_STARTUP_ANSWERS)))
+                while len(_PANE_LAST_SEEN) > _STARTUP_ANSWERS_MAX_ENTRIES:
+                    _PANE_LAST_SEEN.pop(next(iter(_PANE_LAST_SEEN)), None)
     wrapped = [sid for sid, kind in out.items() if kind == "wrapped_trust"]
     if wrapped:
         from .agentops.mode import team_enabled

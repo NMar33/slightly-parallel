@@ -31,7 +31,7 @@ from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER
 from .watcher import DebouncedHandler
 
 #: Raised when a table or a step changes: an index of another version is built anew.
-VERSION = 5
+VERSION = 6
 
 DDL = """
 -- One record of a unit of work. An ordinary work has one row. A long one has a slice a minute with is_partial, then a closing
@@ -341,6 +341,58 @@ CREATE TABLE file_rereads (
   files_count           BIGINT,
   unchanged_bytes       BIGINT   NOT NULL,
   segment_id            INTEGER  NOT NULL);
+
+-- `client`: one row a minute from an open page of the application (termlog.client_record), its pages and its API calls.
+CREATE TABLE client_minutes (
+  at_us                 BIGINT   NOT NULL,
+  minute_us             BIGINT   NOT NULL,  -- `t`: the minute the counters belong to
+  server_pid            INTEGER  NOT NULL,
+  record_schema         INTEGER,
+  surface               VARCHAR,            -- `where`: window | browser
+  longtasks_count       BIGINT,
+  longtask_ms           DOUBLE,
+  longtask_max_ms       DOUBLE,
+  js_errors_count       BIGINT,
+  fetch_errors_count    BIGINT,
+  xterm_errors_count    BIGINT,
+  heap_bytes            BIGINT,
+  heap_limit_bytes      BIGINT,
+  app_bytes             BIGINT,             -- `mem.app_kb` * 1024
+  self_ms               DOUBLE,
+  self_events_count     BIGINT,
+  segment_id            INTEGER  NOT NULL);
+CREATE TABLE client_routes (
+  at_us                 BIGINT   NOT NULL,
+  minute_us             BIGINT   NOT NULL,
+  server_pid            INTEGER  NOT NULL,
+  route                 VARCHAR  NOT NULL,
+  active_ms             DOUBLE,
+  frames_count          BIGINT,
+  frames_over_50_count  BIGINT,
+  frames_over_200_count BIGINT,
+  frame_max_ms          DOUBLE,
+  longtasks_count       BIGINT,
+  longtask_ms           DOUBLE,
+  longtask_max_ms       DOUBLE,
+  segment_id            INTEGER  NOT NULL);
+CREATE TABLE client_api (
+  at_us                 BIGINT   NOT NULL,
+  minute_us             BIGINT   NOT NULL,
+  server_pid            INTEGER  NOT NULL,
+  route                 VARCHAR  NOT NULL,
+  calls_count           BIGINT,
+  ms                    DOUBLE,
+  max_ms                DOUBLE,
+  failed_count          BIGINT,
+  segment_id            INTEGER  NOT NULL);
+CREATE TABLE client_frames (
+  at_us                 BIGINT   NOT NULL,
+  minute_us             BIGINT   NOT NULL,
+  server_pid            INTEGER  NOT NULL,
+  doing                 VARCHAR  NOT NULL,  -- scroll | output | paste | typing | idle
+  frames_hist           BIGINT[],
+  frame_max_ms          DOUBLE,
+  segment_id            INTEGER  NOT NULL);
 """
 
 CURSOR_DDL = """
@@ -508,6 +560,16 @@ START_TAKES_AT_MOST_S = 3600
 
 # ---------------------------------------------------------------- reading a record
 
+def _map_struct(*fields: str) -> str:
+    return f"MAP(VARCHAR, STRUCT({', '.join(fields)}))"
+
+
+_ROUTE_COUNTS_TYPE = _map_struct(
+    "active_ms DOUBLE", "frames BIGINT", "frames_over_50 BIGINT", "frames_over_200 BIGINT",
+    "frame_max_ms DOUBLE", "longtasks BIGINT", "longtask_ms DOUBLE", "longtask_max_ms DOUBLE",
+)
+_API_COUNTS_TYPE = _map_struct("n BIGINT", "ms DOUBLE", '"max" DOUBLE', "failed BIGINT")
+
 #: Every key the index knows, declared before a line is read: a key that a line does not
 #: have becomes a NULL of its type, and a key that is not here is passed over.
 FIELDS = {
@@ -572,12 +634,19 @@ FIELDS = {
     # census
     "rule": "VARCHAR", "slope_mb_per_h": "DOUBLE", "slope_r2": "DOUBLE", "slope_minutes_count": "INTEGER", "listing_ms": "DOUBLE",
     "objects_count": "BIGINT", "types": "STRUCT(type VARCHAR, objects_count BIGINT)[]", "types_cut_count": "INTEGER",
-    # cpu, reread, start
+    # cpu, reread, start, client
     "samples_count": "INTEGER", "mode": "VARCHAR", "switch_interval_ms": "DOUBLE",
     "lag_ms": "STRUCT(p50 DOUBLE, p95 DOUBLE, max DOUBLE)",
     "stacks": "STRUCT(work VARCHAR, owner VARCHAR, thread_kind VARCHAR, frames VARCHAR[], weight_ms DOUBLE)[]",
-    "frames": "MAP(VARCHAR, VARCHAR)",
-   
+    "frames": "JSON",
+    "t": "BIGINT", "where": "VARCHAR",
+    "routes": _ROUTE_COUNTS_TYPE,
+    "api": _API_COUNTS_TYPE,
+    "longtasks": 'STRUCT(n BIGINT, "max" DOUBLE, ms DOUBLE)',
+    "errors": 'STRUCT(js BIGINT, "fetch" BIGINT, xterm BIGINT)',
+    "mem": "STRUCT(heap BIGINT, heap_limit BIGINT, app_kb BIGINT)",
+    "self": "STRUCT(ms DOUBLE, events BIGINT)",
+
     "rows": "STRUCT(work_owner VARCHAR, file VARCHAR, opens_count BIGINT, "
             "unchanged_opens_count BIGINT, files_count BIGINT, unchanged_bytes BIGINT)[]",
     "python": "VARCHAR", "platform": "VARCHAR", "loop": "VARCHAR", "cpu_count": "INTEGER",
@@ -635,7 +704,13 @@ _COUNTERS = """vol_switches_count, invol_switches_count, minor_faults_count, maj
       write_logical_bytes, read_physical_bytes, write_physical_bytes, write_cancelled_bytes"""
 _MARK = " ".join(f"WHEN contains(message, '{text}') THEN '{mark}'" for text, mark in MARKS)
 _THREADS = """'[{"name":"VARCHAR","thread_kind":"VARCHAR","cpu_ms":"DOUBLE","in_work_cpu_ms":"DOUBLE"}]'"""
-_FRAMES = "list_transform(s.frames, x -> coalesce(map_extract(frames, x)[1], x))"
+_CPU_FRAMES_MAP = """CASE WHEN json_type(frames)='OBJECT' THEN from_json(frames, '"MAP(VARCHAR, VARCHAR)"') END"""
+_CLIENT_FRAMES_MAP = """from_json(frames, '"MAP(VARCHAR, STRUCT(h BIGINT[], \\"max\\" DOUBLE))"')"""
+CLIENT_T_MAX_S = 32_503_680_000
+CLIENT_APP_KB_MAX = 9_000_000_000_000_000
+_CLIENT_T = f"t>=0 AND t<={CLIENT_T_MAX_S}"
+_CLIENT_APP_BYTES = f"CASE WHEN mem.app_kb>=0 AND mem.app_kb<={CLIENT_APP_KB_MAX} THEN mem.app_kb*1024 END"
+_FRAMES = "list_transform(s.frames, x -> coalesce(map_extract(fmap, x)[1], x))"
 _STACK_ID = f"md5_number_lower(array_to_string({_FRAMES}, chr(10)))"
 
 
@@ -825,15 +900,35 @@ STEPS = [
     f"""INSERT INTO cpu_windows
     SELECT {_AT}, $pid, span_s*1000, samples_count, mode, switch_interval_ms, lag_ms.p50, lag_ms.p95, lag_ms.max, $seg FROM raw WHERE kind='cpu'""",
     f"""INSERT OR IGNORE INTO stack_texts
-    SELECT DISTINCT ON (id) {_STACK_ID} AS id, {_FRAMES} FROM (SELECT frames, unnest(stacks) AS s FROM raw WHERE kind='cpu') WHERE s.frames IS NOT NULL""",
+    SELECT DISTINCT ON (id) {_STACK_ID} AS id, {_FRAMES} FROM (SELECT {_CPU_FRAMES_MAP} AS fmap, unnest(stacks) AS s FROM raw WHERE kind='cpu') WHERE s.frames IS NOT NULL""",
     f"""INSERT INTO cpu_stacks BY NAME
     SELECT {_AT} AS at_us, $pid AS server_pid, {_ref('s.work')} AS work_id, s.owner AS owner, s.thread_kind AS thread_kind, {_STACK_ID} AS stack_id,
-      s.weight_ms AS weight_ms, $seg AS segment_id FROM (SELECT ts, frames, unnest(stacks) AS s FROM raw WHERE kind='cpu') WHERE s.frames IS NOT NULL""",
+      s.weight_ms AS weight_ms, $seg AS segment_id FROM (SELECT ts, {_CPU_FRAMES_MAP} AS fmap, unnest(stacks) AS s FROM raw WHERE kind='cpu') WHERE s.frames IS NOT NULL""",
     f"""INSERT INTO file_rereads BY NAME
     SELECT {_AT} AS at_us, $pid AS server_pid, span_s*1000 AS span_ms, r.work_owner AS work_owner, r.file AS file, r.opens_count AS opens_count,
       r.unchanged_opens_count AS unchanged_opens_count, r.files_count AS files_count, r.unchanged_bytes AS unchanged_bytes, $seg AS segment_id
     FROM (SELECT ts, span_s, unnest(rows) AS r FROM raw WHERE kind='reread')
     WHERE r.file IS NOT NULL AND r.opens_count IS NOT NULL AND r.unchanged_opens_count IS NOT NULL AND r.unchanged_bytes IS NOT NULL""",
+    f"""INSERT INTO client_minutes
+    SELECT {_AT}, t*1000000, $pid, schema, "where",
+      longtasks.n, longtasks.ms, longtasks."max",
+      errors.js, errors."fetch", errors.xterm,
+      mem.heap, mem.heap_limit, {_CLIENT_APP_BYTES},
+      "self".ms, "self".events, $seg
+    FROM raw WHERE kind='client' AND {_CLIENT_T}""",
+    f"""INSERT INTO client_routes
+    SELECT {_AT}, t*1000000, $pid, r.key,
+      r.value.active_ms, r.value.frames, r.value.frames_over_50, r.value.frames_over_200, r.value.frame_max_ms,
+      r.value.longtasks, r.value.longtask_ms, r.value.longtask_max_ms, $seg
+    FROM (SELECT ts, t, unnest(map_entries(routes)) AS r FROM raw WHERE kind='client' AND {_CLIENT_T}) WHERE r.key IS NOT NULL""",
+    f"""INSERT INTO client_api
+    SELECT {_AT}, t*1000000, $pid, a.key,
+      a.value.n, a.value.ms, a.value."max", a.value.failed, $seg
+    FROM (SELECT ts, t, unnest(map_entries(api)) AS a FROM raw WHERE kind='client' AND {_CLIENT_T}) WHERE a.key IS NOT NULL""",
+    f"""INSERT INTO client_frames
+    SELECT {_AT}, t*1000000, $pid, f.key, f.value.h, f.value."max", $seg
+    FROM (SELECT ts, t, unnest(map_entries({_CLIENT_FRAMES_MAP})) AS f FROM raw WHERE kind='client' AND {_CLIENT_T} AND json_type(frames)='OBJECT')
+    WHERE f.key IS NOT NULL""",
 ]
 
 # ---------------------------------------------------------------- a finished life

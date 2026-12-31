@@ -292,9 +292,14 @@ def everything(split) -> list[dict]:
             rows += split({"kind": "work", "ts": at + 6000, "work": number(930_000 + 10 * i + n), "work_kind": "pool", "owner": f"m:w{n}", "ms": 512, "cpu_ms": 128, "read_logical_bytes": 8 * 10**8, "read_physical_bytes": 0, "waits": [
                 {"wait_kind": "lock", "resource": "view", "holder_work": number(930_000 + 10 * i + n + 1), "holder_owner": f"m:w{n + 1}", "wait_ms": 512, "started_ms": 0}]})
     at = START + 11 * 2 * HOUR + 5990          # the first of the two works of the last life, before it ended
+    rows += split(request(at, number(940_000), 64, TABS, waits=[]))
     rows += [{"kind": "open_works", "ts": at, "works": [{"work": number(930_111), "owner": "m:w1", "age_ms": 70_000}], "works_cut_count": 0},
              {"kind": "reread", "ts": at, "span_s": 10, "rows": [{"work_owner": "m:w1", "file": "chat.md", "opens_count": 4, "unchanged_opens_count": 3, "files_count": 1, "unchanged_bytes": 10**9}]},
-             {"kind": "cpu", "ts": at, "span_s": 10, "samples_count": 5, "frames": {"1": "a:b", "2": "c:d"}, "stacks": [{"work": number(930_111), "owner": "m:w1", "frames": ["1", "2"], "weight_ms": 5000}]}]
+             {"kind": "cpu", "ts": at, "span_s": 10, "samples_count": 5, "frames": {"1": "a:b", "2": "c:d"}, "stacks": [{"work": number(930_111), "owner": "m:w1", "frames": ["1", "2"], "weight_ms": 5000}]},
+             {"kind": "client", "schema": 1, "ts": at, "t": int(at // 60 * 60), "where": "window",
+              "routes": {"/term": {"active_ms": 15_000, "frames": 900, "frames_over_50": 4, "frames_over_200": 2, "frame_max_ms": 320,
+                                   "longtasks": 3, "longtask_ms": 640, "longtask_max_ms": 280}},
+              "api": {TABS: {"n": 4, "ms": 256, "max": 80}}}]
     return rows
 
 
@@ -305,7 +310,7 @@ def everything_asked(db: duckdb.DuckDBPyConnection) -> dict[str, list[dict]]:
 def test_slices_change_no_answer_of_any_mart(tmp_path, monkeypatch):
     with index(tmp_path / "whole", everything(lambda row: [row])) as db:
         whole = everything_asked(db)
-    assert all(whole[name] for name in ("age_guard", "rereads", "stacks")) and whole["rereads"][0]["owner_cached_gb"] == 9.6
+    assert all(whole[name] for name in ("age_guard", "rereads", "stacks", "client_stalls", ultramarts.ISSUE[-1].words)) and whole["rereads"][0]["owner_cached_gb"] == 9.6
     with index(tmp_path / "sliced", everything(lambda row: sliced(row, 4))) as db:
         for name, rows in everything_asked(db).items():
             assert len(rows) == len(whole[name]), name
@@ -474,8 +479,8 @@ def test_every_mart_answers_on_an_index_that_has_little(tmp_path, rows):
     else:
         assert answers["decomposition_old_records"][0]["slow_requests"] == 2 and answers["catalogue_by_day"][0]["versions"] == 1
         # What the old records did not measure is an empty answer, not a row of zeros.
-        assert {n: answers[n] for n in ("decomposition", "root_blockers", "scaling", "rereads", "write_amplification", "stacks", "age_guard")} == {
-            n: [] for n in ("decomposition", "root_blockers", "scaling", "rereads", "write_amplification", "stacks", "age_guard")}
+        assert {n: answers[n] for n in ("decomposition", "root_blockers", "scaling", "rereads", "write_amplification", "stacks", "age_guard", "client_stalls")} == {
+            n: [] for n in ("decomposition", "root_blockers", "scaling", "rereads", "write_amplification", "stacks", "age_guard", "client_stalls")}
 
 
 # ---------------------------------------------------------------- 8. many works in little memory
@@ -508,6 +513,16 @@ def crowded(folder: Path) -> tuple[Path, Path]:
         db.execute(f"""INSERT INTO child_records BY NAME SELECT CASE WHEN i%8=0 THEN {STAGE} ELSE 0 END+i+1 AS work_id, {at} AS ended_at_us, {child}
             FROM range({ASKED}) t(i), range({CHILDREN})""")
         db.execute(f"INSERT INTO child_records BY NAME SELECT {round(START * US)}+({ASKED}+60*(i+1))*{US} AS ended_at_us, {child} FROM range({LATER_MINUTES}) t(i)")
+        first_client_min = round(START) // 60 + 60
+        db.execute(f"""INSERT INTO client_minutes BY NAME
+            SELECT ({first_client_min}+i)*60*{US}+5*{US} AS at_us, ({first_client_min}+i)*60*{US} AS minute_us, 11 AS server_pid,
+              1 AS record_schema, 'window' AS surface, 1 AS segment_id FROM range(120) t(i)""")
+        db.execute(f"""INSERT INTO client_routes BY NAME
+            SELECT ({first_client_min}+i)*60*{US}+5*{US} AS at_us, ({first_client_min}+i)*60*{US} AS minute_us, 11 AS server_pid,
+              '/term' AS route, 20000 AS active_ms, 1200 AS frames_count, 4 AS frames_over_50_count,
+              CASE WHEN i%10=0 THEN 2 ELSE 0 END AS frames_over_200_count, CASE WHEN i%10=0 THEN 320 ELSE 90 END AS frame_max_ms,
+              CASE WHEN i%10=0 THEN 3 ELSE 0 END AS longtasks_count, CASE WHEN i%10=0 THEN 600 ELSE 0 END AS longtask_ms,
+              CASE WHEN i%10=0 THEN 250 ELSE 0 END AS longtask_max_ms, 1 AS segment_id FROM range(120) t(i)""")
     return root, path
 
 
@@ -525,7 +540,7 @@ def test_the_marts_and_the_issue_answer_in_little_memory(tmp_path):
             return question(db)
 
     marts = {name: answered(110, lambda db, name=name: ask(db, name)) for name in (
-        "age_guard_hindsight", "quiet_polling", "catalogue_by_day", "child_bursts", "decomposition_old_records")}
+        "age_guard_hindsight", "quiet_polling", "catalogue_by_day", "child_bursts", "decomposition_old_records", "client_stalls")}
     beyond_min = ASKED * (CHILDREN - 1) * CHILD_MS / 60_000
     # The first request ends in the minute START is in, and the minutes with nothing but children count too.
     minutes = (round(START) % 60 + ASKED) // 60 + 1 + LATER_MINUTES
@@ -535,12 +550,109 @@ def test_the_marts_and_the_issue_answer_in_little_memory(tmp_path):
     assert (old["slow_requests"], old["cpu_pct"], old["child_pct"], old["unnamed_pct"]) == (ASKED, 25.0, 45.0, 30.0)
     assert [(row["polls"], row["polls_quiet"]) for row in marts["quiet_polling"]] == [(ASKED, ASKED)] * 2 and marts["age_guard_hindsight"] == []
     assert sum(row["logged_h"] for row in marts["catalogue_by_day"]) == pytest.approx(minutes / 60, abs=0.1)
+    assert marts["client_stalls"] == [{"route": "/term", "active_minutes": 120, "stall_minutes": 12, "fast_server_stall_minutes": 12,
+                                       "frames_over_200": 24, "worst_frame_ms": 320.0, "worst_longtask_ms": 250.0,
+                                       "fast_server_longtask_s": 7.2, "fast_server_stall_s": 7.2}]
 
-    polls, rebuilds = "h of wall time", "rebuilds in 24 h of log"
+    polls, rebuilds, page_stall = "h of wall time", "rebuilds in 24 h of log", "s of page stall"
     issue = {row["unit"]: row for row in answered(142, ultramarts.issue)}
     assert issue["min of child time"]["number"] == pytest.approx(beyond_min) and issue["h of extra wall time beside it"]["candidate"] == "GET /api/heavy"
     assert issue[polls]["number"] == pytest.approx(ASKED * 0.4 / HOUR) and issue[rebuilds]["number"] == pytest.approx(24 * 60 / minutes)
     assert {issue[unit]["days"] for unit in (polls, rebuilds, "min of child time", "s of waiting a start")} == {minutes / (24 * 60)}
+    assert (issue[page_stall]["candidate"], issue[page_stall]["number"], issue[page_stall]["days"]) == (
+        "page /term", pytest.approx(7.2), pytest.approx((minutes - 60) / (24 * 60)))
+
+
+def test_client_stalls_tell_a_frozen_page_from_a_slow_or_failing_server(tmp_path):
+    """Multiple tabs or flushes in one minute add up by route; minutes where any server request or client API call was slow
+    or failed are not blamed on the page; days in the issue count from the first client minute, not from older server history."""
+    m0 = int(START // 60 * 60)
+    rows: list[dict] = [started(m0 - 24 * HOUR), request(m0 - 12 * HOUR + 5, number(1), 40, TABS)]
+    # Minute m0: two client flushes on /term (one frame stall 320 ms, one longtask sum 600 ms / max 180 ms) while server is fast (40 ms).
+    rows += [
+        *(request(m0 + 2 + k, number(10 + k), 40, TABS) for k in range(25)),
+        {"kind": "client", "schema": 1, "ts": m0 + 12, "t": m0, "where": "window",
+         "routes": {"/term": {"active_ms": 10_000, "frames": 600, "frames_over_200": 1, "frame_max_ms": 320}},
+         "api": {TABS: {"n": 10, "ms": 400, "max": 60}}},
+        {"kind": "client", "schema": 1, "ts": m0 + 58, "t": m0, "where": "window",
+         "routes": {"/term": {"active_ms": 20_000, "frames": 1200, "frame_max_ms": 90, "longtasks": 4, "longtask_ms": 600, "longtask_max_ms": 180}},
+         "api": {TABS: {"n": 15, "ms": 600, "max": 70}}},
+    ]
+    # Minute m0 + 60: 40 fast polls (30 ms, so p95 is 30 ms < 500 ms!) PLUS one 2500 ms non-screen request GET /api/tasks
+    # (from another tab or tool, so this tab's client.api only saw its own fast poll): srv.max_ms >= 2000 must still catch it!
+    m1 = m0 + 60
+    rows += [
+        *(request(m1 + 1 + k, number(100 + k), 30, TABS) for k in range(40)),
+        request(m1 + 35, number(199), 2500, "/api/tasks"),
+        {"kind": "client", "schema": 1, "ts": m1 + 58, "t": m1, "where": "browser",
+         "routes": {"/kanban": {"active_ms": 8000, "frames": 300, "frames_over_200": 2, "frame_max_ms": 410, "longtasks": 10, "longtask_ms": 2000, "longtask_max_ms": 500}},
+         "api": {TABS: {"n": 2, "ms": 60, "max": 35}}},
+    ]
+    # Minute m0 + 120: server requests look fast, but client API saw a failed call (e.g. connection drop): must NOT count as fast server!
+    m2 = m0 + 120
+    rows += [
+        *(request(m2 + 1 + k, number(200 + k), 25, TABS) for k in range(10)),
+        {"kind": "client", "schema": 1, "ts": m2 + 58, "t": m2, "where": "browser",
+         "routes": {"/notes": {"active_ms": 5000, "frames": 200, "longtasks": 2, "longtask_ms": 520, "longtask_max_ms": 300}},
+         "api": {"/api/notes/feed": {"n": 1, "ms": 100, "max": 100, "failed": 1}}},
+    ]
+    # Minute m0 + 180: server requests look fast (e.g. response parsing / network stall in client API >= 2000 ms): api.max_ms >= 2000 catches it!
+    m3 = m0 + 180
+    rows += [
+        *(request(m3 + 1 + k, number(300 + k), 30, TABS) for k in range(10)),
+        {"kind": "client", "schema": 1, "ts": m3 + 58, "t": m3, "where": "browser",
+         "routes": {"/agent": {"active_ms": 6000, "frames": 250, "longtasks": 3, "longtask_ms": 550, "longtask_max_ms": 240}},
+         "api": {"/api/agents/profiles": {"n": 1, "ms": 2400, "max": 2400}}},
+    ]
+    # Minute m0 + 240: server p95 >= 500 ms (all calls 600 ms < 2000 ms): must NOT count as fast server!
+    m4 = m0 + 240
+    rows += [
+        *(request(m4 + 1 + k, number(400 + k), 600, TABS) for k in range(10)),
+        {"kind": "client", "schema": 1, "ts": m4 + 58, "t": m4, "where": "window",
+         "routes": {"/term": {"active_ms": 9000, "frames": 500, "longtasks": 2, "longtask_ms": 450, "longtask_max_ms": 260}},
+         "api": {TABS: {"n": 10, "ms": 6000, "max": 620}}},
+    ]
+    # Minutes m5 and m6 (m0 + 300, m0 + 360): a 90 s request began at m5 + 50 and ended at m5 + 140 (in m7 = m0 + 420);
+    # m5 also has 30 fast 30 ms polls, while m6 has 0 finished requests: neither m5 nor m6 is a fast server minute!
+    m5, m6 = m0 + 300, m0 + 360
+    rows += [
+        *(request(m5 + 1 + k, number(500 + k), 30, TABS) for k in range(30)),
+        request(m5 + 140, number(599), 90_000, "/api/tasks"),
+        {"kind": "client", "schema": 1, "ts": m5 + 58, "t": m5, "where": "browser",
+         "routes": {"/standups": {"active_ms": 7000, "frames": 240, "longtasks": 3, "longtask_ms": 580, "longtask_max_ms": 270}},
+         "api": {TABS: {"n": 4, "ms": 120, "max": 35}}},
+        {"kind": "client", "schema": 1, "ts": m6 + 58, "t": m6, "where": "browser",
+         "routes": {"/time": {"active_ms": 7000, "frames": 240, "longtasks": 3, "longtask_ms": 560, "longtask_max_ms": 250}}},
+    ]
+    # Minute m8 (m0 + 480): silent/restarting server with 0 server requests at all: must NOT count as fast server!
+    m8 = m0 + 480
+    rows += [
+        {"kind": "client", "schema": 1, "ts": m8 + 58, "t": m8, "where": "browser",
+         "routes": {"/pins": {"active_ms": 6000, "frames": 180, "frames_over_200": 1, "frame_max_ms": 290}}},
+    ]
+    with index(tmp_path, rows) as db:
+        stalls = ask(db, "client_stalls")
+        found = [r for r in ultramarts.issue(db) if r["unit"] == "s of page stall"]
+    assert stalls == [
+        {"route": "/term", "active_minutes": 2, "stall_minutes": 2, "fast_server_stall_minutes": 1, "frames_over_200": 1,
+         "worst_frame_ms": 320.0, "worst_longtask_ms": 180.0, "fast_server_longtask_s": 0.6, "fast_server_stall_s": 0.6},
+        {"route": "/agent", "active_minutes": 1, "stall_minutes": 1, "fast_server_stall_minutes": 0, "frames_over_200": None,
+         "worst_frame_ms": None, "worst_longtask_ms": None, "fast_server_longtask_s": 0.0, "fast_server_stall_s": 0.0},
+        {"route": "/kanban", "active_minutes": 1, "stall_minutes": 1, "fast_server_stall_minutes": 0, "frames_over_200": None,
+         "worst_frame_ms": None, "worst_longtask_ms": None, "fast_server_longtask_s": 0.0, "fast_server_stall_s": 0.0},
+        {"route": "/notes", "active_minutes": 1, "stall_minutes": 1, "fast_server_stall_minutes": 0, "frames_over_200": None,
+         "worst_frame_ms": None, "worst_longtask_ms": None, "fast_server_longtask_s": 0.0, "fast_server_stall_s": 0.0},
+        {"route": "/pins", "active_minutes": 1, "stall_minutes": 1, "fast_server_stall_minutes": 0, "frames_over_200": None,
+         "worst_frame_ms": None, "worst_longtask_ms": None, "fast_server_longtask_s": 0.0, "fast_server_stall_s": 0.0},
+        {"route": "/standups", "active_minutes": 1, "stall_minutes": 1, "fast_server_stall_minutes": 0, "frames_over_200": None,
+         "worst_frame_ms": None, "worst_longtask_ms": None, "fast_server_longtask_s": 0.0, "fast_server_stall_s": 0.0},
+        {"route": "/time", "active_minutes": 1, "stall_minutes": 1, "fast_server_stall_minutes": 0, "frames_over_200": None,
+         "worst_frame_ms": None, "worst_longtask_ms": None, "fast_server_longtask_s": 0.0, "fast_server_stall_s": 0.0},
+    ]
+    # 7 logged server minutes from m0 on (m0..m5 plus m7 where the 90 s request ended); m6 and m8 had 0 server records.
+    assert len(found) == 1
+    assert (found[0]["candidate"], found[0]["state"], found[0]["number"], found[0]["critical_h"], found[0]["days"]) == (
+        "page /term", "open", pytest.approx(0.6), pytest.approx(0.6 / 3600), pytest.approx(7 / 1440))
 
 
 def test_the_children_of_a_stage_are_a_request_s_only_through_a_job_of_the_pool(tmp_path):
