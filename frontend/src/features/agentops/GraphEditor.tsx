@@ -33,14 +33,14 @@ function ProjectChoice({ team, add, value, change }: { team: TeamView; add: bool
     <p className="text-12 text-secondary">{t('Members and permissions stay the same. Only those who are in a project get its work.')}</p>
   </>
 }
-export interface Selection { typeEditor?: boolean; editType?: string; disconnect?: string; requestType?: string; route?: string; from?: string; to?: string }
+export interface Selection { action?: keyof typeof actions; typeEditor?: boolean; editType?: string; disconnect?: string; requestType?: string; route?: string; from?: string; to?: string }
 
 export function GraphEditor({ view, team, initial, close }: {
   view: ProjectView; team: TeamView; initial: Selection; close: () => void
 }) {
   const canEdit = view.permission(team.id, 'ops_graph').allowed
   const [base] = useState(team)
-  const [action, choose] = useState(initial.typeEditor ? 'connection_type' : !canEdit || initial.to !== undefined ? 'connect' : initial.from ? 'rename' : 'hub')
+  const [action, choose] = useState<string>(initial.typeEditor ? 'connection_type' : !canEdit || initial.to !== undefined ? 'connect' : initial.action ?? (initial.from ? 'rename' : 'hub'))
   const [from, source] = useState(initial.from ?? '')
   const [target, destination] = useState(initial.to ?? '')
   const [purpose, setPurpose] = useState('work')

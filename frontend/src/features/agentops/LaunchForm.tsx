@@ -9,7 +9,7 @@ import { useCommand } from './commands'
 import { expiresAt } from './Expiry'
 import { GraphEditor } from './GraphEditor'
 import { ActionModal } from './GraphReview'
-import { AdvancedLaunchFields, ContextFields, creationBlock, defaultRoleId, isLaunchableHub, LaunchFields, PrimaryLaunchFields, registered, workspace, type Options } from './LaunchFields'
+import { AdvancedLaunchFields, ContextFields, creationBlock, defaultRoleId, LaunchFields, PrimaryLaunchFields, registered, workspace, type Options } from './LaunchFields'
 import { ItemResult, LaunchTerms, WorkspaceUsers } from './LaunchResults'
 import { fitReasoning, validChoice } from './ModelFields'
 import { linesOf } from './RoleFields'
@@ -85,15 +85,14 @@ export function LaunchForm({ view, team, kept, close }: {
   close: (left?: LaunchDraft) => void
 }) {
   const validation = useFormValidation()
-  const launchableHubs = team.hubs.filter(isLaunchableHub)
-  const initialHub = launchableHubs.find(h => h.purpose === 'work')?.id ?? launchableHubs[0]?.id
   const initialRole = defaultRoleId(view)
   const [defaults, setDefaults] = useState<Options>(kept?.defaults ?? { start: 'go', model: {}, workspace: { type: 'project' } })
-  const [drafts, setDrafts] = useState<Draft[]>(kept?.drafts ?? [{ key: 'new', name: '', role_id: initialRole, hub_id: initialHub, model: {} }])
+  const [drafts, setDrafts] = useState<Draft[]>(kept?.drafts ?? [{ key: 'new', name: '', role_id: initialRole, model: {} }])
   const command = useCommand(view.project)
   const [hub, create] = useState(false)
   const sequence = useRef(1 + Math.max(0, ...drafts.map(d => Number(d.key.split('-')[1]) || 0)))
   const leave = () => close(command.data ? undefined : { team: team.id, defaults, drafts })
+  // Without a hub each agent gets a place of its own. Joining an existing one is the operator's choice.
   const defaultHub = defaults.hub_id ?? ''
   const valid = validChoice(defaults.model) && drafts.every(d => (!d.rights || d.rights.actions.length > 0) && (d.mode === 'fork' || validChoice(d.model)) &&
     !creationBlock(workspace(d.workspace, defaults.workspace), view.settings))
@@ -172,7 +171,6 @@ export function LaunchForm({ view, team, kept, close }: {
         <Button className="self-start" onClick={() => setDrafts([...drafts, {
           key: 'new-' + sequence.current++, name: '',
           role_id: defaults.role_id ? undefined : initialRole,
-          hub_id: defaults.hub_id ? undefined : initialHub,
           model: {},
         }])}>{t('Add agent')}</Button>
       </fieldset>
