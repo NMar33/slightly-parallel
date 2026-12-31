@@ -1859,6 +1859,47 @@ def test_a_request_is_named_as_the_server_names_its_route(client, root) -> None:
     }
 
 
+def test_failed_requests_in_fetch_fold_their_routes_and_keep_no_secret(client, root) -> None:
+    many = {f"GET {r.path} 500": 1 for r in list(route_table.api_routes(client.app))[:80] if "{" not in r.path and r.path.startswith("/api/")}
+    forged = {
+        f"GET /api/project/{SECRET} 500": 2,
+        "GET /api/project/beta 500": 3,
+        "post /api/tasks/:id 0": 1,
+        f"GET /api/nothing/{SECRET} 502": 4,
+        f"{SECRET} /api/tasks/:id 500": 5,
+        f"GET /api/tasks/:id {SECRET}": 6,
+        SECRET: 7,
+        "GET /api/notes/feed 500": SECRET,
+        "GET /api/notes/feed 503": True,
+    }
+    _send(client, _row(fetch=forged), _row(1_700_000_100, fetch=many), _row(1_700_000_160, fetch=[SECRET]))
+    first, second, third = _kept(root)
+    assert first["fetch"] == {
+        "GET /api/project/{code} 500": 5,
+        "POST /api/tasks/{task_id} 0": 1,
+        "GET other 502": 4,
+        "other /api/tasks/{task_id} 500": 5,
+        "GET /api/tasks/{task_id} other": 6,
+        "other": 7,
+    }
+    assert len(second["fetch"]) == termlog.MAX_API_ROUTES + 1 and second["fetch"]["other"] == len(many) - termlog.MAX_API_ROUTES
+    assert "fetch" not in third
+    assert SECRET not in _light(root).read_text(encoding="utf-8")
+    assert SECRET not in client.get("/api/terminal/log/report").text
+
+
+def test_a_row_with_an_impossible_minute_is_refused(client) -> None:
+    for bad_t in (-60, -1, 10**13, termlog.MAX_MINUTE_S + 1, float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="minute, t"):
+            termlog.validate({"page": "w1", "rows": [{**_row(), "t": bad_t}]})
+    for bad_t in (-60, -1, 10**13, termlog.MAX_MINUTE_S + 1):
+        r = client.post("/api/terminal/log", json={"page": "w1", "rows": [{**_row(), "t": bad_t}]})
+        assert r.status_code == 422
+    for edge_t in (0, termlog.MAX_MINUTE_S):
+        r = client.post("/api/terminal/log", json={"page": "w1", "rows": [{**_row(), "t": edge_t}]})
+        assert r.status_code == 200
+
+
 def test_no_route_of_the_server_is_lost_when_its_ids_are_folded(client) -> None:
     """The page writes :id where the server has a name in braces. Each route is found, under a name of its own shape."""
     app = client.app
