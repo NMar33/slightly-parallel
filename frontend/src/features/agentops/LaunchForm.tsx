@@ -11,7 +11,7 @@ import { GraphEditor } from './GraphEditor'
 import { ActionModal } from './GraphReview'
 import { AdvancedLaunchFields, ContextFields, creationBlock, defaultRoleId, isLaunchableHub, LaunchFields, PrimaryLaunchFields, registered, workspace, type Options } from './LaunchFields'
 import { ItemResult, LaunchTerms, WorkspaceUsers } from './LaunchResults'
-import { validChoice } from './ModelFields'
+import { fitReasoning, validChoice } from './ModelFields'
 import { linesOf } from './RoleFields'
 import type { ProjectView, TeamView } from './view'
 
@@ -120,7 +120,13 @@ export function LaunchForm({ view, team, kept, close }: {
       <fieldset className="flex flex-col gap-12 min-w-0" disabled={command.isPending}>
         {shared && <fieldset className="flex flex-col gap-10 min-w-0">
           <legend className="text-13 font-semibold pb-8">{t('Launch defaults')}</legend>
-          <LaunchFields view={view} team={team} value={defaults} change={next => { validation.clear(); setDefaults(next) }} shared />
+          <LaunchFields view={view} team={team} value={defaults} change={next => {
+            validation.clear()
+            setDefaults(next)
+            // An agent without a CLI of its own follows this one, and its level must fit it.
+            if (next.model.cli !== defaults.model.cli)
+              setDrafts(all => all.map(row => row.model.cli ? row : { ...row, model: fitReasoning(row.model, next.model.cli) }))
+          }} shared />
         </fieldset>}
         {drafts.map((draft, index) => {
           function update(patch: Partial<Draft>) {

@@ -29,12 +29,17 @@ class Unconfirmed(Exception):
     """The session may exist. Retrying must not open a second terminal."""
 
 
-ANTIGRAVITY_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+#: The levels each CLI takes for one launch: the known ones without those it refuses. OpenCode has no such option.
+EFFORTS = {
+    "claude-code": hookshared.EFFORTS - {"none", "minimal", "ultra"},
+    "codex": hookshared.EFFORTS - {"none", "minimal"},
+    "antigravity": hookshared.EFFORTS - {"minimal", "ultra"},
+}
 
 
 def check_options(model: str, reasoning: str | int | bool, cli: str = "") -> None:
     valid_reasoning = reasoning == "" or (
-        cli == "antigravity" and type(reasoning) is str and reasoning in ANTIGRAVITY_EFFORTS
+        type(reasoning) is str and reasoning in EFFORTS.get(cli, ())
     )
     if not valid_reasoning or (model and not app_settings.MODEL_NAME.fullmatch(model)):
         raise Unavailable("Unsupported model or reasoning option")

@@ -13,6 +13,12 @@ export interface Link {
 
 export type WindowTab = AquaSession & { mirror?: Link }
 
+const CHANNEL = 'sp-terminal-views'
+/** Who has a seat in a team, by terminal and agent, and when the server last said so of each. */
+type Seats = Record<string, { at: number; seated: boolean }>
+/** The terminals a window shows in another project, or the seats, or neither: a new window asking for both. */
+interface Notice { window: string; sids?: string[]; seats?: Seats }
+
 /** Window-local links point at real sessions. Never substitute a view ID in a terminal command. */
 export class WindowViews {
   links: readonly Link[] = []
@@ -20,7 +26,86 @@ export class WindowViews {
   private counts = new Map<string, number>()
   private mounted = new Map<string, string>()
 
-  constructor(private update: () => void) {}
+  private readonly window = newRequestId()
+  private elsewhere = new Map<string, string[]>()
+  private seats: Seats = {}
+  private channel?: BroadcastChannel
+
+  constructor(private update: () => void) {
+    try {
+      this.channel = new BroadcastChannel(CHANNEL)
+      this.channel.onmessage = ({ data }: MessageEvent<Notice>) => this.hear(data)
+      this.channel.postMessage({ window: this.window } satisfies Notice)
+      window.addEventListener('pagehide', this.dispose)
+    } catch { /* one window at a time still works */ }
+  }
+
+  dispose = () => {
+    window.removeEventListener('pagehide', this.dispose)
+    this.tell([])
+    this.channel?.close()
+    this.channel = undefined
+  }
+
+  private tell(sids = this.links.map(link => link.sid)) {
+    this.channel?.postMessage({ window: this.window, sids } satisfies Notice)
+  }
+
+  private tellSeats(seats: Seats) {
+    if (Object.keys(seats).length) this.channel?.postMessage({ window: this.window, seats } satisfies Notice)
+  }
+
+  private hear({ window, sids, seats }: Notice) {
+    if (seats) { this.learn(seats); return }
+    if (!sids) {
+      if (this.links.length) this.tell()
+      this.tellSeats(this.seats)
+      return
+    }
+    if (sids.length) this.elsewhere.set(window, sids)
+    else if (!this.elsewhere.delete(window)) return
+    this.update()
+  }
+
+  /** The newest word on each chat holds. Of two at one moment a seat does, so every window ends with the same. */
+  private learn(seats: Seats) {
+    let changed = false
+    for (const [id, word] of Object.entries(seats)) {
+      const known = this.seats[id]
+      if (known && (word.at < known.at || (word.at === known.at && (known.seated || !word.seated)))) continue
+      this.seats[id] = word
+      changed ||= known?.seated !== word.seated
+    }
+    if (changed) this.update()
+  }
+
+  private changed() {
+    this.tell()
+    this.update()
+  }
+
+  /**
+   * The session list as the server gave it, `at` for one read before. Every window goes by the newest answer
+   * any of them got: a hidden one reads no list, and a closed one takes only its links with it.
+   */
+  report(sessions: AquaSession[], at?: number) {
+    const said: Seats = {}
+    for (const tab of sessions) {
+      // The server leaves the seat out while its journal is busy. That says nothing, so it gets no time either.
+      if (typeof tab.active_member !== 'boolean') continue
+      const id = seatOf(tab)
+      said[id] = { at: at ?? Math.max(Date.now(), (this.seats[id]?.at ?? 0) + 1), seated: tab.active_member }
+    }
+    this.learn(said)
+    this.tellSeats(said)
+  }
+
+  seated(tab: AquaSession): boolean | undefined { return this.seats[seatOf(tab)]?.seated }
+
+  /** The server shows one terminal either plainly or through views, so every window must choose the same. */
+  mirrored(sid: string) {
+    return this.links.some(link => link.sid === sid) || [...this.elsewhere.values()].some(sids => sids.includes(sid))
+  }
 
   register(sid: string, project: string, id: string, count: number) {
     const key = JSON.stringify([sid, project])
@@ -44,7 +129,7 @@ export class WindowViews {
     if (project === original || this.links.some(link => link.sid === source.id && link.project === project)) return
     this.links = [...this.links, { viewId: newRequestId(), sourceId: this.mounted.get(JSON.stringify([source.id, source.project])),
       sid: source.id, agent: source.agent_id, original, project }]
-    this.update()
+    this.changed()
   }
 
   close(link: Link) {
@@ -52,7 +137,7 @@ export class WindowViews {
     this.origins.delete(key)
     for (const [target, from] of this.origins) if (from === key) this.origins.delete(target)
     this.links = this.links.filter(item => item !== link)
-    this.update()
+    this.changed()
   }
 
   prune(sessions: AquaSession[]) {
@@ -65,7 +150,7 @@ export class WindowViews {
     }
     if (active.length !== this.links.length) {
       this.links = active
-      this.update()
+      this.changed()
     }
   }
 
@@ -93,6 +178,8 @@ export class WindowViews {
     return from ? tabs.find(tab => identity(tab) === from) : undefined
   }
 }
+
+const seatOf = (tab: AquaSession) => JSON.stringify([tab.id, tab.agent_id])
 
 function identity(tab: WindowTab) {
   return JSON.stringify([tab.id, tab.agent_id, tab.project])

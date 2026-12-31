@@ -88,6 +88,8 @@ class Fold:
         self.owners = {}
         self.replacements = {}
         self.times = {}
+        self.effects = {}       # the effects' ids by their object and by their operation
+        self.unprojected = set(PROJECTIONS)     # kinds changed since their file was written; all, until it was once
 
     def apply(self, cells):
         actor, at, operation, request, digest, result, changes, reason = cells
@@ -115,6 +117,11 @@ class Fold:
             records[key] = pydantic_core.to_json(record) if pydantic_core else encode(record).encode()
             self.events.append((event_id, key, version, actor, at, why))
             self.times.setdefault(key, []).append((at, actor))
+            if kind in PROJECTIONS:
+                self.unprojected.add(kind)
+            elif kind == "Effect" and version == 1:
+                for name in (record["object_id"], record["operation"]):
+                    self.effects.setdefault(name, set()).add(key)
             if kind == "Subscription" and version == 1:
                 self.subscribed[key] = len(self.events) - 1
             if why == "result":
@@ -234,13 +241,18 @@ class Fold:
         else:
             self.work_notices[key] = ":".join((REQUEST_PREFIX + kind, key, *([str(revision)] if revision else [])))
 
-    def project(self, folder):
+    def project(self, folder, *, every=False):
+        """Write the files of the kinds that changed. One that could not be written stays due.
+        ``every``: at startup, when a file may have been lost."""
         for kind, filename in PROJECTIONS.items():
+            if not every and kind not in self.unprojected:
+                continue
             path = folder / filename
             records = self.latest.get(kind, {})
             if records or path.exists():
                 snapshot = {k: [decode(v) for v in (*self.history.get(k, ()), records[k])] for k in records}
                 file_safety.edit_json(path, lambda _, data=snapshot: data)
+            self.unprojected.discard(kind)
 
 
 def read_projection(folder, kind):

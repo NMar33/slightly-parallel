@@ -278,12 +278,12 @@ def test_mirror(server):
     sizes, writes, sid = [], [], "abcd1234"
     session = SimpleNamespace(subscribers=set(), buffer=bytearray(), fd=-1, closed=False, close=lambda: None,
                               resize=lambda *size: sizes.append(size), write=lambda data: writes.append(data) or "written")
-    row = dict(agent_id=ATLAS, backend="plain", project="app")
+    row = dict(id=sid, agent_id=ATLAS, backend="plain", project="app")
     hub = e.app.state.terminal_hub
     hub.sessions[sid] = session
     e.patch.setattr(terminal, "enabled", lambda _: True)
     e.patch.setattr(terminal, "_run_plain", lambda *a, **k: None)
-    e.patch.setattr(hub, "listed", lambda *a, **k: row)
+    e.patch.setattr(hub, "listing", lambda *a, **k: [row])
     e.patch.setattr(hub, "attach", lambda *a: (row, sid, session, False, ""))
     e.patch.setattr(hub, "note_opened", lambda *a: None)
     e.patch.setattr(termlib, "get", lambda *a: row)

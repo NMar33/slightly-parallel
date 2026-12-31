@@ -14,6 +14,8 @@
  *   - AbortSignal passthrough for TanStack Query cancellation.
  *   - No client-side ETag storage — the browser HTTP cache + backend 304
  *     short-circuit is enough. TanStack Query dedupes concurrent requests.
+ *     The one exception is `POST /api/agentops/ops_read`: a browser caches no
+ *     POST, so features/agentops/snapshot.ts keeps that tag with its view.
  */
 
 import { answered } from './getJson'

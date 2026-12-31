@@ -107,7 +107,7 @@ def recover(root, view=None, *, startup=True):
     try:
         with Store.open(root, "operator", view, write=True) as store:
             if startup:
-                store._state.project(root / "agentops")
+                store._state.project(root / "agentops", every=True)
             if team_enabled(root) and view is not None:
                 from .spawn import expire_launches
                 expire_launches(store)

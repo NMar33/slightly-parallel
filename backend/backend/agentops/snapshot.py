@@ -1,18 +1,24 @@
 """Operator projection of the selected project. Never expose an unlinked chat."""
+import hashlib
 import json
+import time
+from uuid import uuid4
 from typing import get_args
 
 from fastapi import HTTPException
 
 from . import access, mode, observations, pool, reasons
-from .. import agent_roles, memberships, termlib
+from .. import agent_roles, app_settings, file_safety, memberships, termlib
 from . import session_facts
 from . import roles
 from . import contract as c
-from .journal import journal
+from .journal import journal, stamp
 from .overview import Overview
 from . import spawn_terminal
 from .store import Store
+
+RUN = uuid4().hex       # A page may keep a tag over a restart, and the new server may answer otherwise.
+TAG_LIVES_S = 30
 
 
 def with_membership(store, project, agent):
@@ -45,6 +51,47 @@ def project_agents(view, project):
             agents[key] = c.Agent(agent_id=key, home=current.home(key),
                                   name=said_name(meta), session_ref=meta["session_ref"])
     return agents
+
+
+def tag(view, project: str, team_id: str | None = None) -> str | None:
+    """What the page's answer is made of, without making it. The same tag says the page has it already. None when
+    that cannot be told: another process wrote the journal, or a launch waits for a look at its terminal.
+
+    Take it before the answer is read: a change in between then gives the next question another tag. A chat
+    outside the teams counts from the rebuild of the list, as in the answer. What only time changes (a lease that
+    ran out) shows with the next ``TAG_LIVES_S``."""
+    from . import spawn_reconcile
+
+    root = view.data_root
+    path = root / "agentops" / "commands.csv"
+    ledger, written = journal(path), stamp(path)
+    if ledger.mark != written:
+        return None
+    if written:
+        launches = ledger.fold.latest.get("Item", {}).copy()
+        try:
+            if file_safety.read_changed(path, "launches to look at", lambda: any(
+                    spawn_reconcile.candidate(c.Item.model_validate_json(row)) for row in launches.values())):
+                return None
+        except OSError:
+            return None
+    links, seats = {}, []
+    if mode.shown(root):
+        links = termlib.agent_links(root, recent=True)
+        # The answer takes the members of teams from their files, before the list is rebuilt. So does the tag.
+        if members := seated(root):
+            once = access.OneReading(view)
+            try:
+                once.ahead(members)
+                seats = [(agent, once.found(agent)) for agent in sorted(members)]
+            except (OSError, ValueError):
+                return None
+    files = (path.with_name("agentops.sqlite"), root / app_settings.SETTINGS_FILENAME, memberships.ledger(root),
+             root / agent_roles.ASSIGNMENTS)
+    parts = (RUN, str(root), project, team_id, written, [stamp(file) for file in files], view.view_mtime, seats,
+             spawn_terminal.clis(), int(time.time() // TAG_LIVES_S),
+             sorted((sid, link["agent_id"], bool(link.get("helper"))) for sid, link in links.items()))
+    return '"ao-' + hashlib.sha256(repr(parts).encode("utf-8", "surrogateescape")).hexdigest()[:32] + '"'
 
 
 def read(view, project: str, team_id: str | None = None, *, terminal_id=None,

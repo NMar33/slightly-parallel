@@ -3382,3 +3382,78 @@ def test_codex_0170_unshaded_composer_allowlist_and_closed_failures():
         ("no_footer_hint", no_footer_hint),
     ):
         assert termlib.codex_last_user_turn(bad_screen) is None, name
+
+
+def test_proved_by_program_and_mark_snapshot_cut_wrong_tab_before_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """_proved_by_program rejects mismatched tid/pane_pid before touching program_runs (/proc),
+    MarkSnapshot indexes candidates by tid/pane_pid and caches unpinned ancestry once per snapshot,
+    and cached owner lists cannot be mutated by callers."""
+    me = os.getpid()
+    proc_me = psutil.Process(me)
+    ancestors = [p.pid for p in proc_me.parents() if p.pid > 0]
+    parent_pid = ancestors[0] if ancestors else me
+    started = proc_me.create_time()
+    fake_base = 2**22
+
+    panes: dict[str, dict[str, object]] = {
+        f"t{i:04d}": {"pid": str(fake_base + i), "dead": False} for i in range(20)
+    }
+    panes["t_me"] = {"pid": str(parent_pid), "dead": False}
+    panes["t_dead"] = {"pid": str(fake_base + 999), "dead": True}
+
+    cands: list[tuple[str, dict[str, object]]] = []
+    for i in range(20):
+        cands.append((
+            f"cc-mark{i:04d}",
+            {"terminal_by": "mark", "terminal": f"t{i:04d}", "tab_program": [me, started]},
+        ))
+        cands.append((
+            f"cc-turn{i:04d}",
+            {"terminal_by": "turn", "terminal": f"t{i:04d}", "tab_program": [me, started]},
+        ))
+    # Live mark/turn on t_me, unpinned mark on t_dead, helper, dead unpinned.
+    cands.append(("cc-live-me", {"terminal_by": "mark", "terminal": "t_me", "tab_program": [me, started]}))
+    cands.append(("cc-turn-me", {"terminal_by": "turn", "terminal": "t_me", "tab_program": [me, started]}))
+    cands.append(("cc-unpinned-live", {"terminal_by": "mark", "terminal": "t_dead", "tab_program": [me, started]}))
+    cands.append(("cc-unpinned-dead", {"terminal_by": "mark", "terminal": "t_missing", "tab_program": [fake_base + 998, 1.0]}))
+    cands.append(("cc-helper", {"terminal_by": "mark", "terminal": "t_me", "helper": True, "tab_program": [me, started]}))
+
+    runs_calls = 0
+    real_runs = tablink.program_runs
+
+    def spy_runs(meta: dict[str, object]) -> bool:
+        nonlocal runs_calls
+        runs_calls += 1
+        return real_runs(meta)
+
+    monkeypatch.setattr(tablink, "program_runs", spy_runs)
+
+    # 1. Direct _proved_by_program cuts mismatched tid and mismatched live pane_pid with 0 program_runs calls.
+    assert not tablink.proved_by_mark(cands[0][1], parent_pid, tid="t_me", panes=panes)
+    assert not tablink.proved_by_turn(cands[1][1], parent_pid, tid="t_me", panes=panes)
+    assert not tablink.proved_by_mark(cands[0][1], parent_pid, tid="", panes=panes)
+    assert runs_calls == 0
+
+    # 2. MarkSnapshot with tid=... checks program_runs ONLY for matching tid (mark and turn).
+    snap = tablink.mark_snapshot(tmp_path, candidates=cands, panes=panes)
+    got_me = snap.owners_of(parent_pid, tid="t_me")
+    assert got_me == ["cc-live-me"]
+    assert runs_calls == 1
+    assert snap.turn_owners_of(parent_pid, tid="t_me") == ["cc-turn-me"]
+    assert runs_calls == 2
+    # Mutating returned list must not corrupt snapshot cache.
+    got_me.append("tampered")
+    assert snap.owners_of(parent_pid, tid="t_me") == ["cc-live-me"]
+    assert runs_calls == 2
+
+    # 3. MarkSnapshot with tid="" across 21 tabs checks unpinned candidates AT MOST ONCE per snapshot
+    #    (not 21× per unpinned candidate!) and returns exact owners for parent_pid.
+    runs_calls = 0
+    snap2 = tablink.mark_snapshot(tmp_path, candidates=cands, panes=panes)
+    for i in range(20):
+        assert snap2.owners_of(fake_base + i, tid="") == []
+        assert snap2.turn_owners_of(fake_base + i, tid="") == []
+    assert snap2.owners_of(parent_pid, tid="") == ["cc-live-me", "cc-unpinned-live"]
+    assert snap2.turn_owners_of(parent_pid, tid="") == ["cc-turn-me"]
+    # 20 mark + 20 turn by_pid matches + 2 live-me + 2 unpinned (checked ONCE total!) = 44, NOT 21 * 45 = 945!
+    assert runs_calls <= 46, f"expected linear program_runs calls, got {runs_calls}"

@@ -3506,7 +3506,7 @@ def now_epoch() -> float:
 #: The reasoning efforts the tools name (Claude Code's /effort, Codex's
 #: model_reasoning_effort, an OpenCode variant of these names). Anything else
 #: (an OpenCode variant named otherwise, "default") is no effort: "".
-EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
+EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 
 
 def effort_of(value: Any) -> str:
