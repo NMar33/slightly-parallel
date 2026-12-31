@@ -33,6 +33,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -149,6 +150,7 @@ def file_stamp(path: Path, *, include_ctime: bool = False, include_device: bool 
 #: Written twice within one tick of the disk's clock, a file may keep its stamp. The coarsest
 #: tick is two seconds (exFAT), so ``read_changed`` reads a file written this lately every time.
 STAMP_SETTLED_S = 2.5
+_kept_reads_lock = threading.Lock()
 _kept_reads: dict[tuple[Path, str], tuple[tuple[int, ...], Any]] = {}
 
 
@@ -160,15 +162,22 @@ def read_changed(path: Path, what: str, load: Callable[[], _ReadResult]) -> _Rea
     quarter of opening and reading the file."""
     stamp = file_stamp(path, include_ctime=True)
     key = (path, what)
-    kept = _kept_reads.get(key)
+    with _kept_reads_lock:
+        kept = _kept_reads.get(key)
     if kept and kept[0] == stamp:
         return kept[1]
     settled = time.time() - stamp[1] / 1e9 > STAMP_SETTLED_S  # Before the read: a slow one makes no file older.
     value = load()
     if settled:
-        if len(_kept_reads) >= 2000:
-            _kept_reads.clear()
-        _kept_reads[key] = (stamp, value)
+        try:
+            unchanged = file_stamp(path, include_ctime=True) == stamp
+        except OSError:
+            unchanged = False
+        if unchanged:
+            with _kept_reads_lock:
+                if len(_kept_reads) >= 2000:
+                    _kept_reads.clear()
+                _kept_reads[key] = (stamp, value)
     return value
 
 
