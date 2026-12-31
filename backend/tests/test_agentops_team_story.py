@@ -167,7 +167,7 @@ def test_story(story):
     for version, action in enumerate(("accept", "start"), 1):
         e.agent(SOL, "session-Sol", "ops_work", action=action, assignment=job["assignment"], expected_version=version)
     send = dict(work=job["work"], assignment=job["assignment"], expected_version=1, revision=REV,
-                from_hub=ids["work"], to_hub=ids["review"], connection_id=ids["edge"])
+                to="Review", connection_id=ids["edge"])
     first = e.agent(SOL, "session-Sol", "ops_request", **send)
     assert first["executor"] == NOVA and first["round"] == 1
 
@@ -225,7 +225,7 @@ def test_story(story):
     writing = e.http("ops_replace", status=409, workspace_version=place["version"], **move)
     assert writing["reason_code"] == "stop_unconfirmed"
     assert e.objects()[place["id"]]["writer_id"] == SOL
-    stopped = e.agent(SOL, "session-Sol", "ops_resource", action="stop_writer", participation_id=seat["id"],
+    stopped = e.agent(SOL, "session-Sol", "ops_resource", action="stop_writer", slot=seat["id"],
                       expected_version=place["version"])
     moved = e.http("ops_replace", workspace_version=stopped["version"], **move)
     now = e.objects()

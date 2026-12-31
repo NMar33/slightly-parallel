@@ -11,7 +11,7 @@ from typing import Any, Sequence
 from fastapi import HTTPException
 
 from .. import agent_roles, chatstore, clocktime, entrypointask, file_safety, hookshared, memberships, msgdeliver, msgledger, nextlib, sessions
-from . import access, connections, contract as c, delivery, graph, mode, permissions, roles, spawn
+from . import access, contract as c, delivery, graph, mode, permissions, roles, slots
 from .store import Store
 
 TEAM_ASKS_FILE = "team_asks.json"
@@ -502,17 +502,15 @@ def _create_team_as_coordinator(
         try:
             assigned = agent_roles.assign_role(
                 view, agent_id, project, session_ref, "coordinator",
-                pin_in_store=True, issue_coordinator_grant=True,
+                issue_coordinator_grant=True,
                 store=current, send_notice=False,
             )
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else "Role conflict"
             return f"[slightly-parallel] {detail}"
         assigned_notice = assigned["notice"]
-        coord_card = next((r for r in roles.catalog(current) if r.id == "coordinator"), None)
-        hub_label = coord_card.name if coord_card else "Coordinator"
         team = current.add(c.Team, "created", name=clean_name, projects=[project], status="active")
-        hub = current.add(c.Hub, "created", team_id=team.id, name=hub_label, purpose="coordinate")
+        hub = slots.create(current, team.id, "coordinator", root=True)
         graph.join(current, hub, project, agent_id)
         permissions.ensure_coordinator_grant(current, project, agent_id, session_ref)
         _, role_label = _current_role_label(current, project, agent_id, session_ref, lang)
@@ -579,7 +577,7 @@ def _join_existing_team(
         try:
             agent_roles.assign_role(
                 view, agent_id, project, session_ref, chosen_role,
-                pin_in_store=True, issue_coordinator_grant=(chosen_role == "coordinator"),
+                issue_coordinator_grant=(chosen_role == "coordinator"),
             )
         except HTTPException as exc:
             detail = exc.detail if isinstance(exc.detail, str) else "Role conflict"
@@ -625,37 +623,14 @@ def _join_existing_team(
                         f"{occupant.agent_id}. Replace the coordinator explicitly on the Teams page."
                     )
             if hub is None:
-                coord_card = next((r for r in roles.catalog(current) if r.id == "coordinator"), None)
-                hub = current.add(
-                    c.Hub, "created", team_id=team.id,
-                    name=coord_card.name if coord_card else "Coordinator",
-                    purpose="coordinate",
-                )
+                hub = slots.create(current, team.id, "coordinator", root=True)
             graph.join(current, hub, project, agent_id)
             permissions.ensure_coordinator_grant(current, project, agent_id, session_ref)
             flushed = True
         else:
-            if chosen_role:
-                hub = spawn.ensure_work_hub(
-                    current, team.id,
-                    spawn.New(key="join", name=agent_id, role_id=chosen_role),
-                )
-            else:
-                # 0 ("without a role"): join a compatible work hub without clearing any
-                # pre-existing global role assigned to this chat.
-                current_rid, _ = _current_role_label(current, project, agent_id, session_ref, lang)
-                hub = next(
-                    (h for h in current.all(c.Hub)
-                     if h.team_id == team.id and h.purpose == "work"
-                     and (not h.role_ids or (current_rid and current_rid in h.role_ids))),
-                    None,
-                )
-                if hub is None:
-                    hub = current.add(
-                        c.Hub, "created", team_id=team.id, name=agent_id, purpose="work",
-                        manager_id=connections.team_coordinator_hub(current, team.id),
-                    )
-                notify_roleless_join = True
+            # 0 ("without a role") leaves a role this chat already has as it is.
+            hub = slots.create(current, team.id, chosen_role)
+            notify_roleless_join = not chosen_role
             graph.join(current, hub, project, agent_id)
             flushed = True
         _, role_label = _current_role_label(current, project, agent_id, session_ref, lang)
@@ -687,7 +662,6 @@ def _apply_role_choice(
     if choice_num == 0:
         agent_roles.assign_role(
             view, agent_id, project, session_ref, None,
-            pin_in_store=True,
             notify_text="Your role assignment was removed.",
         )
         with Store.open(view.data_root, "operator", view) as current:
@@ -699,7 +673,7 @@ def _apply_role_choice(
     try:
         agent_roles.assign_role(
             view, agent_id, project, session_ref, role_id,
-            pin_in_store=True, issue_coordinator_grant=(role_id == "coordinator"),
+            issue_coordinator_grant=(role_id == "coordinator"),
         )
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, str) else "Role conflict"

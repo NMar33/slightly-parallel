@@ -4,7 +4,7 @@ from contextlib import contextmanager, nullcontext
 from fastapi import HTTPException
 
 from .. import msgdeliver, termlib
-from . import access, mode, permissions, pool, reasons, requests, roles
+from . import access, mode, permissions, pool, reasons, requests, roles, slots
 from . import contract as c
 from .registry_transfer import chat_of
 from .terminal_cwd import occupied_pane
@@ -127,7 +127,7 @@ def barrier(view, actor, data, hub):
         if store.check_receipt("ops_replace", data)[1]:
             return nullcontext()
         replace(Preview(store), data | {"preview": True}, hub)
-        old = store.get(c.Participation, data["participation_id"])
+        old = pool.seat_of(store, data["project"], slots.needed(data, "slot", "participation_id"), team_id=data.get("team_id"))
         sid = terminal_id(store, old)
     if not sid:
         return nullcontext()
@@ -215,7 +215,7 @@ def add_actions(store, project, old, actions):
 
 def replace(store, data, terminal, frozen_sid=None):
     project, target = data["project"], data["to"]
-    old = store.get(c.Participation, data["participation_id"])
+    old = pool.seat_of(store, project, slots.needed(data, "slot", "participation_id"), team_id=data.get("team_id"))
     hub, team, old_role = authorize(store, project, old, target)
     store.expect(old, data.get("expected_version"))
     if not data.get("preview") and terminal_id(store, old) != frozen_sid:
@@ -298,17 +298,16 @@ def promote(store, data, team, previous, session, old):
     access.require(store, project, "graph", team_id=team.id, replacing=old, role_id=key)
     if previous:
         access.require(store, project, "graph", team_id=team.id, replacing=old, role_id=previous.role_id)
-        store.expect(previous, data.get("role_version"))
+        if "role_version" in data:      # The page names what it showed. An agent names the place alone.
+            store.expect(previous, data["role_version"])
     if not previous or previous.role_id != key:
         seats = {s.id for s in store.all(c.Participation) if s.agent_id == target and not s.left_at}
         if (any(j.participation_id in seats and j.status not in c.ENDED
                 for j in store.all(c.Assignment))
                 or any(a.executor == target and a.status != "closed" for a in store.all(c.Attempt))):
             raise HTTPException(409, "Resolve existing assignments before promotion")
-    if previous and previous.id.startswith("legacy_"):
-        store.add(c.AgentRole, "imported", agent_id=target, session_ref=session,
-                  role_id=previous.role_id, role_version=previous.role_version)
-    return roles.assign(store, target, session, key, {}, expected_version=data.get("role_version"))
+    return roles.assign(store, target, session, key, {}, expected_version=data.get("role_version"),
+                        check_expected="role_version" in data)
 
 
 def move_workspace(store, old, new, terminal, data):

@@ -1,7 +1,7 @@
 """Work revisions and assignment transitions, independent of Git and board status."""
 from fastapi import HTTPException
 
-from . import access, pool, requests
+from . import access, pool, requests, slots
 from . import contract as c
 from .journal import work_notice
 from .store import refuse
@@ -18,7 +18,7 @@ def edit(store, data):
         updated = store.edit(request, "decision", status="completed", reason="Decision: " + data["reason"])
         return {"request": request.id, "version": updated.version, "status": updated.status}
     if action == "create":
-        seat = store.get(c.Participation, data["participation_id"])
+        seat = pool.seat_of(store, project, slots.needed(data, "to", "participation_id"), team_id=data.get("team_id"))
         hub = pool.address(store, project, seat.hub_id)
         access.require(store, project, "graph", team_id=hub.team_id)
         if not pool.valid(store, project, seat):
@@ -128,8 +128,9 @@ def revision_fields(store, project, data):
     fields = {}
     if "revision" in data:
         fields["revision"] = requests.revision(data["revision"], store=store, project=project)
-    if "required_hubs" in data:
-        fields["required_hubs"] = [pool.address(store, project, key).id for key in data["required_hubs"]]
+    if "required_hubs" in data or "required_slots" in data:
+        named = slots.one_of(data, "required_slots", "required_hubs") or []
+        fields["required_hubs"] = [pool.address(store, project, key, team_id=data.get("team_id")).id for key in named]
     return fields
 
 
@@ -145,7 +146,7 @@ def advance(store, project, job, action, data):
     if action == "wait" and (job.status == "started" or (job.status in (*c.UNTAKEN, "accepted") and job.go_at)) and data.get("reason"):
         address = c.Address.model_validate(data["waiting_for"])
         if address.kind == "hub":
-            pool.address(store, project, address.id, issuing=False)
+            address = c.Address(kind="hub", id=pool.address(store, project, slots.Named(address.id), issuing=False).id)
         elif not access.member(store.view_store, address.id, project):
             refuse(c.ErrorCode.NO_MEMBERSHIP, "Waiting address unavailable")
         return store.edit(job, "waiting", status="waiting", accepted_at=job.accepted_at or now,

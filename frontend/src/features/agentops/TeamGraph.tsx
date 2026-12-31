@@ -8,6 +8,8 @@ import { useEffect, useState } from 'react'
 import { PillGroup } from '../../components/PillGroup'
 import { GraphEditor, type Selection } from './GraphEditor'
 import { RetryItem } from './LaunchResults'
+import { ReplaceParticipant } from './Lifecycle'
+import { permission } from './lifecyclePreview'
 import { OtherResources } from './Resources'
 import { Routes } from './Routes'
 import { Button } from '../../components/primitives/Button'
@@ -18,19 +20,32 @@ import type { HubView, Member, ProjectView, TeamView } from './view'
 
 type Open = (session: string) => void
 
-function AgentCard({ member, open, named, over }: { member: Member; open: Open; named: boolean; over: boolean }) {
+/** What a built-in role already says about its place. */
+const ROLE_PURPOSE: Record<string, string> = { coordinator: 'coordinate', worker: 'work', critic: 'review' }
+
+const purposeName = (purpose: string) => purpose === 'coordinate' ? t('Coordination') : purpose === 'work' ? t('Work')
+  : purpose === 'review' ? label('review') : purpose
+
+function Title({ name, terminal, open }: { name: string; terminal?: string; open: Open }) {
+  return terminal ? <Button variant="link" size="bare" className="self-start font-semibold" onClick={() => open(terminal)}>{name}</Button>
+    : <strong className="text-13 break-words">{name}</strong>
+}
+
+/** `place` is the name already standing over the card, `purpose` what else to say of the place. */
+function AgentCard({ member, open, place: titled, purpose, over }: {
+  member: Member; open: Open; place?: string; purpose?: string; over: boolean
+}) {
   const { name, id, role, cli, model, workspace, branch, work, terminal, reason } = member
   // Nothing goes on in an archived team, whatever its agents said last.
   const state = over ? undefined : member.state
-  const meta = [role, cli && cli !== 'unknown' ? cli : undefined, model].filter(Boolean).join(' · ')
+  const meta = [role, purpose, cli && cli !== 'unknown' ? cli : undefined, model].filter(Boolean).join(' · ')
   const place = [placeLabel(member.workspaceKind), workspace, branch].filter(Boolean).join(' · ')
   return (
     <div className="flex flex-col gap-4 text-12 break-words">
-      {!named && (terminal
-        ? <Button variant="link" size="bare" className="self-start font-semibold" onClick={() => open(terminal)}>{name}</Button>
-        : <strong>{name}</strong>)}
+      {titled === undefined ? <Title name={name} terminal={terminal} open={open} />
+        : name !== titled && name !== id && <span>{name}</span>}
       {member.replacement && <span>{replacementLabel(member.replacement)}</span>}
-      {name !== id && <code className="text-11 text-tertiary">{id}</code>}
+      {id !== (titled ?? name) && <code className="text-11 text-tertiary">{id}</code>}
       {meta && <span className="text-secondary">{meta}</span>}
       {place && <code className="text-11 text-secondary">{place}</code>}
       {work && <span>{work}</span>}
@@ -48,27 +63,36 @@ interface Controls {
   hub: HubView
   open: Open
   edit?: (selection: Selection) => void
+  replace: (seat: string) => void
 }
 
-function Direction({ hub, team, view, open, edit }: Controls) {
+/** One place. With one participant it is one card. With several it is a pool that lists them. */
+function Direction({ hub, team, view, open, edit, replace }: Controls) {
+  const only = hub.members.length === 1 ? hub.members[0] : undefined
+  const flat = only && !hub.failures.length ? only : undefined
+  const titled = flat ?? (only?.name === hub.name ? only : undefined)
+  const role = flat && view.agents.find(a => a.id === flat.id)?.role
+  const replaceable = permission(view, team, 'replace').allowed && view.permission(hub.id, 'replace').allowed
   return (
     <Card data-direction={hub.id} tabIndex={-1} className="mx-8 w-[240px] flex flex-col gap-8 focus:outline-none focus:border-brand" padding="sm">
-      {hub.members.length === 1 && hub.members[0].name === hub.name && hub.members[0].terminal
-        ? <Button variant="link" size="bare" className="self-start font-semibold" onClick={() => open(hub.members[0].terminal!)}>{hub.name}</Button>
-        : <strong className="text-13 break-words">{hub.name}</strong>}
-      <span className="text-11 text-secondary">{hub.purpose === 'coordinate' ? t('Coordination') : hub.purpose === 'work' ? t('Work') : hub.purpose === 'review' ? label('review') : hub.purpose}</span>
-      {edit && <div className="flex gap-8">
+      <Title name={hub.name} terminal={titled?.terminal} open={open} />
+      {!flat && <span className="text-11 text-secondary">{purposeName(hub.purpose)}</span>}
+      {edit && <div className="flex flex-wrap gap-8">
         <Button size="sm" onClick={() => edit({ from: hub.id })}>{t('Edit')}</Button>
         <Button size="sm" draggable onDragStart={event => {
           event.dataTransfer.setData('application/x-agentops-hub', hub.id)
           event.dataTransfer.effectAllowed = 'link'
         }} onClick={() => edit({ from: hub.id, to: '' })}>{t('Connect')}</Button>
+        {hub.members.length > 0 && view.permission(team.id, 'ops_graph').allowed &&
+          <Button size="sm" onClick={() => edit({ from: hub.id, action: 'join' })}>{t('Add participant')}</Button>}
       </div>}
       <Queue view={view} team={team} hub={hub} />
       {hub.members.map(member => <div key={member.id} className="flex flex-col gap-4">
-        <AgentCard over={team.status === 'archived'} named={hub.members.length === 1 && member.name === hub.name} member={member} open={open} />
+        <AgentCard over={team.status === 'archived'} member={member} open={open} place={member === titled ? hub.name : undefined}
+          purpose={member === flat && ROLE_PURPOSE[role ?? ''] !== hub.purpose ? purposeName(hub.purpose) : undefined} />
         <Assignments member={member} team={team} view={view} />
         <Availability member={member} team={team} view={view} />
+        {member.seat && replaceable && <Button size="sm" className="self-start" onClick={() => replace(member.seat!.id)}>{t('Replace participant')}</Button>}
       </div>)}
       {hub.blocked && <span className="text-12">{hub.blocked}</span>}
       {!hub.members.length && !hub.blocked && !hub.failures.length && <span>{t('Vacant')}</span>}
@@ -98,9 +122,10 @@ export function TeamGraph({ team, open, view, watch, add }: {
   }, [watch])
   const [layout, setLayout] = useState('graph')
   const [selection, edit] = useState<Selection>()
+  const [replacing, replace] = useState('')
   const access = view.permission(team.id, 'ops_graph')
   const canOpen = access.allowed || view.permission(team.id, 'ops_request').allowed
-  const controls = { team, view, open, edit: canOpen ? edit : undefined }
+  const controls = { team, view, open, edit: canOpen ? edit : undefined, replace }
   const ids = new Set(team.hubs.map(h => h.id))
   const children = new Map<string, HubView[]>()
   for (const h of team.hubs) {
@@ -152,6 +177,7 @@ export function TeamGraph({ team, open, view, watch, add }: {
         </div>
       </div>
       {selection && <GraphEditor initial={selection} team={team} view={view} close={() => edit(undefined)} />}
+      {replacing && <ReplaceParticipant initialSeat={replacing} team={team} view={view} close={() => replace('')} />}
       <WorkTable team={team} open={open} view={view} />
       <div className="mt-16">
         {team.hubs.length

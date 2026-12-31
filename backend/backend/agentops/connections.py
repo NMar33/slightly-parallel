@@ -3,7 +3,7 @@ from typing import get_args
 
 from fastapi import HTTPException
 
-from . import access, pool, reasons
+from . import access, pool, reasons, slots
 from . import contract as c
 from .store import missing, refuse
 
@@ -61,10 +61,7 @@ def team_coordinator_hub(store, team_id: str) -> str | None:
 
 def local_hub(store, project, team, key):
     # A paused team issues no work, but its structure stays editable. An archived one is closed.
-    hub = pool.address(store, project, key, issuing=False)
-    if hub.team_id != team.id:
-        refuse(c.ErrorCode.FORBIDDEN, "Choose a hub in this team")
-    return hub
+    return pool.address(store, project, key, issuing=False, team_id=team.id)
 
 
 def change(store, project, team, data, ids):
@@ -75,7 +72,7 @@ def change(store, project, team, data, ids):
         return ids.get(value, value)
 
     if op == "availability":
-        seat = store.get(c.Participation, resolve("participation_id"))
+        seat = pool.seat_of(store, project, resolve("participation_id"), team_id=team.id)
         local_hub(store, project, team, seat.hub_id)
         store.expect(seat, data.get("expected_version"))
         fields = {"availability": data["availability"], "capacity": data.get("capacity", seat.capacity)}
@@ -88,7 +85,7 @@ def change(store, project, team, data, ids):
             raise HTTPException(422, "Expected connection rules")
         if rule.get("escalation_hub_id"):
             key = rule["escalation_hub_id"]
-            rule = rule | {"escalation_hub_id": local_hub(store, project, team, ids.get(key, key)).id}
+            rule = rule | {"escalation_hub_id": local_hub(store, project, team, ids.get(key, slots.naming(key))).id}
         if not set(rule) <= set(c.ConnectionType.model_fields) - {"id", "version", "project"}:
             raise HTTPException(422, "Invalid connection type")
         if data.get("type_id"):
@@ -103,7 +100,7 @@ def change(store, project, team, data, ids):
         return store.add(c.ConnectionType, "rules", project=project, **rule)
     if op == "connect":
         source = local_hub(store, project, team, resolve("from_hub"))
-        target = pool.address(store, project, resolve("to_hub"), issuing=False)
+        target = pool.address(store, project, resolve("to_hub"), issuing=False, near=team.id)
         rules = rule_for_change(store, project, resolve("type_id"))
         if rules.id not in target.inbound:
             access.require(store, project, "graph", team_id=target.team_id)
@@ -132,7 +129,7 @@ def change(store, project, team, data, ids):
             raise HTTPException(422, reasons.text("choose_subscription_events", events=", ".join(known)))
         recipient = c.Address.model_validate(data["recipient"])
         if recipient.kind == "hub":
-            key = ids.get(recipient.id, recipient.id)
+            key = ids.get(recipient.id, slots.Named(recipient.id))
             recipient = c.Address(kind="hub", id=local_hub(store, project, team, key).id)
         elif not access.member(store.view_store, recipient.id, project):
             refuse(c.ErrorCode.NO_MEMBERSHIP, "Recipient unavailable")

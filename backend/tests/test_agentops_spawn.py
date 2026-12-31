@@ -954,7 +954,7 @@ def test_zero_config_worktree_auto_enables_registry_and_defaults(tmp_path, monke
     }
     preview = spawn.run(view, "operator", body | {"preview": True}, hub=None)["items"][0]
     assert not default_trees.exists()
-    assert preview["parameters"]["cli"] == "codex"
+    assert preview["parameters"]["cli"] == "codex" and not preview["parameters"]["hub_id"]
     assert preview["parameters"]["mode"] == "new" and preview["parameters"]["start"] == "go"
     assert preview["names"] == {
         "branch": {"name": "batch/atlas/zero-config-feature"},
@@ -986,15 +986,44 @@ def test_zero_config_worktree_auto_enables_registry_and_defaults(tmp_path, monke
         job, = store.all(c.Assignment)
         assert job.start == "go" and job.go_at is not None
 
-    # A second spawn without hub_id reuses the existing compatible work hub instead of creating a duplicate.
-    second_preview = spawn.run(view, "operator", {
-        "project": "app",
-        "team_id": team.id,
-        "request_id": "zero-cfg-2",
-        "preview": True,
-        "items": [{"key": "w2", "name": "Sirius", "role_id": "worker"}],
-    }, hub=None)["items"][0]
-    assert second_preview["parameters"]["hub_id"] == launched["hub_id"]
+    # Each further agent gets a place of its own under its name. Only a named one is shared.
+    def launch(key, *items, **more):
+        return spawn.run(view, "operator", {"project": "app", "team_id": team.id, "request_id": key, "items": [
+            {"key": f"w{n}", "role_id": "worker"} | row for n, row in enumerate(items)], **more}, hub=None)["items"]
+
+    fresh, = launch("free", {"name": "Sirius"}, preview=True)
+    assert not fresh["parameters"]["hub_id"] and "pool" not in fresh["parameters"]
+    for named in ({"pool": "vega"}, {"hub_id": launched["hub_id"]}):
+        shared, = launch("shared", {"name": "Sirius"} | named, preview=True)
+        assert shared["parameters"]["hub_id"] == launched["hub_id"] and "pool" not in shared["parameters"]
+    for preview in (True, False):
+        for key, status, items in (("taken", 409, [{"name": "VEGA"}]), ("twice", 409, [{"name": "Sol"}, {"name": "sol"}]),
+                                   ("like-id", 422, [{"name": VEGA}]), ("none", 404, [{"name": "Sol", "pool": "Astra"}]),
+                                   ("both", 422, [{"name": "Sol", "pool": "Vega", "hub_id": launched["hub_id"]}])):
+            with pytest.raises(HTTPException) as refused:
+                launch(key, *items, preview=preview)
+            assert refused.value.status_code == status, (key, refused.value.detail)
+    opened = len(cli.opened)
+    cli.fail = "open"
+    failed = launch("three", {"name": "Sol"}, {"name": "Lyra", "role_id": "critic"},
+                    {"name": "Rigel", "role_id": "coordinator"})
+    with Store.open(root, "operator") as store:
+        hubs = {h.name: h for h in store.all(c.Hub)}
+        assert {n: (hubs[n].purpose, hubs[n].manager_id) for n in ("Sol", "Lyra", "Rigel")} == {
+            "Sol": ("work", lead.id), "Lyra": ("review", lead.id), "Rigel": ("coordinate", lead.id)}
+        assert [i["hub_id"] for i in failed] == [hubs[n].id for n in ("Sol", "Lyra", "Rigel")]
+        before = len(hubs)
+    # A launch that failed leaves its place: a retry goes on in it, and another launch may name it.
+    retried = failed[0]
+    if retried["retry"]:
+        launch("again", {"name": "Sol", "key": retried["key"]}, retry=retried["id"], expected_version=retried["version"])
+    with pytest.raises(HTTPException) as refused:
+        launch("new-sol", {"name": "Sol"})
+    assert "pool" in str(refused.value.detail)
+    joined, = launch("into", {"name": "Sol", "pool": "Sol"})
+    assert joined["hub_id"] == retried["hub_id"] and len(cli.opened) >= opened
+    with Store.open(root, "operator") as store:
+        assert len(store.all(c.Hub)) == before
 
 
 def test_capture_and_brief_with_real_ledger(setup, monkeypatch):

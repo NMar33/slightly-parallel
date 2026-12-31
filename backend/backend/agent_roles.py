@@ -6,7 +6,6 @@ from typing import Any
 from uuid import uuid4
 
 from .agentops import mode, role_reader
-from .file_safety import safe_read_json
 
 
 @dataclass(frozen=True)
@@ -74,24 +73,7 @@ BUILTINS = {
 
 
 SETTING = mode.SETTING
-ASSIGNMENTS = "chat-roles.json"
 ROLE_CHANGED_NOTICE = "Your role assignment changed. Call my_role {} to read your current assignment."
-
-
-def assignments(root, store=None):
-    """Roles assigned outside AgentOps. One read serves a whole Store transaction:
-    without the file, every read pauses to look again, and a snapshot asks twice
-    for each participant while it holds the journal lock."""
-    if store is None:
-        return safe_read_json(root / ASSIGNMENTS)
-
-    def read():
-        try:
-            return safe_read_json(root / ASSIGNMENTS) or {}
-        except (OSError, ValueError):
-            return {}
-
-    return store.chat_roles(read)
 
 
 # A role that cannot be read is no role: the page and the hook go on without it.
@@ -108,30 +90,9 @@ def current_role(root, agent_id: str, project: str, session_ref: str, *, store=N
             key = binding["role_id"]
             fields = {**saved["fields"], "name": saved["name"]} if saved else asdict(BUILTINS[key])
             return role_reader.render(key, fields, binding["overrides"], RULES)
-        rows = assignments(root, store)
     except UNREADABLE:
-        return {}
-    assignment = rows.get(agent_id, {}) if isinstance(rows, dict) else {}
-    if not isinstance(assignment, dict):
-        return {}
-    if not session_ref or assignment.get("session_ref") != session_ref:
-        return {}
-    if not project or assignment.get("project") != project:
-        return {}
-    key = assignment.get("role")
-    if not isinstance(key, str) or key not in BUILTINS:
-        return {}
-    return {"role": key, **asdict(BUILTINS[key]), "rules": RULES}
-
-
-def holders(store) -> set[str]:
-    """Whoever ``current_role`` may have a role for: the same two sources, without
-    a read of the settings for each chat."""
-    try:
-        legacy = assignments(store.view_store.data_root, store)
-    except UNREADABLE:
-        legacy = {}
-    return role_reader.holders(store) | set(legacy if isinstance(legacy, dict) else ())
+        pass
+    return {}
 
 
 def notify_chat(
@@ -176,84 +137,39 @@ def assign_role(
     session_ref: str,
     role: str | None,
     *,
-    pin_in_store: bool = False,
     issue_coordinator_grant: bool = True,
     notify_text: str | None = None,
     store: Any = None,
     send_notice: bool = True,
 ) -> dict[str, Any]:
-    """Single source of truth for assigning/removing a chat role and notifying the chat."""
+    """Assign or remove a chat's role in the AgentOps journal, its only home, and tell the chat."""
     from . import app_settings, memberships
-    from .file_safety import edit_json
+    from .agentops import access, permissions, roles
+    from .agentops.store import Store
 
     root = view_store.data_root
-    notice_key: list[str] = []
-    assign_path = root / ASSIGNMENTS
+    if role is None and store is None and not Store.exists(root):
+        return {"to": to, "role": role, "notice": ""}
+    member = (access.member(view_store, to, project)
+              if role == "coordinator" and issue_coordinator_grant and project else None)
 
-    def change_legacy(rows):
-        if role is None or role not in BUILTINS:
-            rows.pop(to, None)
-        else:
-            binding = {"role": role, "project": project, "session_ref": session_ref}
-            if notice_key or any(rows.get(to, {}).get(key) != val for key, val in binding.items()):
-                key = notice_key[0] if notice_key else "role_" + uuid4().hex
-                if not notice_key:
-                    notice_key.append(key)
-                rows[to] = {**binding, "notice": key}
+    def write(target: Any) -> bool:
+        old = roles.current(target, to, session_ref)
+        if role is None:
+            roles.unassign(target, to, session_ref)
+            return old is not None
+        roles.assign(target, to, session_ref, role, {}, check_expected=False)
+        if member and member.get("session_ref") == session_ref:
+            permissions.ensure_coordinator_grant(target, project, to, session_ref)
+        return old is None or old.role_id != role
 
-    enabled = bool(app_settings.load(root)[SETTING])
-    if enabled:
-        from .agentops import access, permissions, roles
-        from .agentops.store import Store
-
-        def write_store(target: Any) -> None:
-            if role is None:
-                roles.unassign(target, to, session_ref)
-            else:
-                if pin_in_store or roles.current(target, to, session_ref) is not None:
-                    roles.assign(target, to, session_ref, role, {}, check_expected=False)
-                if need_grant and project:
-                    permissions.ensure_coordinator_grant(target, project, to, session_ref)
-
-        def apply_enabled(active_store: Any = None) -> None:
-            has_store = active_store is not None or Store.exists(root)
-            has_pinned = False
-            if (has_store or pin_in_store) and isinstance(session_ref, str) and session_ref.strip():
-                if active_store is not None:
-                    pinned = roles.current(active_store, to, session_ref)
-                else:
-                    with Store.open(root, "operator", view_store) as reader:
-                        pinned = roles.current(reader, to, session_ref)
-                has_pinned = pinned is not None
-                prev_id = pinned.role_id if pinned is not None else None
-                if (role is None and prev_id) or (role is not None and (pin_in_store or has_pinned) and prev_id != role):
-                    notice_key.append("role_" + uuid4().hex)
-            if role in BUILTINS or assign_path.is_file() or not pin_in_store:
-                edit_json(assign_path, change_legacy)
-            if isinstance(session_ref, str) and session_ref.strip() and (pin_in_store or has_pinned or need_grant):
-                if active_store is not None:
-                    write_store(active_store)
-                else:
-                    with Store.open(root, "operator", view_store, write=True) as current:
-                        write_store(current)
-
-        member_meta = (
-            access.member(view_store, to, project)
-            if (role == "coordinator" and issue_coordinator_grant and project)
-            else None
-        )
-        need_grant = bool(member_meta and member_meta.get("session_ref") == session_ref)
-        if store is not None:
-            apply_enabled(store)
-        else:
-            with memberships.locked(root):
-                apply_enabled(None)
+    if store is not None:
+        changed = write(store)
     else:
-        edit_json(assign_path, change_legacy)
-
-    if send_notice and enabled and notice_key and project:
-        if role is not None:
-            notify_chat(root, project, to, notify_text or ROLE_CHANGED_NOTICE, return_key=notice_key[0])
-        elif notify_text:
-            notify_chat(root, project, to, notify_text, return_key=notice_key[0])
-    return {"to": to, "role": role, "notice": notice_key[0] if notice_key else ""}
+        with memberships.locked(root), Store.open(root, "operator", view_store, write=True) as current:
+            changed = write(current)
+    notice = "role_" + uuid4().hex if changed else ""
+    text = notify_text or (ROLE_CHANGED_NOTICE if role is not None else "")
+    if send_notice and notice and text and project and app_settings.load(root)[SETTING]:
+        notify_chat(root, project, to, text, return_key=notice)
+    return {"to": to, "role": role, "notice": notice}

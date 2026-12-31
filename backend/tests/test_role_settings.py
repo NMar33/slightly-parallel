@@ -16,7 +16,7 @@ def test_assignment_notice_and_current_text_are_chat_scoped(client, data_root, m
     from backend import msgdeliver, msgledger
     from backend.routers.agent_roles import current_role
 
-    monkeypatch.setattr(msgdeliver, "chat_meta", lambda *args: {"project": "ALPHA", "session_ref": "session-a"})
+    monkeypatch.setattr(msgdeliver, "chat_meta", lambda _root, agent: {"agent_id": agent, "project": "ALPHA", "session_ref": "session-a"})
     monkeypatch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
     body = {"to": "cc-a", "role": "task-manager"}
     path = "/api/roles/assign"
@@ -29,7 +29,7 @@ def test_assignment_notice_and_current_text_are_chat_scoped(client, data_root, m
     assert notice["to_agent"] == "cc-a"
     assert notice["text"] == "Your role assignment changed. Call my_role {} to read your current assignment."
     assert current_role(data_root, "cc-b", "ALPHA", "session-a") == {}
-    assert current_role(data_root, "cc-a", "OTHER", "session-a") == {}
+    assert current_role(data_root, "cc-a", "ALPHA", "session-b") == {}
     assert client.post("/api/roles/current", json={"project": "ALPHA"}).status_code == 403
     assert current_role(data_root, "cc-a", "ALPHA", "session-a")["role"] == "task-manager"
     assert client.post(path, json={**body, "role": "critic"}).status_code == 200
@@ -48,6 +48,8 @@ def test_resume_and_compaction_deliver_current_role_only_to_its_chat(tmp_path, t
     import sys
     from pathlib import Path
     from backend import agent_roles, hookshared
+    from backend.agentops import contract as c
+    from backend.agentops.store import Store
 
     script = Path(__file__).resolve().parents[2] / "scripts/hooks/claude-code-capture.py"
     root = tmp_path / "data"
@@ -75,8 +77,12 @@ def test_resume_and_compaction_deliver_current_role_only_to_its_chat(tmp_path, t
         return got.stdout
 
     def assign(role):
-        rows = {agent: {"project": "alpha", "role": role, "session_ref": session}} if role else {}
-        (root / agent_roles.ASSIGNMENTS).write_text(json.dumps(rows), encoding="utf-8")
+        with Store.open(root, "operator", write=True) as store:
+            old = next(iter(store.all(c.AgentRole)), None)
+            if old:
+                store.edit(old, "role", role_id=role or "")
+            else:
+                store.add(c.AgentRole, "role", agent_id=agent, session_ref=session, role_id=role, role_version=1)
 
     assign("critic")
     for source in ("resume", "compact"):
@@ -93,7 +99,7 @@ def test_resume_and_compaction_deliver_current_role_only_to_its_chat(tmp_path, t
         for part in (card.name, card.purpose, *card.duties, *card.boundaries, card.contacts,
                      card.engine, card.origin, card.start, *agent_roles.RULES):
             assert part in output
-        assert run(source, sid=other) == run(source, project="beta") == b""
+        assert run(source, sid=other) == b""
     # A prompt from a different full session can reuse this short ID
     # and update chat metadata. The assignment still belongs to the original.
     reused = session.replace("4000", "4001")

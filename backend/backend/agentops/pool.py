@@ -5,19 +5,41 @@ from fractions import Fraction
 
 from fastapi import HTTPException
 
-from . import access, roles
+from . import access, reasons, roles, slots
 from . import contract as c
 from .store import refuse
 
 
-def address(store, project, key, *, issuing=True):
-    hub = store.get(c.Hub, key)
+def address(store, project, key, *, issuing=True, team_id=None, near=None):
+    """The place by its ID or its name, when the project may use it. A team that is named holds for an ID too."""
+    if team_id and project not in store.get(c.Team, team_id).projects:
+        refuse(c.ErrorCode.FORBIDDEN, "Team unavailable")
+    hub = slots.find(store, project, key, team_id=team_id, near=near)
+    if team_id and hub.team_id != team_id:
+        refuse(c.ErrorCode.FORBIDDEN, "Choose a hub in this team")
     team = store.get(c.Team, hub.team_id)
     if project not in team.projects:
         refuse(c.ErrorCode.FORBIDDEN, "Hub outside project")
     if reason := access.stopped(team, "issue" if issuing else "edit"):
         refuse(c.ErrorCode.TEAM_STOPPED, reason, 409)
     return hub
+
+
+def seat_of(store, project, key, *, team_id=None):
+    """The one participant of a place that is named. Or the participation by its ID."""
+    if not isinstance(key, slots.Named):
+        found = store.get(c.Participation, key)
+    elif found := store.find(c.Participation, key):
+        slots.unlike(key, slots.called(store, project, key, team_id=team_id))
+    if found:
+        if team_id:
+            address(store, project, found.hub_id, issuing=False, team_id=team_id)
+        return found
+    hub = address(store, project, key, issuing=False, team_id=team_id)
+    seats = [seat for seat in store.all(c.Participation) if seat.hub_id == hub.id and not seat.left_at]
+    if len(seats) != 1:
+        refuse(c.ErrorCode.REQUEST_CONFLICT, reasons.text("slot_shared" if seats else "slot_empty", name=hub.name), 409)
+    return seats[0]
 
 
 def held(store, project, seat):

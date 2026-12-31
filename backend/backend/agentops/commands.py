@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from .. import mcp_args, memberships
-from . import access, connections, graph, lifecycle, mode, naming, observations, permissions, preview, replacement, requests, roles, work
+from . import access, connections, graph, lifecycle, mode, naming, observations, permissions, pool, preview, replacement, requests, roles, slots, work
 from . import contract as c
 from .store import UNREADABLE, Store, refuse, unavailable
 
@@ -83,7 +83,8 @@ def run(view, actor, operation, body, *, hub=None):
     if operation == "ops_replace" and body.get("preview"):
         from .registry_transfer import last_seen
         with Store.open(view.data_root, actor, view) as store:
-            previous = store.get(c.Participation, body["participation_id"])
+            previous = pool.seat_of(store, body["project"], slots.needed(body, "slot", "participation_id"),
+                                    team_id=body.get("team_id"))
             seen = last_seen(store, previous)
         result.update(replacement.presence(view.data_root, hub, previous, seen))
         if actor == "operator":

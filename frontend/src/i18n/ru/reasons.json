@@ -312,5 +312,15 @@
   "Worktree repository outside the allowed roots or invalid link": "Репозиторий worktree вне разрешённых корней или связь неверна",
   "Writer still active": "Прежний агент ещё пишет",
   "Wrong attempt, executor, round or revision": "Не та попытка, исполнитель, круг или ревизия",
-  "Wrong route trigger": "У маршрута другое условие запуска"
+  "Wrong route trigger": "У маршрута другое условие запуска",
+  "Several critics in this team: {names}. Name one in to.": "В этой команде несколько критиков: {names}. Назовите одного в поле to.",
+  "No critic in this team. Name a place in to.": "В этой команде нет критика. Назовите место в поле to.",
+  "Name the place once": "Назовите место один раз",
+  "This work is held in several places. Name the assignment.": "Эта работа есть сразу на нескольких местах. Укажите назначение.",
+  "Several places are named {name}. Add team_id or rename one.": "Имя {name} носят несколько мест. Укажите team_id или переименуйте одно из них.",
+  "Nobody holds the place {name}": "На месте {name} никого нет",
+  "A place cannot be named like an ID": "Имя места не может быть похоже на ID",
+  "No place named {name} in the teams of this project": "В командах этого проекта нет места с именем {name}",
+  "Several participants share the place {name}": "На месте {name} несколько участников",
+  "The place {name} already exists in this team. Choose another name, or name it in pool to join it.": "Место {name} в этой команде уже есть. Выберите другое имя или добавьте агента в это место (pool)."
 }

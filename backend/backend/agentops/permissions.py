@@ -186,10 +186,6 @@ def change(store, body):
                     store.expect(previous, body.get("expected_version"))
                 elif body.get("expected_version") is not None:
                     refuse(c.ErrorCode.VERSION_CONFLICT, "Assignment changed", 409)
-            if previous and previous.id.startswith("legacy_"):
-                # Keep the imported version so a stale editor cannot win again at v1.
-                store.add(c.AgentRole, "imported", agent_id=target, session_ref=session,
-                          role_id=previous.role_id, role_version=previous.role_version)
             pinned = roles.assign(store, target, session, role_id, patch,
                                   expected_version=body.get("expected_version"),
                                   check_expected=check_ver)

@@ -86,7 +86,7 @@ def test_previews(setup, monkeypatch):  # noqa: F811
     place, = e.records(c.Workspace)
     monkeypatch.setattr(commands, "execute", lambda *_a, **_kw: {"workspace": {"id": place.id}, "stop_required": False})
     result = commands.run(e.view, "operator", "ops_replace",
-                          {"preview": True, "participation_id": e.records(c.Participation)[0].id})
+                          {"project": "app", "preview": True, "participation_id": e.records(c.Participation)[0].id})
     restore_active.annotate(e.view, [row], REFS, places=True)
     closing = [{}]
     recovery.closing(e.root, [row], closing)

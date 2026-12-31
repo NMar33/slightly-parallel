@@ -273,6 +273,15 @@ def test_off_mode_enable_and_full_team_create_join_status_flows(tmp_path: Path) 
         assert "добавлен в команду «Атлас»" in joined_zero["answer"]
         assert "Историк" in joined_zero["answer"]
 
+        # Each has a place of its own, named by the role, under the coordinator.
+        with Store.open(root, "operator", app.state.store) as store:
+            hubs = {h.name: h for h in store.all(c.Hub)}
+            assert {name: hub.purpose for name, hub in hubs.items()} == {
+                "coordinator": "coordinate", "worker-1": "work", "critic-1": "review", "member-1": "work"}
+            assert all(hub.manager_id == hubs["coordinator"].id for name, hub in hubs.items() if name != "coordinator")
+            seated = {hubs_id: p.agent_id for p in store.all(c.Participation) for hubs_id in [p.hub_id]}
+            assert seated[hubs["worker-1"].id] == "ag-5555eeee" and seated[hubs["critic-1"].id] == "codex-2222bbbb"
+
         # Role assignment through #team* notifies the chat via msgledger (same notice as /api/roles/assign).
         notices = [
             row for row in msgledger.read_rows(root)
@@ -416,11 +425,6 @@ def test_role_catalog_permissions_toggles_and_immediate_turn_cancellation(tmp_pa
     )
     tok = "e" * 64
     _seed_chat(root, "alpha", "cc-1111aaaa", "sess-role", token=tok)
-    # Seed a legacy chat-roles.json assignment to verify 0 clears legacy too, plus a custom role.
-    (root / agent_roles.ASSIGNMENTS).write_text(
-        json.dumps({"cc-1111aaaa": {"role": "worker", "project": "alpha", "session_ref": "sess-role"}}),
-        encoding="utf-8",
-    )
 
     app = create_app(root, watch=False, run_monitor=False)
     with TestClient(app) as client:
@@ -465,7 +469,7 @@ def test_role_catalog_permissions_toggles_and_immediate_turn_cancellation(tmp_pa
             active = {a for g in store.all(c.Grant) if g.agent_id == "cc-1111aaaa" and not g.revoked_at for a in g.actions}
             assert set(c.COORDINATOR_ACTIONS) <= active
 
-        # Choosing 0 removes both AgentRole and legacy chat-roles.json entry.
+        # Choosing 0 removes the role.
         call(6, "#team-role")
         cleared = call(7, "0")
         assert "снята" in cleared["answer"]

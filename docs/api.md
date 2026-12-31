@@ -3033,6 +3033,12 @@ A retry uses the same body. A changed body needs a new request_id.
 - `POST /api/agentops/ops_graph` creates a named team or changes a team by
   team_id and expected_version. The ordered changes array accepts hub, join,
   rename and manager operations. A join refers to an existing chat by to.
+  Each participant gets a place (a hub) of its own. Name an existing place in
+  slot to share it. A place's name is unique in its team, without regard to
+  case, and is not like an ID: a taken name answers 409. Without a name the
+  server gives the first free one after the role, such as worker-1.
+  Wherever a command takes a place, its name serves as well as its ID.
+  A connect change takes from_slot and to. When a name fits several teams, add team_id.
   add_project and remove_project change the projects a team works in. Any
   change to a shared team, its pause, archive and a replacement need the
   graph grant in each of those projects. Adding a project gives nobody membership or grants in it.
@@ -3055,7 +3061,8 @@ reads include the caller's visible teams and assignments.
 For graph, access and Registry settings, pass `preview: true` to validate
 the same change on a read-only snapshot. The changes list gives the
 affected record type, temporary ID, resulting version, reason and fields
-under after. Submit the original body without preview to commit. The
+under after. Agents have preview in ops_spawn, ops_replace and ops_team.
+Submit the original body without preview to commit. The
 server rechecks permissions and versions. A version conflict includes
 version and changed, an ordered list of change reasons.
 
@@ -3067,18 +3074,22 @@ backend/backend/agentops/reasons.py. code keeps its general meaning.
 Team mode adds three project commands to HTTP and MCP. Send a request_id
 for each command. Use preview to check changes without reserving a place.
 
-- `POST /api/agentops/ops_work` creates a job for a participation_id and
-  goal. The assigned agent can accept, start, wait or complete it using
+- `POST /api/agentops/ops_work` creates a job for the place named in to and a
+  goal. required_slots names the places whose review must pass. The page may
+  send participation_id and required_hubs instead. The assigned agent can accept, start, wait or complete it using
   assignment and expected_version. A waiting start needs go. Revise the
   work with its own version. A coordinator can decide an escalated request.
   The participant gets one ordinary message when someone else creates the
   job, allows it to start, revises the work or cancels the job. Messages
   wait while team mode is off or the team is paused. A cancel is sent even
   while the team is paused.
-- `POST /api/agentops/ops_request` submits a work revision from one hub
-  to another with a connection_id or an approved one-time type_id. The
+- `POST /api/agentops/ops_request` submits a work revision to the place
+  named in to, with a connection_id or an approved one-time type_id. The
+  sender's place follows from its assignment of this work. Without to, a
+  review goes to the team's one critic. With several critics the answer is
+  422 and names them. The page may send from_hub and to_hub. The
   expected_version is the work version on submission and the request
-  version on cancel, replace or handover. Omit to_hub to list routes.
+  version on cancel, replace or handover.
 - `POST /api/agentops/ops_result` identifies the exact request, attempt,
   round and revision. The executor can accept, start, wait or record an
   outcome with evidence. A late result stays in the attempt history.
@@ -3104,7 +3115,10 @@ for each command. Use preview to check changes without reserving a place.
 `POST /api/agentops/ops_spawn` launches a batch for one team. Supply
 project, team_id, request_id and items. Each item has a distinct key.
 Use defaults for shared values. Each item can override name, role_id,
-hub_id, cli, mode, start and workspace. Read the outcome of each item.
+pool, cli, mode, start and workspace. Read the outcome of each item.
+Each item gets a place of its own under its name. A name taken in the team
+or used twice in the batch answers 409. To join an existing place, name it
+in pool. The page may send hub_id instead.
 Two options are off unless you set them. goal creates the first work and
 its assignment together with the place; use work for existing work, never
 both. grants lists permissions for the new participant in the shape of
@@ -3140,8 +3154,9 @@ during git worktree add. For both worktrees and new directories, protection
 during creation and launch excludes deliberate directory substitution
 by another process running as the same user.
 
-`POST /api/agentops/ops_replace` takes participation_id, expected_version
-and to. Use preview before transferring. A workspace transfers by default
+`POST /api/agentops/ops_replace` takes slot, the name of the place, the
+participation's expected_version and to, the ID of the new chat. The page
+may send participation_id instead of slot. Use preview before transferring. A workspace transfers by default
 and needs workspace_version, transfer authority and a verified writer stop.
 Registry and the transfer grant are required in the workspace's own project,
 also when the team works in several.
@@ -3171,13 +3186,13 @@ expected settings and report which settings changed.
 The shared project directory stays available to both participants.
 Omit transfer or set it to false for that directory. SP cannot prevent
 the former participant from continuing to write there.
-A replacement can receive a new role_id with role_version, a scoped grant
+A replacement can receive a new role_id, a scoped grant
 and a brief. The new assignment requires fresh acceptance and go.
 
 With Registry enabled, the current writer can confirm a voluntary stop
 using `POST /api/agentops/ops_resource` with action stop_writer,
-participation_id, expected_version of the workspace and request_id.
-Preview checks the same command without releasing the writer. A stop
+slot, expected_version of the workspace and request_id.
+A preview over HTTP checks the same command without releasing the writer. A stop
 leaves ownership in place and blocks go and start until reassignment.
 
 With Registry enabled, ops_read includes project resources, active uses and
