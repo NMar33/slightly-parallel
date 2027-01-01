@@ -4,7 +4,7 @@ from typing import get_args
 from fastapi import HTTPException
 
 from .. import hookshared, tablink, termlib
-from . import access, contract as c, mode, registry_environment as environment, registry_lifetime as lifetime
+from . import access, contract as c, mode, pool, registry_environment as environment, registry_lifetime as lifetime, slots
 from .graph import name
 from .store import Store, refuse
 
@@ -86,7 +86,7 @@ def existing_writer(store, place):
 
 
 def release_writer(store, data):
-    seat = store.get(c.Participation, data["participation_id"])
+    seat = pool.seat_of(store, data["project"], slots.needed(data, "slot", "participation_id"), team_id=data.get("team_id"))
     if store.actor != seat.agent_id:
         refuse(c.ErrorCode.FORBIDDEN, "Only the active writer can release this workspace")
     participant(store, seat.agent_id, data["project"], seat.session_ref)

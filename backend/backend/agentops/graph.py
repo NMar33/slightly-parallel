@@ -1,7 +1,7 @@
 """Apply a team edit atomically. Local hub names are scoped to one command."""
 from fastapi import HTTPException
 
-from . import access, connections, lifecycle, pool, roles
+from . import access, connections, lifecycle, pool, roles, slots
 from . import contract as c
 from .store import missing, refuse
 
@@ -38,6 +38,7 @@ def graph(store, body):
         ids = {}
         for change in changes:
             op = change.get("op")
+            change = slots.translated(change)
             if op in connections.OPERATIONS:
                 saved = connections.change(store, project, team, change, ids)
                 if "key" in change:
@@ -50,8 +51,8 @@ def graph(store, body):
                 local = name(change.get("key"))
                 if local in ids or store.find(c.Hub, local):
                     raise HTTPException(422, "Duplicate hub key")
-                hub = store.add(c.Hub, "created", team_id=team.id, name=name(change.get("name") or local),
-                                role_ids=change.get("role_ids", []), purpose=name(change.get("purpose") or "work"))
+                hub = slots.create(store, team.id, name=name(change.get("name") or local), root=True,
+                                   for_what=name(change.get("purpose") or "work"), role_ids=change.get("role_ids", ()))
                 ids[local] = hub.id
                 if change.get("manager_id"):
                     set_manager(store, hub, change["manager_id"], ids, project)
@@ -61,11 +62,11 @@ def graph(store, body):
                 continue
             target = change.get("hub_id")
             if op == "join" and not target:
-                purpose = name(change["purpose"]) if change.get("purpose") else "work"
-                target = store.add(c.Hub, "created", team_id=team.id, purpose=purpose,
-                                   role_ids=change.get("role_ids", []),
-                                   name=name(change.get("name") or change.get("to") or change.get("agent_id"))).id
-            hub = store.get(c.Hub, ids.get(name(target), target))
+                role = role_of(store, project, name(change.get("to") or change.get("agent_id")))
+                target = slots.create(store, team.id, role, name=name(change["name"]) if change.get("name") else "",
+                                      for_what=name(change["purpose"]) if change.get("purpose") else "",
+                                      role_ids=change.get("role_ids", ())).id
+            hub = slots.find(store, project, ids.get(name(target), target), team_id=team.id)
             if hub.team_id != team.id:
                 missing(f"Hub {hub.id} belongs to another team", fields=["hub_id"])
             if op == "join":
@@ -73,7 +74,7 @@ def graph(store, body):
             elif op == "manager" and "manager_id" in change:
                 set_manager(store, hub, change["manager_id"], ids, project)
             elif op == "rename":
-                store.edit(hub, "renamed", name=name(change.get("name")))
+                store.edit(hub, "renamed", name=slots.claim(store, team.id, name(change.get("name")), besides=hub.id))
             else:
                 raise HTTPException(422, "Unknown graph change")
         if key:
@@ -89,7 +90,7 @@ def graph(store, body):
 
 
 def set_manager(store, hub, value, ids, project):
-    parent = None if value is None else ids.get(name(value), value)
+    parent = None if value is None else slots.find(store, project, ids.get(name(value), value), team_id=hub.team_id).id
     seen = {hub.id}
     cursor = parent
     while cursor:
@@ -101,6 +102,12 @@ def set_manager(store, hub, value, ids, project):
             access.require(store, project, "graph", team_id=manager.team_id)
         cursor = manager.manager_id
     store.edit(hub, "manager", manager_id=parent)
+
+
+def role_of(store, project, agent):
+    meta = access.member(store.view_store, agent, project)
+    role = roles.visible(store, project, agent, meta["session_ref"]) if meta else None
+    return role.role_id if role else ""
 
 
 def join(store, hub, project, agent):

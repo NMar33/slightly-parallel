@@ -381,7 +381,7 @@ def test_mcp_surrender(page, world, monkeypatch):  # noqa: F811
     translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
-    args = {"action": "stop_writer", "participation_id": seat, "expected_version": 1, "request_id": "stop"}
+    args = {"action": "stop_writer", "slot": seat, "expected_version": 1, "request_id": "stop"}
     with pytest.raises(mcp.ApiError):
         translator.call("ops_resource", args)
 
@@ -392,9 +392,7 @@ def test_mcp_surrender(page, world, monkeypatch):  # noqa: F811
     assert {"ops_read", "ops_resource"} <= names and "ops_graph" not in names
     own, = translator.call("ops_read", {})["objects"]
     assert own == {"type": "Workspace", "id": place.id, "version": 1, "participation_id": seat, "writer_id": ATLAS}
-    preview = translator.call("ops_resource", args | {"preview": True})
-    assert preview["preview"]
-    args["expected_cursor"] = preview["cursor"]
+    args["expected_cursor"] = translator.call("ops_read", {})["cursor"]
     with Store.open(world.data_root, ATLAS, world) as store:
         assert store.get(c.Workspace, place.id) == place
     saved = translator.call("ops_resource", args)

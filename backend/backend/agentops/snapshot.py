@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from . import access, mode, observations, pool, reasons
 from .. import agent_roles, app_settings, file_safety, memberships, termlib
 from . import session_facts
-from . import roles
+from . import role_reader, roles
 from . import contract as c
 from .journal import journal, stamp
 from .overview import Overview
@@ -86,8 +86,7 @@ def tag(view, project: str, team_id: str | None = None) -> str | None:
                 seats = [(agent, once.found(agent)) for agent in sorted(members)]
             except (OSError, ValueError):
                 return None
-    files = (path.with_name("agentops.sqlite"), root / app_settings.SETTINGS_FILENAME, memberships.ledger(root),
-             root / agent_roles.ASSIGNMENTS)
+    files = (path.with_name("agentops.sqlite"), root / app_settings.SETTINGS_FILENAME, memberships.ledger(root))
     parts = (RUN, str(root), project, team_id, written, [stamp(file) for file in files], view.view_mtime, seats,
              spawn_terminal.clis(), int(time.time() // TAG_LIVES_S),
              sorted((sid, link["agent_id"], bool(link.get("helper"))) for sid, link in links.items()))
@@ -183,7 +182,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
             blocked["spawn"] = missing
         actions["project"] = c.Actions(allowed=allowed, blocked=blocked)
         records = [*settings, *teams.values(), *hubs.values(), *seats, *roles.catalog(store)]
-        with_role = agent_roles.holders(store)
+        with_role = role_reader.holders(store)
         for key, agent in agents.items():
             binding = key in with_role and roles.visible(store, project, key, agent.session_ref)
             if binding:
@@ -191,7 +190,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         records.extend(g for g in store.all(c.Grant) if g.agent_id in agents
                        and g.session_ref == agents[g.agent_id].session_ref and project in g.scope.projects)
         launches = {r.id: r for r in store.all(c.Launch) if r.team_id in teams and r.project == project}
-        items = [r for r in store.all(c.Item) if r.launch_id in launches and r.hub_id in hubs
+        items = [r for r in store.all(c.Item) if r.launch_id in launches and (not r.hub_id or r.hub_id in hubs)    # One refused before it got a place.
                  and (not r.agent_id or (r.agent_id in agents and r.session_ref == agents[r.agent_id].session_ref))]
         items = [item.model_copy(update={"retry": False, "error": c.ErrorCode.RECONCILIATION_REQUIRED,
                                          "reconciliation": reasons.text("reconciliation_needed")})
@@ -262,16 +261,24 @@ def wire(record) -> c.Fields:
 
 
 def later_ready(store, items):
-    """For a failed launch, the later one of the same hub and name that became ready. One that still has
+    """For a failed launch, the later one of the same hub and name that became ready. A launch that never got a
+    place is known by its name alone, which one place of a team has. One that still has
     its terminal or waits to be reconciled may hide a live agent, so it never gets this."""
     ready = [item for item in items if item.stage == "ready"]
     failed = [item for item in items if item.stage == "failed" and not item.session_id and not item.reconciliation
-              and any((item.hub_id, item.name) == (r.hub_id, r.name) for r in ready)]
+              and any(same_place(store, item, r) for r in ready)]
     if not failed:
         return {}
     order = pool.creation_order(store)
     return {item.id: r.id for item in failed for r in ready
-            if (item.hub_id, item.name) == (r.hub_id, r.name) and order[r.id] > order[item.id]}
+            if same_place(store, item, r) and order[r.id] > order[item.id]}
+
+
+def same_place(store, failed, ready):
+    if failed.name != ready.name:
+        return False
+    return failed.hub_id == ready.hub_id if failed.hub_id else (
+        store.get(c.Launch, failed.launch_id).team_id == store.get(c.Launch, ready.launch_id).team_id)
 
 
 def saved_reason(record):

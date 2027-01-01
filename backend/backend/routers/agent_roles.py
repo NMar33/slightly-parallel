@@ -57,6 +57,5 @@ def assign(request: Request, body: dict = Body(...), store: ViewStore = Depends(
         str(project or ""),
         str(session or ""),
         role,
-        pin_in_store=False,
     )
     return {"to": to, "role": role}

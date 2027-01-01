@@ -70,7 +70,6 @@ class Store:
         self._pending = []
         self._receipt = None
         self.input_guard: tuple[str, int, str] | None = None
-        self._chat_roles = None
         self._team_mode = None
 
     @staticmethod
@@ -175,12 +174,6 @@ class Store:
         meta = member(self.view_store, successor, project) if self.actor == "operator" else None
         name = agent_name(meta) or None if meta else None
         return c.Replacement(successor_id=successor, successor_name=name, at=at)
-
-    def chat_roles(self, read):
-        """Roles assigned outside AgentOps, read at most once in this transaction."""
-        if self._chat_roles is None:
-            self._chat_roles = read()
-        return self._chat_roles
 
     def team_mode(self, read):
         """The mode's setting: once for an answer, again at every step of a command that writes."""
