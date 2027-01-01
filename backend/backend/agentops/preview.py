@@ -9,11 +9,11 @@ from .tools import RESOURCE_FIELDS
 EXPIRY = TypeAdapter(AwareDatetime | None)
 COMMON = {"request_id", "project", "session_id", "agent_id", "expected_version", "preview"}
 FIELDS = {
-    "ops_replace": {"expected_cursor", "participation_id", "to", "transfer", "workspace_version", "grant", "role_id", "role_version", "brief"},
+    "ops_replace": {"expected_cursor", "participation_id", "slot", "team_id", "to", "transfer", "workspace_version", "grant", "role_id", "role_version", "brief"},
     "ops_team": {"expected_cursor", "action", "team_id"},
     "ops_intent": {"work", "purpose", "role", "round", "model", "count", "intent_id", "external_id"},
-    "ops_work": {"action", "request", "goal", "task_id", "participation_id", "start", "revision", "required_hubs", "assignment", "waiting_for", "reason", "result"},
-    "ops_request": {"action", "work", "assignment", "from_hub", "to_hub", "type_id", "connection_id", "trigger", "revision", "request"},
+    "ops_work": {"action", "request", "goal", "task_id", "participation_id", "to", "team_id", "start", "revision", "required_hubs", "required_slots", "assignment", "waiting_for", "reason", "result"},
+    "ops_request": {"action", "work", "assignment", "from_hub", "to_hub", "to", "type_id", "connection_id", "trigger", "revision", "request"},
     "ops_result": {"request", "attempt", "round", "revision", "action", "waiting_for", "evidence", "findings", "outcome", "reason"},
     "ops_graph": {"name", "team_id", "changes", "language", "model_defaults"},
     "ops_config": {"settings"},
@@ -21,16 +21,16 @@ FIELDS = {
 }
 CHANGES = {
     "connection_type": {"type_id", "key", "rules", "expected_version"},
-    "connect": {"from_hub", "to_hub", "type_id", "key"},
+    "connect": {"from_hub", "to_hub", "from_slot", "to", "type_id", "key"},
     "disconnect": {"connection_id"},
-    "inbound": {"hub_id", "type_id", "allow"},
+    "inbound": {"hub_id", "slot", "type_id", "allow"},
     "subscribe": {"key", "recipient", "delivery", "events"},
     "unsubscribe": {"subscription_id"},
-    "availability": {"participation_id", "availability", "capacity", "expected_version"},
-    "hub": {"key", "name", "purpose", "role_ids", "manager_id"},
-    "join": {"hub_id", "to", "agent_id", "name", "purpose", "role_ids"},
-    "rename": {"hub_id", "name"},
-    "manager": {"hub_id", "manager_id"},
+    "availability": {"participation_id", "slot", "availability", "capacity", "expected_version"},
+    "hub": {"key", "name", "purpose", "role_ids", "manager_id", "manager"},
+    "join": {"hub_id", "slot", "to", "agent_id", "name", "purpose", "role_ids"},
+    "rename": {"hub_id", "slot", "name"},
+    "manager": {"hub_id", "slot", "manager_id", "manager"},
     "add_project": {"project"},
     "remove_project": {"project"},
 }

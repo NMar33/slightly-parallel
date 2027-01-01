@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
 from .. import chatstore, clocktime, memberships, msgledger, termlib
-from . import access, connections, contract as c, mode, naming, permissions, registry, roles, spawn_context, spawn_directory, spawn_existing
+from . import access, contract as c, mode, naming, permissions, pool, registry, roles, slots, spawn_context, spawn_directory, spawn_existing
 from . import brief_delivery, spawn_mcp, spawn_reconcile, spawn_repository
 from .preview import Preview, validate_expiry, validation_problem
 from .snapshot import saved_reason
@@ -73,6 +73,7 @@ class New(c.Model):
     key: str = Field(min_length=1)
     name: str = Field(min_length=1, max_length=80)
     hub_id: str = ""
+    pool: str = ""       # the name of an existing place, for an agent that joins others in it
     role_id: str
     cli: str = ""
     tier: str | None = Field(default=None, min_length=1)
@@ -93,6 +94,8 @@ class New(c.Model):
             raise ValueError("Choose existing work or a goal for new work")
         if self.goal is not None and not self.goal.strip():
             raise ValueError("Goal required")
+        if self.pool and self.hub_id:
+            raise ValueError("Name the place once")
         for grant in self.grants:
             if grant.keys() - {"duration_seconds", "actions", "delegable", "parent_id", "scope"}:
                 raise ValueError("A launch grant names actions, scope, duration, delegation and its parent")
@@ -157,21 +160,16 @@ def packet_owner(store, command):
     return owners.pop()
 
 
-def compatible_work_hub(store: Store, team_id: str, role_id: str) -> c.Hub | None:
-    return next((h for h in store.all(c.Hub)
-                 if h.team_id == team_id and h.purpose == "work"
-                 and (not h.role_ids or role_id in h.role_ids)), None)
-
-
-def ensure_work_hub(store: Store, team_id: str, spec: New) -> c.Hub:
-    existing = compatible_work_hub(store, team_id, spec.role_id)
-    if existing is not None:
-        return existing
-    card = next((r for r in roles.catalog(store) if r.id == spec.role_id), None)
-    hub_name = (card.name if card else "") or spec.name
-    manager_id = connections.team_coordinator_hub(store, team_id)
-    return store.add(c.Hub, "created", team_id=team_id, name=hub_name,
-                     purpose="work", manager_id=manager_id)
+def place_items(store: Store, command: Batch, runners) -> None:
+    """The place each agent goes to. Named with ``pool`` or ``hub_id`` it exists already. Otherwise the agent
+    gets one of its own under its name, which nobody in the team or in this batch may have."""
+    names: list[str] = []
+    for runner in runners:
+        if runner.spec.pool:
+            hub = pool.address(store, command.project, slots.Named(runner.spec.pool), issuing=False, team_id=command.team_id)
+            runner.spec = runner.spec.model_copy(update={"pool": "", "hub_id": hub.id})
+        elif not runner.spec.hub_id:
+            names.append(slots.claim(store, command.team_id, runner.spec.name.strip(), also=names))
 
 
 def authorize(store: Store, command: Batch | c.Launch, spec: New, count: int):
@@ -242,6 +240,7 @@ def retryable(step, exc, *, uncertain=False):
 def plan(store, runners):
     """Validate common references first. Only successful reservations consume capacity."""
     owner = packet_owner(store, runners[0].command)
+    place_items(store, runners[0].command, runners)
     accepted = 0
     remaining = len(runners)
     settings = registry.settings(store, runners[0].command.project)
@@ -472,7 +471,7 @@ class Runner:
         if self.identity is not None:
             extra["directory_identity"] = self.identity
         # An option nobody chose stays out, so saved launches read as before.
-        omit: dict[str, Any] = {key: True for key in ("source_agent_id", "goal", "grants")
+        omit: dict[str, Any] = {key: True for key in ("source_agent_id", "goal", "grants", "pool")
                                 if not getattr(self.spec, key)}
         place = self.spec.workspace
         if place.type != "existing":
@@ -519,6 +518,8 @@ class Runner:
             refuse(c.ErrorCode.REQUEST_CONFLICT, "Cannot retry this item", 409)
 
     def validate_retry(self, store, old):
+        if self.spec.pool:
+            place_items(store, self.command, [self])
         if not self.spec.hub_id and old.hub_id:
             self.spec = self.spec.model_copy(update={"hub_id": old.hub_id})
         owner = retry_owner(store, old, command=self.command)
@@ -533,7 +534,10 @@ class Runner:
         if owner != old.coordinator_id:
             for key in old.resource_ids:
                 store.edit(store.get(c.Resource, key), "retry owner", owner=owner)
-        self.item = store.edit(old, "retry", stage="starting" if self.resuming else "planned",
+        if not self.spec.hub_id:      # It failed before it got its place.
+            hub = slots.create(store, self.command.team_id, self.spec.role_id, name=self.spec.name.strip())
+            self.spec = self.spec.model_copy(update={"hub_id": hub.id})
+        self.item = store.edit(old, "retry", hub_id=self.spec.hub_id, stage="starting" if self.resuming else "planned",
                               coordinator_id=owner, retry=False, error=None, failure=None, reason=None,
                               failed_step=None, parameters=old.parameters if self.resuming else self.parameters())
         if self.resuming:
@@ -951,11 +955,6 @@ def run(view_store, actor, body, *, hub, api_url: str = ""):
                 return snapshot.response(readback(current, json.loads(receipt[1])))
             expire_launches(snapshot)
             plan(snapshot, runners)
-            for r in runners:
-                if not r.problem and not r.spec.hub_id:
-                    existing_hub = compatible_work_hub(snapshot, cmd.team_id, r.spec.role_id)
-                    if existing_hub is not None:
-                        r.spec = r.spec.model_copy(update={"hub_id": existing_hub.id})
             settings = registry.settings(current, cmd.project)
             result = Preview(current).response({"items": [
                 {"parameters": r.parameters(), "key": r.spec.key, "expected": r.selection.expected if r.selection else {},
@@ -1014,7 +1013,7 @@ def run(view_store, actor, body, *, hub, api_url: str = ""):
             owner = plan(store, runners)
             for runner in runners:
                 if not runner.problem and not runner.spec.hub_id:
-                    hub = ensure_work_hub(store, cmd.team_id, runner.spec)
+                    hub = slots.create(store, cmd.team_id, runner.spec.role_id, name=runner.spec.name.strip())
                     runner.spec = runner.spec.model_copy(update={"hub_id": hub.id})
             launch = store.add(c.Launch, "spawn", request_id=cmd.request_id, project=cmd.project,
                                team_id=cmd.team_id, initiator=actor, defaults=cmd.defaults)

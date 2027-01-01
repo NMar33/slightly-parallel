@@ -6,7 +6,7 @@ import subprocess
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
-from . import access, connections, pool, reasons
+from . import access, connections, pool, reasons, roles, slots
 from . import contract as c
 from .store import refuse
 
@@ -185,14 +185,9 @@ def submit(store, data):
         store.expect(work, data.get("expected_version"))
     if work.status != "open":
         raise HTTPException(409, "Work is closed")
-    source = pool.address(store, project, data["from_hub"])
+    source = pool.address(store, project, data.get("from_hub") or sending_place(store, project, work.id, data.get("assignment")))
     job = pool.sender(store, project, work.id, source.id, data.get("assignment"))
-    if data.get("action") == "resubmit" and not data.get("to_hub"):
-        raise HTTPException(422, "Choose a target hub")
-    if not data.get("to_hub"):
-        return {"addresses": sorted({e.to_hub for e in store.all(c.Connection)
-                                     if e.enabled and e.from_hub == source.id})}
-    target = pool.address(store, project, data["to_hub"])
+    target = receiving_place(store, project, source, data)
     rule = connections.rules_for(store, source, target, data)
     rev = request_revision(store, project, data)
     passed = None
@@ -221,6 +216,44 @@ def submit(store, data):
                         connection_id=data.get("connection_id"), revision=rev, status="queued")
     pool.dispatch(store, project)
     return result(store, request.id)
+
+
+def sending_place(store, project, work_id, assignment=None):
+    """Where the actor holds this work. The operator holds none: then whoever does."""
+    seats = {job.participation_id for job in store.all(c.Assignment)
+             if job.work_id == work_id and job.status not in c.ENDED and assignment in (None, job.id)}
+    hubs = {seat.hub_id for key in seats if (seat := store.get(c.Participation, key))
+            and store.actor in ("operator", seat.agent_id) and pool.valid(store, project, seat)}
+    if not hubs:
+        refuse(c.ErrorCode.FORBIDDEN, "A current assignment in the sending hub is required")
+    if len(hubs) > 1:
+        raise HTTPException(422, reasons.text("sender_unclear"))
+    return hubs.pop()
+
+
+def receiving_place(store, project, source, data):
+    """The place that is named, first in the sender's own team, or the team's one critic."""
+    key = slots.one_of(data, "to", "to_hub")
+    if key:
+        return pool.address(store, project, key, near=source.team_id)
+    if data.get("action") == "resubmit" and data.get("request"):
+        return pool.address(store, project, store.get(c.Request, data["request"]).to_hub)
+    if data.get("type_id") not in (None, "", "review"):
+        raise HTTPException(422, "Choose a target hub")
+    critics = [hub for hub in store.all(c.Hub)
+               if hub.team_id == source.team_id and hub.id != source.id and criticizes(store, project, hub)]
+    if not critics:
+        raise HTTPException(422, reasons.text("critic_missing"))
+    if len(critics) > 1:
+        raise HTTPException(422, reasons.text("critic_choose", names=", ".join(sorted(hub.name for hub in critics))))
+    return pool.address(store, project, critics[0].id)
+
+
+def criticizes(store, project, hub):
+    if hub.purpose == "review" or "critic" in hub.role_ids:
+        return True
+    held = (roles.visible(store, project, seat.agent_id, seat.session_ref) for seat in pool.eligible(store, project, hub))
+    return any(role and role.role_id == "critic" for role in held)
 
 
 def authorize(store, project, old, action, assignment=None, *, command=None):
@@ -352,7 +385,10 @@ def report(store, data):
         attempt = store.edit(attempt, "accepted", status="accepted")
     changes = {}
     if action == "wait":
-        changes["evidence"] = c.Address.model_validate(data["waiting_for"]).model_dump_json()
+        address = c.Address.model_validate(data["waiting_for"])
+        if address.kind == "hub":
+            address = c.Address(kind="hub", id=pool.address(store, project, slots.Named(address.id), issuing=False).id)
+        changes["evidence"] = address.model_dump_json()
     updated = store.edit(attempt, action, status=transitions[action][0], **changes)
     return {"attempt": updated.id, "status": updated.status}
 

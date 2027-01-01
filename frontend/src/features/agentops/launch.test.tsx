@@ -56,7 +56,7 @@ it('pre-fills non-coordinator Role, launches with 4 primary fields and defaults 
   expect(calls[0]).toMatchObject({
     team_id: team.id,
     defaults: { start: 'go', mode: 'new', workspace: { type: 'project' } },
-    items: [{ name: 'Vega', role_id: workerRole.id, goal: 'Build feature', start: 'go', hub_id: hub.id }],
+    items: [{ name: 'Vega', role_id: workerRole.id, goal: 'Build feature', start: 'go', hub_id: '' }],
   })
 })
 
@@ -96,6 +96,21 @@ it('sends empty hub_id for server auto-creation on Day 1 instead of targeting th
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(calls).toHaveLength(1)
   expect(calls[0]).toMatchObject({ defaults: { hub_id: '' }, items: [{ name: 'Nova', role_id: workerRole.id, hub_id: '' }] })
+})
+
+it('asks for a place of its own for every agent, although the team has work hubs, and joins one only when it is picked', async () => {
+  const calls = mount()
+  click('Launch')
+  click('Add agent')
+  const dialog = within(screen.getByRole('dialog'))
+  dialog.getAllByLabelText('Name').forEach((field, i) => fill(field, ['Nova', 'Sol'][i]!))
+  // The first field is of the shared defaults.
+  const hubs = dialog.getAllByLabelText('Hub')
+  for (const field of hubs) expect(field).toHaveValue('')
+  fill(hubs[2]!, hub.id)
+  fireEvent.click(dialog.getByRole('button', { name: 'Launch' }))
+  await waitFor(() => expect(calls).toHaveLength(1))
+  expect(calls[0]).toMatchObject({ defaults: { hub_id: '' }, items: [{ name: 'Nova', hub_id: '' }, { name: 'Sol', hub_id: hub.id }] })
 })
 
 it('still requires Role when the operator clears the pre-filled default', () => {

@@ -80,17 +80,9 @@ def assign(store: Store, agent_id: str, session_ref: str, role_id: str, override
 
 
 def visible(store, project, agent_id, session):
-    """Expose a legacy card only to the exact original session until it is pinned."""
-    from ..agent_roles import current_role
+    """The role of exactly this session, while team mode is on."""
     from . import mode
 
     if not session or not project or not mode.team_enabled(store.view_store.data_root, store):
         return None
-    record = _record(store, agent_id, session)
-    if record is not None:
-        return record if record.role_id else None
-    card = current_role(store.view_store.data_root, agent_id, project, session, store=store)
-    if not card:
-        return None
-    return c.AgentRole(
-        id="legacy_" + agent_id, agent_id=agent_id, session_ref=session, role_id=card["role"], role_version=1)
+    return current(store, agent_id, session)

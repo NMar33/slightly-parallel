@@ -167,7 +167,7 @@ def test_the_end_of_a_seat_is_told_once_where_its_agent_is(shared):
 
 
 def test_a_coordinator_in_one_project_is_not_missing_in_the_other(shared):
-    done = shared.edit("lead", {"op": "hub", "key": "lead", "name": "Vega", "purpose": "coordinate",
+    done = shared.edit("lead", {"op": "hub", "key": "lead", "name": "Astra", "purpose": "coordinate",
                                 "manager_id": seat(shared, NOVA).hub_id},
                        {"op": "join", "hub_id": "lead", "to": ATLAS})
     assert done.is_success, done.text

@@ -75,11 +75,12 @@ function seatName(target: Target) {
   return [target.hub.name, target.member?.name ?? t('Vacant'), target.seat.id].join(' · ')
 }
 
-function ReplaceParticipant({ view, team, close }: Context & { close: () => void }) {
+/** `initialSeat` is the place it was opened from. */
+export function ReplaceParticipant({ view, team, initialSeat = '', close }: Context & { initialSeat?: string; close: () => void }) {
   const state = useReview(view.project, close)
   const { edit, review, save, back, preview } = state
   const [version] = useState(team.version)
-  const [seat, choose] = useState('')
+  const [seat, choose] = useState(initialSeat)
   const [to, pick] = useState('')
   const [role, promote] = useState('')
   const [actions, grant] = useState<string[]>([])

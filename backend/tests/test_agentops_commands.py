@@ -74,8 +74,8 @@ def test_graph_race_and_cycle(page, world):  # noqa: F811
     assert missing_hub.json()["reason_code"] == "object_unavailable"
     assert "Hub aoh_missing not found" in missing_hub.json()["detail"]
     bad_param = post(page, "ops_work", "missing-key", action="create")
-    assert bad_param.status_code == 422 and "participation_id" in bad_param.json()["detail"]
-    assert bad_param.json()["fields"] == ["participation_id"]
+    assert bad_param.status_code == 422 and "'to'" in bad_param.json()["detail"]
+    assert bad_param.json()["fields"] == ["to"]
     bad_launch = post(page, "ops_spawn", "bad-launch", team_id=team, items=[{}])
     assert bad_launch.status_code == 422
     assert bad_launch.json()["reason_code"] == "invalid_launch_parameters"
@@ -121,23 +121,23 @@ def test_access_preview_and_revocation(page, world):  # noqa: F811
     assert live_atlas_grants == []
 
 
-def test_role_source_and_exact_session(page, world, monkeypatch):  # noqa: F811
+def test_role_source_and_exact_session(page, world):  # noqa: F811
     import json
     from backend import agent_roles
 
     root = world.data_root
     app_settings.save(root, {SETTING: True})
-    path = root / agent_roles.ASSIGNMENTS
-    path.write_text("{")
-    assert not agent_roles.current_role(root, ATLAS, "app", "Atlas")
+    # A file from before the journal kept the roles says nothing any more, and nobody writes it.
+    path = root / "chat-roles.json"
     old = json.dumps({ATLAS: {"role": "worker", "project": "app", "session_ref": "Atlas"}})
     path.write_text(old)
+    assert not agent_roles.current_role(root, ATLAS, "app", "Atlas")
+    assert page.post("/api/roles/assign", json={"to": ATLAS, "role": "worker"}).is_success
     assert not agent_roles.current_role(root, ATLAS, "app", "Atlas2")
     assert agent_roles.current_role(root, ATLAS, "app", "Atlas")["role"] == "worker"
     assert post(page, "ops_access", "change", to=ATLAS, role_id="critic", expected_version=1).is_success
     assert path.read_text() == old
     assert post(page, "ops_access", "stale", to=ATLAS, role_id="worker", expected_version=1).status_code == 409
-    monkeypatch.setattr(agent_roles, "safe_read_json", lambda _: pytest.fail("legacy read"))
     assert agent_roles.current_role(root, ATLAS, "app", "Atlas")["role"] == "critic"
 
 
@@ -415,8 +415,7 @@ def test_environment_receipts(page, world, monkeypatch):  # noqa: F811
 
     def replay(body):
         body = {**body, "request_id": body["action"]}
-        preview = translator.call("ops_resource", body | {"preview": True})
-        body["expected_cursor"] = preview["cursor"]
+        body["expected_cursor"] = translator.call("ops_read", {})["cursor"]
         saved = translator.call("ops_resource", body)
         assert translator.call("ops_resource", body) == saved
         return saved
@@ -474,8 +473,7 @@ def test_registry_lifetime_routes(page, world, monkeypatch):  # noqa: F811
     def preview_and_save(action, key, resource, **kwargs):
         args = {"action": action, "request_id": key, "resource_id": resource["resource_id"],
                 "expected_version": resource["version"], **kwargs}
-        draft = command(**args, preview=True)
-        args["expected_cursor"] = draft["cursor"]
+        args["expected_cursor"] = translator.call("ops_read", {})["cursor"]
         saved = command(**args)
         assert command(**args) == saved
         return saved
@@ -487,7 +485,7 @@ def test_registry_lifetime_routes(page, world, monkeypatch):  # noqa: F811
         no_zone = post(page, "ops_resource", "bad", action="extend", expires_at="2030-01-01T01:02:03", **common)
         assert no_zone.status_code == 422
         extra = {"to": NOVA} if action == "transfer" else {"reason": "Vega"}
-        before = command(action=action, request_id=f"old-{action}", preview=True, **common, **extra)
+        before = translator.call("ops_read", {})
         dated = preview_and_save("extend", f"dated-{action}", item, expires_at="2030-01-01T01:02:03Z")
         assert dated["version"] == item["version"] + 1
         stale = post(page, "ops_resource", f"conflict-{action}", action=action, expected_cursor=before["cursor"],

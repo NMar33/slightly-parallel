@@ -66,8 +66,8 @@ def test_every_mcp_write_and_lens_has_a_retry_decision():
     assert not set(HANDLERS) & set(OUTSIDE)
     assert {"extend", "transfer", "release"} <= HANDLERS.keys()
     assert set(mcp_args.TOOL_ARGS["ops_resource"]) == {
-        "action", "project", "request_id", "expected_cursor", "preview",
-    }.union(*ops_tools.RESOURCE_FIELDS.values())
+        "action", "project", "request_id", "expected_cursor",
+    }.union(*ops_tools.RESOURCE_FIELDS.values()) - {"participation_id"}     # The page's name for a place.
     # The comment and one-shot story have request IDs outside WRITE_KEY_TOOLS.
     assert {name for name, args in mcp_args.TOOL_ARGS.items() if "request_id" in args} == (
         mcp_args.WRITE_KEY_TOOLS | journaled | {"task_update", "task_story"}

@@ -189,7 +189,7 @@ def test_team(server):
     def review(outcome, revision, **extra):
         request = e.agent(SOL, "session-Sol", "ops_request", work=job["work"], assignment=job["assignment"],
                           expected_version=e.record(c.Work, job["work"]).version, revision=revision,
-                          from_hub=ids["work"], to_hub=ids["review"], connection_id=ids["edge"], **extra)
+                          to="Review", connection_id=ids["edge"], **extra)
         assert request["executor"] == NOVA
         for action in ("accept", "start", "result"):
             answer = e.agent(NOVA, "Nova", "ops_result", action=action, request=request["request"],
@@ -238,7 +238,7 @@ def test_team(server):
         move = dict(participation_id=seat["id"], to=ASTRA, expected_version=seat["version"], brief="Continue search")
         e.http("ops_replace", status=409, workspace_version=place["version"], **move)
         assert e.record(c.Workspace, place["id"]).writer_id == SOL
-        stopped = e.agent(SOL, "session-Sol", "ops_resource", action="stop_writer", participation_id=seat["id"],
+        stopped = e.agent(SOL, "session-Sol", "ops_resource", action="stop_writer", slot=seat["id"],
                           expected_version=place["version"])
         moved = e.http("ops_replace", workspace_version=stopped["version"], **move)
         assert e.record(c.Workspace, place["id"]).writer_id == ASTRA and len(moved["assignments"]) == 1

@@ -211,8 +211,11 @@ def test_mcp_request_to_hub(page, world, monkeypatch):  # noqa: F811
     translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
     identity = {"agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"}
     monkeypatch.setattr(translator, "_ask_identity", lambda: identity)
-    preview = translator.call("ops_request", {**job, "preview": True})
-    assert preview["round"] == 1 and not between_agents(world)
+    job = {key: value for key, value in job.items() if key not in ("from_hub", "to_hub")} | {"to": "sol"}
+    for hidden in ("from_hub", "to_hub", "preview"):
+        with pytest.raises(mcp.ApiError, match="takes no argument"):
+            translator.call("ops_request", job | {hidden: ids["Vega"]})
+    assert not between_agents(world)
     request = translator.call("ops_request", job)
     assert request["round"] == 1 and request["executor"] == NOVA
     identity.update(agent_id=NOVA, session_id="Nova")
