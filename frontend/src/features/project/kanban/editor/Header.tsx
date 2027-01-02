@@ -84,7 +84,7 @@ export function WindowPrefs({ prefs, applyPrefs }: { prefs: ModalPrefs; applyPre
             </PrefChip>
           ))}
         </PrefRow>
-        <PrefRow label={t('Axes')}>
+        <PrefRow label={t('Axes on cards')}>
           {AXES.map((a) => (
             <PrefChip
               key={a}

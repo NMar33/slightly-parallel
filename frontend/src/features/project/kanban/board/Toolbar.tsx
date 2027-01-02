@@ -8,7 +8,7 @@
 
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Clapperboard, Settings2 } from 'lucide-react'
+import { Clapperboard, ClipboardCheck, Settings2 } from 'lucide-react'
 import { Segmented } from '../../../../components/Segmented'
 import { persistPref, readPref } from '../../../../lib/uiPrefs'
 import type { BoardLayer, KanbanView, OriginFilter } from '../model'
@@ -45,7 +45,7 @@ export function useBoardSwitches() {
 
 export function BoardToolbar({
   sw, linksMode, toggleLinks, tasksN, todayN, projectCode, view, onView, onColumns,
-  layer, onLayer, originFilter, onOriginFilter, internalCount,
+  layer, onLayer, originFilter, onOriginFilter, internalCount, handoverTo,
 }: {
   sw: ReturnType<typeof useBoardSwitches>
   linksMode: boolean
@@ -61,6 +61,8 @@ export function BoardToolbar({
   originFilter: OriginFilter
   onOriginFilter: (filter: OriginFilter) => void
   internalCount: number
+  /** The Control Center of this board: its project, or all of them for a board of several. */
+  handoverTo: string
 }) {
   const activeView: 'classic' | 'lanes' = view === 'lanes' ? 'lanes' : 'classic'
   return (
@@ -144,6 +146,14 @@ export function BoardToolbar({
           title={t('Show only tasks marked #easy')}
         />
       </div>
+      <Link
+        to={handoverTo}
+        aria-label={t('Control Center')}
+        title={t('What waits for your decision')}
+        className="h-20 w-20 inline-flex items-center justify-center rounded-pill text-tertiary hover:text-primary hover:bg-hover transition-colors"
+      >
+        <ClipboardCheck size={TOOLBAR_ICON_PX} aria-hidden />
+      </Link>
       <Link
         to={`/timelapse#project=${encodeURIComponent(projectCode)}`}
         aria-label={t('Timelapse')}

@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render as draw, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render as draw, screen, waitFor, within } from '@testing-library/react'
 import { type ReactElement } from 'react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { Toaster } from '../../components/primitives/Toast'
@@ -21,12 +21,17 @@ let answer: (path: string, body: Record<string, unknown>) => unknown = () => ({ 
 /** What the server holds now: a test changes it to play a task handed in again. */
 let board: () => ControlCenterSnapshot = snapshot
 let client = new QueryClient()
+/** The project list of the server, and the reads of the Control Center as they were asked. */
+let projects: string[] = []
+let read: string[] = []
 
 /** The server of these tests: the snapshot, a task's thread, and every write recorded as it was sent. */
 beforeEach(() => {
   sent = []
   answer = () => ({ ok: true, op_id: 'op_1' })
   board = snapshot
+  projects = []
+  read = []
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).replace(/^https?:\/\/[^/]+/, '')
@@ -36,7 +41,13 @@ beforeEach(() => {
       sent.push({ path, body })
       return json(await answer(path, body))
     }
-    if (path.startsWith('/api/control-center')) return json(board())
+    if (path.startsWith('/api/control-center')) {
+      const project = new URLSearchParams(path.split('?')[1]).get('project')
+      read.push(path)
+      const all = board()
+      return json(project ? { ...all, cards: all.cards.filter((c) => c.project === project), batches: all.batches.filter((b) => b.project === project) } : all)
+    }
+    if (path === '/api/snapshot') return json({ projects: projects.map((code) => ({ code, name: code })) })
     const task = path.match(/^\/api\/tasks\/(tk_[0-9a-f]+)\/thread$/)
     if (task) return json(thread(task[1]!))
     // Four milestones: past a row of buttons, so the card's milestone field has its list.
@@ -586,4 +597,84 @@ describe('the reading of the contract', () => {
     expect(cut.length).toBeGreaterThan(TEXT_CUT - 12)
     expect(long.startsWith(cut + ' ')).toBe(true)
   })
+})
+
+describe('the project filter', () => {
+  let back: () => void
+  function Address() {
+    const navigate = useNavigate()
+    back = () => navigate(-1)
+    return <output data-address>{useLocation().search}</output>
+  }
+  const open = (address: string, webPage = true) => draw(
+    <QueryClientProvider client={client}><MemoryRouter initialEntries={[address]}><Handover webPage={webPage} /><Address /></MemoryRouter></QueryClientProvider>,
+  )
+  const address = () => document.querySelector('[data-address]')!.textContent
+  const strip = () => within(screen.getByRole('radiogroup', { name: 'Project' }))
+
+  it('reads one project from the address, and the strip moves the address, Back included', async () => {
+    projects = ['demo-kitchen', 'demo-notes']
+    open('/handover?project=demo-notes&x=1')
+    await ready()
+    expect(read).toEqual(['/api/control-center?project=demo-notes'])
+    expect(card('tk_0000a004')).toBeNull()
+    await waitFor(() => expect(strip().getAllByRole('radio').map((r) => r.textContent)).toEqual(['All projects', 'demo-kitchen', 'demo-notes']))
+    expect(strip().getByRole('radio', { name: 'demo-notes' })).toBeChecked()
+    fireEvent.click(strip().getByRole('radio', { name: 'All projects' }))
+    await waitFor(() => expect(card('tk_0000a004')).toBeTruthy())
+    expect(read.at(-1)).toBe('/api/control-center')
+    expect(address()).toBe('?x=1')
+    act(() => back())
+    await waitFor(() => expect(card('tk_0000a004')).toBeNull())
+    expect(address()).toBe('?project=demo-notes&x=1')
+  })
+
+  it('the project already chosen is no step for Back, and ticked cards go with the list they were ticked in', async () => {
+    projects = ['demo-kitchen', 'demo-notes']
+    open('/handover')
+    await ready()
+    fireEvent.click(screen.getByRole('radio', { name: /^Coordinator/ }))
+    fireEvent.click(within(card('tk_0000a004')).getByRole('checkbox', { name: 'to a summary' }))
+    expect(screen.getByRole('button', { name: /^Pack into a summary/ })).toBeTruthy()
+    fireEvent.click(await strip().findByRole('radio', { name: 'demo-kitchen' }))
+    expect(screen.queryByRole('button', { name: /^Pack into a summary/ })).toBeNull()
+    fireEvent.click(strip().getByRole('radio', { name: 'demo-kitchen' }))
+    act(() => back())
+    expect(address()).toBe('')
+  })
+
+  it('keeps a project the list does not name, and a way back to all', async () => {
+    open('/handover?project=demo-notes')
+    await ready()
+    expect(strip().getAllByRole('radio').map((r) => r.textContent)).toEqual(['All projects', 'demo-notes'])
+  })
+
+  it('in the terminal window leaves the address alone', async () => {
+    projects = ['demo-kitchen', 'demo-notes']
+    open('/term?project=other', false)
+    await ready()
+    expect(read).toEqual(['/api/control-center'])
+    await waitFor(() => expect(strip().getByRole('radio', { name: 'demo-notes' })).toBeTruthy())
+    fireEvent.click(strip().getByRole('radio', { name: 'demo-notes' }))
+    await waitFor(() => expect(read.at(-1)).toBe('/api/control-center?project=demo-notes'))
+    expect(address()).toBe('?project=other')
+  })
+})
+
+it('names the parent and the agents of a task on Review, from the task\'s thread', async () => {
+  const fetched = globalThis.fetch
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => (String(input).endsWith('/api/tasks/tk_0000a005/thread')
+    ? Response.json({
+      ...thread('tk_0000a005'), part_of: 'tk_0000a004', subtasks_summary: { total: 2, done: 1, active: 1 },
+      participants: [{ agent_id: 'cc-a1b2c3d4', slot: 'editor', role: 'working', substage: 'working', branch: 'feat/notes', critic_round: 1, active: true }],
+    })
+    : fetched(input, init))))
+  render(<Handover webPage />)
+  await ready()
+  fireEvent.click(within(card('tk_0000a005')).getByRole('button', { name: 'tk_0000a005' }))
+  const team = await waitFor(() => { const found = document.querySelector<HTMLElement>('[data-task-team]'); expect(found).toBeTruthy(); return found! })
+  expect(team).toHaveTextContent('1/2')
+  expect(team.querySelector('[data-participant="cc-a1b2c3d4"]')).toHaveTextContent('⎇ feat/notes')
+  fireEvent.click(within(team).getByRole('button', { name: 'tk_0000a004' }))
+  await waitFor(() => expect(document.querySelector('[data-window="tk_0000a004"]')).toBeTruthy())
 })

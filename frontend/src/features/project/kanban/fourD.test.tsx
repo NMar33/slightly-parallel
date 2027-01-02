@@ -17,6 +17,7 @@ import {
   effectiveAttentionOf,
   effectiveOriginOf,
   normalizeReviewStage,
+  ownerNow,
   parseDropTarget,
   partitionCollapsedReview,
   partitionFromAgents,
@@ -27,6 +28,8 @@ import {
   secondLayerMark,
   shortOwner,
   sortByAttention,
+  teamCaption,
+  type TaskParticipantView,
   type TaskAgentStateView,
   type TaskRow,
 } from './model'
@@ -120,6 +123,12 @@ describe('4D domain derivations & second-layer indicator (Choice 2 · 1)', () =>
 
     const thinkTask: TaskRow = { id: 'h2', status: 'todo', origin: 'human', think_at: '2026-12-10T10:00:00' }
     expect(effectiveAttentionOf(thinkTask)).toBe('critical')
+
+    // Many files touched is a fact about size; only critic rounds and returns raise the level.
+    const facts = { level: 'complex' as const, returns_n: 0, critic_rounds_n: 0, files_touched_n: 95, git_unavailable: false }
+    expect(effectiveAttentionOf({ ...humanTask, auto_complexity: facts })).toBe('may_need')
+    expect(effectiveAttentionOf({ ...humanTask, auto_complexity: { ...facts, critic_rounds_n: 3 } })).toBe('critical')
+    expect(effectiveAttentionOf({ ...humanTask, auto_complexity: { ...facts, returns_n: 2 } })).toBe('critical')
 
     const internalAgentTask: TaskRow = {
       id: 'a1',
@@ -691,8 +700,8 @@ describe('TasksKanban 4D component integration', () => {
       ['To accept', '→ Done'],
     ])
 
-    // Collapsed Review on Agent board links directly to Control Center (/handover)
-    expect(screen.getByRole('link', { name: 'Control Center →' })).toHaveAttribute('href', '/handover')
+    // Collapsed Review on Agent board links to the Control Center of the board's project
+    expect(screen.getByRole('link', { name: 'Control Center →' })).toHaveAttribute('href', '/handover?project=harbor')
   })
 
   it('expands Agent board Review into To launch · Doing (blocked) · To accept, critical first, and caps clean deliveries', async () => {
@@ -724,7 +733,7 @@ describe('TasksKanban 4D component integration', () => {
     expect(runs(launch)).toEqual(['critical', 'may_need'])
     expect(runs(accept)).toEqual(['critical', 'internal'])
     // The link to the Control Center stays under the deliveries.
-    expect(within(accept).getByRole('link', { name: 'Control Center →' })).toHaveAttribute('href', '/handover')
+    expect(within(accept).getByRole('link', { name: 'Control Center →' })).toHaveAttribute('href', '/handover?project=harbor')
   })
 
   it('keeps each attention level one run in To accept: open leftovers, clean deliveries and a mixed stack', async () => {
@@ -830,9 +839,136 @@ describe('TasksKanban 4D component integration', () => {
         </MemoryRouter>
       </QueryClientProvider>,
     )
-    const group = screen.getByRole('radiogroup', { name: 'Priority' })
+    const group = screen.getByRole('radiogroup', { name: 'Queue' })
     expect(within(group).getByRole('radio', { name: 'P2' })).toBeChecked()
     expect(within(group).getByRole('radio', { name: 'P1' })).toBeInTheDocument()
     expect(within(group).getByRole('radio', { name: 'P3' })).toBeInTheDocument()
+  })
+})
+
+describe('the team on a task and its subtasks', () => {
+  const agent = (slot: string, more: Partial<TaskParticipantView> = {}): TaskParticipantView => ({
+    agent_id: `cc-${slot.padEnd(8, '0').slice(0, 8)}`, slot, role: 'working', substage: 'working', active: true, ...more,
+  })
+
+  it('names up to two agents, counts more, shows the highest critic round and leaves out who left', () => {
+    expect(teamCaption({})).toBe('')
+    expect(teamCaption({ participants: null })).toBe('')
+    expect(teamCaption({ participants: [agent('backend'), agent('frontend', { critic_round: 2 })] })).toBe('backend + frontend · R2')
+    expect(teamCaption({ participants: [agent('backend'), agent('frontend'), agent('critic')] })).toBe('backend +2')
+    expect(teamCaption({ participants: [agent('backend', { active: false, critic_round: 3 }), agent('', { agent_id: 'cc-a1b2c3d4' })] })).toBe('cc-a1b2')
+  })
+
+  it('keeps the one-owner caption for one agent and names the team in the dot for several', () => {
+    const task: TaskRow = { id: 'tk_a', status: 'todo', agent_state: makeAgentState() }
+    const before = secondLayerMark(task, 'my')
+    expect(secondLayerMark({ ...task, part_of: '', subtasks_summary: null, participants: [] }, 'my')).toEqual(before)
+    const mark = secondLayerMark({ ...task, participants: [agent('backend', { branch: 'feat/menu', sha: 'abcdef1234567' }), agent('frontend')] }, 'my')
+    expect(mark?.mono).toBe('backend + frontend')
+    expect(mark?.tooltip).toContain('feat/menu @ abcdef123')
+  })
+
+  it('names the agent at work, not the stored owner who left the task', () => {
+    const gone = agent('backend', { agent_id: 'cc-aaaaaaaa', active: false })
+    const state = makeAgentState({ owner_agent: 'cc-aaaaaaaa', role: 'working' })
+    const mark = secondLayerMark({ id: 'tk_b', status: 'todo', agent_state: state, participants: [gone, agent('backend', { agent_id: 'cc-bbbbbbbb', critic_round: 2 })] }, 'my')!
+    expect(mark.mono).toBe('backend · working · R2')
+    expect(mark.tooltip).toContain('backend (cc-bbbb)')
+    expect(mark.tooltip).not.toContain('cc-aaaa')
+    const nobody = secondLayerMark({ id: 'tk_b', status: 'todo', agent_state: state, participants: [gone] }, 'my')!
+    expect(`${nobody.mono}\n${nobody.tooltip}`).not.toContain('cc-aaaa')
+    // The same agent back in another place is at work; an owner the list does not name stays.
+    expect(ownerNow({ participants: [gone, agent('critic', { agent_id: 'cc-aaaaaaaa' })] }, 'cc-aaaaaaaa')).toBe('cc-aaaaaaaa')
+    expect(ownerNow({ participants: [agent('critic')] }, 'cc-aaaaaaaa')).toBe('cc-aaaaaaaa')
+    expect(ownerNow({}, 'cc-aaaaaaaa')).toBe('cc-aaaaaaaa')
+  })
+
+  const parent: TaskRow = {
+    id: 'tk_0000c001', project: 'harbor', title: 'Parent work', status: 'todo', origin: 'human', agent_state: makeAgentState(),
+    subtasks_summary: { total: 3, done: 2, active: 1 }, participants: [agent('backend'), agent('frontend', { critic_round: 2 })],
+  }
+  const child: TaskRow = {
+    id: 'tk_0000c002', project: 'harbor', title: 'Child work', status: 'agent', effective_origin: 'agent', effective_human_attention: 'internal',
+    agent_state: makeAgentState(), part_of: 'tk_0000c001',
+  }
+  const plain: TaskRow = { id: 'tk_0000c003', project: 'harbor', title: 'Plain work', status: 'todo', origin: 'human' }
+  const cardOf = (id: string) => document.querySelector<HTMLElement>(`[data-task-id="${id}"]`)!
+
+  it('My board shows the progress on the parent and keeps an internal subtask off', async () => {
+    renderBoard([parent, child, plain])
+    await screen.findByText('Parent work')
+    expect(cardOf(parent.id).querySelector('[data-subtasks]')).toHaveTextContent('2/3')
+    expect(cardOf(child.id)).toBeNull()
+    for (const mark of ['[data-subtasks]', '[data-team]', '[data-part-of]']) expect(cardOf(plain.id).querySelector(mark)).toBeNull()
+    expect(screen.getByRole('link', { name: 'Control Center' })).toHaveAttribute('href', '/handover?project=harbor')
+  })
+
+  it('Agent board names the team, and the chip of the parent opens the parent', async () => {
+    localStorage.setItem('sp-kanban-layer:harbor', 'agent')
+    renderBoard([parent, child, plain])
+    await screen.findByText('Child work')
+    expect(cardOf(parent.id).querySelector('[data-team]')).toHaveTextContent('backend + frontend · R2')
+    fireEvent.click(within(cardOf(child.id)).getByRole('button', { name: '↳ tk_0000c001' }))
+    await waitFor(() => expect(document.querySelector('[data-window="tk_0000c001"]')).toBeTruthy())
+  })
+
+  it('an archived internal subtask stays off My board too', async () => {
+    localStorage.setItem('sp-kanban-strips:harbor', JSON.stringify({}))
+    renderBoard([plain, { ...child, archived_at: '2026-12-20T10:00:00' }, { ...plain, id: 'tk_0000c004', title: 'Old plain', archived_at: '2026-12-20T10:00:00' }])
+    await screen.findByText('Plain work')
+    fireEvent.click(screen.getByRole('button', { name: /Archived/ }))
+    expect(await screen.findByText('Old plain')).toBeInTheDocument()
+    expect(screen.queryByText('Child work')).toBeNull()
+  })
+
+  it('a board of several projects links to the Control Center of all of them', async () => {
+    stubBoardFetch([plain])
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter>
+        <TasksKanban projectCode="harbor" board={{ id: 'kb_1', name: 'Both', projects: ['harbor', 'quay'] } as never} />
+      </MemoryRouter></QueryClientProvider>,
+    )
+    expect(await screen.findByRole('link', { name: 'Control Center' })).toHaveAttribute('href', '/handover')
+  })
+
+  it('opens the parent over an edit that is not saved, and Back finds the edit', async () => {
+    localStorage.setItem('sp-kanban-layer:harbor', 'agent')
+    renderBoard([parent, child])
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit task: Child work' }))
+    fireEvent.change(await screen.findByDisplayValue('Child work'), { target: { value: 'Child work, edited' } })
+    fireEvent.click(within(document.querySelector<HTMLElement>('[data-window] [data-task-team]')!).getByRole('button', { name: parent.id }))
+    await waitFor(() => expect(document.querySelector(`[data-window="${parent.id}"]`)).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: `Back to ${child.id}` }))
+    expect(document.querySelector(`[data-window="${child.id}"]`)).toBeTruthy()
+    expect(screen.getByDisplayValue('Child work, edited')).toBeVisible()
+  })
+
+  it('goes A → B → A by links and back to B with the edit of B still there', async () => {
+    const a: TaskRow = { id: 'tk_0000d001', project: 'harbor', title: 'Task A', status: 'todo', origin: 'human' }
+    const b: TaskRow = { id: 'tk_0000d002', project: 'harbor', title: 'Task B', status: 'todo', origin: 'human' }
+    stubBoardFetch([a, b])
+    const rest = globalThis.fetch
+    const links = [{ id: 'tl_1', kind: 'relates', from_id: a.id, to_id: b.id, from: a, to: b }]
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (/^\/api\/tasks\/tk_0000d00[12]\/links$/.test(url)) return Response.json({ links })
+      const row = [a, b].find((x) => url === `/api/tasks/${x.id}`)
+      return row ? Response.json({ metadata: row, turns: [], description: '' }) : rest(url, init)
+    }))
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter>
+        <TasksKanban projectCode="harbor" />
+      </MemoryRouter></QueryClientProvider>,
+    )
+    const shown = (id: string) => waitFor(() => { const el = document.querySelector<HTMLElement>(`[data-window="${id}"]`); expect(el).toBeTruthy(); return el! })
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit task: Task A' }))
+    fireEvent.click(await within(await shown(a.id)).findByRole('button', { name: 'Task B' }))
+    const second = await shown(b.id)
+    fireEvent.change(await within(second).findByDisplayValue('Task B'), { target: { value: 'Task B, edited' } })
+    fireEvent.click(await within(second).findByRole('button', { name: 'Task A' }))
+    await shown(a.id)
+    fireEvent.click(within(await shown(a.id)).getByRole('button', { name: 'Task B' }))
+    expect(within(await shown(b.id)).getByDisplayValue('Task B, edited')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: `Back to ${a.id}` }))
+    await shown(a.id)
   })
 })

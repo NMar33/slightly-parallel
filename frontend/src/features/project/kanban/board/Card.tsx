@@ -18,9 +18,9 @@ import { mentionWho } from '../../mentions'
 import { type Turn } from '../../../tasks/turns'
 import { ReleaseButton } from '../ReleasePrompt'
 import { CopyButton, ThinkBadge } from '../parts'
-import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, hasPendingHandover, isQuickWin, isToday, displayStatus, normalizeStatus, queuePriorityOf, taskText } from '../model'
+import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, hasPendingHandover, activeParticipants, isQuickWin, isToday, displayStatus, normalizeStatus, participantLine, queuePriorityOf, taskText, teamCaption } from '../model'
 import type { Axis, BoardLayer, Folded, Glow, LinkInfo, MentionSummary, TaskRow } from '../model'
-import { SecondLayerBadge } from './Subcolumns'
+import { SecondLayerBadge, SubtasksBadge } from './Subcolumns'
 import { clearTaskWindowTab } from './initialTab'
 import type { GridProps } from './types'
 import { useEvidenceAsk } from './evidenceAsk'
@@ -166,6 +166,8 @@ export const TaskCard = memo(function TaskCard({
   const age = ['done', 'done-archived', 'parked', 'review-later'].includes(normalizeStatus(task.status)) || task.archived_at
     ? null
     : ageBucket(agedSince, Date.now())
+  const partOf = layer === 'agent' ? (task.part_of ?? '').trim() : ''
+  const team = layer === 'agent' ? teamCaption(task) : ''
   const activate = (e?: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; preventDefault?: () => void }) => {
     if (dragOccurredRef.current) return
     // Shift: gather this card into the selection instead of opening it.
@@ -232,6 +234,7 @@ export const TaskCard = memo(function TaskCard({
         <div className={`flex-1 min-w-0 text-primary leading-snug ${compact ? 'text-11' : 'text-12 font-medium'}`}>
           {task.title}
         </div>
+        <SubtasksBadge task={task} />
         <SecondLayerBadge task={task} layer={layer} onOpen={onEdit} />
         {copyMode && <CopyButton text={taskText(task, evidenceAsk)} label={t('task')} />}
         {copyMode && !!task.agent_done_by && <ReleaseButton task={task} size={16} onOpen={onRelease ? () => onRelease(task) : undefined} />}
@@ -251,7 +254,18 @@ export const TaskCard = memo(function TaskCard({
         )}
       </div>
       {task.lane_choice && <LaneChoice task={task} />}
-      {link && link.parent && (
+      {partOf && (
+        <button
+          type="button"
+          data-part-of={partOf}
+          onClick={(e) => { e.stopPropagation(); onOpenTask?.(partOf) }}
+          className="self-start text-10 font-mono text-tertiary hover:text-brand"
+          title={t('Open the parent task')}
+        >
+          ↳ {partOf}
+        </button>
+      )}
+      {link && link.parent && link.parent.id !== partOf && (
         <button
           type="button"
           onClick={(e) => { e.stopPropagation(); onOpenTask?.(link.parent!.id) }}
@@ -262,6 +276,11 @@ export const TaskCard = memo(function TaskCard({
         </button>
       )}
       {showDesc && <CardDesc last={task.turn_last ?? null} turnsN={task.turns_n ?? 0} compact={compact} />}
+      {team && (
+        <span data-team className="truncate text-10 font-mono text-secondary" title={activeParticipants(task).map(participantLine).join('\n')}>
+          {team}
+        </span>
+      )}
       {!compact && layer === 'agent' && task.agent_state && (task.agent_state.branch || task.agent_state.next_step) && (
         <div className="flex flex-col gap-1 text-10 font-mono text-tertiary min-w-0">
           {task.agent_state.branch && (

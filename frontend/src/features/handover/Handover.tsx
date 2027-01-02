@@ -8,13 +8,16 @@
  */
 
 import { useEffect, useMemo, useState, type CSSProperties } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useSearchParams } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, Maximize2, Minimize2, Undo2 } from 'lucide-react'
 
 import { Button } from '../../components/primitives/Button'
+import { ProjectPills } from '../../components/ProjectPills'
 import { Segmented } from '../../components/Segmented'
 import { FIELD } from '../../components/ui'
 import { t } from '../../i18n/scope/handover'
+import { api, qk } from '../../lib/api'
 import { fail } from '../../lib/getJson'
 import { ProjectMark } from '../notes/render/parts'
 import { SurfaceTaskOpener } from '../notes/render/taskOpener'
@@ -53,9 +56,39 @@ function CellBody({ snapshot, view, cell, full, gone }: { snapshot: ControlCente
   )
 }
 
+/**
+ * The project the screen is narrowed to, '' for all. On the web page it is the address's `?project=`, so a
+ * link, a reload and Back keep it; in the terminal window the address belongs to the window, so it is held here.
+ */
+function useProjectFilter(webPage: boolean): [string, (project: string) => void] {
+  const [params, setParams] = useSearchParams()
+  const [held, setHeld] = useState('')
+  const named = (params.get('project') ?? '').trim()
+  const choose = (project: string) => {
+    // The project already chosen is not a step of its own for Back.
+    if (project === named) return
+    setParams((old) => {
+      const next = new URLSearchParams(old)
+      if (project) next.set('project', project)
+      else next.delete('project')
+      return next
+    })
+  }
+  return webPage ? [named, choose] : [held, setHeld]
+}
+
+/** All projects, then each one. The chosen project stays in the strip even when the list does not name it. */
+function ProjectStrip({ project, onProject }: { project: string; onProject: (project: string) => void }) {
+  const listed = useQuery({ queryKey: qk.snapshot(), queryFn: ({ signal }) => api.snapshot(signal) })
+  const codes = (listed.data?.projects ?? []).map((p) => p.code)
+  if (project && !codes.includes(project)) codes.unshift(project)
+  return <ProjectPills label={false} dots projects={codes} value={project} onPick={onProject} all={{ text: t('All projects') }} />
+}
+
 export default function Handover({ active = true, webPage = false }: { active?: boolean; webPage?: boolean }) {
   const qc = useQueryClient()
-  const got = useControlCenter()
+  const [project, setProject] = useProjectFilter(webPage)
+  const got = useControlCenter(project)
   const snapshot = got.data
   const state = useDeskState()
   const [view, setView] = useState<View>('my')
@@ -67,6 +100,9 @@ export default function Handover({ active = true, webPage = false }: { active?: 
   const [summaryTitle, setSummaryTitle] = useState('')
   const [readSize, setReadSize] = useState<(typeof READ_SIZES)[number]>('14')
   const { gone, undo, undoDepth, decideMany, remember, busy } = state
+  // Cards ticked for a summary belong to the list they were ticked in.
+  const [tickedIn, setTickedIn] = useState(project)
+  if (tickedIn !== project) { setTickedIn(project); setTicked(new Set()) }
 
   const groupsOf = (v: View, cell: Cell) => cellItems(snapshot, v, cell.stage, cell.attention, gone)
   const count = (v: View, cell: Cell) => groupsOf(v, cell).reduce((n, g) => n + g.items.length, 0)
@@ -235,6 +271,7 @@ export default function Handover({ active = true, webPage = false }: { active?: 
                 {UNDO_WORD}{undoDepth > 0 && <span className="text-tertiary tabular">{undoDepth}</span>}
               </Button>
             </span>
+            <ProjectStrip project={project} onProject={setProject} />
           </header>
           {got.isError && <p role="alert" className="m-0 text-13 text-status-red">{t('Could not load handovers.')}</p>}
           {snapshot && total('my') === 0 && total('coordinator') === 0 && <p className="m-0 text-13 text-tertiary" data-empty>{t('No handovers are waiting.')}</p>}

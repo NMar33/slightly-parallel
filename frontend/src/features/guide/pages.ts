@@ -149,7 +149,7 @@ export const GUIDE_PAGES: GuidePage[] = [
     route: '/handover',
     title: t('Control Center'),
     text:
-      t('Every task waiting for your decision across all projects, in the same view Aqua opens under Handovers. Tasks are grouped into To launch and To accept, with Critical items at the top, pre-checked May need attention batches below, and a folded Internal strip at the bottom. Click a row to open its original text, screenshots, report, questions and leftover checkboxes in place, with touched files tucked under a fold.'),
+      t('Every task waiting for your decision, in the same view Aqua opens under Handovers. Three columns say when a task needs you: To launch, Doing (an agent is blocked) and To accept. Three rows say how much attention it asks: Critical, May need attention and a folded Internal. The strip of projects narrows the screen to one; the address keeps the choice, and the board of a project opens it already narrowed. My desk holds the summaries and what waits for you directly, Coordinator every open request. Click a task for its window: Review, Task Thread and Task card.'),
   },
   {
     route: '/sprints',

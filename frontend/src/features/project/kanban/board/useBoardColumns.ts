@@ -103,7 +103,9 @@ export function useBoardColumns({
   const showArchived = !!openStrips[ARCHIVE_STRIP]
   const toggleArchived = () => toggleStrip(ARCHIVE_STRIP)
   const showArchiveCol = !hiddenCols[ARCHIVE_STRIP]
-  const archivedTasks = useMemo(() => tasks.filter((t) => t.archived_at), [tasks])
+  const archivedTasks = useMemo(() => tasks.filter((t) => t.archived_at
+    // An agent's internal subtask has no card of its own on My board, archived or not.
+    && !(layer === 'my' && t.part_of && effectiveOriginOf(t) === 'agent' && effectiveAttentionOf(t) === 'internal')), [tasks, layer])
   const archivedN = archivedTasks.length
 
   const internalCount = useMemo(

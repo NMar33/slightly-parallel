@@ -182,6 +182,7 @@ export function ColumnsGrid(props: ColumnsGridProps) {
                 totalReadyCount={reviewPart.totalReadyCount}
                 reviewExpanded={reviewExpanded}
                 onToggleReviewExpanded={() => setReviewExpanded(!reviewExpanded)}
+                handoverTo={props.handoverTo}
               />
             )}
             {col.key === 'done' && (limitedDone || doneExpanded) && (

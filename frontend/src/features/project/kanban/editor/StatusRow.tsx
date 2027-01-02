@@ -1,12 +1,10 @@
 /*
- * The task window's status row: the column chips, the auto / evidence
- * ticks of the agent-done loop, and the "an agent reported this done"
- * line under them. Moved out of TaskEditor.tsx; the window owns the state.
+ * The task window's status row: the column chips and the auto / evidence
+ * ticks of the agent-done loop. Moved out of TaskEditor.tsx; the window
+ * owns the state.
  */
 
 import { PillGroup } from '../../../../components/PillGroup'
-import { formatStamp } from '../../../../utils/dateUtils'
-import type { TaskRow } from '../model'
 import { t } from '../../../../i18n/scope/project'
 
 const STATUS_OPTS = [
@@ -23,21 +21,29 @@ const STATUS_OPTS = [
   { k: 'done-archived', label: t('Done archived') },
 ]
 
+/** Kept by old tasks only: To do and its queue (P1 · P2 · P3) took their place. */
+const RETIRED = new Set(['backlog', 'next'])
+
 /** A status as the window's row names it. */
 export const statusLabel = (status: string): string => STATUS_OPTS.find((o) => o.k === status)?.label ?? status
 
-export function StatusRow({ status, setStatus, autoManage, setAutoManage, evidenceRequired, setEvidenceRequired }: {
+export function StatusRow({ status, stored, setStatus, autoManage, setAutoManage, evidenceRequired, setEvidenceRequired }: {
   status: string
+  /** The status the task was opened with. */
+  stored?: string
   setStatus: (s: string) => void
   autoManage: boolean
   setAutoManage: (v: boolean) => void
   evidenceRequired: boolean
   setEvidenceRequired: (v: boolean) => void
 }) {
+  // A task that still holds a retired status shows it: a save of something else does not move it unseen, and a
+  // misclick can be taken back.
+  const options = STATUS_OPTS.filter(({ k }) => !RETIRED.has(k) || k === status || k === stored)
   return (
     <div className="flex flex-wrap gap-4">
       <PillGroup label={t('Status')} value={status} onChange={setStatus}
-        options={STATUS_OPTS.map(({ k, label }) => [k, label])} clearable={false} wrap />
+        options={options.map(({ k, label }) => [k, label])} clearable={false} wrap />
       <span className="mx-4 w-px self-stretch bg-border-subtle" aria-hidden />
       <label className="inline-flex items-center gap-4 px-6 text-11 font-mono text-secondary cursor-pointer" title={t('When an agent reports done: move to Review. When off: show a badge.')}>
         <input type="checkbox" checked={autoManage} onChange={(e) => setAutoManage(e.target.checked)} className="accent-[var(--brand)]" />
@@ -47,18 +53,6 @@ export function StatusRow({ status, setStatus, autoManage, setAutoManage, eviden
         <input type="checkbox" checked={evidenceRequired} onChange={(e) => setEvidenceRequired(e.target.checked)} className="accent-[var(--brand)]" />
         {t('evidence')}
       </label>
-    </div>
-  )
-}
-
-/** An agent said it is done: who, when, what it said — until the next move. */
-export function AgentDoneLine({ task }: { task: TaskRow }) {
-  return (
-    <div className="text-11 font-mono flex items-baseline gap-6 flex-wrap" style={{ color: 'var(--status-amber)' }}>
-      <span>⚑ {task.agent_done_by} {t('reported this done')}</span>
-      <span className="text-tertiary">{formatStamp(task.agent_done_at)}</span>
-      {task.agent_done_note && <span className="text-secondary">— “{task.agent_done_note}”</span>}
-      <span className="text-tertiary">{t('· your next status change clears this')}</span>
     </div>
   )
 }

@@ -1,12 +1,12 @@
 /*
- * The task window's field rows: priority, assignee, due, milestone and
- * tags; the project ticks of a combined board; and the value axes
- * (impact, effort, tokens, novelty). Moved out of TaskEditor.tsx; the
- * window owns every value, these rows draw and change them.
+ * The task window's field rows: queue, assignee, due, core, milestone and
+ * tags. Moved out of TaskEditor.tsx; the window owns every value, these
+ * rows draw and change them.
  */
 
-import { PillGroup, ValueInfo } from '../parts'
-import type { ModalPrefs } from '../model'
+import { useId } from 'react'
+
+import { PillGroup } from '../parts'
 import { FIELD, LABEL } from '../../../../components/ui'
 import type { MilestoneOption } from './types'
 import { MilestoneField } from './MilestoneField'
@@ -14,7 +14,7 @@ import type { CoreOption } from './cores'
 import { TypeDot } from '../../../architecture/cores/parts'
 import { t } from '../../../../i18n/scope/project'
 
-/** Metadata row: priority + assignee + due + core + milestone + tags. */
+/** Metadata row: queue + assignee + due + core + milestone + tags. */
 export function MetaFields({
   priority, setPriority, assignee, setAssignee, dueDate, setDueDate, coreOptions, cores, setCores, milestones, milestoneId, setMilestoneId, tags, setTags,
 }: {
@@ -33,9 +33,11 @@ export function MetaFields({
   tags: string
   setTags: (v: string) => void
 }) {
+  // Two task cards can stand in one window, one over the other: fixed ids would tie a label to the hidden one.
+  const id = useId()
   return (
     <div className="grid grid-cols-2 md:grid-cols-4 gap-8">
-      <PillGroup label={t('Priority')} value={priority} onChange={setPriority} clearable={false}
+      <PillGroup label={t('Queue')} value={priority} onChange={setPriority} clearable={false}
         options={[
           ...(priority === ''
             ? [['', t('none')] as const]
@@ -48,9 +50,9 @@ export function MetaFields({
           ['p1', 'P1'], ['p2', 'P2'], ['p3', 'P3'],
         ]} />
       <div className="flex flex-col gap-3">
-        <label htmlFor="task-assignee" className={LABEL}>{t('Assignee')}</label>
+        <label htmlFor={`${id}-assignee`} className={LABEL}>{t('Assignee')}</label>
         <input
-          id="task-assignee"
+          id={`${id}-assignee`}
           value={assignee}
           onChange={(e) => setAssignee(e.target.value)}
           placeholder={t('operator / agent-id / …')}
@@ -58,9 +60,9 @@ export function MetaFields({
         />
       </div>
       <div className="flex flex-col gap-3">
-        <label htmlFor="task-due" className={LABEL}>{t('Due')}</label>
+        <label htmlFor={`${id}-due`} className={LABEL}>{t('Due')}</label>
         <input
-          id="task-due"
+          id={`${id}-due`}
           value={dueDate}
           onChange={(e) => setDueDate(e.target.value)}
           placeholder={t('YYMM-DD')}
@@ -71,9 +73,9 @@ export function MetaFields({
       {coreOptions.length > 0 && <CoreField options={coreOptions} cores={cores} setCores={setCores} />}
       {milestones.length > 0 && <MilestoneField milestones={milestones} value={milestoneId} onChange={setMilestoneId} />}
       <div className="flex flex-col gap-3">
-        <label htmlFor="task-tags" className={LABEL}>{t('Tags')}</label>
+        <label htmlFor={`${id}-tags`} className={LABEL}>{t('Tags')}</label>
         <input
-          id="task-tags"
+          id={`${id}-tags`}
           value={tags}
           onChange={(e) => setTags(e.target.value)}
           placeholder={t('comma,separated')}
@@ -87,11 +89,12 @@ export function MetaFields({
 /** The cores the task belongs to: chips with a remove button, and a list
  *  to add one more. Most tasks have one; an agent may attach a second. */
 function CoreField({ options, cores, setCores }: { options: CoreOption[]; cores: string[]; setCores: (v: string[]) => void }) {
+  const id = useId()
   const byId = new Map(options.map((o) => [o.id, o]))
   const rest = options.filter((o) => !cores.includes(o.id))
   return (
     <div className="flex flex-col gap-3 min-w-0">
-      <label htmlFor="task-core" className={LABEL} title={t('The core of the program this task is about')}>{t('Core')}</label>
+      <label htmlFor={id} className={LABEL} title={t('The core of the program this task is about')}>{t('Core')}</label>
       <div className="flex items-center gap-4 flex-wrap min-w-0">
         {cores.map((id) => {
           const c = byId.get(id)
@@ -105,48 +108,13 @@ function CoreField({ options, cores, setCores }: { options: CoreOption[]; cores:
           )
         })}
         {rest.length > 0 && (
-          <select id="task-core" value="" onChange={(e) => e.target.value && setCores([...cores, e.target.value])}
+          <select id={id} value="" onChange={(e) => e.target.value && setCores([...cores, e.target.value])}
             className={`${FIELD} ${cores.length ? 'w-[44px] px-4' : 'flex-1 min-w-0'}`} aria-label={t('Add a core')} title={t('Add a core')}>
             <option value="">{cores.length ? '+' : t('none')}</option>
             {rest.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
           </select>
         )}
       </div>
-    </div>
-  )
-}
-
-/** Value rows: the axes the operator chose to see (gear → Axes). */
-export function ValueAxes({ axes, impact, setImpact, effort, setEffort, tokens, setTokens, novelty, setNovelty }: {
-  axes: ModalPrefs['axes']
-  impact: string
-  setImpact: (v: string) => void
-  effort: string
-  setEffort: (v: string) => void
-  tokens: string
-  setTokens: (v: string) => void
-  novelty: string
-  setNovelty: (v: string) => void
-}) {
-  return (
-    <div className="flex items-center gap-16 flex-wrap">
-      {axes.impact && (
-        <PillGroup label={t('Impact')} value={impact} onChange={setImpact}
-          options={[['low', 'low'], ['med', 'med'], ['high', 'high']]} />
-      )}
-      {axes.effort && (
-        <PillGroup label={t('Effort')} value={effort} onChange={setEffort}
-          options={[['S', 'S'], ['M', 'M'], ['L', 'L']]} />
-      )}
-      {axes.tokens && (
-        <PillGroup label={t('Tokens')} value={tokens} onChange={setTokens}
-          options={[['low', 'low'], ['med', 'med'], ['high', 'high']]} />
-      )}
-      {axes.novelty && (
-        <PillGroup label={t('Novelty')} value={novelty} onChange={setNovelty}
-          options={[['routine', 'routine'], ['fresh', 'fresh'], ['killer', 'killer']]} />
-      )}
-      <ValueInfo />
     </div>
   )
 }

@@ -15,6 +15,7 @@ import {
   partitionFromAgents,
   secondLayerMark,
   sortKeyForColumn,
+  subtasksOf,
   type BoardLayer,
   type FractalColumn,
   type TodoAxis,
@@ -85,6 +86,18 @@ export function SecondLayerBadge({
     >
       {dot}
     </button>
+  )
+}
+
+/** How far the task's subtasks are: "2/3" beside the other layer's dot. */
+export function SubtasksBadge({ task }: { task: TaskRow }) {
+  const subtasks = subtasksOf(task)
+  if (!subtasks) return null
+  return (
+    <span data-subtasks className="shrink-0 pt-2 text-10 font-mono text-secondary tabular leading-none"
+      title={t('Subtasks: {done} of {total} done, {active} in work', { ...subtasks })}>
+      {subtasks.done}/{subtasks.total}
+    </span>
   )
 }
 
@@ -273,12 +286,14 @@ export function CollapsedReviewFooter({
   totalReadyCount,
   reviewExpanded,
   onToggleReviewExpanded,
+  handoverTo,
 }: {
   totalItemsCount: number
   hiddenReadyCount: number
   totalReadyCount: number
   reviewExpanded: boolean
   onToggleReviewExpanded: () => void
+  handoverTo: string
 }) {
   if (totalItemsCount === 0 && !reviewExpanded) return null
   return (
@@ -301,7 +316,7 @@ export function CollapsedReviewFooter({
         <span />
       )}
       <Link
-        to="/handover"
+        to={handoverTo}
         className="text-10 text-brand hover:text-brand-hover shrink-0"
       >
         {t('Control Center →')}

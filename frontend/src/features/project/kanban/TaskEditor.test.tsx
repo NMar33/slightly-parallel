@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom/vitest'
 
 import { TaskAddModal } from './TaskEditor'
+import { SendBack } from './SendBack'
 import { askToTrack, useAsk } from '../../../lib/timer'
 import type { TaskRow } from './model'
 
@@ -355,21 +356,128 @@ describe('what a save sends', () => {
   it('a task with no priority shows none and keeps none', async () => {
     const task = { id: 'tk_4', title: 'Plain', status: 'todo', project: 'p', priority: '' } as unknown as TaskRow
     open(task, [])
-    const group = await screen.findByRole('radiogroup', { name: 'Priority' })
+    const group = await screen.findByRole('radiogroup', { name: 'Queue' })
     expect(within(group).getByRole('radio', { name: 'none' })).toBeChecked()
   })
 })
 
-it('hides the handover mark when a completed task has received another report', () => {
-  vi.stubGlobal('fetch', vi.fn(async () => json(200, {})))
-  const task = { id: 'tk_done', title: 'Finished', status: 'done', project: 'p', agent_done_by: 'cc-a' } as TaskRow
-  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
-    <TaskAddModal projectCode="p" initialStatus="done" existingTask={task} onClose={() => {}} onSaved={() => {}} />
-  </MemoryRouter></QueryClientProvider>)
-  expect(screen.queryByText(/reported this done/)).toBeNull()
+describe('the fields of an existing task', () => {
+  function openCard(task: TaskRow, answer: unknown = {}) {
+    const posts: Array<{ url: string; body: Record<string, unknown> }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts.push({ url, body: JSON.parse(String(init.body)) })
+        return json(200, answer)
+      }
+      return json(200, {})
+    }))
+    render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
+      <TaskAddModal projectCode="p" initialStatus="todo" existingTask={task} onClose={() => {}} onSaved={() => {}} />
+    </MemoryRouter></QueryClientProvider>)
+    return posts
+  }
+  const statuses = () => within(screen.getByRole('radiogroup', { name: 'Status' }))
+
+  it('leaves accepting and sending back to Review', () => {
+    openCard({ id: 'tk_report', title: 'Handover', status: 'review', project: 'p', agent_done_by: 'cc-a', agent_done_at: '2026-11-29T11:00:00' } as TaskRow)
+    expect(screen.queryByRole('button', { name: /Send back|Accept/ })).toBeNull()
+    expect(screen.queryByText(/reported this done/)).toBeNull()
+  })
+
+  it('offers no Backlog and Next, and keeps the one an old task holds', async () => {
+    openCard({ id: 'tk_new', title: 'New', status: 'todo', project: 'p' } as TaskRow)
+    expect(statuses().queryByRole('radio', { name: 'Backlog' })).toBeNull()
+    expect(statuses().queryByRole('radio', { name: 'Next' })).toBeNull()
+    cleanup()
+    const posts = openCard({ id: 'tk_old', title: 'Old', status: 'backlog', project: 'p' } as TaskRow)
+    expect(statuses().getByRole('radio', { name: 'Backlog' })).toBeChecked()
+    expect(statuses().queryByRole('radio', { name: 'Next' })).toBeNull()
+    fireEvent.change(screen.getByDisplayValue('Old'), { target: { value: 'Old, renamed' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Save/ }))
+    await waitFor(() => expect(posts).toEqual([{ url: '/api/tasks/tk_old/update', body: { title: 'Old, renamed', actor: 'operator' } }]))
+  })
+
+  it('takes a misclick back to the retired status', () => {
+    openCard({ id: 'tk_old', title: 'Old', status: 'next', project: 'p' } as TaskRow)
+    fireEvent.click(statuses().getByRole('radio', { name: 'Doing' }))
+    fireEvent.click(statuses().getByRole('radio', { name: 'Next' }))
+    expect(statuses().getByRole('radio', { name: 'Next' })).toBeChecked()
+  })
+
+  it('does not undo a move made by an agent while the window is open', async () => {
+    const posts: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') posts.push(JSON.parse(String(init.body)))
+      return json(200, {})
+    }))
+    const client = new QueryClient()
+    const at = (status: string) => <QueryClientProvider client={client}><MemoryRouter>
+      <TaskAddModal projectCode="p" initialStatus="todo" existingTask={{ id: 'tk_live', title: 'Live', status, project: 'p' } as TaskRow} onClose={() => {}} onSaved={() => {}} />
+    </MemoryRouter></QueryClientProvider>
+    const shown = render(at('backlog'))
+    shown.rerender(at('doing'))
+    fireEvent.change(screen.getByDisplayValue('Live'), { target: { value: 'Live, renamed' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Save/ }))
+    await waitFor(() => expect(posts).toEqual([{ title: 'Live, renamed', actor: 'operator' }]))
+  })
+
+  it('follows an attention level that was changed elsewhere', async () => {
+    let level = 'may_need'
+    const row = { id: 'tk_follow', title: 'Follow', status: 'todo', project: 'p', effective_human_attention: 'may_need' }
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') { level = 'critical'; return json(200, { effective_human_attention: level }) }
+      return json(200, url === '/api/tasks/tk_follow' ? { metadata: { ...row, effective_human_attention: level }, turns: [], description: '' } : {})
+    }))
+    const client = new QueryClient()
+    render(<QueryClientProvider client={client}><MemoryRouter>
+      <TaskAddModal projectCode="p" initialStatus="todo" existingTask={row as TaskRow} onClose={() => {}} onSaved={() => {}} />
+    </MemoryRouter></QueryClientProvider>)
+    const group = within(screen.getByRole('radiogroup', { name: 'Human attention' }))
+    fireEvent.click(group.getByRole('radio', { name: 'Critical' }))
+    await waitFor(() => expect(group.getByRole('radio', { name: 'Critical' })).toBeChecked())
+    level = 'internal'
+    await act(() => client.invalidateQueries({ queryKey: ['tasks'] }))
+    await waitFor(() => expect(group.getByRole('radio', { name: 'Internal' })).toBeChecked())
+  })
+
+  it('draws no value axes and sends none of them, so what was set stays', async () => {
+    const posts = openCard({ id: 'tk_axes', title: 'Axes', status: 'todo', project: 'p', impact: 'high', effort: 'S', tokens: 'low', novelty: 'fresh' } as TaskRow)
+    for (const name of ['Impact', 'Effort', 'Tokens', 'Novelty']) expect(screen.queryByRole('radiogroup', { name })).toBeNull()
+    fireEvent.click(within(screen.getByRole('radiogroup', { name: 'Queue' })).getByRole('radio', { name: 'P1' }))
+    fireEvent.click(screen.getByRole('button', { name: /^Save/ }))
+    await waitFor(() => expect(posts).toEqual([{ url: '/api/tasks/tk_axes/update', body: { priority: 'p1', actor: 'operator' } }]))
+  })
+
+  it('sets the attention at once and shows the level the server answers with', async () => {
+    const posts = openCard({ id: 'tk_att', title: 'Attention', status: 'todo', project: 'p', effective_human_attention: 'may_need' } as TaskRow, { effective_human_attention: 'critical' })
+    const group = within(screen.getByRole('radiogroup', { name: 'Human attention' }))
+    expect(group.getByRole('radio', { name: 'May need' })).toBeChecked()
+    fireEvent.click(group.getByRole('radio', { name: 'Internal' }))
+    await waitFor(() => expect(group.getByRole('radio', { name: 'Critical' })).toBeChecked())
+    expect(posts).toEqual([{ url: '/api/tasks/tk_att/assess', body: { human_attention: 'internal', actor: 'operator', request_id: expect.any(String) } }])
+  })
+
+  it('names the parent, the progress of subtasks and the agents at work, and nothing without them', () => {
+    openCard({ id: 'tk_alone', title: 'Alone', status: 'todo', project: 'p', part_of: '', subtasks_summary: null, participants: [] } as TaskRow)
+    expect(document.querySelector('[data-task-team]')).toBeNull()
+    cleanup()
+    openCard({
+      id: 'tk_team', title: 'Team', status: 'doing', project: 'p', part_of: 'tk_0000c001', subtasks_summary: { total: 3, done: 2, active: 1 },
+      participants: [
+        { agent_id: 'cc-a1b2c3d4', slot: 'backend', role: 'working', model: 'opus', effort: 'high', substage: 'verifying', branch: 'feat/menu', sha: 'abcdef1234567', critic_round: 2, active: true },
+        { agent_id: 'cc-d4c3b2a1', slot: 'frontend', role: 'working', substage: 'working', active: false },
+      ],
+    } as TaskRow)
+    const team = document.querySelector<HTMLElement>('[data-task-team]')!
+    expect(within(team).getByRole('button', { name: 'tk_0000c001' })).toBeInTheDocument()
+    expect(team).toHaveTextContent('2/3')
+    const rows = within(within(team).getByRole('list', { name: 'Agents on the task' })).getAllByRole('listitem')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toHaveTextContent('backendcc-a1b2working · verifyingopus high⎇ feat/menuabcdef123R2')
+  })
 })
 
-it('returns a pending handover only after confirming a blank reason in the task window', async () => {
+it('returns a pending handover only after confirming a blank reason', async () => {
   const task = { id: 'tk_return', title: 'Handover', status: 'doing', project: 'p',
     agent_done_by: 'cc-a', agent_done_at: '2026-11-29T11:00:00', agent_done_note: 'Ready' } as TaskRow
   const posts: Array<{ url: string; body: Record<string, unknown> }> = []
@@ -380,9 +488,8 @@ it('returns a pending handover only after confirming a blank reason in the task 
     }
     return json(200, {})
   }))
-  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
-    <TaskAddModal projectCode="p" initialStatus="doing" existingTask={task} onClose={() => {}} onSaved={() => {}} />
-  </MemoryRouter></QueryClientProvider>)
+  const returned = vi.fn()
+  render(<SendBack task={task} onReturned={returned} />)
   fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
   const dialog = within(screen.getByRole('dialog', { name: 'Send back' }))
   fireEvent.click(dialog.getByRole('button', { name: 'Send back' }))
@@ -394,7 +501,7 @@ it('returns a pending handover only after confirming a blank reason in the task 
     body: { actor: 'operator', report: { by: 'cc-a', at: task.agent_done_at, note: 'Ready', note_id: '', version: '' },
       reason: '', comment: '', confirm_empty: true },
   }])
-  expect(screen.queryByText(/reported this done/)).toBeNull()
+  expect(returned).toHaveBeenCalledOnce()
 })
 
 it('offers to resend a saved return from the task window after reopening', async () => {

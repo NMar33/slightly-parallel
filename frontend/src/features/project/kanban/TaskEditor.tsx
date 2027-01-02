@@ -6,7 +6,7 @@ import { useWork } from '../../../lib/timer'
 import { TaskTimerReminder } from '../../time/SmartTimer'
 import { toast } from '../../../components/primitives'
 import { Confirm } from '../../../components/Confirm'
-import { SendBack, UnsentReturnMessages, reviewKey } from './SendBack'
+import { UnsentReturnMessages, reviewKey } from './SendBack'
 import { Modal } from '../../../components/Modal'
 import { DoneInChat } from './DoneInChat'
 import { EvidencePanel } from './EvidencePanel'
@@ -22,16 +22,18 @@ import {
   readModalPrefs,
   readPinnedSprint,
   storeModalPrefs,
-  taskLaneName, hasPendingHandover, normalizeStatus,
+  taskLaneName,
 } from './model'
 import { stepClash } from './parts'
 import type { ModalPrefs, TaskRow } from './model'
 import { clearDraft, readDraft, writeDraft } from './notes'
 import { EditorHeader, WindowPrefs } from './editor/Header'
-import { AgentDoneLine, StatusRow } from './editor/StatusRow'
+import { StatusRow } from './editor/StatusRow'
 import { TitleField } from './editor/Title'
 import { DescriptionField } from './editor/Description'
-import { MetaFields, ValueAxes } from './editor/Fields'
+import { AttentionField } from './editor/Attention'
+import { MetaFields } from './editor/Fields'
+import { TaskTeam } from './editor/Team'
 import { TaskProjects } from './editor/Projects'
 import { ResurfaceRow } from './editor/Resurface'
 import { ThenSteps } from './editor/ThenSteps'
@@ -105,6 +107,9 @@ export function TaskAddModal({
   const titleRef = useRef<HTMLInputElement>(null)
   const [title, setTitle] = useState(existingTask?.title ?? initialTitle ?? '')
   const [status, setStatus] = useState(existingTask?.status ?? initialStatus)
+  // What the fields were filled from. The row can move on while the window is open (an agent takes the task):
+  // compared with the moved row, a field nobody touched would be sent and would undo the move.
+  const opened = useRef(existingTask).current
   // The agent-done loop: auto lets a report move the card to review;
   // evidence asks the reporting agent for proof (see EvidencePanel).
   const [autoManage, setAutoManage] = useState(() =>
@@ -115,10 +120,6 @@ export function TaskAddModal({
   // An existing task keeps its priority as it is (none and legacy high/med/low
   // included); a new task defaults to P2 unless opened from P1 or P3.
   const [priority, setPriority] = useState(existingTask ? (existingTask.priority ?? '') : (initialPriority ?? 'p2'))
-  const [impact, setImpact] = useState(existingTask?.impact ?? '')
-  const [effort, setEffort] = useState(existingTask?.effort ?? '')
-  const [tokens, setTokens] = useState(existingTask?.tokens ?? '')
-  const [novelty, setNovelty] = useState(existingTask?.novelty ?? '')
   const [projects, setProjects] = useState(() => existingTask
     ? projectCodes([existingTask.project || projectCode, existingTask.projects || ''])
     : boardProjects?.length ? projectCodes(boardProjects) : [projectCode])
@@ -160,6 +161,7 @@ export function TaskAddModal({
     try {
       await postJson(`/api/tasks/${encodeURIComponent(existingTask.id)}/update`, { think: false, actor: OPERATOR_ACTOR })
       void qc.invalidateQueries({ queryKey: BOARD_KEY })
+      void qc.invalidateQueries({ queryKey: ['tasks', 'attention', existingTask.id] })
     } catch {
       setThinkAt(was)
       toast.error(t('The think mark was not removed'))
@@ -313,10 +315,6 @@ export function TaskAddModal({
           title: title.trim(),
           status,
           priority,
-          impact,
-          effort,
-          tokens,
-          novelty,
           assignee: assignee.trim(),
           due_date: dueDate.trim(),
           lane: assignee.trim(),
@@ -344,10 +342,10 @@ export function TaskAddModal({
           }
         }
         const was = (k: string) => {
-          const v = (existingTask as unknown as Record<string, unknown>)[k]
+          const v = (opened as unknown as Record<string, unknown>)[k]
           if (k === 'projects') return savedProjects.current.projects
           if (k in savedFields.current) return savedFields.current[k]
-          if (k === 'lane') return taskLaneName(existingTask)
+          if (k === 'lane') return opened ? taskLaneName(opened) : ''
           if (k === 'resurface_to') return String(v || 'todo')
           return v === null || v === undefined ? '' : String(v)
         }
@@ -399,10 +397,6 @@ export function TaskAddModal({
           evidence_required: evidenceRequired ? 'yes' : '',
           evidence_prompt: evidencePromptId,
           priority,
-          impact,
-          effort,
-          tokens,
-          novelty,
           sprint_id: sprintId,
           resurface_on: resurfaceOn,
           resurface_to: resurfaceTo,
@@ -437,7 +431,7 @@ export function TaskAddModal({
             const sr = await postJson<{ metadata?: { id?: string } }>('/api/tasks', {
               project: homeProject, projects: projects.join(','), agent_id: OPERATOR_ACTOR,
               created_date: dateStr, created_time: timeStr, title: step, status,
-              priority, impact, effort, tokens, novelty, sprint_id: sprintId,
+              priority, sprint_id: sprintId,
               assignee: assignee.trim(), lane: assignee.trim(),
               tags: tags.trim(), stack_id: madeId, position: String(1000 + i),
             }).catch(() => null)
@@ -513,23 +507,12 @@ export function TaskAddModal({
           task={{ project: workProject, taskId: existingTask.id, title: existingTask.title ?? '' }} />}
 
         {/* Status picker chips */}
-        <StatusRow status={status} setStatus={setStatus}
+        <StatusRow status={status} stored={opened?.status} setStatus={setStatus}
           autoManage={autoManage} setAutoManage={setAutoManage}
           evidenceRequired={evidenceRequired} setEvidenceRequired={setEvidenceRequired} />
         {existingTask && <EasyTaskControls key={existingTask.id} task={existingTask} />}
-        {existingTask && (hasPendingHandover(existingTask)
-          || (!existingTask.archived_at && normalizeStatus(existingTask.status) === 'review')) && (
-          <div className="flex items-center gap-10 flex-wrap">
-            {hasPendingHandover(existingTask) && <AgentDoneLine task={existingTask} />}
-            <SendBack task={existingTask} onReturned={(task, returned) => {
-              setReturnedTask({ task, prior: reviewKey(returned) })
-              delete savedFields.current.status
-              setStatus(task.status ?? 'doing')
-              onSaved({ keepOpen: true, id: task.id })
-              void qc.invalidateQueries({ queryKey: ['lens'] })
-            }} />
-          </div>
-        )}
+        {existingTask && <AttentionField key={`attention-${existingTask.id}`} task={existingTask} />}
+        {existingTask && <TaskTeam task={existingTask} onOpen={onOpenOther} />}
 
         {existingTask && <UnsentReturnMessages task={existingTask} onSent={(task) => {
           if (givenTask) setReturnedTask({ task, prior: reviewKey(givenTask) })
@@ -553,7 +536,7 @@ export function TaskAddModal({
           startNextTurn={startNextTurn} cancelNextTurn={cancelNextTurn}
           minHeight={MODAL_DESC_PX[prefs.desc]} />
 
-        {/* Metadata row: priority + assignee + due + core + tags */}
+        {/* Metadata row: queue + assignee + due + core + tags */}
         <MetaFields priority={priority} setPriority={setPriority} assignee={assignee} setAssignee={setAssignee}
           dueDate={dueDate} setDueDate={setDueDate} coreOptions={coreOptions} cores={cores} setCores={setCores} milestones={milestones} milestoneId={milestoneId}
           setMilestoneId={setMilestoneId} tags={tags} setTags={setTags} />
@@ -571,18 +554,12 @@ export function TaskAddModal({
           resurfaceTo={resurfaceTo} setResurfaceTo={setResurfaceTo}
           resurfaceEvery={resurfaceEvery} setResurfaceEvery={setResurfaceEvery} />
 
-        {/* Value rows: the axes the operator chose to see (gear → Axes) */}
         {/* The stack: what comes after this one, created with it */}
         {!isEdit && <ThenSteps title={title} thenSteps={thenSteps} setThenSteps={setThenSteps} />}
 
         {/* Sprint: the running blocks as chips, the settled past on demand */}
         {(activeSprints.length > 0 || sprintId || endedSprints) && (
           <SprintPicker homeProject={homeProject} isExisting={!!existingTask} sprint={sprint} />
-        )}
-
-        {(prefs.axes.impact || prefs.axes.effort || prefs.axes.tokens || prefs.axes.novelty) && (
-          <ValueAxes axes={prefs.axes} impact={impact} setImpact={setImpact} effort={effort} setEffort={setEffort}
-            tokens={tokens} setTokens={setTokens} novelty={novelty} setNovelty={setNovelty} />
         )}
 
         {readErr && <div className="text-12 text-error">{readErr}</div>}

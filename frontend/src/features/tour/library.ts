@@ -200,7 +200,7 @@ export const LIBRARY: Beat[] = [
     captions: [
       { voice: 'sell', title: 'Proof before you close a task', text: 'A task asks for evidence, and the agent brings timings, charts or screenshots with its report. You close it on what you see.' },
       { voice: 'story', title: 'Open the finished task', text: 'You open the load test task. The Evidence section shows the timings and the chart the agent attached; you move the card to Done.' },
-      { voice: 'tech', title: 'task_report and task_evidence', text: 'The agent calls task_report, then task_evidence. Items go to task_evidence.csv and images to task_evidence/<task_id>/. With auto on, the card moves to Review.' },
+      { voice: 'tech', title: 'task and task_control', text: 'The agent calls task {op: "done"}, then task_control {op: "evidence"}. Items go to task_evidence.csv and images to task_evidence/<task_id>/. With auto on, the card moves to Review.' },
     ],
     selector: '[aria-label^="Edit task: Load test: 50 checkouts"]',
     action: {

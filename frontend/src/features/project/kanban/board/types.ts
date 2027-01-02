@@ -100,6 +100,8 @@ export type LanesGridProps = GridProps & {
 }
 
 export type ColumnsGridProps = GridProps & {
+  /** The Control Center of this board: its project, or all of them for a board of several. */
+  handoverTo: string
   doneLimit: number
   doneExpanded: boolean
   setDoneExpanded: (v: boolean) => void

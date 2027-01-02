@@ -197,7 +197,7 @@ export const MODAL_SECTIONS: ModalSection[] = ['evidence', 'links', 'story', 'ch
 export interface ModalPrefs {
   width: ModalWidth
   desc: ModalDescSize
-  /** Which value axes are shown — in the editor and on cards. Priority is always on. */
+  /** Which value axes set earlier are shown on cards. The queue is always on. */
   axes: Record<Axis, boolean>
   /** What ▶ does after saving: open a fresh task, or open one and queue it
    *  behind the task just written. */

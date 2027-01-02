@@ -85,13 +85,41 @@ export interface HandoverItemView {
   comment: string
 }
 
+/** The children of a task (`part_of`), counted by the server. */
+export interface SubtasksSummaryView { total: number; done: number; active: number }
+
+/** An agent on the task: its place in the team, what it does now and where. */
+export interface TaskParticipantView {
+  agent_id: string
+  slot: string
+  role: string
+  model?: string
+  effort?: string
+  substage: string
+  worktree?: string
+  branch?: string
+  sha?: string
+  critic_round?: number
+  /** False once the agent left the task: the server may keep it in the list. */
+  active: boolean
+  updated_at?: string
+}
+
+/** Who works on a task and where it belongs. Absent from a server that does not send it yet. */
+export type TaskTeamFields = {
+  /** The parent task, '' for none. */
+  part_of?: string
+  subtasks_summary?: SubtasksSummaryView | null
+  participants?: TaskParticipantView[] | null
+}
+
 export type BoardLayer = 'my' | 'agent'
 export type OriginFilter = 'all' | 'human' | 'agent'
 export type TodoAxis = 'queue' | 'readiness'
 export type TodoReadiness = 'ready' | 'needs_answer' | 'think'
 export type DoingSubstage = 'working' | 'verifying' | 'integrating'
 
-export type FourDTaskEnrichment = {
+export type FourDTaskEnrichment = TaskTeamFields & {
   origin?: '' | TaskOrigin
   effective_origin?: TaskOrigin
   priority_queue?: QueuePriority
@@ -116,6 +144,11 @@ export type FourDTaskFields = FourDTaskEnrichment & {
 }
 
 const OWNER_SHORT_MAX_CHARS = 12
+const CRITICAL_CRITIC_ROUNDS = 3
+const CRITICAL_RETURNS = 2
+const SHA_CHARS = 9
+/** A caption names up to this many agents; a larger team is its first one and a count. */
+const TEAM_NAMED_MAX = 2
 
 function normKey(raw: unknown): string {
   const key = String(raw ?? '').trim().toLowerCase()
@@ -175,12 +208,12 @@ export function effectiveAttentionOf(task: FourDTaskFields): HumanAttention {
   }
   const origin = effectiveOriginOf(task)
   const assessed = task.assessment?.human_attention
+  // The number of files touched says how large a task is, not that it needs the operator.
   if (
     assessed === 'critical'
     || Boolean(task.think_at)
-    || task.assessment?.user_impact === 'user_facing'
-    || task.assessment?.complexity === 'complex'
-    || task.auto_complexity?.level === 'complex'
+    || (task.auto_complexity?.critic_rounds_n ?? 0) >= CRITICAL_CRITIC_ROUNDS
+    || (task.auto_complexity?.returns_n ?? 0) >= CRITICAL_RETURNS
   ) {
     return 'critical'
   }
@@ -334,12 +367,50 @@ export function shortOwner(owner: string): string {
   return trimmed.length > OWNER_SHORT_MAX_CHARS ? trimmed.slice(0, OWNER_SHORT_MAX_CHARS) : trimmed
 }
 
-function buildAgentTooltip(st: TaskAgentStateView): string {
+/** The agents on the task now. */
+export const activeParticipants = (task: TaskTeamFields): TaskParticipantView[] =>
+  (task.participants ?? []).filter((p) => p.active)
+
+/** The stored owner, or '' once the team's list says that agent left the task. */
+export function ownerNow(task: TaskTeamFields, owner: string): string {
+  const places = (task.participants ?? []).filter((p) => p.agent_id === owner)
+  return places.length && !places.some((p) => p.active) ? '' : owner
+}
+
+/** The subtasks' progress, or null for a task without any. */
+export const subtasksOf = (task: TaskTeamFields): SubtasksSummaryView | null =>
+  (task.subtasks_summary && task.subtasks_summary.total > 0 ? task.subtasks_summary : null)
+
+export const shortSha = (sha: string | undefined): string => (sha ?? '').slice(0, SHA_CHARS)
+
+export const participantName = (p: TaskParticipantView): string => p.slot?.trim() || shortOwner(p.agent_id)
+
+/** "backend + frontend · R2"; a team of more than two is "backend +3". '' with nobody on the task. */
+export function teamCaption(task: TaskTeamFields): string {
+  const team = activeParticipants(task)
+  const names = team.map(participantName)
+  const who = names.length > TEAM_NAMED_MAX ? `${names[0]} +${names.length - 1}` : names.join(' + ')
+  const round = Math.max(0, ...team.map((p) => p.critic_round ?? 0))
+  return [who, who && round > 0 ? `R${round}` : ''].filter(Boolean).join(' · ')
+}
+
+/** One agent in one line: "frontend (cc-91ea): working · verifying · feat/x @ 1a2b3c4d5 · R2". */
+export function participantLine(p: TaskParticipantView): string {
+  const short = shortOwner(p.agent_id)
+  const name = participantName(p)
+  const where = [p.branch, shortSha(p.sha)].filter(Boolean).join(' @ ')
+  const facts = [p.role, p.substage === p.role ? '' : p.substage, where, p.critic_round ? `R${p.critic_round}` : '']
+  return `${name === short ? name : `${name} (${short})`}: ${facts.filter(Boolean).join(' · ')}`
+}
+
+function buildAgentTooltip(st: TaskAgentStateView, task: TaskTeamFields): string {
   const lines: string[] = []
   const stage = st.agent_substage ? `${st.agent_status} / ${st.agent_substage}` : st.agent_status
   lines.push(`${t('Agent stage')}: ${stage}`)
-  if (st.owner_agent || st.role) {
-    const who = [st.owner_agent, st.role].filter(Boolean).join(' · ')
+  const owner = ownerNow(task, st.owner_agent)
+  // The stored role is the owner's: it goes with an owner who left.
+  if (owner || (!st.owner_agent && st.role)) {
+    const who = [owner, st.role].filter(Boolean).join(' · ')
     lines.push(`${t('Owner')}: ${who}`)
   }
   if (st.ball || st.waiting_on) {
@@ -350,6 +421,7 @@ function buildAgentTooltip(st: TaskAgentStateView): string {
     const where = [st.branch, st.worktree].filter(Boolean).join(' @ ')
     lines.push(`${t('Branch')}: ${where}`)
   }
+  lines.push(...activeParticipants(task).map(participantLine))
   if (st.reason) lines.push(`${t('Reason')}: ${st.reason}`)
   if (st.next_step) lines.push(`${t('Next step')}: ${st.next_step}`)
   return lines.join('\n')
@@ -359,7 +431,8 @@ export function secondLayerMark(task: FourDTaskFields, layer: BoardLayer): Secon
   if (layer === 'my') {
     const st = task.agent_state
     if (!st) return null
-    const tooltip = buildAgentTooltip(st)
+    const team = activeParticipants(task)
+    const tooltip = buildAgentTooltip(st, task)
     if (st.agent_status === 'todo' || st.agent_status === 'parked') {
       return { tone: 'silver', color: LAYER_DOT_COLORS.silver, mono: '', tooltip }
     }
@@ -367,8 +440,11 @@ export function secondLayerMark(task: FourDTaskFields, layer: BoardLayer): Secon
       const verifying = st.agent_substage === 'verifying' || st.agent_substage === 'integrating'
       const tone: LayerDotTone = verifying ? 'lavender' : 'indigo'
       const roleWord = st.role || (st.agent_substage === 'verifying' ? 'reviewing' : st.agent_substage === 'integrating' ? 'integrating' : 'working')
-      const who = shortOwner(st.owner_agent)
-      const mono = [who, roleWord].filter(Boolean).join(' · ')
+      const [one] = team
+      // A team is named by its places; one agent by its place and what it does; without the list, by the stored owner.
+      const mono = team.length > 1 ? teamCaption(task)
+        : one ? [participantName(one), one.role || roleWord, one.critic_round ? `R${one.critic_round}` : ''].filter(Boolean).join(' · ')
+          : [shortOwner(ownerNow(task, st.owner_agent)), roleWord].filter(Boolean).join(' · ')
       return { tone, color: LAYER_DOT_COLORS[tone], mono, tooltip }
     }
     if (st.agent_status === 'review') {

@@ -134,8 +134,8 @@ test.describe('core flows', () => {
     await addTask(page, title)
 
     const win = await openTask(page, title)
-    await expect(win.getByLabel('Priority').getByRole('radio', { name: 'P2' })).toBeChecked()
-    await win.getByLabel('Priority').getByRole('radio', { name: 'P1' }).click()
+    await expect(win.getByLabel('Queue').getByRole('radio', { name: 'P2' })).toBeChecked()
+    await win.getByLabel('Queue').getByRole('radio', { name: 'P1' }).click()
     await win.getByLabel('Title').fill(renamed)
     await win.getByLabel('Title').press('ControlOrMeta+Enter')
     await expect(win).toBeHidden()
@@ -145,7 +145,7 @@ test.describe('core flows', () => {
 
     // Reopen: the window reads what was saved, not what was typed.
     const again = await openTask(page, renamed)
-    await expect(again.getByLabel('Priority').getByRole('radio', { name: 'P1' })).toBeChecked()
+    await expect(again.getByLabel('Queue').getByRole('radio', { name: 'P1' })).toBeChecked()
     await again.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(again).toBeHidden()
 

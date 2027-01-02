@@ -34,7 +34,8 @@ import { ProjectMark } from '../notes/render/parts'
 import { SurfaceTaskOpener } from '../notes/render/taskOpener'
 import { Confirm } from '../../components/Confirm'
 import { statusLabel } from '../project/kanban/editor/StatusRow'
-import { hasPendingHandover } from '../project/kanban/model'
+import { TaskTeam } from '../project/kanban/editor/Team'
+import { hasPendingHandover, ownerNow } from '../project/kanban/model'
 import { TaskAddModal, TaskEditorEmbedded } from '../project/kanban/TaskEditor'
 import { AttentionSelect } from './cards'
 import { ChatFragmentEntry } from './ChatFragmentEntry'
@@ -63,13 +64,16 @@ function EmbeddedEditor(props: EditorProps) {
 
 /** Task card: the editor on the task as the server holds it now. */
 function CardTab({ taskId, given, onClose, onKept }: { taskId: string; given?: EditorProps; onClose: () => void; /** The editor saved what it held. */ onKept: () => void }) {
+  const desk = useDesk()
   const got = useQuery({ queryKey: ['tasks', 'window-card', taskId], queryFn: ({ signal }) => fetchTaskRow(taskId, signal), retry: false, staleTime: 0, enabled: !given })
-  if (given) return <EmbeddedEditor {...given} onSaved={(o) => { onKept(); given.onSaved(o) }} />
+  // Another task opens over this one, so an edit that is not saved yet is there on the way back.
+  const openOther = (id: string) => desk.openTask(id, 'card')
+  if (given) return <EmbeddedEditor {...given} onOpenOther={openOther} onSaved={(o) => { onKept(); given.onSaved(o) }} />
   if (got.isPending) return <p className="m-0 text-13 text-tertiary" role="status">{t('Loading the card…')}</p>
   if (!got.data) return <p className="m-0 text-13 text-secondary" role="alert">{t('The task could not be read.')}</p>
   return (
     <EmbeddedEditor projectCode={got.data.project ?? ''} initialStatus={got.data.status || 'unclassified'} existingTask={got.data}
-      onClose={onClose} onSaved={(o) => { onKept(); if (!o?.keepOpen) void got.refetch() }} />
+      onOpenOther={openOther} onClose={onClose} onSaved={(o) => { onKept(); if (!o?.keepOpen) void got.refetch() }} />
   )
 }
 
@@ -298,6 +302,7 @@ function TaskView({ layer, shown, seed, given, tabSlot, onLayer, onClose }: {
   const text = thread?.task_text ?? seed?.task_text ?? given?.existingTask?.description ?? ''
   const project = thread?.project ?? seed?.project ?? given?.existingTask?.project ?? ''
   const status = thread?.status ?? (given?.existingTask?.id === layer.id ? given.existingTask.status : undefined) ?? seed?.status ?? ''
+  const team = thread ?? (given?.existingTask?.id === layer.id ? given.existingTask : undefined)
   const at = layer.siblings.indexOf(layer.id)
   // Something was typed into the card's editor and not saved: the arrows ask before they leave it behind.
   const [typed, setTyped] = useState(false)
@@ -308,7 +313,7 @@ function TaskView({ layer, shown, seed, given, tabSlot, onLayer, onClose }: {
     if (typed && !sure) setLeaving(by)
     else onLayer({ ...layer, id: next })
   }
-  const meta = [thread?.lane ?? card?.lane, (thread?.priority_queue ?? card?.priority_queue)?.toUpperCase(), shortAgent(card?.owner_agent ?? thread?.agent_state?.owner_agent ?? ''),
+  const meta = [thread?.lane ?? card?.lane, (thread?.priority_queue ?? card?.priority_queue)?.toUpperCase(), shortAgent(ownerNow(team ?? {}, card?.owner_agent ?? thread?.agent_state?.owner_agent ?? '')),
     card?.branch ?? thread?.agent_state?.branch, (card?.sha ?? thread?.agent_state?.sha ?? '').slice(0, 9)].filter(Boolean).join(' · ')
   return (
     <div className="flex flex-col min-w-0" {...(shown ? { 'data-window': layer.id, 'data-tab': layer.tab } : {})}>
@@ -340,6 +345,7 @@ function TaskView({ layer, shown, seed, given, tabSlot, onLayer, onClose }: {
         )}
         {/* On its card the title and the text are the editor's own fields. */}
         {layer.tab !== 'card' && <h2 className="m-0 text-20 font-semibold text-primary break-words">{title}</h2>}
+        {layer.tab !== 'card' && team && <TaskTeam task={team} onOpen={(id) => desk.openTask(id, 'card')} />}
         {layer.tab !== 'card' && <TaskText text={text} />}
       </div>}
       <div className="px-24 pb-16 min-w-0" data-tabpanel={layer.tab}>
@@ -385,10 +391,11 @@ export function Overlay({ stack, onStack, cardOf, batchOf, given }: {
     if (box) scrolls.current.set(topKey, box.scrollTop)
     onStack(next)
   }
-  // A view that is already in the stack is stepped back to; a new one goes on top.
+  // A new view goes on top. One that is already in the stack comes to the top; the tasks that stood over it stay
+  // under it, since their cards may hold an edit that is not saved yet, and a note there is closed.
   const push = (layer: Layer) => {
     const at = stack.findIndex((x) => keyOf(x) === keyOf(layer))
-    go(at >= 0 ? [...stack.slice(0, at), layer] : [...stack, layer])
+    go(at >= 0 ? [...stack.slice(0, at), ...stack.slice(at + 1).filter((x) => x.kind === 'task'), layer] : [...stack, layer])
   }
   useLayoutEffect(() => {
     const box = scroller()

@@ -11,7 +11,7 @@ import { useQuery } from '@tanstack/react-query'
 import { getJson, newRequestId, postJson } from '../../lib/getJson'
 import type { FragmentHighlightsView, FragmentQuoteItem } from '../chats/chatMarkup'
 import type {
-  AutoComplexityView, HandoverItemView, HumanAttention, QueuePriority, TaskAgentStateView, TaskAssessmentView, TaskOrigin,
+  AutoComplexityView, HandoverItemView, HumanAttention, QueuePriority, TaskAgentStateView, TaskAssessmentView, TaskOrigin, TaskTeamFields,
 } from '../project/kanban/model'
 
 export type { HandoverItemView, HumanAttention, QueuePriority }
@@ -160,7 +160,7 @@ export interface ChatFragmentEntryView {
 
 export type TaskThreadEntryView = TaskEntryView | ChatFragmentEntryView
 
-export interface TaskThreadResponse {
+export type TaskThreadResponse = TaskTeamFields & {
   task_id: string
   project: string
   task_title: string
@@ -294,10 +294,11 @@ export const shortAgent = (id: string) => (id.length > 14 ? id.slice(0, 12) : id
 export const CONTROL_CENTER_KEY = ['tasks', 'control-center'] as const
 export const threadKey = (taskId: string) => ['tasks', 'thread', taskId] as const
 
-export function useControlCenter() {
+/** The snapshot of one project, or of all of them for ''. */
+export function useControlCenter(project = '') {
   return useQuery({
-    queryKey: CONTROL_CENTER_KEY,
-    queryFn: ({ signal }) => getJson<ControlCenterSnapshot>('/api/control-center', signal),
+    queryKey: [...CONTROL_CENTER_KEY, project],
+    queryFn: ({ signal }) => getJson<ControlCenterSnapshot>(`/api/control-center${project ? `?project=${encodeURIComponent(project)}` : ''}`, signal),
     staleTime: 4_000,
   })
 }

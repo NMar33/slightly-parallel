@@ -3,9 +3,6 @@
  * (TaskEditor.tsx) both draw.
  */
 
-import { usePopover } from '../../../hooks/usePopover'
-import { Info } from 'lucide-react'
-
 import { toast } from '../../../components/primitives'
 import { CopyButton as SharedCopyButton } from '../../../components/CopyButton'
 import type { Turn } from '../../tasks/turns'
@@ -55,42 +52,6 @@ export function ThinkBadge({ at, onClear }: { at?: string; onClear?: () => void 
         >
           ×
         </button>
-      )}
-    </span>
-  )
-}
-
-export function ValueInfo() {
-  const { open, setOpen, rootRef } = usePopover()
-  return (
-    <span ref={rootRef} className="relative inline-flex">
-      <button
-        type="button"
-        aria-label={t('Why impact and effort')}
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="h-20 w-20 inline-flex items-center justify-center rounded-pill text-tertiary hover:text-primary hover:bg-hover transition-colors"
-      >
-        <Info size={12} aria-hidden />
-      </button>
-      {open && (
-        <div
-          role="dialog"
-          aria-label={t('Impact and effort')}
-          className="absolute left-0 bottom-full mb-4 z-40 w-[300px] rounded-card border border-border-default bg-surface shadow-lg p-12 text-12 text-secondary leading-relaxed flex flex-col gap-6"
-        >
-          <p><strong className="text-primary">{t('Impact')}</strong> {t('— how much this moves the product.')} <strong className="text-primary">{t('Effort')}</strong> {t('— how hard it is to build.')} <strong className="text-primary">{t('Tokens')}</strong> {t('— how much agent budget it uses (a task easy for you can still cost a lot: "make five variants").')} <strong className="text-primary">{t('Novelty')}</strong> {t('— routine, fresh, or a killer feature.')}</p>
-          <p>{t('Priority sets the order. These describe the value.')}</p>
-          <ul className="list-disc pl-16 flex flex-col gap-2">
-            <li><span className="text-status-green">★</span> {t('high impact + S: do first (quick win)')}</li>
-            <li>{t('high impact + L: plan it and split it')}</li>
-            <li>{t('low impact + S: when time allows')}</li>
-            <li>{t('low impact + L: low value')}</li>
-            <li>{t('¤ high tokens: run when the budget allows')}</li>
-            <li>{t('✦ killer feature')}</li>
-          </ul>
-          <p className="text-tertiary">{t('All optional. Click a selected pill to clear it. Show or hide axes in the window gear.')}</p>
-        </div>
       )}
     </span>
   )

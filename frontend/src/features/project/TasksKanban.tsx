@@ -199,6 +199,8 @@ export function TasksKanban({
   const onCardOpen = useCallback((id: string) => {
     const t = cardOps.current.tasks.find((x) => x.id === id)
     if (t) setEditingTask(t)
+    // A parent may stand on another project's board, or be archived.
+    else void openTaskRow(id, setEditingTask)
   }, [])
   const onCardEdit = useCallback((t: TaskRow) => setEditingTask(t), [])
   const onCardRelease = useCallback((t: TaskRow) => setReleaseTask(t), [])
@@ -298,6 +300,7 @@ export function TasksKanban({
   }
 
   /** What both grids draw from — the board owns it all, they only render it. */
+  const handoverTo = boardProjects.length === 1 ? `/handover?project=${encodeURIComponent(boardProjects[0]!)}` : '/handover'
   const gridProps: GridProps = {
     gridRef,
     layer: cols.layer,
@@ -344,6 +347,7 @@ export function TasksKanban({
         layer={cols.layer} onLayer={cols.setLayer}
         originFilter={cols.originFilter} onOriginFilter={cols.setOriginFilter}
         internalCount={cols.internalCount}
+        handoverTo={handoverTo}
       />
 
       {/* Board */}
@@ -372,6 +376,7 @@ export function TasksKanban({
         <div className="overflow-x-auto">
           <ColumnsGrid
             {...gridProps}
+            handoverTo={handoverTo}
             doneLimit={cols.doneLimit}
             doneExpanded={cols.doneExpanded}
             setDoneExpanded={cols.setDoneExpanded}

@@ -69,7 +69,7 @@ export interface CoreTask { id: string; title: string; status: string; archived_
 /** A file the core's linked tasks changed: lines over all of them, and which tasks. */
 export interface CoreFile { path: string; lines_add: number; lines_del: number; tasks?: string[] }
 /** A commit of the core's linked tasks. `how`: signed (a Task: line), linked
- *  (task_commits) or chat (found in the task's stretch of a chat). */
+ *  (task_control {op: "commits"}) or chat (found in the task's stretch of a chat). */
 export interface CoreCommit { sha: string; at: string; subject: string; how: 'signed' | 'linked' | 'chat' | string; agent: string; tasks: string[]; files: string[] }
 /** An agent that worked on the core: its chats named the core's tasks, it made
  *  their commits, or it wrote notes on the core. */
