@@ -1,9 +1,20 @@
 """Keep team transitions separate from sessions, Registry and task cards."""
 from fastapi import HTTPException
 
-from .. import memberships
+from .. import hookshared, memberships
 from . import access, pool, requests
 from . import contract as c
+from .store import refuse
+
+
+def claim_name(store, projects, value: str, *, besides: str | None = None) -> str:
+    """The name, when no other live team of these projects has it. An archived team gives its name up. Two live
+    teams that already share one, from before this rule, both stay as they are."""
+    folded = hookshared.fold_lane(value)
+    if any(team.id != besides and team.status != "archived" and hookshared.fold_lane(team.name) == folded
+           and set(team.projects).intersection(projects) for team in store.all(c.Team)):
+        refuse(c.ErrorCode.REQUEST_CONFLICT, "Another team of this project has this name", 409)
+    return value
 
 
 def authorize(store, project, key, action):
@@ -52,6 +63,7 @@ def change_projects(store, project, team, op, code):
         if code not in memberships.existing_codes(store.view_store.data_root):
             raise HTTPException(404, "Project unavailable")
         access.require(store, code, "graph", team_wide=True)
+        claim_name(store, [code], team.name, besides=team.id)
         return store.edit(team, op, projects=[*team.projects, code])
     if code not in team.projects:
         raise HTTPException(404, "The team is not in this project")
@@ -169,14 +181,28 @@ def notify(store, project):
         record(store, scope, target, text, key)
 
 
-def record(store, project, target, text, key, *, delivery: c.Delivery = "normal"):
+def owe(store, project, sender, target, text, key):
+    """Keep a message with the command that causes it. ``send_owed`` sends it, now or after a restart."""
+    store.add(c.Observation, "message due", source="parent", at=c.timestamp(), fact="message_due", notification_key=key,
+              outgoing={"sender": sender, "to": target, "project": project, "text": text})
+
+
+def send_owed(store):
+    from itertools import islice
+
+    for key, due in list(islice(store._state.outgoing.items(), 100)):
+        words = store.get(c.Observation, due).outgoing
+        record(store, words["project"], words["to"], words["text"], key, sender=words["sender"])
+
+
+def record(store, project, target, text, key, *, delivery: c.Delivery = "normal", sender: str = ""):
     """The message commits first. A lost acknowledgement replays its stable return key."""
     from .. import msgledger
 
     root = store.view_store.data_root
     conflict = None
     try:
-        message, replay = msgledger.record(root, project=project, from_agent="prog-agentops",
+        message, replay = msgledger.record(root, project=project, from_agent=sender or msgledger.TEAM_SENDER,
                                            to_agent=target, text=text, return_key=key, delivery=delivery)
     except ValueError as exc:
         if str(exc) != "return key is already in use":

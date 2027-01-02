@@ -198,7 +198,7 @@ def test_the_thread_is_read_from_any_of_the_three_places_codex_puts_it() -> None
         assert mcp.codex_thread(params) == ""
 
 
-def test_my_role_reads_only_the_calling_thread(world, monkeypatch):
+def test_team_status_says_the_role_of_the_calling_thread_only(world, monkeypatch):
     from backend import app_settings, msgdeliver
 
     c, root, work, _, _ = world
@@ -206,45 +206,31 @@ def test_my_role_reads_only_the_calling_thread(world, monkeypatch):
     monkeypatch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
     assert c.post("/api/roles/assign", json={"to": CODEX_A, "role": "task-manager"}).status_code == 200
     tr = _server_for(c, work, "codex-mcp-client")
-    error, result = _call(tr, "my_role", {}, THREAD_A)
-    assert not error and result["role"] == "task-manager"
-    assert _call(tr, "my_role", {}, THREAD_B) == (False, {})
-    assert _call(tr, "my_role", {"agent_id": CODEX_A}, THREAD_B)[0]
-    assert _call(tr, "my_role", {}, None)[0]
+    error, result = _call(tr, "team_status", {}, THREAD_A)
+    assert not error and result["me"]["role"]["role"] == "task-manager"
+    error, other = _call(tr, "team_status", {}, THREAD_B)
+    assert not error and "role" not in other["me"]
+    assert _call(tr, "team_status", {"agent_id": CODEX_A}, THREAD_B)[0]
+    assert _call(tr, "team_status", {}, None)[0]
     assert c.post("/api/roles/assign", json={"to": CODEX_B, "role": "critic", "agent_id": CODEX_A},
                   headers={mcp.VIA_HEADER: mcp.VIA_VALUE}).status_code == 403
-
-
-def test_open_connection_reads_no_role_after_switch_off(world, monkeypatch):
-    from backend import app_settings, msgdeliver
-
-    c, root, work, _, _ = world
-    app_settings.save(root, {"agents.multi_agent_development": True})
-    monkeypatch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
-    assert c.post("/api/roles/assign", json={"to": CODEX_A, "role": "critic"}).status_code == 200
-    tr = _server_for(c, work, "codex-mcp-client")
-    assert "my_role" in {tool["name"] for tool in tr.tool_defs()}
-    error, result = _call(tr, "my_role", {}, THREAD_A)
-    assert not error and result["role"] == "critic"
     app_settings.save(root, {"agents.multi_agent_development": False})
-    assert _call(tr, "my_role", {}, THREAD_A) == (False, {})
+    assert _call(tr, "team_status", {}, THREAD_A)[0]
 
 
-def test_role_tool_is_advertised_only_when_enabled(world):
+def test_team_tools_are_advertised_only_when_enabled(world):
     c, root, work, _, _ = world
     from backend import app_settings
 
     off = _server_for(c, work, "codex-mcp-client").tool_defs()
-    assert all(t["name"] != "my_role" for t in off)
+    assert not any(t["name"].startswith(("team_", "ops_")) or t["name"] == "my_role" for t in off)
     app_settings.save(root, {"agents.multi_agent_development": True})
     on = _server_for(c, work, "codex-mcp-client").tool_defs()
-    usual = [t for t in on if t["name"] not in mcp.OPTIONAL_TOOLS]
-    sending = next(t for t in usual if t["name"] == "message")["inputSchema"]["properties"]
-    # Team mode adds only the delivery choice to the usual tools.
-    assert {sending.pop(name)["type"] for name in ("delivery", "team_id")} == {"string"}
-    assert usual == off
-    assert {t["name"] for t in on} - {t["name"] for t in off} == set(mcp.OPTIONAL_TOOLS)
-    assert sum(t["name"] == "my_role" for t in on) == 1
+    assert {t["name"] for t in on} - {t["name"] for t in off} == set(mcp.OPTIONAL_TOOLS) == {
+        "team_status", "team_spawn", "team_replace", "team_control"}
+    # Beside them team mode changes one tool: a message may name a place and a kind.
+    changed = [t["name"] for t in on if t["name"] not in mcp.OPTIONAL_TOOLS and t not in off]
+    assert changed == ["message"]
     app_settings.save(root, {"agents.multi_agent_development": False})
     assert _server_for(c, work, "codex-mcp-client").tool_defs() == off
 
@@ -269,8 +255,8 @@ def test_registry_tools_require_registry_in_the_callers_project(world):
         commands.run(c.app.state.store, "operator", "ops_config", body)
 
     off = advertised()
-    assert not any(name.startswith("ops_") for name in off)
-    assert set(mcp.REGISTRY_TOOLS) == {"ops_read", "ops_resource"}
+    assert not any(name.startswith("team_") for name in off)
+    assert set(mcp.REGISTRY_TOOLS) == {"team_status", "team_control"}
     configure("Vega", True)
     assert advertised() == off
     configure("alpha", True)

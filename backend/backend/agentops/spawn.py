@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
 from .. import chatstore, clocktime, memberships, msgledger, termlib
-from . import access, contract as c, mode, naming, permissions, pool, registry, roles, slots, spawn_context, spawn_directory, spawn_existing
+from . import access, agent_card, contract as c, mode, naming, permissions, pool, registry, roles, slots, spawn_context, spawn_directory, spawn_existing
 from . import brief_delivery, spawn_mcp, spawn_reconcile, spawn_repository
 from .preview import Preview, validate_expiry, validation_problem
 from .snapshot import saved_reason
@@ -839,7 +839,7 @@ class Runner:
         context += spawn_mcp.contract_hint(self.root, project, directory, spec.cli)
         text = (f"{spec.name} · {project} · role {spec.role_id} · hub {spec.hub_id} · "
                 f"coordinator {self.item.coordinator_id}\nWorkspace {place.id}: {place.directory}\n"
-                f"{context}Read my_role and the project contract.\nAssignment: {job.id if job else 'none'} {goal}\n{directive}")
+                f"{context}{self.duties(agent)}\nAssignment: {job.id if job else 'none'} {goal}\n{directive}")
         self.terminal.confirm(agent, sid)
         with self.transaction() as store:
             self.verify_access(store)
@@ -854,6 +854,13 @@ class Runner:
             self.item = (brief_delivery.mark(store, self.item) if delivered
                          else store.edit(self.item, "brief", delivery_status="pending"))
         self.effect = None
+
+    def duties(self, agent) -> str:
+        """The role in full and how work is handed over. Nothing here has to be asked for."""
+        card = agent_card.text(agent_card.card(self.root, agent.agent_id, self.command.project, agent.session_ref))
+        answer = ('Answer a review with message {kind: "pass" | "changes", text}.' if self.spec.role_id == "critic"
+                  else 'When your work is committed, hand it over with message {kind: "submit", text}.')
+        return f"{card}\n{answer}\nRead the project contract."
 
     def name_chat(self, agent):
         """The launch names the chat as Rename does. A launch never fails over its name."""

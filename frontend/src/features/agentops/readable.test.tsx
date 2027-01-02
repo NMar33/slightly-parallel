@@ -1,7 +1,7 @@
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { label, localTime, Place, Revision, Stamp } from './Display'
-import { WorkTable } from './Activity'
+import { WorkTable } from './WorkDock'
 import { projectView } from './snapshot'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
 
@@ -21,16 +21,18 @@ it('keeps unknown codes and puts structured data behind summaries', () => {
 
 it('renders consistent columns without missing-fields footer', () => {
   const data = projectView({ ...fixture, sessions: [], states: {} })
-  const table = render(<WorkTable team={data.teams[0]!} />)
+  const table = render(<WorkTable view={data} team={data.teams[0]!} />)
   expect(screen.queryByText(/Server has not supplied/)).toBeNull()
   expect(screen.getByRole('columnheader', { name: 'Status' })).toBeVisible()
-  table.rerender(<WorkTable team={projectView(fixture).teams[0]!} />)
+  const full = projectView(fixture)
+  table.rerender(<WorkTable view={full} team={full.teams[0]!} />)
   expect(screen.getByRole('columnheader', { name: 'Status' })).toBeVisible()
 })
 
 it('counts distinct visible participants with an explicit shared directory and never guesses from paths', () => {
-  const team = projectView({ ...fixture, objects: fixture.objects.map(row => row.type !== 'Workspace' ? row
-    : { ...row, workspace_type: row.ref ? 'worktree' : null }) }).teams[0]!
+  const view = projectView({ ...fixture, objects: fixture.objects.map(row => row.type !== 'Workspace' ? row
+    : { ...row, workspace_type: row.ref ? 'worktree' : null }) })
+  const team = view.teams[0]!
   const members = team.hubs.flatMap(h => h.members)
   const [atlas, vega, nova] = members
   expect(atlas.workspaceKind).toBeUndefined()
@@ -40,21 +42,22 @@ it('counts distinct visible participants with an explicit shared directory and n
     { ...atlas, ...common }, { ...atlas, ...common }, { ...vega, ...common },
     { ...nova, workspace: 'app', workspaceKind: undefined },
   ] }
-  render(<WorkTable team={{ ...team, hubs: [hub] }} />)
-  expect(screen.getAllByText(/Shared project directory · 2/)).toHaveLength(3)
-  expect(screen.getByText(nova.id).closest('tr')).not.toHaveTextContent('Shared project directory')
-  expect(screen.queryByText('Own copy')).toBeNull()
+  render(<WorkTable view={view} team={{ ...team, hubs: [hub] }} />)
+  expect(screen.getAllByText('[shared · 2] app')).toHaveLength(2)
+  expect(document.querySelector(`[data-agent="${nova.id}"]`)).not.toHaveTextContent('shared')
+  expect(screen.queryByText(/worktree/)).toBeNull()
 })
 
 it('names a folder of its own in the preview and the work table', () => {
-  const team = projectView({ ...fixture, objects: fixture.objects.map(row => row.type !== 'Workspace' ? row
-    : { ...row, workspace_type: 'directory' }) }).teams[0]!
+  const view = projectView({ ...fixture, objects: fixture.objects.map(row => row.type !== 'Workspace' ? row
+    : { ...row, workspace_type: 'directory' }) })
+  const team = view.teams[0]!
   expect(team.hubs.flatMap(h => h.members)[0].workspaceKind).toBe('directory')
   render(<><Place value={{ type: 'directory', path: 'app/Nova' }} />
-    <Place value={{ type: 'existing', resource_id: 'place', access: 'reader' }} /><WorkTable team={team} /></>)
+    <Place value={{ type: 'existing', resource_id: 'place', access: 'reader' }} /><WorkTable view={view} team={team} /></>)
   expect(screen.getByText('After launch: Own folder · app/Nova')).toBeVisible()
   expect(screen.getByText('After launch: Ready workspace · place · Read')).toBeVisible()
-  expect(screen.getAllByText(/Own folder/).length).toBeGreaterThan(0)
+  expect(screen.getAllByText(/^\[folder\]/).length).toBeGreaterThan(0)
 })
 
 it('shows one moment the same way whichever zone it was stored in', () => {

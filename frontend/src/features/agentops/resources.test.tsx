@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, expect, it } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
+import { inspect } from '../../test/agentopsInspector'
 import { projectView } from './snapshot'
 import { TeamGraph } from './TeamGraph'
 
@@ -19,10 +20,9 @@ function mount(registry: boolean) {
   render(<QueryClientProvider client={new QueryClient()}><TeamGraph view={view} team={view.teams[0]!} open={() => {}} /></QueryClientProvider>)
 }
 
-it('shows owned and used resources right inside the Who works where table', () => {
+it('shows owned and used resources among the facts of the participant', () => {
   mount(true)
-  const table = within(screen.getByRole('table', { name: 'Who works where' }))
-  const row = within(table.getByText(agent).closest('tr')!)
+  const row = inspect(seat.hub_id)
   expect(row.getByText(/refs\/heads\/own/)).toBeVisible()
   expect(row.getByText(/Uses · Directory · app\/one\/Sol/)).toBeVisible()
   expect(row.queryByText(/gone/)).toBeNull()

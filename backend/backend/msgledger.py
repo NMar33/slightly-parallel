@@ -86,6 +86,8 @@ REQUEST_PREFIX = "ao:deliver:"
 OPERATOR = "operator"
 #: Server-sent summary of the operator's answers, ticks and comments on a note (tk_254d4cbc).
 NOTES_SENDER = "notes"
+#: AgentOps writes to its teams under this name (agentops/lifecycle.py).
+TEAM_SENDER = "prog-agentops"
 NOTES_LABEL = "заметки"
 #: A program's id starts so (programs.py); its messages are labelled, and
 #: messages to it wait in its mailbox (``program``): no terminal is tried.
@@ -925,7 +927,8 @@ def _apply_receipts(root, files):
                          and changes.keys() <= {"landed_at", "landed_turn", "read_at", "terminal_state", "terminal_sid",
                                                 "delivered_via", "delivered_at", "codex_thread", "wait_reason"})
                         or (kind in ("hook", "stop") and changes.get("delivered_via") == kind
-                            and changes.keys() <= {"delivered_via", "delivered_at", "wait_reason", "codex_thread"}))
+                            and changes.keys() <= {"delivered_via", "delivered_at", "wait_reason", "codex_thread",
+                                                   *(("read_at",) if kind == "hook" else ())}))
                 valid = (valid and changes.get("terminal_sid", "") == "" and changes.get("terminal_state", "") == ""
                          and changes.get("codex_thread", "") == "" and changes.get("wait_reason", "") == ""
                          and changes.get("delivered_via", "") in ("", *VIAS))
@@ -941,9 +944,28 @@ def _apply_receipts(root, files):
         path.unlink(missing_ok=True)
 
 
-def claim_for_hook(data_root: Any, agent_id: str, folder=None, *, timeout: float | None = None) -> list[dict[str, str]]:
+#: What a hook hands over whole beside its notice. Claude Code puts at most 10,000 characters of a hook into the
+#: context, and the other notices need room.
+BODY_LIMIT = 6000
+
+
+def body_given(row: dict[str, str], room: int) -> bool:
+    """Whether the hook gives this message's text with the notice: an agent's or AgentOps' own, and short."""
+    sender = row["from_agent"]
+    return 0 < len(quoted(row)) <= room and sender != OPERATOR and (
+        sender == TEAM_SENDER or not sender.startswith(PROGRAM_PREFIX) and sender != NOTES_SENDER)
+
+
+def quoted(row: dict[str, str]) -> str:
+    """The text as the notice shows it. Each line is quoted: no line of an agent's text reads as a notice."""
+    return "Its text, already marked read:\n" + "\n".join("> " + line for line in row["text"].splitlines())
+
+
+def claim_for_hook(data_root: Any, agent_id: str, folder=None, *, timeout: float | None = None,
+                   room: int = 0) -> list[dict[str, str]]:
     """The messages to this chat that no way has taken, taken by the hook's
-    notice now, oldest first."""
+    notice now, oldest first. ``room``: the characters the notice has for
+    their texts; one that fits is read with it and carries ``given``."""
     if not ledger_path(data_root).exists():
         return []
     out: list[dict[str, str]] = []
@@ -955,7 +977,11 @@ def claim_for_hook(data_root: Any, agent_id: str, folder=None, *, timeout: float
                     and (not row["codex_thread"] or row["codex_checked"])):
                 row["codex_thread"] = ""
                 _deliver(row, "hook", at)
-                out.append(_public_message(row))
+                given = body_given(row, room)
+                if given:
+                    row["read_at"] = at
+                    room -= len(quoted(row))
+                out.append(_public_message(row) | ({"given": "1"} if given else {}))
     return out
 
 
@@ -1028,7 +1054,7 @@ def _was_delivered_before_late_notice(row: dict[str, str]) -> bool:
 
 
 def take_marker(data_root: Any, agent_id: str, prompt: str, turn: int | None = None, folder=None,
-                *, timeout: float | None = None) -> dict[str, str] | None:
+                *, timeout: float | None = None, room: int = 0) -> dict[str, str] | None:
     """The message a prompt opens with, when the marker is a real one: the
     id is in the ledger, addressed to this chat, from the sender the marker
     names, not handed over by the hook or the inbox, not taken by a prompt
@@ -1063,7 +1089,12 @@ def take_marker(data_root: Any, agent_id: str, prompt: str, turn: int | None = N
             _deliver(row, "terminal", at)
         _land_marker(row, at, turn)
         if not inline and submitted == notice:
-            return {**_public_message(row), "already_notified": "1"} if late else _public_message(row)
+            if late:
+                return {**_public_message(row), "already_notified": "1"}
+            if row["read_at"] or not body_given(row, room):
+                return _public_message(row)
+            row["read_at"] = at
+            return {**_public_message(row), "given": "1"}
         if not inline:
             # The terminal notice arrived, with the operator's own input
             # appended. Leave that prompt to the normal command parser.

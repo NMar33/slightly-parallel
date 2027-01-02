@@ -3,7 +3,7 @@ import { useRef, useState } from 'react'
 import { ApiError, newRequestId, postJson } from '../../lib/getJson'
 import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
 
-type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace' | 'ops_resource' | 'ops_stop'
+type Operation = 'ops_config' | 'ops_graph' | 'ops_access' | 'ops_spawn' | 'ops_request' | 'ops_work' | 'ops_team' | 'ops_replace' | 'ops_resource' | 'ops_stop' | 'team_control'
 
 export interface Edit {
   op: Operation
@@ -50,6 +50,8 @@ export interface Result {
   cursor?: number
   /** Of stopping an agent: whether its program is known to have ended, or why it is not. */
   stopped?: boolean
+  /** Of ending a participation: «still open» when the terminal could not be closed. */
+  terminal?: string
   reason?: string
   reason_code?: string
   awaiting_acceptance?: boolean
@@ -67,6 +69,19 @@ export interface Result {
   version?: number
   team_id?: string
   items?: LaunchItem[]
+}
+
+/**
+ * What a refusal leaves open. `gone`: the participant it was about is not there any more. `force`: the server would
+ * do it all the same when told to. Read from its own answer, since the page shows the texts translated.
+ */
+export function wayOn(error: unknown): 'gone' | 'force' | undefined {
+  if (!(error instanceof ApiError) || error.status !== 409) return
+  const body = (error.body ?? {}) as Record<string, unknown>
+  const inner = body.detail && typeof body.detail === 'object' ? body.detail as Record<string, unknown> : {}
+  const answer = { ...body, ...inner }
+  if (answer.code === 'version_conflict' || answer.reason_code === 'participation_ended') return 'gone'
+  return [answer.reason, answer.detail].some(text => typeof text === 'string' && /\bforce\b/i.test(text)) ? 'force' : undefined
 }
 
 export function useCommand(project: string) {

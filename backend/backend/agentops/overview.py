@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import clocktime, gitwork, msgledger, stall
-from . import access, contract as c, pool, session_facts
+from . import access, context_use, contract as c, pool, session_facts
 
 
 QUESTION_LIMIT = 1000
@@ -48,6 +48,8 @@ class Overview:
         for _, _, _, event_actor, at, _ in store._state.events:
             self._last_command[event_actor] = at
         self.folders = {}
+        self.bounds = {seat.id: context_use.policy(store, project, store.get(c.Team, hubs[seat.hub_id].team_id),
+                                                   hubs[seat.hub_id]) for seat in seats}
         self.rows = {seat.id: self._collect(store, seat, items.get(seat.id)) for seat in seats}
 
     def _address(self, store, address):
@@ -120,6 +122,8 @@ class Overview:
             row = self.rows[key]
             row["delivery"] = self._delivery(seat, queue, now)
             row["terminal"] = terminal(inspection, seat.agent_id)
+            reading = context_use.read(root, seat.agent_id, self.bounds[key])
+            row["context"] = reading and reading.wire()
             last = row["last_event"]["at"]
             quiet = int((now - datetime.fromisoformat(last)).total_seconds()) if last else 0
             if quiet >= stall.QUIET_S:

@@ -172,6 +172,21 @@ class Record(Model):
     version: PositiveInt = 1
 
 
+Zone = Literal["green", "yellow", "red"]
+
+
+class ContextPolicy(Model):
+    """Tokens of context: below ``green`` all is well, from ``red`` on the chat should be compacted or replaced."""
+    green: StrictInt = Field(default=400_000, gt=0)
+    red: StrictInt = Field(default=700_000, gt=0)
+
+    @model_validator(mode="after")
+    def in_order(self):
+        if self.green >= self.red:
+            raise ValueError("The green bound must be below the red one")
+        return self
+
+
 class ModelSettings(Record):
     model_defaults: Fields = {}
 
@@ -192,6 +207,7 @@ class ModelSettings(Record):
 
 
 class ProjectSettings(ModelSettings):
+    context_policy: ContextPolicy | None = None
     tiers: dict[str, dict[str, str | StrictInt | bool]] = {}
 
     @field_validator("tiers")
@@ -233,6 +249,7 @@ class Team(ModelSettings):
     projects: list[str]
     status: Literal["active", "paused", "archived"] = "active"
     language: str | None = None
+    context_policy: ContextPolicy | None = None     # None: the project's.
 
 
 class Hub(Record):
@@ -242,6 +259,9 @@ class Hub(Record):
     manager_id: str | None = None
     role_ids: list[str] = []
     inbound: list[str] = []
+    context_policy: ContextPolicy | None = None     # None: the team's.
+    argv: list[str] | None = None       # The command of a place that a program holds: check_bot.py.
+    timeout_s: PositiveInt | None = None
 
 
 class Participation(Record):
@@ -434,6 +454,8 @@ class Request(Record):
     status: Literal["queued", "assigned", "handover", "completed", "cancelled", "replaced", "escalated"]
     replacement_id: str | None = None
     reason: str | None = None
+    passport: Fields | None = None      # The commit as it was submitted with a message: team_messages.py.
+    note: str | None = None
 
 
 class Attempt(Record):
@@ -537,6 +559,7 @@ class Observation(Record):
     notification_key: str | None = None
     candidates: list[ScanCandidate] | None = None
     scan_notice: ScanNotice | None = None
+    outgoing: dict[str, str] | None = None     # A message this command owes: sender, recipient, project, text.
 
     @model_validator(mode="after")
     def check_scan(self):
@@ -642,7 +665,7 @@ class Snapshot(Model):
     mode_enabled: Fields | None = None
 
 
-_PRIVATE = {Observation: {"scan_notice"}, Item: {"parameters": {"directory_identity", "terminal_identity"}}}
+_PRIVATE = {Observation: {"scan_notice", "outgoing"}, Item: {"parameters": {"directory_identity", "terminal_identity"}}}
 
 
 def public(record: Record) -> Fields:

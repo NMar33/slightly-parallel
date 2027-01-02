@@ -1,9 +1,9 @@
 import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, expect, it } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
-import { WorkTable } from './Activity'
 import type { LaunchItem } from './commands'
 import { ItemResult } from './LaunchResults'
+import { MemberFacts } from './MemberFacts'
 import { projectView } from './snapshot'
 
 afterEach(cleanup)
@@ -39,7 +39,8 @@ function table(status: string, quiet: boolean) {
   const overview = { last_event: { value: 'turn', source: 'cli', at }, ...(quiet && { quiet_s: { value: 2700, source: 'timer', at } }) }
   const objects = [...fixture.objects.filter(o => o.type !== 'Assignment').map(o => o.id === seat.id ? { ...o, overview } : o),
     { type: 'Assignment', id: 'a', version: 1, work_id: work.id, participation_id: seat.id, status, untaken: status === 'sent', start: 'go' }]
-  render(<WorkTable team={projectView({ ...fixture, objects } as never).teams[0]!} open={() => {}} />)
+  const members = projectView({ ...fixture, objects } as never).teams[0]!.hubs.flatMap(h => h.members)
+  render(<MemberFacts member={members.find(m => m.seat?.id === seat.id)!} />)
 }
 
 it('mentions an assignment only when there is one', () => {

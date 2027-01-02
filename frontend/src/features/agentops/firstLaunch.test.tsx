@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
 import { RoleEditor } from './RoleEditor'
 import { SettingsEditor } from './SettingsEditor'
+import { inspect } from '../../test/agentopsInspector'
 import { projectView } from './snapshot'
 import { TeamActions } from './TeamActions'
 import { TeamGraph } from './TeamGraph'
@@ -61,7 +62,7 @@ it('validates missing agent name and focuses it while keeping worktree fields op
 
 it('shows on the card of a failed launch why it failed and what can be done', () => {
   show(graph, { failure: 'identity_unconfirmed', reason: 'No confirmed SP identity', session_id: 't0000001', version: 4 }, ['reconcile', 'open_terminal'])
-  const card = screen.getByText(/Launch failed/).parentElement!
+  const card = inspect(failed.hub_id).getByText(/Launch failed/).parentElement!
   expect(card.closest('details')).toBeNull()
   expect(card).toHaveTextContent('No confirmed SP identity')
   expect(within(card).getByRole('button', { name: 'Open terminal' })).toBeVisible()
@@ -73,7 +74,7 @@ it('says what to do next when the server knows it, and once', () => {
   const next = 'Open the existing terminal to check the CLI'
   const both = (view: ProjectView) => <>{actions(view)}{graph(view)}</>
   show(both, { ...item, next_step: next, next_step_code: 'open_existing_terminal_check' }, ['reconcile', 'open_terminal'])
-  const card = () => screen.getAllByText(/Launch failed$/).at(-1)!.parentElement!
+  const card = () => inspect(failed.hub_id).getByText(/Launch failed$/).parentElement!
   expect(card()).toHaveTextContent('No confirmed SP identity · ' + next)
   fireEvent.click(screen.getByText(/Launch failed 1/))
   expect(screen.getAllByText(new RegExp(next))).toHaveLength(2)
@@ -85,6 +86,7 @@ it('says what to do next when the server knows it, and once', () => {
 it('starts a launch again with another CLI when the first one was not available', async () => {
   const calls = show(graph, { failure: 'cli_unavailable', failed_step: 'preflight', reason: 'CLI unavailable', version: 3,
     parameters: { key: 's', name: 'Sirius', cli: 'claude', cli_source: 'direct', model: 'Astra', reasoning: 'high' } }, ['retry'])
+  inspect(failed.hub_id)
   click('Retry · Sirius')
   expect(offered(screen.getByLabelText('CLI'))).toEqual(clis)
   fill(screen.getByLabelText('CLI'), '')
@@ -100,6 +102,7 @@ it('starts a launch again with another CLI when the first one was not available'
 it('keeps the CLI as it was when the launch failed for another reason', () => {
   for (const item of [{ version: 3 }, { version: 3, failure: 'cli_unavailable', failed_step: 'session' }]) {
     show(graph, item, ['retry'])
+    inspect(failed.hub_id)
     click('Retry · Sirius')
     expect(screen.queryByLabelText('CLI')).toBeNull()
     cleanup()

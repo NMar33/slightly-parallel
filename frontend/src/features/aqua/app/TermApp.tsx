@@ -904,8 +904,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       }
       if (settingsOpen) { toggleSettings(); return }
       // A page tab in front: Esc closes it, back to the terminal tab behind it.
-      // (Not while a dialog is open over it: Esc closes that first.)
-      if (pageOn && level === 'chat' && !plusOpen && !document.querySelector('[aria-modal="true"]')) { closePage(pageOn); return }
+      // (Not while a dialog or a team's inspector is open over it: Esc closes that first.)
+      if (pageOn && level === 'chat' && !plusOpen && !document.querySelector('[aria-modal="true"],[data-team-inspector]')) { closePage(pageOn); return }
       const focused = document.activeElement
       if (markedTabs.length && focused?.matches('[role="tab"]') && tabListRef.current?.contains(focused)) {
         setTabSelection(undefined)
@@ -1289,7 +1289,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       {loaded && kind !== 'chat' && <button type="button" className="aq-btn solid" onClick={() => void newTerminal('shell')}><Plus size={12} />{t('New terminal')}</button>}
     </div>
   )
-  const pageEl = graph && teamStrip.view ? <TeamGraph key={JSON.stringify([teamStrip.view.project, graph.id])} view={teamStrip.view} team={graph} open={go} watch={teamStrip.watch} /> : pageOn === 'new' ? (
+  const pageEl = graph && teamStrip.view ? <TeamGraph key={JSON.stringify([teamStrip.view.project, graph.id])} view={teamStrip.view} team={graph} open={go} watch={teamStrip.watch} docked /> : pageOn === 'new' ? (
     <NewChatPage where={status.projects?.[projectHere] || projectHere}
       options={startOptions(offeredAgents(installed.data ?? null, currentAgent), (a) => { closePage('new'); void openAgent(a) })} />
   ) : pageOn === 'agents' ? (

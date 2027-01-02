@@ -41,7 +41,7 @@ def test_manual(tmp_path, monkeypatch):
         rows = db.execute("SELECT to_agent, delivery, text FROM messages ORDER BY to_agent").fetchall()
     assert [(r[0], r[1]) for r in rows] == [("Astra", "soft"), ("Sirius", "soft")]
     text = rows[0][2]
-    assert "unregistered 2" in text and "ops_read" in text and "Registry" in text
+    assert "unregistered 2" in text and "team_status" in text and "Registry" in text
     assert all(name not in text for name in ("Sol", "Nova", "Vega", "Astra", "Sirius", str(root)))
     assert len(msgledger.claim_for_hook(root, "Astra")) == 1
     assert msgledger.claim_for_hook(root, "Astra") == []

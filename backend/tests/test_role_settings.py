@@ -12,9 +12,16 @@ def test_multi_agent_development_is_opt_in_and_persists(tmp_path):
     assert app_settings.load(tmp_path)[key] is False
 
 
+def test_the_role_router_only_assigns():
+    """An agent reads its role with team_status. Nothing here answers for another chat."""
+    from backend.routers.agent_roles import router
+
+    assert [route.path for route in router.routes] == ["/api/roles/assign"]
+
+
 def test_assignment_notice_and_current_text_are_chat_scoped(client, data_root, monkeypatch):
     from backend import msgdeliver, msgledger
-    from backend.routers.agent_roles import current_role
+    from backend.agent_roles import current_role
 
     monkeypatch.setattr(msgdeliver, "chat_meta", lambda _root, agent: {"agent_id": agent, "project": "ALPHA", "session_ref": "session-a"})
     monkeypatch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
@@ -27,10 +34,9 @@ def test_assignment_notice_and_current_text_are_chat_scoped(client, data_root, m
         assert client.post(path, json=body).status_code == 200
     [notice] = msgledger.read_rows(data_root)
     assert notice["to_agent"] == "cc-a"
-    assert notice["text"] == "Your role assignment changed. Call my_role {} to read your current assignment."
+    assert notice["text"] == "Your role assignment changed. Call team_status {} to read it."
     assert current_role(data_root, "cc-b", "ALPHA", "session-a") == {}
     assert current_role(data_root, "cc-a", "ALPHA", "session-b") == {}
-    assert client.post("/api/roles/current", json={"project": "ALPHA"}).status_code == 403
     assert current_role(data_root, "cc-a", "ALPHA", "session-a")["role"] == "task-manager"
     assert client.post(path, json={**body, "role": "critic"}).status_code == 200
     assert current_role(data_root, "cc-a", "ALPHA", "session-a")["role"] == "critic"

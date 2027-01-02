@@ -11,7 +11,7 @@ log = logging.getLogger(__name__)
 def summary(notice: c.ScanNotice) -> str:
     return (f"Registry check. Missing {notice.missing}, found again {notice.found}, "
             f"unregistered {notice.unregistered}. "
-            "Agents can check Registry with ops_read. Operators can open the Registry tab.")
+            "Agents can check Registry with team_status. Operators can open the Registry tab.")
 
 
 def _unconfirmed(store, target, project):

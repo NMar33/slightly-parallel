@@ -1,6 +1,6 @@
 import type { LaunchDraft } from './LaunchForm'
 import { label } from './Display'
-import { Catalog } from './Catalog'
+import { Catalog, type Section } from './Catalog'
 import { Modal } from '../../components/Modal'
 import { PillGroup } from '../../components/PillGroup'
 import { useEffect, useState } from 'react'
@@ -35,12 +35,12 @@ export default function AgentOpsPage() {
   const codes = projects.data?.projects.map(p => p.code) ?? []
   const project = codes.includes(selected) ? selected : codes[0] ?? ''
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState('roles')
+  const [settingsTab, setSettingsTab] = useState<Section>('models')
   const [target, aim] = useState<Found>()
   const [left, keep] = useState<LaunchDraft>()
   const [adding, add] = useState(0)
   const { mode, view, error } = useProjectView(project, settingsOpen, true)
-  const activeSettingsTab = mode === true ? settingsTab : ['registry', 'settings'].includes(settingsTab) ? settingsTab : 'registry'
+  const activeSettingsTab = mode === true ? settingsTab : 'environments'
   // When the question about turning the mode off was opened, and which project is being checked for it.
   const [review, setReview] = useState(0)
   const [turn, take] = useState(0)
@@ -121,11 +121,9 @@ export default function AgentOpsPage() {
       {settingsOpen && view && <Modal label={t('Settings')} width="w-[820px]" isolateKeys onClose={() => setSettingsOpen(false)}>
         <div className="flex flex-col gap-12 text-13">
           <h2>{t('Settings')} · {view.project}</h2>
-          <PillGroup label={t('Settings')} wrap value={activeSettingsTab} clearable={false} onChange={setSettingsTab}
-            options={mode === true ? [
-              ['roles', t('Roles')], ['types', t('Connection types')],
-              ['models', t('Models and tiers')], ['registry', 'Registry'], ['settings', t('Settings')],
-            ] : [['registry', 'Registry'], ['settings', t('Settings')]]} />
+          <PillGroup label={t('Settings')} wrap value={activeSettingsTab} clearable={false} onChange={tab => setSettingsTab(tab as Section)}
+            options={[...(mode === true ? [['models', t('Models & context')], ['roles', t('Roles & checks')]] as const : []),
+              ['environments', t('Environments (Advanced)')]]} />
           <Catalog key={JSON.stringify([project, team?.id, activeSettingsTab])} section={activeSettingsTab} view={view} team={team} />
           <Button className="self-start" onClick={() => setSettingsOpen(false)}>{t('Close')}</Button>
         </div>

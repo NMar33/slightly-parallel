@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
-import { WorkTable } from './Activity'
+import { MemberFacts } from './MemberFacts'
 import AgentOpsPage from './AgentOpsPage'
 import { MODE, projectView } from './snapshot'
 import type { Overview, Values } from './view'
@@ -24,15 +24,15 @@ const calm: Overview = {
 const withFacts = (facts: Overview[]) => fixture.objects.map(o => o.type === 'Participation'
   ? { ...o, overview: facts[seats.findIndex(s => s.id === o.id)] ?? calm } : o)
 
-/** The row of the first agent, with these facts beside calm teammates. */
-function row(facts: Overview, open = vi.fn()) {
+/** Everything about the first agent, with these facts beside calm teammates. */
+function row(facts: Overview) {
   vi.useFakeTimers({ now: new Date(now), toFake: ['Date'] })
-  render(<WorkTable team={projectView({ ...fixture, objects: withFacts([facts]),
-    actions: { [seats[0]!.agent_id!]: { allowed: ['open_terminal'], blocked: {} } } }).teams[0]!} open={open} />)
-  return within(screen.getByText(seats[0]!.agent_id!).closest('tr')!)
+  const members = projectView({ ...fixture, objects: withFacts([facts]) }).teams[0]!.hubs.flatMap(h => h.members)
+  render(<MemberFacts member={members.find(m => m.seat?.id === seats[0]!.id)!} />)
+  return within(document.querySelector('dl')!)
 }
 
-it('keeps a calm row compact without source noise or missing-fields footer', () => {
+it('keeps the facts of a calm agent short without source noise or missing-fields footer', () => {
   const calmRow = row(calm)
   expect(calmRow.getByText('Vega')).toBeVisible()
   expect(calmRow.getByText('ccccccc')).toBeVisible()
@@ -42,14 +42,13 @@ it('keeps a calm row compact without source noise or missing-fields footer', () 
 })
 
 it('opens the details of what a troubled agent waits for without source clutter', () => {
-  const open = vi.fn()
   const cells = row({ ...calm,
     last_event: { value: 'command', source: 'agent', at: ago(45) }, quiet_s: { value: 2700, source: 'timer', at: now },
     waiting: [{ value: { kind: 'hub', id: hub.id }, source: 'agent', at: ago(50), reason: 'Needs a go' }],
     reviews: [{ value: 'started', source: 'agent', at: ago(50), request_id: 'review', round: 2, revision: { sha: 'd'.repeat(40) } }],
     delivery: { value: 2, source: 'server', at: now, oldest_at: ago(12), reason: 'permission' },
     terminal: { value: 'question', source: 'cli', at: now, since: ago(12), question: 'permission', text: 'Run the tests?' },
-    error: { value: 'delivery_failed', source: 'server', at: ago(50) } }, open)
+    error: { value: 'delivery_failed', source: 'server', at: ago(50) } })
   expect(cells.getByText('No new events for 45 min')).toBeVisible()
   expect(cells.queryByText(/Elapsed time|Agent report|Server data|CLI data/)).toBeNull()
   expect(cells.getByText('Needs a go')).toBeVisible()
@@ -61,8 +60,6 @@ it('opens the details of what a troubled agent waits for without source clutter'
   fireEvent.click(cells.getByText('question · 12 min'))
   expect(text).toBeVisible()
   expect(text).toHaveTextContent('The agent is waiting for operator permission.')
-  fireEvent.click(cells.getByRole('button', { name: 'Atlas' }))
-  expect(open).toHaveBeenCalledWith('terminal-Atlas')
 })
 
 it('still says what is awaited when the server withholds both free texts', () => {

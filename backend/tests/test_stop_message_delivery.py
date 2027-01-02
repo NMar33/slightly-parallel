@@ -224,7 +224,10 @@ def test_after_a_crash_the_message_arrives_once_by_terminal_next_prompt_or_inbox
 
         notice = msgledger.wake_text(row)
         if recover_via == "hook":
-            assert prompt("the operator's next prompt").count(notice) == 1
+            first = prompt("the operator's next prompt")
+            assert first.count("> recover me") == 1 and notice not in first
+            assert _reconciled_message(root, row["id"])["read_at"]
+            assert "recover me" not in prompt("the prompt after it")
         else:
             assert [r["id"] for r in msgledger.inbox(root, WORKER)["unread"]] == [row["id"]]
         late = prompt(notice)
@@ -235,8 +238,6 @@ def test_after_a_crash_the_message_arrives_once_by_terminal_next_prompt_or_inbox
         assert saved is not None and saved["delivered_via"] == recover_via and saved["landed_at"]
         chat = root / "projects" / "alpha" / "chats" / WORKER / "chat.md"
         assert f'<sp-message from="{COORD}" id="{row["id"]}">' in chat.read_text(encoding="utf-8")
-        if recover_via == "hook":
-            assert [r["id"] for r in msgledger.inbox(root, WORKER)["unread"]] == [row["id"]]
         assert not msgledger.inbox(root, WORKER)["unread"]
     assert calls.count("if-shell") == 1
     assert msgdeliver.retry_waiting(root) == 0
@@ -523,28 +524,31 @@ def test_stop_in_an_sp_terminal_leaves_the_message_to_one_typed_prompt(term) -> 
     assert _lines(log, 2, wait=0.3) == [msgledger.wake_text(row)]
     got = _reconciled_message(root, row["id"])
     assert got is not None and got["delivered_via"] == "terminal" and not got["landed_at"]
-    # The typed notice comes in as the prompt: landed, as today; then the inbox reads it.
-    _hook(root, {"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": msgledger.wake_text(row)}, env)
+    # The typed notice comes in as the prompt: landed, and read, for the hook gives its short text with it.
+    told = _hook(root, {"hook_event_name": "UserPromptSubmit", "session_id": SESSION,
+                        "prompt": msgledger.wake_text(row)}, env).stdout
+    assert told.count("> look at the lock #task") == 1
     got = _reconciled_message(root, row["id"])
-    assert got is not None and got["landed_at"] and got["delivered_via"] == "terminal" and not got["read_at"]
-    assert [m["id"] for m in msgledger.inbox(root, WORKER)["unread"]] == [row["id"]]
-    assert _reconciled_message(root, row["id"])["read_at"]  # type: ignore[index]
+    assert got is not None and got["landed_at"] and got["delivered_via"] == "terminal" and got["read_at"]
+    assert msgledger.inbox(root, WORKER)["unread"] == []
 
 
 @needs_tmux
 def test_automatic_delivery_can_wait_for_the_next_prompt_and_inbox_while_typing(term) -> None:
     c, root, work, port = term
     sid, log = _agent(c, root, work, typed="half typed")
-    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="x")
+    long = "x" * (msgledger.BODY_LIMIT + 1)         # Too long for the hook: only the inbox gives it.
+    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text=long)
     env = _env(SP_TERMINAL=sid, SP_PORT=port)
     assert "decision" not in _stop(root, env)
     for _ in range(3):
         assert msgdeliver.retry_waiting(root) == 0
     out = _hook(root, {"hook_event_name": "UserPromptSubmit", "session_id": SESSION,
                        "prompt": "the operator's own prompt"}, env).stdout
-    assert msgledger.wake_text(row) in out
-    assert _reconciled_message(root, row["id"])["delivered_via"] == "hook"  # type: ignore[index]
-    assert [(m["id"], m["text"]) for m in msgledger.inbox(root, WORKER)["unread"]] == [(row["id"], "x")]
+    assert msgledger.wake_text(row) in out and "xxx" not in out
+    saved = _reconciled_message(root, row["id"])
+    assert saved is not None and saved["delivered_via"] == "hook" and not saved["read_at"]
+    assert [(m["id"], m["text"]) for m in msgledger.inbox(root, WORKER)["unread"]] == [(row["id"], long)]
     Path(str(log) + ".clear").write_text("", encoding="utf-8")
     time.sleep(0.5)
     assert msgdeliver.retry_waiting(root) == 0 and not log.exists()

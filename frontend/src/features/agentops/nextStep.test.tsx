@@ -11,6 +11,7 @@ import { RequestButtons } from './RequestAction'
 import { SettingsEditor } from './SettingsEditor'
 import { MODE, projectView } from './snapshot'
 import { TeamActions } from './TeamActions'
+import { inspect } from '../../test/agentopsInspector'
 import { TeamGraph } from './TeamGraph'
 import type { ProjectView, Values } from './view'
 
@@ -120,9 +121,7 @@ const waiting = { type: 'Request', id: 'aoq_1', version: 1, author: 'operator', 
   reason: 'No available participant', reason_code: 'no_available_participant' }
 const taking = (availability: string, blocked = {}) => ({ objects: [...without('Request', 'Attempt'), waiting]
   .map(o => o.type === 'Participation' ? { ...o, availability } : o), ...blocked })
-function queue() {
-  return within(document.querySelector<HTMLElement>(`[data-direction="${to.id}"]`)!)
-}
+const queue = () => inspect(String(to.id))
 
 it('offers to accept requests right where a request waits because nobody does', async () => {
   const calls = show(graph, taking('unknown'))
@@ -194,12 +193,12 @@ it('says nothing of work going on in an archived team', () => {
   const at = (status: string) => {
     const view = projectView({ ...fixture, states: state } as never)
     render(<QueryClientProvider client={new QueryClient()}>{page(status)(view)}</QueryClientProvider>)
-    const card = within(document.querySelector<HTMLElement>(`[data-direction="${to.id}"]`)!)
-    return card.queryAllByText('started').length
+    const card = document.querySelector<HTMLElement>(`[data-direction="${to.id}"]`)!
+    return [within(card).queryAllByText('Working').length, inspect(String(to.id)).queryAllByText(/started/).length > 0]
   }
-  expect(at('active')).toBe(1)
+  expect(at('active')).toEqual([1, true])
   cleanup()
-  expect(at('archived')).toBe(0)
+  expect(at('archived')).toEqual([0, false])
 })
 
 it('folds a team away once it is archived and opens it when it is asked for', async () => {

@@ -32,7 +32,8 @@ def graph(store, body):
             store.expect(current, body.get("expected_version"))
             team = current
         else:
-            team = store.add(c.Team, "created", name=name(body.get("name")), projects=[project],
+            team = store.add(c.Team, "created", projects=[project],
+                             name=lifecycle.claim_name(store, [project], name(body.get("name"))),
                              language=body.get("language"), model_defaults=body.get("model_defaults", {}))
         start = len(store._pending)
         ids = {}
@@ -80,7 +81,10 @@ def graph(store, body):
         if key:
             reasons = [field for field in ("name", "language", "model_defaults") if field in body]
             reasons.extend(f"{reason} {kind} {row['id']}" for _, kind, row, reason in store._pending[start:])
-            team = store.edit(team, ", ".join(reasons) or "graph", name=name(body.get("name", team.name)),
+            wanted = name(body.get("name", team.name))
+            if wanted != team.name:
+                lifecycle.claim_name(store, team.projects, wanted, besides=team.id)
+            team = store.edit(team, ", ".join(reasons) or "graph", name=wanted,
                               language=body.get("language", team.language),
                               model_defaults=body.get("model_defaults", team.model_defaults))
         pool.dispatch(store, project)

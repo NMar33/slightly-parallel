@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
+import { inspect, inspector, inspectPair } from '../../test/agentopsInspector'
 import { projectView } from './snapshot'
 import { TeamGraph } from './TeamGraph'
 import type { Values } from './view'
@@ -36,7 +37,7 @@ function mount(patch: Values, extra: Values[] = [], summary: Values = {}, allowe
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
   </QueryClientProvider>)
-  fireEvent.click(screen.getByText(/^Review/, { selector: 'summary span' }))
+  inspectPair()
   return calls
 }
 
@@ -54,10 +55,10 @@ it('keeps withdrawn attempts, late evidence and the link to their replacement ap
   expect(screen.queryByText(/^Receiver ·/)).toBeNull()
   await click(/Replacement · second/)
   expect(screen.getByText(/^Vega · queued$/).closest('article')).toHaveFocus()
-  fireEvent.click(screen.getByText(/Queue ·/))
+  inspect(atlas!.id)
+  fireEvent.click(screen.getByText(/Queue ·/, { selector: 'summary' }))
   const queued = screen.getByText(/Vega · queued · No available participant/)
   expect(queued.querySelector('code')).toHaveTextContent('second')
-  expect(screen.getAllByText(/Busy slots · 1/)[0]).toBeVisible()
 })
 
 it.each([
@@ -166,7 +167,7 @@ it('requires per-request actions and rechecks them while the modal is open', asy
     </QueryClientProvider>
   }
   const rendered = render(graph([]))
-  fireEvent.click(screen.getByText(/Review · One-time requests/))
+  inspectPair()
   expect(screen.queryByText('Withdraw request')).toBeNull()
   rendered.rerender(graph(['cancel']))
   await click('Withdraw request')
@@ -176,4 +177,14 @@ it('requires per-request actions and rechecks them while the modal is open', asy
   expect(dialog.getByRole('alert')).toHaveTextContent('Access revoked')
   expect(dialog.getByRole('button', { name: 'Withdraw request' })).toBeDisabled()
   expect(send).not.toHaveBeenCalled()
+})
+
+it('follows a replacement inside the inspector, also with the same request in the list behind it', async () => {
+  mount({ status: 'replaced', replacement_id: 'second' }, [{ ...request, id: 'second', status: 'queued', round: null }])
+  fireEvent.click(screen.getByRole('radio', { name: 'List' }))
+  const panel = inspect(vega!.id)
+  fireEvent.click(panel.getByRole('button', { name: /^Atlas · Review/ }))
+  fireEvent.click(inspector().getByRole('button', { name: /Replacement · second/ }))
+  expect(screen.getByRole('complementary')).toContainElement(document.activeElement as HTMLElement)
+  expect(document.activeElement).toHaveAttribute('data-request', 'second')
 })

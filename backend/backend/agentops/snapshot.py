@@ -7,7 +7,7 @@ from typing import get_args
 
 from fastapi import HTTPException
 
-from . import access, mode, observations, pool, reasons
+from . import access, context_use, mode, observations, pool, reasons
 from .. import agent_roles, app_settings, file_safety, memberships, termlib
 from . import session_facts
 from . import role_reader, roles
@@ -114,7 +114,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
         settings = [cfg for cfg in store.all(c.ProjectSettings) if cfg.project == project]
         enabled, registry = mode.flags(root, project, store=store)
         if not enabled:
-            objects = operator_objects(store, settings)
+            objects = context_use.shown(store, project, operator_objects(store, settings))
             cursor = store.cursor if registry else 0
             scan = registry_read.project_records(store, project, objects, config) if registry else None
             return c.Snapshot(project=project, version=max(1, cursor), cursor=cursor, registry=registry,
@@ -218,7 +218,7 @@ def read(view, project: str, team_id: str | None = None, *, terminal_id=None,
                     and (agent not in states or when > states[agent].at)):
                 states[agent] = c.State(status=job.status, source="agent", at=when)
 
-        objects = summarize(store, operator_objects(store, records), actions)
+        objects = summarize(store, context_use.shown(store, project, operator_objects(store, records)), actions)
         later = later_ready(store, items)
         for obj in objects:
             if obj["id"] in later:
@@ -324,6 +324,7 @@ def operator_objects(store, records):
                 row["sources"] = {**sources}
         result.append(row)
     return result
+
 
 def summarize(store, objects, actions):
     from . import requests

@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
+import { Availability } from './Availability'
 import { projectView } from './snapshot'
-import { TeamGraph } from './TeamGraph'
 import type { Values } from './view'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
@@ -11,7 +11,7 @@ afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 const team = fixture.objects.find(o => o.type === 'Team')!
 const seat = fixture.objects.find(o => o.type === 'Participation')!
 
-/** The first participant's card on the unified team graph. */
+/** The intake of the first participant. */
 function card(availability: string, allowed = ['ops_graph'], fail?: () => Response | undefined) {
   const calls: Values[] = []
   const view = projectView({ ...fixture, objects: fixture.objects.map(o => o.id === seat.id ? { ...o, availability } : o),
@@ -24,9 +24,9 @@ function card(availability: string, allowed = ['ops_graph'], fail?: () => Respon
       changes: [{ type: 'Participation', id: seat.id, version: 3, reason: 'availability', after }] })
   })
   render(<QueryClientProvider client={new QueryClient()}>
-    <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
+    <Availability view={view} team={view.teams[0]!} member={view.teams[0]!.hubs.flatMap(h => h.members).find(m => m.seat?.id === seat.id)!} />
   </QueryClientProvider>)
-  const member = () => within(document.querySelector<HTMLElement>(`[data-direction="${seat.hub_id}"]`)!)
+  const member = () => screen
   return { calls, member }
 }
 

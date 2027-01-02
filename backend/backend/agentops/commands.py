@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from .. import mcp_args, memberships
-from . import access, connections, graph, lifecycle, mode, naming, observations, permissions, pool, preview, replacement, requests, roles, slots, work
+from . import access, connections, context_use, graph, lifecycle, mode, naming, observations, permissions, pool, preview, replacement, requests, roles, slots, work
 from . import contract as c
 from .store import UNREADABLE, Store, refuse, unavailable
 
@@ -19,7 +19,7 @@ def config(store, body):
         settings = body.get("settings")
         if not isinstance(settings, dict) or set(settings) - {
                 "registry", "create_roots", "scan_roots", "base", "tiers", "model_defaults",
-                "scan_interval_minutes", "escalation_minutes", *naming.TEMPLATES.values()}:
+                "scan_interval_minutes", "escalation_minutes", "context_policy", *naming.TEMPLATES.values()}:
             raise HTTPException(422, "Invalid Registry settings")
         for field, key in naming.TEMPLATES.items():
             if settings.get(key):
@@ -241,7 +241,7 @@ def read_own(view, actor, body):
             role = roles.visible(store, project, actor, body["session_id"])
             if role:
                 records.append(role)
-            objects = [wire(r) for r in records]
+            objects = context_use.shown(store, project, [wire(r) for r in records])
             from . import pool
             shown = list(seats)
             team_seats = set(own)

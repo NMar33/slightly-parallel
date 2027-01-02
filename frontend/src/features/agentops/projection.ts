@@ -2,6 +2,7 @@ import { useEffect, useReducer, useState } from 'react'
 import { hashKey, useQueryClient } from '@tanstack/react-query'
 import { useSettingsValues } from '../../lib/settings'
 import type { WindowTab, WindowViews } from './windowViews'
+import { isProgram } from './flow'
 import { MODE, useProjectView } from './snapshot'
 import { useWindowPref } from '../../lib/uiPrefs'
 import { laneOf, type AquaSession, type Group } from '../aqua/app/model'
@@ -15,7 +16,7 @@ export const keyOf = (tab: Tab) => tab.teamKey ? JSON.stringify([tab.teamKey, ta
 export function counts(team: TeamView) {
   return {
     agents: new Set(team.hubs.flatMap(h => h.members.map(m => m.id))).size,
-    vacant: team.hubs.filter(h => !h.members.length && !h.blocked && !h.failures.length).length,
+    vacant: team.hubs.filter(h => !isProgram(h) && !h.members.length && !h.blocked && !h.failures.length).length,
     failed: team.hubs.reduce((n, h) => n + h.failures.length, 0),
   }
 }
@@ -48,7 +49,8 @@ export function useTeamStrip(project: string, overview = false) {
   const [watching, watch] = useState(false)
   const { mode, view: data } = useProjectView(project, false, overview || watching)
   const enabled = !!project && data?.enabled === true && data.project === project
-  const teams = enabled ? data.teams : []
+  // An archived team keeps its name, so beside its successor it would read as a second tab of one team.
+  const teams = enabled ? data.teams.filter(team => team.status !== 'archived') : []
   const [prefs, save] = useWindowPref('sp-aqua-window-layout-teams', parse, JSON.stringify)
   const key = (kind: string, id = '') => JSON.stringify([project, kind, id])
   const set = (k: string, value: string) => save(old => ({ ...old, [k]: value }))

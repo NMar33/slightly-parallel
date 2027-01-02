@@ -102,3 +102,12 @@ body {
   font-size: 14px;
   line-height: 1.6;
 }
+
+/* AgentOps: the light that runs along an open review round, to whoever has the turn (RouteLines.tsx). */
+.ops-flow {
+  animation: ops-flow 1.4s linear infinite;
+}
+
+@keyframes ops-flow {
+  to { stroke-dashoffset: -24; }
+}

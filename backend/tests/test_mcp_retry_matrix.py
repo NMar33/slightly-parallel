@@ -57,17 +57,19 @@ def test_every_mcp_write_and_lens_has_a_retry_decision():
     # AgentOps stores command receipts in its own journal. Reads never take a retry key.
     from backend.agentops import tools as ops_tools
 
-    journaled = {"ops_graph", "ops_access", "ops_spawn", "ops_work", "ops_request", "ops_result",
-                 "ops_team", "ops_replace", "ops_intent", "ops_resource"}
-    assert set(ops_tools.SUMMARIES) == journaled | {"ops_read"}
+    journaled = {"team_spawn", "team_replace", "team_control"}
+    assert set(ops_tools.SUMMARIES) == journaled | {"team_status"}
     from backend.agentops.registry_transfer import HANDLERS, OUTSIDE
 
     assert set(HANDLERS) | set(OUTSIDE) == set(ops_tools.RESOURCE_FIELDS)
     assert not set(HANDLERS) & set(OUTSIDE)
     assert {"extend", "transfer", "release"} <= HANDLERS.keys()
-    assert set(mcp_args.TOOL_ARGS["ops_resource"]) == {
-        "action", "project", "request_id", "expected_cursor",
-    }.union(*ops_tools.RESOURCE_FIELDS.values()) - {"participation_id"}     # The page's name for a place.
+    from backend.agentops.team_control import HANDLERS as OPS
+
+    assert set(OPS) | {"help"} == set(ops_tools.CONTROL)
+    # Each field of each op has a place in the one flat shape, and no field of the shape is without an op.
+    assert set(mcp_args.TOOL_ARGS["team_control"]) == {"op", "project", "request_id", "team_id", "expected_version"}.union(
+        *ops_tools.CONTROL.values())
     # The comment and one-shot story have request IDs outside WRITE_KEY_TOOLS.
     assert {name for name, args in mcp_args.TOOL_ARGS.items() if "request_id" in args} == (
         mcp_args.WRITE_KEY_TOOLS | journaled | {"task_update", "task_story"}

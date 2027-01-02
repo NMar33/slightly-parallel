@@ -73,7 +73,7 @@ BUILTINS = {
 
 
 SETTING = mode.SETTING
-ROLE_CHANGED_NOTICE = "Your role assignment changed. Call my_role {} to read your current assignment."
+ROLE_CHANGED_NOTICE = "Your role assignment changed. Call team_status {} to read it."
 
 
 # A role that cannot be read is no role: the page and the hook go on without it.
@@ -89,7 +89,8 @@ def current_role(root, agent_id: str, project: str, session_ref: str, *, store=N
             binding, saved = pinned
             key = binding["role_id"]
             fields = {**saved["fields"], "name": saved["name"]} if saved else asdict(BUILTINS[key])
-            return role_reader.render(key, fields, binding["overrides"], RULES)
+            return role_reader.render(key, fields, binding["overrides"], RULES) | role_reader.place(
+                root, agent_id, session_ref, store)
     except UNREADABLE:
         pass
     return {}

@@ -49,7 +49,7 @@ def test_solo(place, world):  # noqa: F811
     tick(world, NOW + timedelta(days=1))
     assert not msgledger.waiting(root)
     notice, = msgledger.read_rows(root)
-    assert notice["to_agent"] == ATLAS and "ops_resource" in notice["text"]
+    assert notice["to_agent"] == ATLAS and "team_control" in notice["text"]
     assert "Sol" not in notice["text"] and str(root) not in notice["text"]
     assert len(msgledger.claim_for_hook(root, ATLAS)) == 1
 

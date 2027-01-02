@@ -24,6 +24,7 @@ from backend.agentops.workspace import git
 from backend.routers import terminal
 from backend.server import create_app
 from tests import test_codex_identity as codex
+from tests.agentops_agent import AgentOps
 from tests.conftest import make_chat
 from tests.test_agentops_mirrors import focus, receive
 from tests.test_agentops_org import ATLAS, NOVA
@@ -97,7 +98,7 @@ class Server:
         return self.answers[-1]
 
     def agent(self, actor, session, op, **body):
-        client = mcp.Translator(codex._Api(self.client), cwd=str(self.root))
+        client = AgentOps(codex._Api(self.client), cwd=str(self.root))
         self.patch.setattr(client, "_ask_identity", lambda: {
             "agent_id": actor, "project": "app", "session_id": session, "identity_source": "thread"})
         self.answers.append(client.call(op, body))
@@ -386,7 +387,7 @@ def test_switches(server):
     e.start()
 
     def tools():
-        client = mcp.Translator(codex._Api(e.client), cwd=str(e.repo))
+        client = AgentOps(codex._Api(e.client), cwd=str(e.repo))
         client.thread = codex.THREAD_A
         assert client.identity()["agent_id"] == codex.CODEX_A
         client.schema = e.client.get("/api/schema").json()
@@ -409,13 +410,13 @@ def test_switches(server):
         assert not (e.root / "agentops").exists()
 
     coordinated(e, scan_roots=[str(e.trees)], scan_interval_minutes=1)
-    with step(2, "01", "Registry off hides its tool and stops its timers while the team keeps working"):
+    with step(2, "01", "Registry off stops its timers while the team keeps working"):
         assert tools() == OPS and timers() > 0
         configure(e, registry=False)
-        assert tools() == OPS - {"ops_resource"} and timers() == 0
+        assert tools() == OPS and timers() == 0
         e.http("ops_resource", status=409, action="scan")
 
     with step(3, "01", "Registry works without team mode and offers only its own tools"):
         configure(e, registry=True)
         e.team_mode(False)
-        assert tools() == {"ops_read", "ops_resource"}
+        assert tools() == {"team_status", "team_control"}

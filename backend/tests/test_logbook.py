@@ -8,6 +8,8 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -247,6 +249,16 @@ from backend import logbook
 
 cfg = json.loads(sys.argv[1])
 logbook.ARCHIVE_TICK_S = cfg.get("tick", 0.02)
+fsync_delay_s = cfg.get("fsync_delay_s", 0)
+if fsync_delay_s > 0:
+    real_fsync = os.fsync
+
+    def slow_fsync(fd):
+        time.sleep(fsync_delay_s)
+        return real_fsync(fd)
+
+    os.fsync = slow_fsync
+
 hits = {"n": 0}
 cuts = {"n": 0}
 
@@ -486,34 +498,54 @@ def _runs(numbers: list[int]) -> list[int]:
     return out
 
 
+@contextmanager
+def _stopped_writer(path: Path, at: str, *, fsync_delay_s: float = 0) -> Iterator[subprocess.Popen]:
+    """Wait until the writer stops at the requested stage, then reap it on exit."""
+    flag = path.with_name(f"{path.name}.z.stopped")
+    # The writer performs maintenance itself so the stage holds its only worker thread.
+    with _writer(path, "z", 10**9, at=at, then="stop", hit=2, maintain=True, keeper=False,
+                 fsync_delay_s=fsync_delay_s) as stopped:
+        try:
+            for _ in range(600):
+                if flag.exists() or stopped.poll() is not None:
+                    break
+                threading.Event().wait(0.05)
+            if not flag.exists():
+                try:
+                    code, err = _end(stopped, 5)
+                except subprocess.TimeoutExpired:
+                    pytest.fail(f"the neighbour is still running without reaching {at}")
+                pytest.fail(f"the neighbour exited with {code} before reaching {at}: {err}")
+            yield stopped
+        finally:
+            if stopped.poll() is None:
+                stopped.kill()
+                _end(stopped, 30)
+
+
 @pytest.mark.parametrize("at", ["checked", "cut", "compressed"])
 def test_a_stopped_neighbour_holding_a_lock_does_not_stop_the_log(tmp_path: Path, at: str):
-    """One process stops for good while it holds its file, the maintenance
-    lock, or an archive it is compressing. The others write every line and
-    end; nothing waits for it. (No clock is read: they finish, or the test's
-    own limit ends it.)"""
+    """The other writers finish and their records are readable while the neighbour holds a lock."""
     path = tmp_path / "sp.log"
-    stopped = _writer(path, "z", 5000, at=at, then="stop", hit=2, maintain=True)
-    flag = Path(str(path) + ".z.stopped")
-    for _ in range(600):
-        if flag.exists() or stopped.poll() is not None:
-            break
-        threading.Event().wait(0.05)
-    assert flag.exists(), "the neighbour never reached the step"
-    try:
+    with _stopped_writer(path, at) as stopped:
+        assert stopped.poll() is None, f"the neighbour exited at {at}"
         others = [_writer(path, letter, 1500, maintain=True) for letter in "abc"]
         ended = [_end(w, 120) for w in others]
         assert [code for code, _ in ended] == [0, 0, 0], ended
         found = _lines_of(path)                                 # read while the neighbour is still stopped
         assert all(sorted(found[f"{letter}.0"]) == list(range(1500)) for letter in "abc")
-    finally:
-        stopped.kill()
-        _end(stopped, 30)
+        assert stopped.poll() is None, f"the neighbour exited while the others wrote at {at}"
     _settle(path)
     found = _lines_of(path)
     assert all(sorted(found[f"{letter}.0"]) == list(range(1500)) for letter in "abc")
     assert found["z.0"] == list(range(len(found["z.0"])))
     _nothing_left_behind(path)
+
+
+@pytest.mark.parametrize("at", ["cut", "compressed"])
+def test_a_neighbour_reaches_the_second_maintenance_step_with_slow_fsync(tmp_path: Path, at: str):
+    with _stopped_writer(tmp_path / "sp.log", at, fsync_delay_s=0.35) as stopped:
+        assert stopped.poll() is None, f"the neighbour exited at {at}"
 
 
 def test_threads_and_processes_at_maintenance_together_lose_nothing(tmp_path: Path):

@@ -32,7 +32,7 @@ def test_every_served_schema_takes_exactly_the_tables_arguments(client) -> None:
         props = set(tool["inputSchema"].get("properties") or {})
         expected = set(mcp_args.accepts(name))
         if name == "message" and "ops_graph" not in tools:
-            expected.difference_update(mcp.ops_tools.message_fields())
+            expected.difference_update(mcp.ops_tools.message_fields().keys() - {"to"})
         assert props == expected, name
         assert set(tool["inputSchema"].get("required") or []) <= props, name
 

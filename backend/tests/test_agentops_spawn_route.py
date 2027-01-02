@@ -4,9 +4,10 @@ import json
 import pytest
 
 from backend import agent_roles, app_settings, mcp, termlib
-from backend.agentops import commands, spawn
+from backend.agentops import spawn
 from backend.agentops import contract as c
 from backend.agentops.store import Store
+from tests.agentops_agent import AgentOps
 from tests.test_agentops_commands import post, page  # noqa: F401
 from tests.test_agentops_org import ATLAS, world  # noqa: F401
 from tests.test_agentops_spawn import CLI, VEGA
@@ -43,7 +44,7 @@ def test_launch_from_team(page, world, monkeypatch, via_mcp, given, shown):  # n
     if not via_mcp:
         item.update(goal="Sirius", start="go")
     args = {"team_id": team["team_id"], "items": [item]}
-    translator = mcp.Translator(_Api(page), cwd=str(root))
+    translator = AgentOps(_Api(page), cwd=str(root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread"})
 
@@ -72,18 +73,13 @@ def test_launch_from_team(page, world, monkeypatch, via_mcp, given, shown):  # n
     page.app.state.store.rebuild()  # this page runs without the file watcher
     assert next(a for a in page.get("/api/snapshot").json()["agents"] if a["agent_id"] == VEGA)["agent_name"] == shown
     assert len(adapter.opened) == len(adapter.briefs) == 1
-    assert ("Wait" if via_mcp else "Accept, then start now") in adapter.briefs[0]
+    assert ("Wait" if via_mcp else "Start now") in adapter.briefs[0]
     if not via_mcp:
-        # What the brief says works: the newcomer accepts and starts without another go.
+        # The brief that arrived is the start: the newcomer has nothing to accept.
         with Store.open(root, "operator", world) as store:
             job, = store.all(c.Assignment)
             assert not store._state.work_notices  # the brief was the message
-        for version, action in enumerate(("accept", "start"), 1):
-            commands.run(world, VEGA, "ops_work", {
-                "project": "app", "request_id": action, "session_id": "session-Vega", "action": action,
-                "assignment": job.id, "expected_version": version + (job.version - 1)})
-        with Store.open(root, "operator", world) as store:
-            assert store.get(c.Assignment, job.id).status == "started"
+            assert job.status == "started" and job.started_at
     assert agent_roles.current_role(root, VEGA, "app", "session-Vega")["role"] == "worker"
     app_settings.save(root, {agent_roles.SETTING: False})
     with pytest.raises(mcp.ApiError):
@@ -103,7 +99,7 @@ def test_launch_transport_allows_workspace_and_capture(monkeypatch):
     monkeypatch.setattr(mcp._DIRECT, "open", timeout)
     api = mcp.Api("http://testserver")
     with pytest.raises(mcp.UncertainWrite, match=str(mcp.SPAWN_REQUEST_TIMEOUT_S)):
-        api.post("/api/agentops/ops_spawn", {})
+        api.post("/api/agentops/team_spawn", {})
     assert seen[0] > GIT_TIMEOUT_S + IDENTITY_TIMEOUT_S
     with pytest.raises(mcp.UncertainWrite, match=str(mcp.API_REQUEST_TIMEOUT_S)):
         api.post("/api/agentops/ops_read", {})
@@ -161,7 +157,7 @@ def test_mcp_retry_controls(page, world, monkeypatch):  # noqa: F811
     assert post(page, "ops_read", "read").json()["actions"][key]["allowed"] == ["retry"]
     with Store.open(root, ATLAS, world) as store:
         refusal = snapshot.retry_actions(store, store.get(c.Item, key)).blocked["retry"]
-    client = mcp.Translator(_Api(page), cwd=str(root))
+    client = AgentOps(_Api(page), cwd=str(root))
     monkeypatch.setattr(client, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread"})
     with pytest.raises(mcp.ApiError) as error:

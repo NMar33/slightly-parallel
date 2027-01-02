@@ -1,4 +1,6 @@
 """AgentOps HTTP entry points. The MCP translator stamps the captured session."""
+from uuid import uuid4
+
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
 from ..actors import is_agent, operator_only
@@ -140,6 +142,52 @@ def launch(request: Request, body: dict = Body(...), store: ViewStore = Depends(
     payload = {k: v for k, v in body.items() if k not in ("agent_id", "session_id")}
     return spawn.run(store, actor, payload | {"project": project}, hub=request.app.state.terminal_hub,
                      api_url=api_url(request))
+
+
+@router.get("/api/agentops/team_tools")
+def team_tools(agent_id: str = "", terminal: str = "", store: ViewStore = Depends(get_store)) -> dict:
+    """Which team tools the MCP translator lists for one chat. Null: all of them."""
+    from ..agentops import mode, team_digest
+
+    return {"tools": team_digest.tools(store, agent_id, terminal) if mode.team_enabled(store.data_root) else None}
+
+
+@router.post("/api/agentops/team_status")
+def team_status(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+    from ..agentops import team_digest
+
+    actor = caller(request, body)
+    if actor == "operator":
+        raise HTTPException(403, "The page reads ops_read. This is an agent's own view")
+    if body.keys() - {"project", "agent_id", "session_id", "team_id", "full"}:
+        raise HTTPException(422, "Unknown read parameter")
+    if type(body.get("full", False)) is not bool:
+        raise HTTPException(422, "full is true or false")
+    return team_digest.read(store, actor, body | {"project": known_project(store, body.get("project"))})
+
+
+@router.post("/api/agentops/team_spawn")
+@router.post("/api/agentops/team_replace")
+@router.post("/api/agentops/team_control")
+@router.post("/api/agentops/ops_control")
+def team_command(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+    from ..agentops import team_actions, team_control, tools
+
+    actor = caller(request, body)
+    operation = request.url.path.rsplit("/", 1)[-1]
+    project = known_project(store, body.get("project"))
+    body = {key: value for key, value in body.items() if value is not None or key == "expires_at"} | {"project": project}
+    named = "team_control" if operation == "ops_control" else operation
+    if actor == "operator":
+        body.setdefault("request_id", uuid4().hex)      # The page sends each press once.
+    if named != "team_control" and (unknown := sorted(
+            body.keys() - tools.SHAPES[named].keys() - {"project", "request_id", "agent_id", "session_id"})):
+        raise HTTPException(422, f"Unknown command parameter: {', '.join(unknown)}")
+    admitted = "ops_resource" if body.get("op") == "resource" else "ops_graph"
+    if body.get("op") != "help":
+        commands.admit(store.data_root, admitted, body)
+    run = {"team_spawn": team_actions.run_spawn, "team_replace": team_actions.run_replace}.get(named, team_control.run)
+    return run(store, actor, body, hub=request.app.state.terminal_hub, api_url=api_url(request))
 
 
 @router.post("/api/agentops/capture_tag")

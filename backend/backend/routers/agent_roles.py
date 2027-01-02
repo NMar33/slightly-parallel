@@ -1,27 +1,14 @@
-"""Operator assignments and current role reads for an identified chat."""
+"""Operator assignments of roles. An agent reads its own with team_status."""
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .. import agent_roles, app_settings, memberships, msgdeliver
 from ..actors import operator_only
-from ..agent_roles import BUILTINS, SETTING, current_role
+from ..agent_roles import BUILTINS, SETTING
 from ..db import ViewStore
 from .deps import get_store
 
 router = APIRouter()
-
-
-@router.post("/api/roles/current")
-def read_current(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
-    from ..server import mcp_marked
-
-    if not mcp_marked(request.headers.raw):
-        raise HTTPException(403, "a role read needs the calling chat's thread or tool process")
-    agent, project = body.get("agent_id"), body.get("project")
-    if not isinstance(agent, str) or not isinstance(project, str):
-        return {}
-    session = body.get("session_id")
-    return current_role(store.data_root, agent, project, session) if isinstance(session, str) else {}
 
 
 @router.post("/api/roles/assign")

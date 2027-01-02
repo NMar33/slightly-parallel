@@ -23,6 +23,19 @@ def assigned(root, agent_id, session, store=None):
     return None
 
 
+def place(root, agent_id, session, store=None):
+    """The place and the team of this session, by name. Empty outside a live team."""
+    state = store._state if store is not None else journal(root / "agentops" / "commands.csv").current()
+    for raw in state.latest.get("Participation", {}).values():
+        seat = json.loads(raw)
+        if seat["agent_id"] == agent_id and seat.get("session_ref") == session and not seat.get("left_at"):
+            hub = json.loads(state.latest["Hub"][seat["hub_id"]])
+            team = json.loads(state.latest["Team"][hub["team_id"]])
+            if team.get("status") != "archived":
+                return {"slot": hub["name"], "team": team["name"]}
+    return {}
+
+
 def holders(store):
     return {row["agent_id"] for raw in store._state.latest.get("AgentRole", {}).values()
             if (row := json.loads(raw)).get("role_id")}

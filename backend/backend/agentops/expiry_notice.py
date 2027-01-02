@@ -134,8 +134,8 @@ def deliver(store):
                 continue
         if not expiry_gate.allowed(store.view_store.data_root, state, group, target):
             continue
-        text = (REASONS[reason] + " Check Registry with ops_read. "
-                "Use ops_resource to extend or release resources.")
+        text = (REASONS[reason] + " Check Registry with team_status. "
+                "Use team_control with op resource to extend or release resources.")
         remaining -= len(group[4])
         lifecycle.record(store, project, target, text, key, delivery="soft")
 

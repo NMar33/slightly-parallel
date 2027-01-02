@@ -128,7 +128,7 @@ export function GraphEditor({ view, team, initial, close }: {
   const submitLabel = initial.disconnect ? t('Disconnect route') : request ? t('Send request') : t('Save changes')
   return <Modal label={title} width="w-[640px]" isolateKeys onClose={dismiss}>
     <div className="flex flex-col gap-12 text-13">
-      <h2>{title} · {base.name} · {t('Version')} {base.version}</h2>
+      <h2>{title} · {base.name}</h2>
       {initial.disconnect ? <>
         <strong>{[initial.from, initial.to].map(id => names.get(id ?? '') ?? id).join(' → ')}</strong>
         <p>{t('No new requests on this route. Those already started finish, and the history stays.')}</p>

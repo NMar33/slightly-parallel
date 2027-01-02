@@ -90,6 +90,7 @@ export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
     rules: r.rules && typeof r.rules === 'object' ? rule(r.rules as Row) : undefined,
     attempts: (attempts.get(r.id) ?? []).map(a => ({
       id: text(a.id), executor: text(a.executor), round: Number(a.round), revision: a.revision,
+      assignedAt: text(a.assigned_at), closedAt: text(a.closed_at),
       status: text(a.status), outcome: text(a.outcome), evidence: text(a.evidence),
       findings: Array.isArray(a.findings) ? a.findings.map(String) : [],
       late: Array.isArray(a.late_results) ? a.late_results as Row[] : [],
@@ -120,6 +121,7 @@ export function graphData(objects: Row[], assignments: AssignmentView[] = []) {
 }
 
 export type GraphData = ReturnType<typeof graphData>
+export type Route = GraphData['connections'][number]
 export type Subscription = GraphData['subscriptions'][number]
 export type ReviewRequest = GraphData['requests'][number]
 

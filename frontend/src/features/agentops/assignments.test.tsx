@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
+import { inspect } from '../../test/agentopsInspector'
 import { projectView } from './snapshot'
 import { TeamGraph } from './TeamGraph'
 import type { Values } from './view'
@@ -31,7 +32,7 @@ function mount(patch: Values = {}, allowed = ['ops_graph', 'ops_work'], message:
   render(<QueryClientProvider client={new QueryClient()}>
     <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />
   </QueryClientProvider>)
-  return { calls, card: within(document.querySelector<HTMLElement>(`[data-direction="${seat.hub_id}"]`)!) }
+  return { calls, card: inspect(seat.hub_id) }
 }
 
 it('gives an assignment directly in one step, defaulting to Start now', async () => {

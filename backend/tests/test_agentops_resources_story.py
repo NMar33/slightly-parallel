@@ -299,13 +299,13 @@ def test_switches(story, monkeypatch):  # noqa: F811
     assert tools() == ops
     assert timer_opens() > 0
     set_registry(False)
-    assert tools() == ops - {"ops_resource"}
+    assert tools() == ops
     assert timer_opens() == 0
     off = e.http("ops_resource", status=409, action="scan")
     assert off["reason_code"] == "registry_off"
     set_registry(True)
     app_settings.save(e.root, {agent_roles.SETTING: False})
-    assert tools() == {"ops_read", "ops_resource"}
+    assert tools() == {"team_status", "team_control"}
     set_registry(False)
     assert tools() == set() and timer_opens() == 0
-    passed("18 switches: with Registry off MCP declares no ops_resource and the timers opened the store 0 times")
+    passed("18 switches: with Registry off the timers opened the store 0 times")
