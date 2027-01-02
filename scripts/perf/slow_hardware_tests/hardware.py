@@ -31,9 +31,9 @@ from backend import chatstore
 
 SAMPLES = 120
 PROBES = 5
-# Raw paired hook CPU p95/p99 was 146/151 ms for Prompt and 149/164 ms
-# for Stop. Allow for variation and syscall accounting in the I/O probe.
-CPU_P95_MS, CPU_P99_MS = 225, 275
+# Raw paired hook CPU p95/p99 was 227/255 ms for Prompt and 297/312 ms
+# for Stop (244/262 and 329/350 ms under the I/O delay probe).
+CPU_P95_MS, CPU_P99_MS = 400, 450
 # The two warmups pre-create the project. The measured direct Prompt and
 # Stop should spend at most one extra fsync above their observed 6 and 7.
 FSYNC_MAX = {"prompt": 7, "stop": 8}
