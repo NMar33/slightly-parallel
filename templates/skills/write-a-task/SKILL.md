@@ -13,6 +13,6 @@ Mistakes to avoid: writing a task nobody asked for; retelling the
 conversation in the description; setting priority, sprint or a due date;
 sending a lane for the operator's #now card; `agent` for a `#now` card or `doing` for a `#task` one; a description
 on a `#now` card; starting the work before the `#now` card is written, or
-starting it at all on `#now-todo`; on `#task-title`, changing anything but
+starting it at all on `#now-todo`; forgetting `task {op: "start", id}` when you take a card up later; on `#task-title`, changing anything but
 the title, or titling it twice; changing the title, text or day of a card
 you did not create.

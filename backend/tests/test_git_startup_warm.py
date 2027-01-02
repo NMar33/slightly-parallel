@@ -549,8 +549,8 @@ def test_cards_stand_in_the_same_rows_after_a_restart_as_after_the_full_walk(col
         server._keep_git_history(root)
         assert server._warm_git(store) is True
         walked = rows()
-        assert walked[by_trailer] == ("critical", "complex", 9, False)
-        assert walked[by_link] == ("critical", "complex", 9, False)
+        assert walked[by_trailer] == ("internal", "complex", 9, False)
+        assert walked[by_link] == ("internal", "complex", 9, False)
         assert walked[small][1:] == ("normal", 1, False)
         assert (root / ".catalogue" / "git-history").is_dir()
 

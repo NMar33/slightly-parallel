@@ -70,7 +70,7 @@ def test_the_operators_card_is_refused(c, field, value) -> None:
     assert r.status_code == 422
     detail = r.json()["detail"]
     assert field in detail and "created by the operator" in detail and "the operator's" in detail
-    assert "comment" in detail                                         # what to do instead
+    assert "note}" in detail                                         # what to do instead
     after = _task(c, tid)
     assert after["metadata"]["title"] == before["metadata"]["title"]
     assert after["metadata"]["today_on"] == before["metadata"]["today_on"]

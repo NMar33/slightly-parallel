@@ -627,7 +627,7 @@ def test_done_move_is_server_owned_in_http_and_mcp(env, monkeypatch):
         "project": "alpha", "agent_id": AGENT, "session_id": "session-alpha",
     })
     with pytest.raises(mcp.ApiError, match=DONE_MOVE_COLUMN):
-        translator.call("task_update", {"id": tid, **fields})
+        translator.call("task", {"op": "update", "id": tid, **fields})
     with pytest.raises(mcp.ApiError, match=f"{DONE_MOVE_COLUMN}|server records #done moves"):
         translator.call("write_entry", {"lens": "task", "fields": {"title": "Forged move", "tags": "ag_bug", **fields}})
     assert (root / "tasks.csv").read_bytes() == before

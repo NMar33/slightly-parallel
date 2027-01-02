@@ -481,8 +481,8 @@ def test_http_and_mcp_chat_memory_depths_cores_and_safeguards(synth_env) -> None
     with pytest.raises(mcp.ApiError, match="agent_id is stamped"):
         tr1.call("chat_memory", {"agent_id": AGENT_2})
 
-    thread_mcp = tr1.call("task_thread", {"id": task_id})
-    assert len([e for e in thread_mcp["entries"] if e.get("kind") == "chat_fragment"]) == 3
+    thread_mcp = tr1.call("task_read", {"id": task_id})
+    assert len([e for e in thread_mcp["thread"] if e.get("kind") == "chat_fragment"]) == 3
 
     # Non-telemetry files (every chat folder, CSV ledger, settings) remain 100% untouched by MCP reads!
     assert {
@@ -495,8 +495,8 @@ def test_http_and_mcp_chat_memory_depths_cores_and_safeguards(synth_env) -> None
 
     mode = f"/api/chats/{AGENT_2}/memory/mode"
     assert op_client.post(mode, json={"enabled": False}).status_code == 200
-    thread = tr1.call("task_thread", {"id": task_id})
-    assert [e["entry_id"] for e in thread["entries"] if e["kind"] == "chat_fragment"] == [
+    thread = tr1.call("task_read", {"id": task_id})
+    assert [e["entry_id"] for e in thread["thread"] if e["kind"] == "chat_fragment"] == [
         f"cf_{AGENT_1}_fr_01", f"cf_{AGENT_1}_fr_02",
     ]
     before = _disk_snapshot(data_root)
@@ -3786,7 +3786,7 @@ def test_stage2c_end_to_end_telemetry_stop_proof_ack_watcher_backup_delete_and_d
     assert r_tk.status_code in (200, 201)
     tk_id = r_tk.json()["metadata"]["id"]
     op_client.app.state.store.rebuild()
-    tr1.call("task_thread", {"id": tk_id})
+    tr1.call("task_read", {"id": tk_id})
     canary_query = "КанареечныйПоисковыйЗапрос2в"
     tr1.call("search", {"q": canary_query})
     assert agent_client.post(

@@ -539,7 +539,7 @@ The board, its blocks, and everything hung off a task.
   Files with competing edit evidence are listed under `unattributed`
   and excluded from task totals. Answers: `task_id`, `work`.
 - `POST /api/tasks/{task_id}/commits` — `{shas: [sha …]}` (7–40 hex): the
-  agent (MCP `task_commits`) or the operator links commits that carry no
+  agent (MCP `task_control`, op `commits`) or the operator links commits that carry no
   `Task:` line to this task. Answers `linked` (the new ones) and the task's
   `work`. A commit's own `Task: tk_…` line does the same without a call.
   A hash is accepted from any repository of the task (`taskwork.task_repos`):
@@ -549,7 +549,7 @@ The board, its blocks, and everything hung off a task.
   task's `work` (GET `/api/tasks/{task_id}/work`) reads the same set, merged
   newest first.
 - `POST /api/tasks/{task_id}/move` — `{to}`: the task moves to project `to`
-  and keeps its id (MCP `task_move {id, project}`). The operator, or an agent at task level
+  and keeps its id (MCP `task_control {op: "move", id, project}`). The operator, or an agent at task level
   3 that is a member of both projects. `project` becomes `to`, `projects`
   loses the old project (the card leaves its board), the column and the
   document stay, the lane stays when a live card of `to` carries it (else it
@@ -617,30 +617,48 @@ An agent reports; the operator judges. The report is never the verdict.
 
 - `POST /api/tasks/{task_id}/report` — body: `agent_id`, `summary`, optional
   `handover` (`done`, `not_promised`, `evidence`, `questions`), and optional
-  structured 4D handover fields `leftovers`, `questions`, `human_attention`
+  structured 4D handover fields `leftovers`, `questions`, `before_after`, `evidence`, `human_attention`
   (`internal` · `may_need` · `critical`) and `reported_files_n`. The report
   writes a note attached to the task and returns its `handover_note_id`,
   `op_id`, `submission_id` and `agent_state`. Agent-origin `internal` tasks
-  without open items auto-close on the agent layer (`auto_close_internal`);
+  with a commit of theirs in Git and no open items auto-close on the agent layer
+  (`auto_close_internal`);
   others enter `review` (`inspect` or `ready_to_close`). Answers:
   `task_id`, `status`, `recorded`, `moved`, `auto_manage`, `evidence`,
   `evidence_extra`, `evidence_prompt`, `evidence_prompt_id`, `next` — the
   instructions for the evidence the report owes. Refused with every reason
   at once after the 404: no `agent_id`, the think mark, the summary's shape
   and length. An archived task is refused (409) on the file, under its lock.
-- `POST /api/tasks/{task_id}/agent-move` — MCP `task_agent_move`. Body:
+- `GET /api/tasks/board` — `?project=`, `layer?` (`agent` · `my`), `status?` (a
+  column of that layer), `priority?`, `ready?`, `part_of?`, `q?`, `limit?`. One
+  line a card for an agent. `ready=true` keeps what an agent may take now.
+  Answers: `project`, `total`, `tasks`.
+- `GET /api/tasks/{task_id}/pack` — one task whole, each thing once: `turns`,
+  `part_of`, `siblings`, `subtasks`, `board`, `participants`, `card`, `answers`,
+  `batches`, `notes`, `thread`, `work`.
+- `POST /api/tasks/{task_id}/start` — an agent's. Body: `request_id`, `role?`
+  (`working` · `coordinating` · `reviewing`), `takeover?`, `cwd?`. Records the
+  chat as a participant with its model, effort, Git copy and branch, claims an
+  `#easy` task and moves the card to `doing` on the Agent board. Answers the pack.
+  409 while the task waits for the operator's answer.
+- `POST /api/tasks/{task_id}/progress` — an agent's. Body: `request_id`, `note?`,
+  `human_attention?` (only upward). One milestone in the task's thread.
+- `POST /api/tasks/{task_id}/park` — an agent's. Body: `request_id`, `reason`,
+  `drop?`. The card is `parked` on the Agent board and its participants stop.
+  `drop` also archives a card the agent made in the `agent` column.
+- `POST /api/tasks/{task_id}/agent-move` — MCP (`task_control`, op `substage`) or the board. Body:
   `request_id`, `agent_status` (`todo` · `doing` · `review` · `done` · `parked`),
   `agent_substage?`, `reason`, `role?`, `ball?`, `waiting_on?`, `worktree?`,
   `branch?`, `sha?`, `next_step?`, `goal_check?`, `questions?`. Enforces the
   looping Review invariant: when `ball` is `operator` or `questions` is
   non-empty, the task enters `review` (`clarify`). Answers: `task_id`, `op_id`,
   `agent_state`, `open_items`.
-- `POST /api/tasks/{task_id}/takeover` — MCP `task_takeover`. Body:
+- `POST /api/tasks/{task_id}/takeover` — Body:
   `request_id`, `expected_seq`, `expected_owner?`, `reason`, `role?`,
   `worktree?`, `branch?`, `sha?`, `next_step?`. Compare-and-swap ownership
   transfer on the agent board; 409 with `current_seq`, `owner_agent`,
   `agent_status` when another transition landed first.
-- `POST /api/tasks/{task_id}/assess` — MCP `task_assess`. Body: `request_id`,
+- `POST /api/tasks/{task_id}/assess` — Body: `request_id`,
   `complexity?` (`simple` · `complex`), `clarity?` (`clear` · `needs_answer` ·
   `ambiguous`), `user_impact?` (`internal` · `user_facing`), `human_attention?`
   (`internal` · `may_need` · `critical`), `comment?`. Disputing another actor's
@@ -652,7 +670,7 @@ An agent reports; the operator judges. The report is never the verdict.
   coordinator summary batches (`batches`), and `counts` (`my_desk`,
   `coordinator`). Synthesizes cards on read for existing `review` / pending-report
   tasks without rows in `task_entries.csv`.
-- `POST /api/control-center/batches` — MCP (`control_center_batch`) or operator.
+- `POST /api/control-center/batches` — MCP (`task_control`, op `batch`) or operator.
   Body: `request_id`, `project?`, `stage`, `human_attention`, `title`,
   `summary?`, `intro_md?`, `sections?` (`[{task_id, slice_md}]`), `body_md?`,
   `task_ids`. Creates a summary note (`nt_…`, `kind: review`) with `### tk_…`
@@ -660,12 +678,12 @@ An agent reports; the operator judges. The report is never the verdict.
 - `POST /api/control-center/undo` — operator only. Body: `op_id`, `task_id?`,
   `request_id?`. Compensates a batch verdict, a single task verdict, or a
   Control Center batch creation.
-- `GET /api/tasks/{task_id}/thread` — MCP (`task_thread`). Full task thread:
+- `GET /api/tasks/{task_id}/thread` — full task thread:
   `task_text`, chronological `entries` (`progress` and `decision`), per-task
   `batch_slices` (`intro_md` + own `slice_md` only), `item_comments`,
   `active_card`, and 4D state. Agents receive no `chat_fragment` entries from
   disabled chats. The operator still sees them in the browser.
-- `POST /api/tasks/{task_id}/entries` — MCP (`task_entry_write`) or operator.
+- `POST /api/tasks/{task_id}/entries` — an agent's or the operator's.
   Body: `request_id`, `entry_class` (`progress` · `decision`), `kind`,
   `stage?`, `ball?`, `headline?` (optional when `choices` is non-empty),
   `body_md?`, `choices?`, `leftovers?`, `before_after?`, `evidence?`,
@@ -939,6 +957,13 @@ request ID and payload acknowledges the same message ID without storing or
 delivering its text again. A changed payload with that key still returns 409.
 To export the current ledger, run `python3 sp.py export messages > export.csv`.
 
+- `POST /api/messages` with `to: "operator"` — an agent's question about a task
+  (MCP `message`). Body: `text`, `task_id?`, `choices?` (`[{prompt, options,
+  multi?, recommended_idx?}]`), `blocker?`, `reply_to?`, `request_id?`. Opens a
+  card on the operator's desk in Control Center and keeps the message in the
+  ledger. Answers also `task_id`, `entry_id`, `stage`. 422 when no task or
+  several tasks fit. The operator's answer on the card goes to the chat that
+  asked, with `reply_to`.
 - `POST /api/messages` — `{to, text, reply_to?, request_id?}`; an agent's through the MCP
   tool `message` (`agent_id` stamped), the operator's from the page (no
   agent). Handover keeps a pending question and its request ID in the browser tab
@@ -1454,7 +1479,8 @@ more, a normal one its alternatives, a major one also what would undo it.
   not applied yet (the task moves to done as the operator's move) and answers
   what this agent's latest `#done` did: `tasks` (each with `result` moved ·
   already · archived and its `stretch`), or `unnamed` when no task was named
-  since the previous `#done`, and `next`. The MCP tool `task_done` reads it.
+  since the previous `#done`, and `next`. The MCP tool `task_control`, op
+  `after_done`, reads it.
 - `GET /api/done-tags/capture?agent_id=&capture_root=&capture_turn=` — the
   exact turn's outcome for the capture hook. A different data root returns
   409. When IDs need confirmation, the outcome includes `doubt` with each
@@ -1468,7 +1494,7 @@ more, a normal one its alternatives, a major one also what would undo it.
   proposal is 422 before anything is applied. No offer where it does not belong
   (the `#done` closed nothing, the operator has written since, a helper chat,
   an offer already made into tasks): `proposals_ignored` says why. The MCP tool
-  `task_done` posts here when it carries proposals.
+  `task_control`, op `after_done`, posts here when it carries proposals.
 - `POST /api/next-tasks/make` — the operator answered the offer: makes the
   tasks they chose in the `agent` column (tag `ag_followup`, the offer's
   project). Body: `agent_id`, `numbers`. Checked against the operator's next
@@ -1476,7 +1502,8 @@ more, a normal one its alternatives, a major one also what would undo it.
   "all" means every one; a command or a question chooses nothing (`skipped`);
   other text must contain each number sent. 409 when the operator has not
   answered yet or did not write a number sent. A retry answers the same tasks
-  (`existing: true`). The MCP tool `next_tasks` posts here.
+  (`existing: true`). The MCP tool `task_control`, op
+  `after_done` with `numbers`, posts here.
 - `GET /api/next-tasks?project=&agent_id=` — every offer (`next_tasks.csv`):
   `state` offered · made · skipped, the proposals with their similar tasks,
   the `#done` turn and the tasks it closed, `chosen`, `made`; an offer still
@@ -1489,7 +1516,7 @@ more, a normal one its alternatives, a major one also what would undo it.
   agent's session is stamped by MCP. Only tasks named or created in the
   granting turn can be scheduled. The batch consumes the grant once and
   returns `{turn, changes}`. Each card's history records the granting turn.
-- `POST /api/sudo/proposals` — MCP `propose_changes {changes}` stores a
+- `POST /api/sudo/proposals` — MCP `task_control {op: "propose", changes}` stores a
   pending batch for this chat and returns a numbered summary and an ID.
   The tool stamps the chat project and full captured session reference.
   Each row has `task`, `field`, `from`, `to` and `reason`. The operator
@@ -2257,7 +2284,7 @@ existing topic takes it, its old name written to `entrypoint_names.csv`);
   `next` names the steps after the record, in order: the ways in
   (`entrypoint_way`), one stop (`entrypoint_stop`), a shot of each way that
   is up (`entrypoint_shot`, with the ways up now), the topic of the tasks
-  this chat named (`task_topic`, with their ids).
+  this chat named (`task_control`, op `topic`, with their ids).
 - `GET /api/entrypoints/asks?agent_id=` — every question with its lines and
   answer, newest first; reads only.
 - `GET /api/entrypoints/shots/{shot_id}/file` — the screenshot.
@@ -2893,17 +2920,16 @@ these tools only; the POST routes in this document are what the tools and
 the operator's pages call. By purpose:
 
 - entries: `write_entry {lens, fields}`, `update_entry {lens, id, changes}`
-- tasks: `tasks`, `task_update`, `task_report`, `task_done` (with `proposals`, the
-  next tasks offered after `#done`), `next_tasks`,
-  `task_evidence_ask`, `task_evidence`, `task_work`, `task_story`
+- tasks: `task_read` (the board, or one task whole), `task` (create · start ·
+  update · done · park), `task_control` (batch · propose · substage · after_done ·
+  evidence · due · commits · move · topic · story; op `help` lists the fields)
 - kept messages: `interpret`, `skill_draft`, `artifact_write`
 - entries made by mistake: `undo_find`, `undo_propose`, `undo_apply`,
   `undo_restore` (after the operator's `#undo` and `#undo-yes`)
 - the Storyboard: `doc_version` (the finished text of a document whose
   pack the operator gave)
 - what an entry is written from: `scan_material`, `standup_material`
-  (and `standup_postpone`), `architecture_material`, `map_material`,
-  `task_evidence_ask`
+  (and `standup_postpone`), `architecture_material`, `map_material`
 - the architecture: `architecture_status`, `architecture_page`, `map_write`
 - messages between agents: `message {to, text, reply_to?}`, `messages`
   (the inbox; reading marks read)
@@ -2939,6 +2965,7 @@ data_root/
 ├── kept_versions/<id>.md         # interpretations of kept entries, versioned
 ├── task_events.csv               # append-only task history
 ├── task_notes.csv                # story notes on tasks
+├── task_participants.csv         # who works on a task, one row per change
 ├── task_evidence.csv             # the agent-done loop's evidence
 ├── task_links.csv                # blocks · relates · parent
 ├── story_requests.csv            # press-release requests (sr_)

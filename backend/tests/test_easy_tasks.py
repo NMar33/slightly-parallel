@@ -18,7 +18,7 @@ def _mark(client, task_id: str, marked: bool = True):
 
 
 def _available(translator, **args):
-    return {task["id"] for task in translator.call("easy_tasks", args)["tasks"]}
+    return {task["id"] for task in translator.call("task_read", {"ready": True, **args})["tasks"]}
 
 
 def test_easy_operator_mark_and_clear_are_refused_to_agents(world, monkeypatch) -> None:  # noqa: F811
@@ -32,7 +32,7 @@ def test_easy_operator_mark_and_clear_are_refused_to_agents(world, monkeypatch) 
         assert "operator" in refused.text
 
     with pytest.raises(mcp.ApiError, match="easy"):
-        translator.call("task_update", {"id": task_id, "easy": True})
+        translator.call("task", {"op": "update", "id": task_id, "easy": True})
 
     cookie_name, cookie = server.operator_cookie(client.app)
     client.cookies.clear()
@@ -53,7 +53,7 @@ def test_easy_tasks_are_project_scoped_and_exclude_finished(world, status) -> No
     assert (task_id in _available(translator, project="BETA")) == (not status.startswith("done"))
     if status.startswith("done"):
         with pytest.raises(mcp.ApiError, match="409: .*done"):
-            translator.call("easy_take", {"id": task_id})
+            translator.call("task", {"op": "start", "id": task_id})
 
 
 def test_easy_take_is_atomic_retryable_and_operator_releasable(world) -> None:  # noqa: F811
@@ -81,7 +81,8 @@ def test_easy_take_is_atomic_retryable_and_operator_releasable(world) -> None:  
     release = client.post(f"/api/tasks/{task_id}/easy", json={"release": True})
     assert release.json()["task"]["easy_taken_by"] == ""
     assert task_id in _available(translator)
-    assert translator.call("easy_take", {"id": task_id})["task"]["easy_taken_by"] == A
+    translator.call("task", {"op": "start", "id": task_id})
+    assert client.get(f"/api/tasks/{task_id}").json()["metadata"]["easy_taken_by"] == A
 
 
 def test_think_prevents_an_easy_take(world) -> None:  # noqa: F811
@@ -91,7 +92,7 @@ def test_think_prevents_an_easy_take(world) -> None:  # noqa: F811
     assert client.post(f"/api/tasks/{task_id}/update", json={"think": True}).status_code == 200
     assert task_id not in _available(translator)
     with pytest.raises(mcp.ApiError, match="409: .*#think"):
-        translator.call("easy_take", {"id": task_id})
+        translator.call("task", {"op": "start", "id": task_id})
 
 
 def test_archived_easy_cards_are_unavailable(world) -> None:  # noqa: F811
@@ -101,7 +102,7 @@ def test_archived_easy_cards_are_unavailable(world) -> None:  # noqa: F811
     assert client.post(f"/api/tasks/{task_id}/archive", json={}).status_code == 200
     assert task_id not in _available(translator)
     with pytest.raises(mcp.ApiError, match="409: .*archived"):
-        translator.call("easy_take", {"id": task_id})
+        translator.call("task", {"op": "start", "id": task_id})
 
 
 def test_clients_cannot_write_claim_columns_through_task_create_or_update(world) -> None:  # noqa: F811
@@ -157,7 +158,7 @@ def test_pending_think_is_reflected_in_easy_without_writing(world) -> None:  # n
     assert task_id not in _available(translator)
     assert tree(root) == before
     with pytest.raises(mcp.ApiError, match="409: .*#think"):
-        translator.call("easy_take", {"id": task_id})
+        translator.call("task", {"op": "start", "id": task_id})
 
     turns.append(("2026-11-20T10:02:00", f"#think-off {task_id}", ""))
     make_chat(root, "ALPHA", A, turns)
@@ -165,7 +166,8 @@ def test_pending_think_is_reflected_in_easy_without_writing(world) -> None:  # n
     before = tree(root)
     assert task_id in _available(translator)
     assert tree(root) == before
-    assert translator.call("easy_take", {"id": task_id})["task"]["easy_taken_by"] == A
+    translator.call("task", {"op": "start", "id": task_id})
+    assert client.get(f"/api/tasks/{task_id}").json()["metadata"]["easy_taken_by"] == A
 
 
 @pytest.mark.parametrize("operation", ["list", "take"])
@@ -184,6 +186,6 @@ def test_unreadable_think_journal_keeps_the_stored_mark(world, operation) -> Non
         assert task_id not in _available(translator)
     else:
         with pytest.raises(mcp.ApiError, match="409: .*#think"):
-            translator.call("easy_take", {"id": task_id})
+            translator.call("task", {"op": "start", "id": task_id})
     assert (journal.read_bytes(), journal.stat().st_mtime_ns) == before
     assert client.get(f"/api/tasks/{task_id}").json()["metadata"]["think_at"]

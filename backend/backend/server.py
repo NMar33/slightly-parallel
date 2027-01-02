@@ -1015,15 +1015,12 @@ MCP_VIA_HEADER = hookshared.MCP_VIA_HEADER
 MCP_VIA_HEADERS = hookshared.MCP_VIA_HEADERS
 from .mcp import TOOLS as _MCP_TOOLS  # noqa: E402 — the one tool list
 
-_WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "task_agent_move", "task_takeover", "task_assess",
-                "task_entry_write", "control_center_batch",
-                "easy_take", "propose_changes", "task_due", "task_evidence",
-                "task_story", "task_move", "interpret", "skill_draft", "artifact_write", "doc_version",
-                "architecture_page", "map_write", "standup_postpone", "undo_propose", "undo_apply", "undo_restore", "task_commits",
-                "task_done", "next_tasks",
-                "core_new", "core_note", "core_attach", "core_off", "publish_write", "usage_prices_write",
-                "entrypoint_stop", "entrypoint_way", "entrypoint_shot", "entrypoint_ask", "entrypoint_answer",
-                "task_topic", "carry_brief", "note_write", "note_image", "note_subscribe", "message", "messages", "chat_mark")
+_WRITE_TOOLS = ("write_entry", "update_entry", "task", "task_control", "interpret", "skill_draft",
+                "artifact_write", "doc_version", "architecture_page", "map_write", "standup_postpone",
+                "undo_propose", "undo_apply", "undo_restore", "core_new", "core_note", "core_attach", "core_off",
+                "publish_write", "usage_prices_write", "entrypoint_stop", "entrypoint_way", "entrypoint_shot",
+                "entrypoint_ask", "entrypoint_answer", "carry_brief", "note_write", "note_image", "note_subscribe",
+                "message", "messages", "chat_mark")
 assert set(_WRITE_TOOLS) <= set(_MCP_TOOLS), "a write tool named here is not served"
 MCP_REFUSAL = (
     f"agents write through the Slightly Parallel MCP tools ({', '.join(_WRITE_TOOLS)}), not by HTTP. "
@@ -1049,7 +1046,7 @@ _MCP_WRITE_PATHS = (
     r"/api/artifacts/[^/]+/write",
     r"/api/docs/[^/]+/versions",
     r"/api/skills/[^/]+/draft",
-    r"/api/tasks/[^/]+/(update|report|evidence|story|commits|move|agent-move|takeover|assess|entries)",
+    r"/api/tasks/[^/]+/(update|report|evidence|story|commits|move|agent-move|takeover|assess|entries|start|progress|park)",
     r"/api/control-center/batches",
     r"/api/standups/(claim|postpone)",
     r"/api/architecture/page",
@@ -1438,7 +1435,7 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
 
     fresh_capture = (
         path in ("/api/tasks", "/api/control-center/batches")
-        or bool(re.fullmatch(r"/api/tasks/[^/]+/(?:move|update|agent-move|takeover|assess|entries)", path))
+        or bool(re.fullmatch(r"/api/tasks/[^/]+/(?:move|update|agent-move|takeover|assess|entries|start|progress|park)", path))
         or bool(_FRESH_CAPTURE_MEMORY.fullmatch(path))
     )
     for code in codes:

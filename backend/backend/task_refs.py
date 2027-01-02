@@ -19,3 +19,9 @@ def task_ids(text: str, *, include_documents: bool = False) -> list[str]:
         match[1] for match in TASK_REF_RE.finditer(text)
         if include_documents or match[1].startswith("tk_")
     ))
+
+
+def only_task(text: str) -> str | None:
+    """The one task a text is about, or None when it names none or several."""
+    named = task_ids(text)
+    return named[0] if len(named) == 1 else None

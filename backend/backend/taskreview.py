@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, ContextManager, Iterator, TypeG
 from fastapi import HTTPException
 
 from . import actors, backup, csvio, docs_md, evidence_items, gitwork, limits
-from . import msgdeliver, msgledger, notelib, nowlib, request_profile, taskevents, taskretry, turns, writekeys
+from . import msgdeliver, msgledger, notelib, nowlib, request_profile, taskevents, taskretry, taskteam, turns, writekeys
 from .actors import HOUSE_ACTORS, identity_of, is_agent
 from .answers import not_found
 from .csvio import as_int, read_rows, read_rows_for_write, read_task_row, rewrite_rows
@@ -36,6 +36,7 @@ from .entities import (
     TASK_EVENT_COLUMNS,
     TASK_HANDOVER_ITEM_COLUMNS,
     TASK_ITEM_COMMENT_COLUMNS,
+    TASK_PARTICIPANT_COLUMNS,
     is_done,
 )
 from .file_safety import FileSafetyError, acquire_flock, atomic_write, atomic_write_json, given_path, safe_read_json
@@ -192,7 +193,7 @@ class TaskOpIntegrityError(Exception):
 
 
 class TakeoverConflictError(Exception):
-    """Compare-and-swap failed on task_takeover."""
+    """Compare-and-swap failed on a takeover."""
 
     def __init__(self, detail: str, *, current_seq: int, owner_agent: str, agent_status: str) -> None:
         super().__init__(detail)
@@ -1150,6 +1151,7 @@ def _validate_op_record(record: Any, expected_task_id: str, filename: str) -> di
         "state_rows",
         "entry_rows",
         "item_comment_rows",
+        "participant_rows",
         "cc_batch_rows",
         "event_rows",
     ):
@@ -1242,6 +1244,12 @@ def _apply_op_projections(
         TASK_ITEM_COMMENT_COLUMNS,
         op_record.get("item_comment_rows") or [],
         "comment_id",
+    )
+    _project_append_rows(
+        data_root / taskteam.PARTICIPANTS_CSV,
+        TASK_PARTICIPANT_COLUMNS,
+        op_record.get("participant_rows") or [],
+        "id",
     )
     _project_append_rows(
         data_root / CONTROL_CENTER_BATCHES_CSV,
@@ -1652,8 +1660,11 @@ def compute_returns_n(
     return len(send_back_ops) + legacy_returns
 
 
-def compute_critic_rounds_n(state_rows: list[dict[str, str]]) -> int:
-    ordered = sorted(state_rows, key=lambda r: as_int(r.get("seq")))
+def compute_critic_rounds_n(state_rows: list[dict[str, str]], people_rows: list[dict[str, str]] | None = None) -> int:
+    """The rounds a critic sent the work back in. A team counts them itself (taskstep.py); an agent alone is counted
+    by how often its card went to be checked."""
+    counted = taskteam.rounds(people_rows or [])
+    ordered = sorted((r for r in state_rows if not str(r.get("op_id") or "").startswith("op_ao_")), key=lambda r: as_int(r.get("seq")))
     rounds = 0
     prev_sub = ""
     for row in ordered:
@@ -1662,7 +1673,7 @@ def compute_critic_rounds_n(state_rows: list[dict[str, str]]) -> int:
         if (sub == "verifying" and prev_sub != "verifying") or tk == "critic_fail":
             rounds += 1
         prev_sub = sub
-    return rounds
+    return max(rounds, counted)
 
 
 def compute_auto_complexity(
@@ -1673,9 +1684,10 @@ def compute_auto_complexity(
     *,
     git_files_n: int,
     git_unavailable: bool,
+    people_rows: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     returns_n = compute_returns_n(task_id, state_rows, event_rows)
-    critic_rounds_n = compute_critic_rounds_n(state_rows)
+    critic_rounds_n = compute_critic_rounds_n(state_rows, people_rows)
     max_reported = max((as_int(s.get("reported_files_n")) for s in state_rows), default=0)
     recorded_files_n = max(max_reported, _evidence_files_count(evidence_rows))
     files_touched_n = recorded_files_n if git_unavailable else max(git_files_n, recorded_files_n)
@@ -1701,7 +1713,12 @@ def compute_effective_human_attention(
     auto_comp: dict[str, Any],
     has_claimed_commits: bool = False,
 ) -> str:
-    """Compute effective 4D human_attention ('internal' | 'may_need' | 'critical')."""
+    """Compute effective 4D human_attention ('internal' | 'may_need' | 'critical').
+
+    Critical comes from #think, an explicit choice, work that really went back and
+    forth (returns, critic rounds), or claimed commits Git cannot show. How many files a task touched, and the old
+    complexity, clarity and user_impact axes, are facts on the card and raise nothing.
+    """
     has_think = bool(str(row.get("think_at") or "").strip())
     has_easy = bool(str(row.get("easy_at") or "").strip())
     floor = "may_need" if (eff_origin == "human" and not has_easy) else "internal"
@@ -1720,18 +1737,11 @@ def compute_effective_human_attention(
     level = explicit if explicit in ("internal", "may_need", "critical") else (
         "may_need" if eff_origin == "human" else "internal"
     )
-    if latest_assessment is not None:
-        if (
-            latest_assessment.get("user_impact") == "user_facing"
-            or latest_assessment.get("complexity") == "complex"
-            or latest_assessment.get("clarity") == "ambiguous"
-        ):
-            level = "critical"
-        elif latest_assessment.get("clarity") == "needs_answer" and ATTENTION_RANK[level] < ATTENTION_RANK["may_need"]:
-            level = "may_need"
-    if auto_comp.get("level") == "complex":
-        level = "critical"
-    if auto_comp.get("git_unavailable") and has_claimed_commits:
+    if (
+        as_int(auto_comp.get("returns_n")) >= AUTO_COMPLEX_RETURNS_MIN
+        or as_int(auto_comp.get("critic_rounds_n")) >= AUTO_COMPLEX_CRITIC_ROUNDS_MIN
+        or (auto_comp.get("git_unavailable") and has_claimed_commits)
+    ):
         level = "critical"
     if ATTENTION_RANK[level] < ATTENTION_RANK[floor]:
         level = floor
@@ -1880,6 +1890,17 @@ def enrich_task_rows(store: "ViewStore", rows: list[dict[str, Any]]) -> list[dic
         if tid in wanted_ids:
             assessments_by_task[tid].append(ar)
 
+    people_by_task: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for person in _cached_read_rows(store, taskteam.PARTICIPANTS_CSV):
+        people_by_task[str(person.get("task_id") or "")].append(person)
+    steps_by_task = taskteam.steps_of(_cached_read_rows(store, ENTITIES["task"].csv), wanted_ids)
+    step_ids = {str(step.get("id") or "") for steps in steps_by_task.values() for step in steps}
+    step_states: dict[str, str] = {}
+    if step_ids:
+        for st in sorted(_cached_read_rows(store, TASK_AGENT_STATE_CSV), key=lambda r: as_int(r.get("seq"))):
+            if (tid := str(st.get("task_id") or "")) in step_ids:
+                step_states[tid] = str(st.get("agent_status") or "")
+
     items_by_task: dict[str, list[dict[str, str]]] = defaultdict(list)
     for it in _cached_read_rows(store, TASK_HANDOVER_ITEMS_CSV):
         tid = str(it.get("task_id") or "")
@@ -1964,6 +1985,7 @@ def enrich_task_rows(store: "ViewStore", rows: list[dict[str, Any]]) -> list[dic
             t_evd,
             git_files_n=len(git_paths),
             git_unavailable=git_unavail,
+            people_rows=people_by_task.get(tid, []),
         )
 
         latest_assess_row = max(t_assess, key=lambda r: as_int(r.get("seq"))) if t_assess else None
@@ -2062,6 +2084,12 @@ def enrich_task_rows(store: "ViewStore", rows: list[dict[str, Any]]) -> list[dic
         row["agent_state"] = agent_state_view
         row["assessment"] = _assessment_view(latest_assess_row) if latest_assess_row is not None else None
         row["open_items"] = open_items_view
+        row["part_of"] = str(row.get("part_of") or "")
+        row["subtasks_summary"] = taskteam.summary(steps_by_task.get(tid, []), step_states)
+        row["participants"] = taskteam.views(
+            people_by_task.get(tid, []),
+            closed=is_done(str(row.get("status") or "")) or (agent_state_view or {}).get("agent_status") in ("done", "parked"),
+        )
     return rows
 
 
@@ -2219,6 +2247,7 @@ def _load_task_disk_context(
     item_rows = [r for r in read_rows_for_write(root / TASK_HANDOVER_ITEMS_CSV) if r.get("task_id") == task_id]
     entry_rows = [r for r in read_rows_for_write(root / TASK_ENTRIES_CSV) if r.get("task_id") == task_id]
     comment_rows = [r for r in read_rows_for_write(root / TASK_ITEM_COMMENTS_CSV) if r.get("task_id") == task_id]
+    people_rows = [r for r in read_rows_for_write(root / taskteam.PARTICIPANTS_CSV) if r.get("task_id") == task_id]
     event_rows = [r for r in read_rows_for_write(root / "task_events.csv") if r.get("task_id") == task_id]
     evidence_rows = [r for r in read_rows(root / "task_evidence.csv") if r.get("task_id") == task_id]
     now_ids = {str(r.get("task_id") or "") for r in read_rows(root / nowlib.NOW_CSV) if r.get("task_id")}
@@ -2240,17 +2269,22 @@ def _load_task_disk_context(
     has_claimed_commits = bool(linked_shas)
     git_paths: set[str] = set()
     missing_linked = False
+    # Whatever it touched: an empty commit names its task too. Only what Git shows at the HEAD of now counts: a
+    # history read earlier may be of a repository that is no longer there.
+    found_commit = False
     git_confirmed = not repo_exists
     if repo_path is not None:
         known_shas = {c.sha[:7].lower() for c in repo_commits}
         for c in repo_commits:
             if task_id in c.tasks or c.sha[:7].lower() in linked_shas:
+                found_commit = history_confirmed
                 for f_path, _add, _del in c.files:
                     if f_path:
                         git_paths.add(f_path)
         unseen_shas = linked_shas - known_shas
         if history_confirmed:
             extra_commits, confirmed_missing, all_unseen_ok = gitwork.peek_short_shas_status(repo_path, unseen_shas)
+            found_commit = found_commit or bool(extra_commits)
             for ec in extra_commits:
                 for f_path, _add, _del in ec.files:
                     if f_path:
@@ -2267,7 +2301,9 @@ def _load_task_disk_context(
             and probed_git.head_sha == gitwork._fast_head(repo_path)
             and linked_shas <= probed_git.linked_shas
         ):
-            git_paths.update(probed_git.git_paths)
+            # The look at the HEAD of now is the answer: what an unconfirmed history said before it is dropped.
+            git_paths = git_paths | probed_git.git_paths if history_confirmed else set(probed_git.git_paths)
+            found_commit = found_commit or probed_git.found
             missing_linked = missing_linked or probed_git.missing_linked
             git_confirmed = True
     auto_comp = compute_auto_complexity(
@@ -2277,6 +2313,7 @@ def _load_task_disk_context(
         evidence_rows,
         git_files_n=len(git_paths),
         git_unavailable=(not repo_exists) or missing_linked or (not git_confirmed and has_claimed_commits),
+        people_rows=people_rows,
     )
     max_assess_seq = max((as_int(r.get("seq")) for r in assess_rows), default=0)
     latest_assess = max(assess_rows, key=lambda r: as_int(r.get("seq"))) if assess_rows else None
@@ -2312,13 +2349,15 @@ def _load_task_disk_context(
         "entry_rows": entry_rows,
         "max_entry_seq": max_entry_seq,
         "comment_rows": comment_rows,
+        "people_rows": people_rows,
         "had_doing": had_doing,
         "event_rows": event_rows,
         "eff_origin": eff_origin,
         "auto_comp": auto_comp,
         "eff_att": eff_att,
         "has_claimed_commits": has_claimed_commits,
-        "git_confirmed": git_confirmed,
+        # A commit of this task that Git really has: by its Task: line, linked, or handed over by a team.
+        "has_commit": repo_exists and git_confirmed and not missing_linked and found_commit,
     }
 
 
@@ -2364,7 +2403,12 @@ def _validate_substage_pair(agent_status: str, agent_substage: str, *, from_doin
 # ---------------------------------------------------------------------------
 
 
-def agent_move_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def agent_move_task(
+    store: "ViewStore", task_id: str, body: dict[str, Any],
+    *, people: Callable[[dict[str, Any]], tuple[list[taskteam.Change], str, dict[str, str]]] | None = None,
+) -> dict[str, Any]:
+    """``people``: who joins or leaves with this move, and the agent that answers for the task after it ("" keeps
+    the rule of the move) and what changes on the task's own row. Asked under the lock, and may refuse."""
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="body must be a JSON object")
     actor = identity_of(body) or "operator"
@@ -2435,6 +2479,7 @@ def agent_move_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> d
 
         ctx = _load_task_disk_context(store, task_id, probed_git=probed_git)
         _check_agent_writable(task_id, ctx["task_row"], actor, "moving it on the agent board")
+        changes, answers, on_row = people(ctx) if people else ([], "", {})
 
         had_doing = bool(ctx["had_doing"])
         if needs_human_or_coord:
@@ -2469,6 +2514,7 @@ def agent_move_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> d
             tkind = "claim" if (ctx["max_state_seq"] == 0 and final_status == "doing") else "move"
 
         owner = actor if is_agent(actor) and (final_status == "doing" or not base.get("owner_agent")) else str(base.get("owner_agent") or "")
+        owner = answers or owner
         effective_role = role if role is not None else (
             str(base.get("role") or "") or ("working" if final_status == "doing" else "")
         )
@@ -2625,9 +2671,10 @@ def agent_move_task(store: "ViewStore", task_id: str, body: dict[str, Any]) -> d
             "state_rows": [new_state],
             "handover_item_rows": item_rows,
             "entry_rows": auto_entry_rows,
+            "participant_rows": taskteam.rows_for(task_id, op_id, at, ctx["people_rows"], changes),
             "assessment_rows": [],
             "spawned_tasks": [],
-            "task_changes": {},
+            "task_changes": on_row,
             "event_rows": [],
             "response": response,
         }
@@ -2966,6 +3013,8 @@ def report_task_staged(
     agent_id = identity_of(body)
     leftovers = _clean_list_of_strings(body.get("leftovers"), "leftovers")
     questions = _clean_list_of_strings(body.get("questions"), "questions")
+    before_after = _clean_before_after_input(body.get("before_after"))
+    proof = _clean_evidence_input(body.get("evidence"))
     req_att = _clean_optional_str(body, "human_attention", max_len=40) or ""
     if req_att not in HUMAN_ATTENTION_VALUES:
         raise HTTPException(
@@ -3007,6 +3056,8 @@ def report_task_staged(
         "questions": questions,
         "human_attention": req_att,
         "reported_files_n": reported_files_n,
+        **({"before_after": before_after} if before_after else {}),
+        **({"evidence": proof} if proof else {}),
     })
 
     probed_git = _probe_task_git_outside_lock(store, task_id)
@@ -3045,7 +3096,7 @@ def report_task_staged(
                     "evidence_prompt_id": pid,
                     "evidence_extra": ext,
                     "next": (
-                        f"MCP tool task_evidence {{id: \"{task_id}\", items}} — follow "
+                        f"MCP tool task_control {{op: \"evidence\", id: \"{task_id}\", items}} — follow "
                         "evidence_prompt, then evidence_extra."
                     ) if wants_ev else "",
                 }
@@ -3078,7 +3129,7 @@ def report_task_staged(
                     "evidence_prompt_id": pid,
                     "evidence_extra": ext,
                     "next": (
-                        f"MCP tool task_evidence {{id: \"{task_id}\", items}} — follow "
+                        f"MCP tool task_control {{op: \"evidence\", id: \"{task_id}\", items}} — follow "
                         "evidence_prompt, then evidence_extra."
                     ) if wants_ev else "",
                 }
@@ -3099,7 +3150,7 @@ def report_task_staged(
                     "evidence_prompt_id": pid,
                     "evidence_extra": ext,
                     "next": (
-                        f"MCP tool task_evidence {{id: \"{task_id}\", items}} — follow "
+                        f"MCP tool task_control {{op: \"evidence\", id: \"{task_id}\", items}} — follow "
                         "evidence_prompt, then evidence_extra."
                     ) if wants_ev else "",
                 }
@@ -3146,10 +3197,12 @@ def report_task_staged(
 
         old_status = str(task_row.get("status") or "")
         already_done = is_done(old_status)
-        git_confirmed = bool(ctx.get("git_confirmed", True))
+        folded_prior_entries = _fold_task_entries(ctx["entry_rows"])
         auto_close = (
             not already_done
-            and git_confirmed
+            and not any(e["entry_class"] == "decision" and e["status"] == "open" and e["kind"] != "delivery"
+                        for e in folded_prior_entries)
+            and ctx["has_commit"]
             and ctx["eff_origin"] == "agent"
             and eff_att == "internal"
             and not leftovers
@@ -3193,7 +3246,6 @@ def report_task_staged(
             "existing_note_id": str(task_row.get("handover_note_id") or ""),
         }
 
-        folded_prior_entries = _fold_task_entries(ctx["entry_rows"])
         prev_open_delivery_entry = next(
             (e for e in reversed(folded_prior_entries) if e["status"] == "open" and e["kind"] == "delivery"),
             None,
@@ -3393,7 +3445,7 @@ def report_task_staged(
             sec_val = str(effective_sections.get(sec_key) or "").strip()
             if sec_val and sec_val != "none":
                 body_md_parts.append(f"### {heading}\n\n{sec_val}")
-        delivery_ev: list[dict[str, str]] = []
+        delivery_ev: list[dict[str, str]] = list(proof)
         if final_files_n > 0:
             delivery_ev.append({
                 "label": "Files touched",
@@ -3425,7 +3477,7 @@ def report_task_staged(
             "headline": (summary or title)[:MAX_HEADLINE_CHARS],
             "body_md": "\n\n".join(body_md_parts)[:MAX_BODY_MD_CHARS],
             "choices_json": "[]",
-            "before_after_json": "",
+            "before_after_json": json.dumps(before_after, ensure_ascii=False) if before_after else "",
             "evidence_json": json.dumps(delivery_ev, ensure_ascii=False),
             "detail_requested_at": "",
         }
@@ -3444,7 +3496,7 @@ def report_task_staged(
             "evidence_prompt_id": pid,
             "evidence_extra": ext,
             "next": (
-                f"MCP tool task_evidence {{id: \"{task_id}\", items}} — follow "
+                f"MCP tool task_control {{op: \"evidence\", id: \"{task_id}\", items}} — follow "
                 "evidence_prompt, then evidence_extra."
             ) if wants_ev else "",
         }
@@ -3462,6 +3514,9 @@ def report_task_staged(
             "state_rows": [state_row],
             "handover_item_rows": item_rows,
             "entry_rows": [report_entry_row],
+            "participant_rows": taskteam.rows_for(
+                task_id, op_id, at, ctx["people_rows"],
+                taskteam.leaving(ctx["people_rows"]) if next_agent_status == "done" else []),
             "assessment_rows": assessment_rows,
             "spawned_tasks": [],
             "task_changes": task_changes,
@@ -4001,6 +4056,10 @@ def _plan_single_verdict_locked(
     outbox_add: list[dict[str, Any]] = []
     return_keys: list[str] = []
     comment = parsed["comment"]
+    # Every open question and the chat that asked it. The message it was sent as is looked up when the answer
+    # leaves (flush_review_outbox), outside this lock.
+    asked = [(str(e["actor"]), str(e["entry_id"])) for e in open_decision_entries
+             if e["kind"] in ("question", "blocker") and is_agent(e.get("actor"))]
     should_notify = is_agent(recipient) and (
         action in ("send_back", "answer_and_resume")
         or (action == "launch_to_doing" and bool(comment or msg_lines))
@@ -4034,9 +4093,21 @@ def _plan_single_verdict_locked(
             "text": clean_msg,
             "reply_to": "",
         })
+        own = next((row for row in asked if row[0] == recipient), None)
+        if own:
+            asked.remove(own)       # Answered by this message. Each other question gets an answer of its own.
+            outbox_add[-1]["answers"] = own[1]
         return_keys.append(rkey)
         for it_row in resolved_item_rows:
             it_row["return_key"] = rkey
+    if action in heading_map:
+        # Each question is answered where it was asked, by whoever asked it and not only to the owner of the card.
+        for idx, (asker, entry_id) in enumerate(asked, start=1):
+            rkey = return_key_for(op_id, task_id, idx)
+            said = [heading_map[action], *([comment] if comment else []), *(["\n".join(msg_lines)] if msg_lines else [])]
+            outbox_add.append({"id": rkey, "kind": "send", "project": project, "from_agent": "operator", "to": asker,
+                               "text": msgledger.clean_text("\n\n".join(said)), "reply_to": "", "answers": entry_id})
+            return_keys.append(rkey)
 
     verdict_comment_rows: list[dict[str, str]] = []
     for c_idx, ic in enumerate(parsed_item_comments):
@@ -4193,6 +4264,8 @@ def flush_review_outbox(
 
     outcomes: list[dict[str, Any]] = []
     cleared_ids: set[str] = set()
+    from . import taskask
+
     for item in entries:
         entry_id = str(item.get("id") or "")
         kind = str(item.get("kind") or "send")
@@ -4205,6 +4278,7 @@ def flush_review_outbox(
         if not resolved_project and to_agent:
             resolved_project = str((msgdeliver.chat_meta(root, to_agent) or {}).get("project") or "")
         try:
+            reply_to = str(item.get("reply_to") or "") or taskask.asked(root, str(item.get("answers") or ""))
             if kind == "cancel_or_compensate":
                 outcome = msgledger.cancel_or_compensate(
                     root,
@@ -4215,7 +4289,7 @@ def flush_review_outbox(
                     to_agent=to_agent,
                     target_text=str(item.get("target_text") or ""),
                     cancel_text=str(item.get("cancel_text") or ""),
-                    reply_to=str(item.get("reply_to") or ""),
+                    reply_to=reply_to,
                 )
                 msg = outcome.get("message")
                 if outcome.get("outcome") == "compensated" and not outcome.get("already") and isinstance(msg, dict):
@@ -4231,7 +4305,6 @@ def flush_review_outbox(
             else:
                 from_agent = str(item.get("from_agent") or "operator")
                 clean_txt = msgledger.clean_text(str(item.get("text") or ""))
-                reply_to = str(item.get("reply_to") or "")
                 msg_row, replay = msgledger.record(
                     root,
                     project=resolved_project,
@@ -5096,6 +5169,7 @@ def undo_verdict_task(
                     "target_text": msgledger.clean_text(str(sent.get("text") or "")),
                     "cancel_text": cancel_notice,
                     "reply_to": str(sent.get("reply_to") or ""),
+                    "answers": str(sent.get("answers") or ""),
                 })
 
             response = {
@@ -5668,7 +5742,7 @@ def _clean_evidence_input(raw: Any) -> list[dict[str, str]]:
 
 
 def write_task_entry(store: "ViewStore", task_id: str, body: dict[str, Any]) -> dict[str, Any]:
-    """POST /api/tasks/{id}/entries (MCP task_entry_write)."""
+    """POST /api/tasks/{id}/entries (a decision entry; an agent's note goes through /progress)."""
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="body must be a JSON object")
     actor = identity_of(body) or "operator"
@@ -5775,7 +5849,8 @@ def write_task_entry(store: "ViewStore", task_id: str, body: dict[str, Any]) -> 
 
         ctx = _load_task_disk_context(store, task_id, probed_git=probed_git)
         task_row = ctx["task_row"]
-        _check_agent_writable(task_id, task_row, actor, "writing a task thread entry")
+        # A note in the thread is a comment: the operator takes those on a #think task too.
+        _check_agent_writable(task_id, task_row, actor if entry_class == "decision" else "", "writing a task thread entry")
 
         folded_existing = _fold_task_entries(ctx["entry_rows"])
         existing_by_eid = {e["entry_id"]: e for e in folded_existing}
@@ -6091,6 +6166,11 @@ def comment_task_items(store: "ViewStore", task_id: str, body: dict[str, Any]) -
             at = now_iso()
             accepted_ns = taskretry.now_ns()
 
+            # A comment on one chat's question goes to that chat.
+            about = [(str(e["actor"]), str(e["entry_id"])) for e in open_entries
+                     if e["entry_id"] in {item["entry_id"] for item in cleaned_comments} and is_agent(e.get("actor"))]
+            if len({who for who, _ in about}) == 1:
+                recipient = about[0][0]
             will_deliver = is_agent(recipient)
             comment_rows: list[dict[str, str]] = []
             msg_bullets: list[str] = []
@@ -6159,8 +6239,13 @@ def comment_task_items(store: "ViewStore", task_id: str, body: dict[str, Any]) -
                     "to": recipient,
                     "text": msgledger.clean_text("\n\n".join(parts)),
                     "reply_to": "",
+                    "answers": next((entry_id for who, entry_id in about if who == recipient), ""),
                 })
                 return_keys.append(rkey)
+                for idx, (who, entry_id) in enumerate(about, start=1):
+                    if (who, entry_id) != (recipient, outbox_add[0]["answers"]):
+                        outbox_add.append({**outbox_add[0], "id": return_key_for(op_id, task_id, idx), "to": who, "answers": entry_id})
+                        return_keys.append(outbox_add[-1]["id"])
 
             response = {
                 "ok": True,
@@ -6200,7 +6285,7 @@ def comment_task_items(store: "ViewStore", task_id: str, body: dict[str, Any]) -
 
 
 def create_control_center_batch(store: "ViewStore", body: dict[str, Any]) -> dict[str, Any]:
-    """POST /api/control-center/batches (MCP control_center_batch)."""
+    """POST /api/control-center/batches (MCP task_control, op batch)."""
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="body must be a JSON object")
     actor = identity_of(body) or "operator"
@@ -7111,7 +7196,7 @@ def get_control_center_snapshot(store: "ViewStore", *, project: str = "") -> dic
 
 
 def get_task_thread(store: "ViewStore", task_id: str, *, operator_view: bool = False) -> dict[str, Any]:
-    """GET /api/tasks/{id}/thread (MCP task_thread) -> TaskThreadResponse."""
+    """GET /api/tasks/{id}/thread (part of MCP task_read) -> TaskThreadResponse."""
     resume_board_sync_ops_if_pending(store, task_id)
     root = store.data_root
     raw_row = next((dict(r) for r in _cached_read_rows(store, ENTITIES["task"].csv) if r.get("id") == task_id), None)
@@ -7252,6 +7337,9 @@ def get_task_thread(store: "ViewStore", task_id: str, *, operator_view: bool = F
         "effective_origin": str(raw_row.get("effective_origin") or "human"),
         "effective_human_attention": str(raw_row.get("effective_human_attention") or "may_need"),
         "agent_state": raw_row.get("agent_state"),
+        "part_of": raw_row["part_of"],
+        "subtasks_summary": raw_row["subtasks_summary"],
+        "participants": raw_row["participants"],
         "assessment": raw_row.get("assessment"),
         "auto_complexity": raw_row.get("auto_complexity") or {
             "level": "normal",

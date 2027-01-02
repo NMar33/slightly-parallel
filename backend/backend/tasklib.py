@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
-from . import app_settings, hookshared, limits, mcp_args, taskreview, thinklib, titlelib, writekeys
+from . import app_settings, hookshared, limits, mcp_args, taskreview, taskteam, thinklib, titlelib, writekeys
 from .actors import HOUSE_ACTORS as _HOUSE_ACTORS
 from .actors import AGENT_REFUSED, identity_of, refuse_agent
 from .answers import create_answer, not_found
@@ -276,7 +276,7 @@ def own_card_refusal(row: dict, actor: str, task_id: str, fields: list[str]) -> 
     one exception, a task made from a message whose title waits for this
     chat (titlelib), is the caller's: it leaves ``title`` out of ``fields``.
     Every task write path an agent has comes through /api/tasks/{id}/update
-    (MCP task_update and update_entry), which asks here."""
+    (MCP task, op update, and update_entry), which asks here."""
     held = [f for f in OWN_CARD_FIELDS if f in fields]
     creator = str(row.get("agent_id") or "").strip()
     if not held or not actor or creator == actor:
@@ -285,7 +285,7 @@ def own_card_refusal(row: dict, actor: str, task_id: str, fields: list[str]) -> 
              if creator and creator not in _HOUSE_ACTORS else
              f"{task_id} was created by the operator: its title and text are the operator's")
     return (f"{', '.join(held)}: an agent changes these only on a task it created; {whose}",
-            f"add your words after the text with task_update {{id: \"{task_id}\", comment}}.")
+            f"add your words after the text with task {{op: \"update\", id: \"{task_id}\", note}}.")
 
 
 def agent_tags(raw: object) -> list[str]:
@@ -312,7 +312,7 @@ def agent_tags(raw: object) -> list[str]:
 _AGENT_CREATE_FIELDS = frozenset({
     "created_date", "created_time", "project", "projects", "agent_id",
     "title", "description", "tags", "lane", "assignee", "status", "priority",
-    "today_on", "request_id", writekeys.AUTOMATIC,
+    "today_on", "part_of", "request_id", writekeys.AUTOMATIC,
 })
 
 
@@ -852,6 +852,8 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
                 )
             else:
                 body["priority"] = mapped_prio
+    if command == "now" and body.pop("part_of", None):
+        dropped.add("part_of")      # The operator's card: they put it under another.
     if command == "now" and column == "doing":
         body["today_on"] = date.today().isoformat()
     title = str(body.get("title") or "").strip()
@@ -862,8 +864,8 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
                 code="length", field="title")
     tags = agent_tags(body.get("tags"))
     bad = [t for t in tags if t not in AGENT_TAGS]
-    if not tags or bad:
-        why.add(("unknown tag(s) " + ", ".join(bad) + " — " if bad else "an agent task needs tags — ")
+    if bad:
+        why.add("unknown tag(s) " + ", ".join(bad) + " — "
                 + f"1–{AGENT_TAGS_MAX} of: " + ", ".join(AGENT_TAGS), code="vocabulary", field="tags")
     elif len(tags) > AGENT_TAGS_MAX:
         why.add(f"an agent task carries at most {AGENT_TAGS_MAX} tags ({len(tags)} sent)",
@@ -1028,6 +1030,9 @@ def create_task(store: ViewStore, body: dict, *, text_max: int | None = DESCRIPT
     request = writekeys.key(body, agent)
     automatic = bool(request) and body.get(writekeys.AUTOMATIC) is True
     request_payload = entry_fingerprint(body) if request else ""
+    attention = body.pop("human_attention", None)
+    if attention not in (None, *taskreview.HUMAN_ATTENTION_ORDER):
+        raise HTTPException(status_code=422, detail="human_attention is internal, may_need or critical")
     agent_create = agent not in _HOUSE_ACTORS and not chosen
     requested = str(body.get("status") or "").strip()
     said, previous = (_operator_turns(store, agent, look_back=requested != "agent") if agent_create
@@ -1054,7 +1059,13 @@ def create_task(store: ViewStore, body: dict, *, text_max: int | None = DESCRIPT
                              said, requested, attempt, pre_row, request, automatic, request_payload)
         if attempt and result["metadata"]["id"] == attempt.target:
             attempt.finish()
-        return result
+    if attention:
+        # After the card, under a key of its own: a retry of the create finds the card and finishes this.
+        made = result["metadata"]["id"]
+        taskreview.assess_task(store, made, {
+            "agent_id": agent, "request_id": "create:" + made, "human_attention": attention,
+            "comment": "Set when the task was made"})
+    return result
 
 
 def _names_now_column(requested: str, column: str, legacy: str) -> bool:
@@ -1151,6 +1162,8 @@ def _write_task(store: ViewStore, body: dict, text_max: int | None, chosen: bool
     with _LANE_CREATE:
         if request and (prior := _find_create_request(store, request, request_payload)):
             return _replay_create(store, prior)
+        if "part_of" in body:
+            body["part_of"] = taskteam.check_parent(read_rows_for_write(store.data_root / ENTITIES["task"].csv), "", body["part_of"])
         ignored, braces = ([], dict(NO_BRACES)) if chosen else gate_agent_create(
             body, store, said, now_written=bool(bound), enrich_now=enrich_now,
         )
@@ -1251,7 +1264,8 @@ def _enrich_now(store: ViewStore, task_id: str, agent: str, body: dict, message:
                 continue
             if row.get("agent_id") not in ("", agent) or row.get("project") != body.get("project"):
                 raise HTTPException(status_code=409, detail="the #now card's ownership or project changed")
-            if not row.get("tags"):
+            plan = json.loads(row.get(CREATE_FOLLOWUPS_COLUMN) or "{}")
+            if not (row.get("tags") or plan.get("filled") or plan.get("now_payload")):
                 # Preserve a title already edited on the board and any other
                 # changes made since the fallback created this card.
                 fields = ("title", "tags") if row.get("title") == title_of(message) else ("tags",)
@@ -1261,17 +1275,18 @@ def _enrich_now(store: ViewStore, task_id: str, agent: str, body: dict, message:
                     if before != value:
                         row[field] = value
                         changes.append((field, before, value))
+                plan["filled"] = True       # Tags may be left out, so they do not tell.
+                row[CREATE_FOLLOWUPS_COLUMN] = json.dumps(plan, ensure_ascii=False)
             elif any(row.get(field) != body[field] for field in ("title", "tags")):
                 refuse_agent(
                     f"the #now in the operator's latest message already has its card {task_id}",
-                    f"edit it with task_update {{id: \"{task_id}\"}}, or send status \"agent\" for a finding",
+                    f"edit it with task {{op: \"update\", id: \"{task_id}\"}}, or send status \"agent\" for a finding",
                 )
             if request:
-                plan = json.loads(row.get(CREATE_FOLLOWUPS_COLUMN) or "{}")
                 plan.setdefault("requests", {})[request] = payload
                 row[CREATE_FOLLOWUPS_COLUMN] = json.dumps(plan, ensure_ascii=False)
             found.update(row)
-            return bool(changes) or bool(request)
+            return True
         return False
 
     rewrite_rows(store.data_root / ent.csv, ent.columns, fill)

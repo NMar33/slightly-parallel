@@ -11,7 +11,7 @@ answer, or a later message came (a turn cut off). The card is the one the
 agent would have written — the message as its text, its column and lane —
 titled with the message's start (the tag taken out, up to 80 characters, at
 a word). Its history says the server wrote it, and for which chat; the
-agent can retitle it with ``task_update``. A lane the message names that the
+agent can retitle it with ``task {op: update}``. A lane the message names that the
 board does not have is a new lane; one the braces leave unclear (a near
 miss, a project's name too) puts the card in the default lane, and its
 history says what to ask the operator.

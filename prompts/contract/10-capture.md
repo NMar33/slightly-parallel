@@ -43,8 +43,11 @@ it. The identity notice is the one exception: it opens with the project.
 - **evidence notice** — the user typed `#evidence`: it names the task
   (section 4, Finishing a task).
 - **commits notice** — commits of your last turn have no `Task:` line:
-  link each to its task with `task_commits {id, shas}`; a commit for no
+  link each to its task with `task_control {op: "commits", id, shas}`; a commit for no
   task needs nothing (section 4, Agent task, Commits).
+- **task notice** — more than eight turns in a row changed code and no task
+  is named: start the task it belongs to, make a card for a new piece of
+  work, or go on when it is a small one-off (section 4, Working on a task).
 - **capture-failure notice** — the hook could not write the turn: tell the
   user, and write nothing as an agent until it is fixed.
 

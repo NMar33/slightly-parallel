@@ -23,7 +23,7 @@ def test_stub_cannot_invent_an_unavailable_mcp_tool():
     choose = run_path(str(PLAN))["choose"]
     prompt = {"role": "user", "content": "#done tk_a123bcde sp-stub-done tk_a123bcde"}
     assert choose([prompt], ["shell"]) is None
-    assert choose([prompt], ["mcp__slightly_parallel__task_done"]) == ("mcp__slightly_parallel__task_done", {})
+    assert choose([prompt], ["mcp__slightly_parallel__task_control"]) == ("mcp__slightly_parallel__task_control", {"op": "after_done"})
 
 
 def test_opencode_stub_loads_a_skill_once_after_the_mcp_result():

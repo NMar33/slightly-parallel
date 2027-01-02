@@ -130,7 +130,7 @@ def _clean_prompts(data: Any) -> dict:
 # operator's text verbatim. Setting `evidence.work_items` turns it off.
 EVIDENCE_EXTRA = (
     "Also say what the task touched and what it did, as two more items: one "
-    "`files` item (call task_work first and judge that list: path, action, "
+    "`files` item (read `work.files` of task_read first and judge that list: path, action, "
     "importance 1-5, why in one sentence, and `start_here`, the file to open "
     "first) and one `change` item (what landed: op, type, name, path, one-line "
     "note). Keep both short: up to seven files that matter, not every file."
@@ -591,7 +591,7 @@ def evidence_ask(task_id: str, store: ViewStore = Depends(get_store)) -> dict:
         "evidence_prompt_id": prompt_id,
         "evidence_extra": extra,
         "work": taskwork.task_work(store, task_id),
-        "next": f"MCP tool task_evidence {{id: \"{task_id}\", items}}",
+        "next": f"MCP tool task_control {{op: \"evidence\", id: \"{task_id}\", items}}",
     }
 
 

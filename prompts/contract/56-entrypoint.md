@@ -79,7 +79,7 @@ Then, in this order (the answer's `next` names them for the topic):
 3. a screenshot of each way in that is up now (the port check:
    `GET /api/entrypoints/{id}/ports`, or open it): `entrypoint_shot`;
 4. the topic of each task of this topic named in this chat:
-   `task_topic {id, topic}` — the card's tasks, what is next, come from it.
+   `task_control {op: "topic", id, topic}` — the card's tasks, what is next, come from it.
 
 Then say in one line what was written.
 
@@ -99,7 +99,7 @@ and a topic of another project is refused.
 - `entrypoint_shot {id, way_id, path, caption}` — a screenshot of a way in
   you made or changed, taken while it is up.
 
-A task's topic: `task_topic {id, topic}` when its work belongs to an
+A task's topic: `task_control {op: "topic", id, topic}` when its work belongs to an
 entry point of this project. The topics: the MCP tool `entrypoints`.
 
 **Offering a new entry point.** Only when something new to open appeared

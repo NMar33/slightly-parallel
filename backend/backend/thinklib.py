@@ -145,7 +145,7 @@ def marked_reason(task_id: str, row: dict[str, Any] | None, what: str,
         return None
     return (
         f"{task_id} carries the operator's «{MARK}» mark: {what} is refused while it is on",
-        "the operator thinks this task through himself. You may comment (task_update {id, comment}), "
+        "the operator thinks this task through himself. You may comment (task {op: \"update\", id, note}), "
         "add notes, evidence and links, propose options and ask the operator; only the operator "
         "removes the mark",
     )

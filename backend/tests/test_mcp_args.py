@@ -72,7 +72,7 @@ def test_the_table_is_standard_library_only() -> None:
         assert not isinstance(node, ast.Import), ast.dump(node)
 
 
-_CALL_RE = re.compile(r"\b([a-z][a-z0-9_]*) \{([^`{}]*)\}")
+_CALL_RE = re.compile(r"(?<![#\w])([a-z][a-z0-9_]*) \{([^`{}]*)\}")
 
 
 def _named_args(inner: str) -> set[str]:

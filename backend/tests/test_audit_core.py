@@ -367,7 +367,7 @@ def test_identity_is_stamped_over_whatever_the_model_sends() -> None:
                                            r'\{"lens":"decision","project":"beta","fields":\{…\}\}$'):
         tr.call("write_entry", {"lens": "decision", "fields": {"decision_text": "Use DuckDB.", "project": "beta"}})
     with pytest.raises(mcp.ApiError, match="^actor is stamped by Slightly Parallel; leave it out$"):
-        tr.call("task_update", {"id": "tk_12345678", "title": "new", "actor": "operator"})
+        tr.call("task", {"op": "update", "id": "tk_12345678", "title": "new", "actor": "operator"})
     assert not [c for c in api.calls if c[0] == "POST"]
     # (b) The valid call is stamped.
     tr.call("write_entry", {"lens": "decision", "fields": {"decision_text": "Use DuckDB."}})
@@ -376,21 +376,25 @@ def test_identity_is_stamped_over_whatever_the_model_sends() -> None:
     assert (body["agent_id"], body["project"]) == ("cc-me", "alpha")
     # One look at who is asking, not two.
     api.calls.clear()
-    tr.call("task_update", {"id": "tk_12345678", "title": "new"})
+    tr.call("task", {"op": "update", "id": "tk_12345678", "title": "new"})
     assert [p for m, p, _ in api.calls if p.startswith("/api/whoami")] == [api.calls[0][1]]
-    assert api.calls[-1][2] == {"title": "new", "actor": "cc-me"}
+    assert api.calls[-1][2]["title"] == "new" and api.calls[-1][2]["agent_id"] == "cc-me"
 
 
-@pytest.mark.parametrize("tool", ["task_evidence_ask", "task_work", "task_report", "task_evidence", "task_story",
-                                  "task_update", "artifact_write", "skill_draft", "doc_version"])
-def test_an_id_cannot_leave_its_place_in_the_path(tool: str) -> None:
+@pytest.mark.parametrize(("tool", "more"), [
+    ("task_read", {}), ("task", {"op": "start"}), ("task", {"op": "done", "summary": "x"}), ("task", {"op": "park", "reason": "x"}),
+    ("task_control", {"op": "evidence"}), ("task_control", {"op": "evidence", "items": [{"kind": "text", "title": "x"}]}),
+    ("task_control", {"op": "story", "story": "sr_1", "body": "x"}), ("task_control", {"op": "topic", "topic": "ep_1"}),
+    ("task", {"op": "update", "title": "x"}), ("artifact_write", {}), ("skill_draft", {}), ("doc_version", {})])
+def test_an_id_cannot_leave_its_place_in_the_path(tool: str, more: dict) -> None:
     api = _Api()
     tr = mcp.Translator(api, "/somewhere")
-    tr.call(tool, {"id": "tk_1/../../settings?x=1"})
-    path = api.calls[-1][1]
+    tr.call(tool, {**more, "id": "tk_1/../../settings?x=1"})
+    path = next(path for _, path, _ in reversed(api.calls) if "tk_1" in path)
     assert "tk_1%2F..%2F..%2Fsettings%3Fx%3D1" in path and "?" not in path and "/../" not in path
-    with pytest.raises(mcp.ApiError, match="id is required"):
-        tr.call(tool, {})
+    if tool != "task_read":     # Without an id it is the board.
+        with pytest.raises(mcp.ApiError, match="id is required|needs id"):
+            tr.call(tool, more)
 
 
 def test_an_answer_that_is_not_json_is_a_failed_call(tmp_path: Path) -> None:

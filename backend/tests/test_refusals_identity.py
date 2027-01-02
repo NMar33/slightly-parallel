@@ -47,10 +47,10 @@ def test_every_identity_inside_the_objects_is_named(world) -> None:  # noqa: F81
     task = c.post("/api/tasks", json={"project": "ALPHA", "title": "Seed", "status": "doing", "agent_id": "operator",
                                       "created_date": "2611-20", "created_time": "10:00"}).json()["metadata"]["id"]
     with pytest.raises(mcp.ApiError) as exc:
-        tr.call("task_evidence", {"id": task, "extra": 1, "items": [
+        tr.call("task_control", {"op": "evidence", "id": task, "extra": 1, "items": [
             {"kind": "text", "body": "b", "agent_id": B}, {"kind": "text", "body": "b", "session_id": "S"}]})
     got = _numbered(str(exc.value))
-    assert got[0].startswith("task_evidence takes no argument extra")
+    assert got[0].startswith("task_control takes no argument extra")
     assert got[1:] == ["agent_id is stamped by Slightly Parallel; leave it out (inside items[0])",
                        "session_id is stamped by Slightly Parallel; leave it out (inside items[1])"]
 
@@ -58,7 +58,7 @@ def test_every_identity_inside_the_objects_is_named(world) -> None:  # noqa: F81
 def test_one_argument_fault_reads_as_before(world) -> None:  # noqa: F811
     tr, _c, _root = world
     with pytest.raises(mcp.ApiError) as exc:
-        tr.call("tasks", {"session_id": "S"})
+        tr.call("task_read", {"session_id": "S"})
     assert str(exc.value) == "session_id is stamped by Slightly Parallel; leave it out"
 
 
@@ -164,7 +164,7 @@ def test_the_translator_groups_nested_names_by_object(world) -> None:  # noqa: F
     task = c.post("/api/tasks", json={"project": "ALPHA", "title": "Seed", "status": "doing", "agent_id": "operator",
                                       "created_date": "2611-20", "created_time": "10:00"}).json()["metadata"]["id"]
     with pytest.raises(mcp.ApiError) as exc:
-        tr.call("task_evidence", {"id": task, "items": ITEMS})
+        tr.call("task_control", {"op": "evidence", "id": task, "items": ITEMS})
     assert _numbered(str(exc.value)) == GROUPED
 
 

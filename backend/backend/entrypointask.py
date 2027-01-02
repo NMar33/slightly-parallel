@@ -721,7 +721,7 @@ def after_record(store: ViewStore, view: dict[str, Any], row: dict[str, str]) ->
             f"command that starts it, its folder and port); (2) one message of where the work stopped, with "
             f'entrypoint_stop {{id: "{ep_id}", text}}, one or two plain sentences; (3) for each way in that is up '
             f"now (the topic's ports: GET /api/entrypoints/{ep_id}/ports, or open it), a screenshot with "
-            f'entrypoint_shot {{id: "{ep_id}", way_id, path, caption}};{known} (4) the topic of {tasks}, with task_topic '
+            f'entrypoint_shot {{id: "{ep_id}", way_id, path, caption}};{known} (4) the topic of {tasks}, with task_control op topic '
             f'{{id, topic: "{ep_id}"}}. Then say in one line what was written.')
 
 

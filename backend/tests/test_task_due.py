@@ -23,7 +23,7 @@ def _patch(task_id, **more):
 
 
 def _apply(tool, turn, *changes):
-    return tool.call("task_due", {"turn": turn, "changes": list(changes)})
+    return tool.call("task_control", {"op": "due", "turn": turn, "changes": list(changes)})
 
 
 def test_due_applies_named_tasks_once_and_reports_values(world):  # noqa: F811
@@ -33,7 +33,7 @@ def test_due_applies_named_tasks_once_and_reports_values(world):  # noqa: F811
     other = make_task(client, "Unrelated", project="ALPHA")
     _, signals = _open(root, f"#due {first} and {second}. Put both on 22 December. Revisit monthly.")
     turn = signals["turn_number"]
-    assert "MCP tool task_due" in capture.format_signals(signals)
+    assert "MCP tool task_control {op: \"due\"" in capture.format_signals(signals)
     before = (root / "tasks.csv").read_bytes()
     with pytest.raises(mcp.ApiError, match="Outside"):
         _apply(tool, turn, _patch(first), _patch(other))
@@ -77,7 +77,7 @@ def test_agent_message_cannot_grant_due(world):  # noqa: F811
     msg = msgledger.add(root, project="ALPHA", from_agent="cc-other",
                         to_agent=A, text=f"#due {task}")
     _, signals = _open(root, msgledger.wake_text(msg))
-    assert "MCP tool task_due" not in capture.format_signals(signals)
+    assert "MCP tool task_control {op: \"due\"" not in capture.format_signals(signals)
     with pytest.raises(mcp.ApiError, match="403"):
         _apply(tool, signals["turn_number"], _patch(task))
 

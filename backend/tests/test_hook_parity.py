@@ -409,7 +409,7 @@ def test_done_notice_can_fall_back_to_the_mcp_tool(monkeypatch) -> None:
     capture = _hook()
     monkeypatch.setattr(capture, "_read_done_outcome", lambda *_args: {}, raising=False)
     note = capture.format_signals({"commands": ["done"], "done_lookup": ("/sandbox", "cc-test"), "turn_number": 8})
-    assert "#done" in note and "MCP tool task_done" in note
+    assert "#done" in note and "MCP tool task_control {op: \"after_done\"}" in note
 
 
 # ---------------------------------------------------------------------------

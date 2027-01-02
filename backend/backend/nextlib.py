@@ -4,7 +4,7 @@ After the operator closes a task with ``#done``, the agent may offer up to
 three next tasks — only steps without which the finished work stays
 unfinished. The steps:
 
-1. **the offer** — the agent calls ``task_done`` again with ``proposals``
+1. **the offer** — the agent calls ``task_control {op: after_done}`` again with ``proposals``
    (``[{title, line}]``). The server compares each with the project's open
    tasks (similarlib), records the offer in ``next_tasks.csv`` and answers
    the line to show, numbered as recorded: ``Make these tasks? 1) … 2) …``.
@@ -13,7 +13,7 @@ unfinished. The steps:
    Sent again before the operator has chosen, it replaces the offer.
 2. **the answer** — the operator's next message (the first turn after the
    offer that carries the operator's words). The agent calls
-   ``next_tasks {numbers}``; the server reads that message from chat.md,
+   ``task_control {op: after_done, numbers}``; the server reads that message from chat.md,
    which only the capture hook writes:
 
    - a message of numbers only (``2``, ``1, 3``, ``1 и 3``) chooses exactly
@@ -80,7 +80,7 @@ class NextRefused(Exception):
 
 def proposals_given(raw: Any) -> bool:
     """Whether a request carries proposals at all: absent, null, "" and []
-    are the plain task_done."""
+    are the plain call."""
     return not (raw is None or raw == "" or raw == [])
 
 
@@ -288,7 +288,7 @@ def make(store: ViewStore, agent_id: str, numbers: list[int]) -> dict[str, Any]:
     with _lock:
         row = _latest(store, agent_id)
         if row is None:
-            raise NextRefused("no next tasks were offered in this chat: offer them with task_done after a #done")
+            raise NextRefused("no next tasks were offered in this chat: offer them with task_control op after_done after a #done")
         proposals = json.loads(row.get("proposals") or "[]")
         if row.get("state") == "made":
             return _answer(row, proposals, again=True)
@@ -298,7 +298,7 @@ def make(store: ViewStore, agent_id: str, numbers: list[int]) -> dict[str, Any]:
         nxt = _answer_turn(turns, int(row.get("offered_turn") or 0))
         if nxt is None:
             raise NextRefused("the operator has not answered the offer yet: wait for their reply, then call "
-                              "next_tasks; do not ask again")
+                              "task_control op after_done; do not ask again")
         said = read_answer(_said(nxt), len(proposals), quote_spans=nxt.quote_spans)
         bad = [n for n in numbers if not 1 <= n <= len(proposals)]
         if bad:
@@ -307,7 +307,7 @@ def make(store: ViewStore, agent_id: str, numbers: list[int]) -> dict[str, Any]:
             _save(store, row["id"], {"state": "skipped", "answered_turn": str(nxt.number),
                                      "answer": said["kind"], "answered_at": now_iso()})
             why = ("their message is a command: they moved on" if said["kind"] == "command"
-                   else "they asked a question: answer it; offer again with task_done after a new #done only")
+                   else "they asked a question: answer it; offer again with task_control op after_done after a new #done only")
             return {"offer": row["id"], "made": [], "chosen": [], "skipped": True,
                     "next": f"Nothing was made: {why}."}
         if said["kind"] in ("numbers", "all") and numbers != said["numbers"]:

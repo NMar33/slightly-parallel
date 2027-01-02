@@ -111,6 +111,8 @@ class Store:
                     yield reader
                     return
                 interrupted = False
+                from . import task_board
+                task_board.begin(folder, len(state.events))
                 with runtime(folder, len(state.events)) as (db, uncertain):
                     store = cls(state, actor, view_store, db, uncertain)
                     yield store

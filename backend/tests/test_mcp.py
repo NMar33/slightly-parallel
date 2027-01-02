@@ -189,8 +189,11 @@ def test_the_whole_conversation(mcp) -> None:
     tools = {t["name"]: t for t in client.request("tools/list")["result"]["tools"]}
     from backend.mcp import TOOLS
     assert set(tools) == set(TOOLS)      # the one list is what is really served
-    assert "doing" in tools["task_update"]["inputSchema"]["properties"]["status"]["enum"]
-    assert tools["task_update"]["inputSchema"]["properties"]["request_id"]["type"] == "string"
+    assert tools["task"]["inputSchema"]["properties"]["human_attention"]["enum"] == ["internal", "may_need", "critical"]
+    assert tools["task"]["inputSchema"]["properties"]["request_id"]["type"] == "string"
+    # The tools the three task tools replaced are gone: no old name answers.
+    gone = client.request("tools/call", {"name": "task_report", "arguments": {"id": "tk_x", "summary": "y"}})
+    assert gone["result"]["isError"] is True and "unknown tool" in _text(gone)
 
     # write_entry: identity stamped, entry lands, id minted
     made = client.request("tools/call", {"name": "write_entry", "arguments": {
@@ -208,8 +211,8 @@ def test_the_whole_conversation(mcp) -> None:
     assert row["decision_text"] == "Use the translator design"
 
     # the vocabulary gate fires in the translator — before any HTTP request
-    bad = client.request("tools/call", {"name": "task_update", "arguments": {
-        "id": "tk_whatever", "status": "doig",
+    bad = client.request("tools/call", {"name": "update_entry", "arguments": {
+        "lens": "task", "id": "tk_whatever", "changes": {"status": "doig"},
     }})
     assert bad["result"]["isError"] is True
     assert "todo" in _text(bad)                  # names the allowed values
@@ -220,40 +223,40 @@ def test_the_whole_conversation(mcp) -> None:
         "fields": {"title": "board item", "tags": "ag_idea"},
     }})
     assert t["result"]["isError"] is False
-    listing = json.loads(_text(client.request("tools/call", {"name": "tasks", "arguments": {}})))
+    listing = json.loads(_text(client.request("tools/call", {"name": "task_read", "arguments": {}})))
     assert listing["total"] == 1
 
-    # status belongs to the operator: the translator stamps the agent as
-    # actor, and the API refuses the move on a task without auto-manage.
+    # status belongs to the operator: the tool has no way to
+    # set it.
     tid = listing["tasks"][0]["id"]
-    moved = client.request("tools/call", {"name": "task_update", "arguments": {
-        "id": tid, "status": "doing",
+    moved = client.request("tools/call", {"name": "task", "arguments": {
+        "op": "update", "id": tid, "status": "doing",
     }})
     assert moved["result"]["isError"] is True
-    assert "report" in _text(moved)
+    assert "takes no argument status" in _text(moved)
 
     # the honest path: report done — recorded, never moved without auto.
-    reported = client.request("tools/call", {"name": "task_report", "arguments": {
-        "id": tid, "summary": "board item wired",
+    reported = client.request("tools/call", {"name": "task", "arguments": {
+        "op": "done", "id": tid, "summary": "board item wired",
     }})
     assert reported["result"]["isError"] is False
     rep = json.loads(_text(reported))
     assert rep["recorded"] is True and rep["moved"] is False
 
     # a non-status edit still passes the mutable-fields gate.
-    retitled = client.request("tools/call", {"name": "task_update", "arguments": {
-        "id": tid, "title": "board item, renamed",
+    retitled = client.request("tools/call", {"name": "task", "arguments": {
+        "op": "update", "id": tid, "title": "board item, renamed",
     }})
     assert retitled["result"]["isError"] is False
 
-    # MCP's transport IDs change across calls. The supplied comment ID persists.
-    updated = {"id": tid, "comment": "checked login", "request_id": "checked-login-1"}
+    # MCP's transport IDs change across calls. The supplied note ID persists.
+    updated = {"op": "update", "id": tid, "note": "checked login", "request_id": "checked-login-1"}
     for key in ("checked-login-1", "checked-login-1", "checked-login-2"):
-        reply = client.request("tools/call", {"name": "task_update", "arguments": {**updated, "request_id": key}})
+        reply = client.request("tools/call", {"name": "task", "arguments": {**updated, "request_id": key}})
         assert reply["result"]["isError"] is False, reply
-    with urlopen(f"{base}/api/tasks/{tid}", timeout=5) as res:
-        description = json.load(res)["description"]
-    assert description.count("checked login") == 2
+    with urlopen(f"{base}/api/tasks/{tid}/thread", timeout=5) as res:
+        entries = json.load(res)["entries"]
+    assert [entry["headline"] for entry in entries].count("checked login") == 2
 
     # update_entry refuses fields outside the lens's mutable set
     frozen = client.request("tools/call", {"name": "update_entry", "arguments": {
@@ -370,11 +373,12 @@ def test_what_an_agent_reads_has_no_levels_and_no_goals(client) -> None:
 def test_the_tools_state_one_path_one_limit_and_one_required_summary(client) -> None:
     tools = _tools_from(client)
     assert "<data_root>/projects/<project>/artifacts/<name>/" in tools["artifact_write"]["description"]
-    assert tools["task_report"]["inputSchema"]["required"] == ["id", "summary"]
+    from backend import mcp_args
+    assert mcp_args.TASK_NEEDS["task", "done"] == ("id", "summary")
     from backend.routers.evidence import MAX_ITEMS
-    assert f"At most {MAX_ITEMS} items" in tools["task_evidence"]["description"]
+    assert f"at most {MAX_ITEMS} items" in tools["task_control"]["description"]
     # Planning fields are the operator's: the tool does not offer them.
-    assert "sprint_id" not in tools["task_update"]["inputSchema"]["properties"]
+    assert not {"sprint_id", "status", "due_date"} & set(tools["task"]["inputSchema"]["properties"])
 
 
 def test_every_tool_the_agent_texts_name_is_a_tool_the_server_serves() -> None:

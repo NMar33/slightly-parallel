@@ -842,7 +842,7 @@ def test_g_4d_priority_tags_looping_review_and_human_attention_rules(tmp_path: P
         assert op_lower.status_code == 200, op_lower.text
         assert op_lower.json()["effective_human_attention"] == "may_need"
 
-        # Agent-origin internal task with no leftovers/questions auto-closes on agent layer!
+        # An agent's internal task without a commit does not close itself: this project has no repository.
         ag_rep = client.post(
             f"/api/tasks/{ag_tid}/report",
             headers=_mcp_headers(),
@@ -853,8 +853,8 @@ def test_g_4d_priority_tags_looping_review_and_human_attention_rules(tmp_path: P
             },
         )
         assert ag_rep.status_code == 200, ag_rep.text
-        assert ag_rep.json()["agent_state"]["agent_status"] == "done"
-        assert ag_rep.json()["agent_state"]["transition_kind"] == "auto_close_internal"
+        assert ag_rep.json()["agent_state"]["agent_status"] == "review"
+        assert ag_rep.json()["agent_state"]["transition_kind"] == "report_done"
 
 
 # ---------------------------------------------------------------------------
@@ -1516,7 +1516,7 @@ def test_done_then_mandatory_task_report_keeps_card_closed_without_reopening_rev
         done_res = client.get("/api/done-tags", params={"agent_id": "cc-worker1"})
         assert done_res.status_code == 200, done_res.text
         assert tid in [t["id"] for t in done_res.json()["tasks"]]
-        assert "task_report" in done_res.json().get("next", "")
+        assert "op: \"done\"" in done_res.json().get("next", "")
 
         # Now the agent executes the mandatory post-#done task_report!
         r_post = client.post(
@@ -2154,13 +2154,13 @@ def test_slow_or_timed_out_git_never_blocks_task_reads_or_writes_nor_triggers_fa
             assert warm_linked["auto_complexity"]["git_unavailable"] is False
             assert warm_linked["auto_complexity"]["files_touched_n"] == 9
             assert warm_linked["auto_complexity"]["level"] == "complex"
-            assert warm_linked["effective_human_attention"] == "critical"
+            assert warm_linked["effective_human_attention"] == "internal"
 
             warm_complex = client.get(f"/api/tasks/{t_complex}").json()["metadata"]
             assert warm_complex["auto_complexity"]["git_unavailable"] is False
             assert warm_complex["auto_complexity"]["files_touched_n"] == 9
             assert warm_complex["auto_complexity"]["level"] == "complex"
-            assert warm_complex["effective_human_attention"] == "critical"
+            assert warm_complex["effective_human_attention"] == "internal"
 
             warm_branch = client.get(f"/api/tasks/{t_branch}").json()["metadata"]
             assert warm_branch["auto_complexity"]["git_unavailable"] is False
@@ -2365,7 +2365,7 @@ def test_legacy_outbox_project_startup_quarantine_and_sudo_resurface_state_sync(
         assert restarted_client.get(f"/api/tasks/{t_resurf}").json()["metadata"]["status"] == "doing"
 
 
-def test_report_right_after_nine_file_commit_or_cold_restart_routes_to_review_inspect_while_two_file_auto_closes(
+def test_report_right_after_nine_file_commit_or_cold_restart_closes_an_internal_card_and_counts_its_files(
     tmp_path: Path,
 ) -> None:
     import subprocess
@@ -2419,7 +2419,7 @@ def test_report_right_after_nine_file_commit_or_cold_restart_routes_to_review_in
             gitwork.forget()
             assert server._warm_git(store) is True
 
-            # 1. Warm server, 9-file commit -> immediate report MUST route to review / inspect (not auto_close_internal).
+            # 1. Warm server, 9-file commit: the number of files is a fact on the card and does not call the operator.
             t_nine_now = _make_ag_card(client, "Nine files reported right after commit")
             _commit_n_files("nine_now", t_nine_now, 9)
             rep_nine_now = client.post(
@@ -2429,11 +2429,14 @@ def test_report_right_after_nine_file_commit_or_cold_restart_routes_to_review_in
             )
             assert rep_nine_now.status_code == 200, rep_nine_now.text
             st_nine_now = rep_nine_now.json()["agent_state"]
-            assert st_nine_now["transition_kind"] == "report_done"
-            assert st_nine_now["agent_status"] == "review"
-            assert st_nine_now["agent_substage"] == "to_accept"
+            assert st_nine_now["transition_kind"] == "auto_close_internal"
+            assert st_nine_now["agent_status"] == "done"
+            meta_nine = client.get(f"/api/tasks/{t_nine_now}").json()["metadata"]
+            assert meta_nine["auto_complexity"]["files_touched_n"] == 9
+            assert meta_nine["auto_complexity"]["level"] == "complex"
+            assert meta_nine["effective_human_attention"] == "internal"
 
-            # 2. Warm server, 2-file commit -> immediate report confirms < 8 files and auto-closes internal.
+            # 2. Warm server, 2-file commit: closes the same way.
             t_two_now = _make_ag_card(client, "Two files reported right after commit")
             _commit_n_files("two_now", t_two_now, 2)
             rep_two_now = client.post(
@@ -2450,7 +2453,7 @@ def test_report_right_after_nine_file_commit_or_cold_restart_routes_to_review_in
             t_nine_boot = _make_ag_card(client, "Nine files reported right after cold restart")
             _commit_n_files("nine_boot", t_nine_boot, 9)
 
-        # 3. Cold process memory (gitwork.forget()) -> immediate report MUST route to review / inspect.
+        # 3. Cold process memory (gitwork.forget()): the report reads the commit itself and closes the card.
         gitwork.forget()
         with _operator_client(root) as restarted_client:
             rep_nine_boot = restarted_client.post(
@@ -2460,9 +2463,8 @@ def test_report_right_after_nine_file_commit_or_cold_restart_routes_to_review_in
             )
             assert rep_nine_boot.status_code == 200, rep_nine_boot.text
             st_nine_boot = rep_nine_boot.json()["agent_state"]
-            assert st_nine_boot["transition_kind"] == "report_done"
-            assert st_nine_boot["agent_status"] == "review"
-            assert st_nine_boot["agent_substage"] == "to_accept"
+            assert st_nine_boot["transition_kind"] == "auto_close_internal"
+            assert st_nine_boot["agent_status"] == "done"
     finally:
         gitwork.forget()
 
@@ -2644,7 +2646,8 @@ TAG_WRITERS: dict[str, tuple[str, dict[str, Any]]] = {
     "report": ("{id}/report", {**AGENT, "summary": "ready"}),
     "agent move": ("{id}/agent-move", {**AGENT, "agent_status": "doing", "agent_substage": "working", "reason": "taken"}),
     "takeover": ("{id}/takeover", {**AGENT, "expected_seq": 0, "reason": "taken over"}),
-    "thread entry": ("{id}/entries", {**AGENT, "entry_class": "progress", "kind": "progress", "headline": "a note"}),
+    "thread entry": ("{id}/entries", {**AGENT, "entry_class": "decision", "kind": "question", "headline": "a question"}),
+    "note": ("{id}/progress", {**AGENT, "note": "a note"}),     # Open on a #think task, as a comment always was.
     "assessment": ("{id}/assess", {**AGENT, "complexity": "simple"}),
     "verdict": ("{id}/verdict", {"expected_submission_id": "sub_none", "action": "accept_to_done"}),
     "several verdicts": ("batch-verdict", {"items": [{"task_id": "{id}", "expected_submission_id": "sub_none", "action": "accept_to_done"}]}),
@@ -4748,7 +4751,7 @@ def test_wave2_agent_batch_enforces_human_attention_floor_and_elevates_on_escala
             ).raise_for_status()
         client.post(
             f"/api/tasks/{tk_crit}/assess",
-            json={"request_id": "w2-r2-att-crit", "user_impact": "user_facing"},
+            json={"request_id": "w2-r2-att-crit", "human_attention": "critical"},
         ).raise_for_status()
 
         # 1. Agent cannot downgrade human may_need + critical tasks into an internal or may_need batch!
@@ -4810,7 +4813,7 @@ def test_wave2_agent_batch_enforces_human_attention_floor_and_elevates_on_escala
         client.post(
             f"/api/tasks/{tk_may2}/assess",
             headers=_mcp_headers(),
-            json={"agent_id": "cc-worker1", "request_id": "w2-r2-att-escalate", "complexity": "complex"},
+            json={"agent_id": "cc-worker1", "request_id": "w2-r2-att-escalate", "human_attention": "critical"},
         ).raise_for_status()
         snap = client.get("/api/control-center?project=ALPHA").json()
         b_view = next(b for b in snap["batches"] if b["batch_id"] == batch_id)
@@ -5101,3 +5104,21 @@ def test_a_closed_project_folder_makes_an_older_tag_of_the_same_second_wait(
         assert _row_of(root, task)["think_at"] and older() == [], "it waits: nobody knows now which was later"
     later(2)
     assert _row_of(root, task)["think_at"] and older() == ["skipped_older"]
+
+
+@pytest.mark.parametrize(("facts", "claimed", "expected"), [
+    ({"files_touched_n": 400}, False, "internal"),
+    ({"returns_n": 1, "critic_rounds_n": 2}, False, "internal"),
+    ({"returns_n": 2}, False, "critical"),
+    ({"critic_rounds_n": 3}, False, "critical"),
+    ({"git_unavailable": True}, False, "internal"),
+    ({"git_unavailable": True}, True, "critical"),
+])
+def test_attention_rises_from_real_rounds_and_never_from_the_number_of_files(
+    facts: dict[str, Any], claimed: bool, expected: str,
+) -> None:
+    auto = {"level": "complex", "returns_n": 0, "critic_rounds_n": 0, "files_touched_n": 0, "git_unavailable": False, **facts}
+    old_axes = {"complexity": "complex", "clarity": "ambiguous", "user_impact": "user_facing"}
+    for assessment in (None, old_axes):
+        assert taskreview.compute_effective_human_attention(
+            {}, eff_origin="agent", latest_assessment=assessment, auto_comp=auto, has_claimed_commits=claimed) == expected

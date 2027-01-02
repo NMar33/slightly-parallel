@@ -6,8 +6,8 @@ is a poor title — an agent's reply opens with "Понял: …" or "Done." —
 server gives a provisional one (``provisional_title``) and keeps a flag: the
 title waits for that chat's agent (``task_titles.csv``, hookshared.py names
 it). On the chat's next turn the capture hook tells the agent once
-(``#task-title``), and the agent sets the title with ``task_update {id,
-title}``.
+(``#task-title``), and the agent sets the title with ``task {op: update,
+id, title}``.
 
 The rule (routers/tasks_extra.py asks ``agent_refusal``): while the flag
 waits, the source chat's agent may set the title once, and the flag clears;
@@ -131,7 +131,7 @@ def agent_refusal(row: dict[str, str], actor: str, task_id: str) -> tuple[str, s
         if (row.get("agent_id") or "") == actor:
             return None
         return (f"the title of {task_id} waits for the agent of the chat it was made from ({source})",
-                "another agent does not set it; add your words with task_update {id, comment} if needed.")
+                "another agent does not set it; add your words with task {op: \"update\", id, note} if needed.")
     if state == hookshared.TITLE_BY_OPERATOR:
         return (f"the operator renamed {task_id} before its title was given: the title is theirs now",
                 "leave it as it is.")

@@ -10,7 +10,7 @@ from threading import Event, Lock
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import mcp, mcp_args, msgdeliver, msgledger, taskretry, writekeys
+from backend import mcp, mcp_args, msgdeliver, msgledger, writekeys
 from backend import server as server_module
 from backend.archvocab import GROUPS
 from backend.entities import ENTITIES
@@ -36,24 +36,23 @@ LENSES = {
     "vision": {"headline": "Keep one vision"},
 }
 KEYED = {
-    "map_write", "message", "note_write", "task_report",
-    "task_agent_move", "task_takeover", "task_assess",
-    "task_entry_write", "control_center_batch", "chat_mark",
+    "map_write", "message", "note_write", "task", "task_control", "chat_mark",
 }
+#: The keyed ops of the two task tools. ``task create`` is the task lens above.
+TASK_KINDS = {"task_start", "task_update", "task_done", "task_park", "task_batch", "task_substage"}
 UNKEYED = {
     "architecture_page", "artifact_write", "carry_brief", "core_attach", "core_new", "core_note", "core_off",
-    "doc_version", "easy_take", "entrypoint_answer", "entrypoint_ask", "entrypoint_shot", "entrypoint_stop",
-    "entrypoint_way", "interpret", "messages", "next_tasks", "note_image", "note_subscribe", "propose_changes", "publish_write",
-    "skill_draft", "standup_postpone", "task_commits", "task_done", "task_due", "task_evidence", "task_move",
-    "task_story", "task_topic", "undo_apply", "undo_propose", "undo_restore", "update_entry", "usage_prices_write",
+    "doc_version", "entrypoint_answer", "entrypoint_ask", "entrypoint_shot", "entrypoint_stop",
+    "entrypoint_way", "interpret", "messages", "note_image", "note_subscribe", "publish_write",
+    "skill_draft", "standup_postpone", "undo_apply", "undo_propose", "undo_restore", "update_entry", "usage_prices_write",
 }
-CASES = sorted(set(LENSES) | KEYED | {"task_update"})
+CASES = sorted(set(LENSES) | KEYED - {"task", "task_control"} | TASK_KINDS)
 SECOND_MAP = {**MAP, "notes": {"shape": "A new map"}}
 
 
 def test_every_mcp_write_and_lens_has_a_retry_decision():
     assert KEYED | {"write_entry"} == mcp_args.WRITE_KEY_TOOLS
-    assert KEYED | UNKEYED | {"write_entry", "task_update"} == set(server_module._WRITE_TOOLS)
+    assert KEYED | UNKEYED | {"write_entry"} == set(server_module._WRITE_TOOLS)
     # AgentOps stores command receipts in its own journal. Reads never take a retry key.
     from backend.agentops import tools as ops_tools
 
@@ -70,9 +69,9 @@ def test_every_mcp_write_and_lens_has_a_retry_decision():
     # Each field of each op has a place in the one flat shape, and no field of the shape is without an op.
     assert set(mcp_args.TOOL_ARGS["team_control"]) == {"op", "project", "request_id", "team_id", "expected_version"}.union(
         *ops_tools.CONTROL.values())
-    # The comment and one-shot story have request IDs outside WRITE_KEY_TOOLS.
+    assert {f"{tool}_{op}" if tool == "task" else f"task_{op}" for tool, op in mcp_args.TASK_KEYED} == TASK_KINDS | {"task_create"}
     assert {name for name, args in mcp_args.TOOL_ARGS.items() if "request_id" in args} == (
-        mcp_args.WRITE_KEY_TOOLS | journaled | {"task_update", "task_story"}
+        mcp_args.WRITE_KEY_TOOLS | journaled
     )
     assert set(LENSES) == {lens["name"] for lens in build_schema()["lenses"] if lens["agent_write"]}
 
@@ -84,30 +83,19 @@ def _case(kind, tr, client):
             scan = tr.call("write_entry", {"lens": "scan", "fields": {"summary": "Trigger"}})
             fields["trigger_id"] = scan["metadata"]["id"]
         return "write_entry", {"lens": kind, "fields": fields}
-    if kind in {"task_update", "task_report"}:
-        made = client.post("/api/tasks", json={"project": PROJECT, "actor": "operator", "title": "Report here"})
+    if kind in TASK_KINDS:
+        made = client.post("/api/tasks", json={"project": PROJECT, "actor": "operator", "title": f"Target of {kind}"})
         made.raise_for_status()
-        field = "comment" if kind == "task_update" else "summary"
-        return kind, {"id": made.json()["metadata"]["id"], field: "One intended write"}
-    if kind in {"task_agent_move", "task_takeover", "task_assess", "task_entry_write", "control_center_batch"}:
-        made = client.post("/api/tasks", json={"project": PROJECT, "actor": "operator", "title": f"4D {kind}"})
-        made.raise_for_status()
-        tid = made.json()["metadata"]["id"]
-        if kind == "task_agent_move":
-            return kind, {"id": tid, "agent_status": "doing", "agent_substage": "working", "reason": "One intended write"}
-        if kind == "task_takeover":
-            return kind, {"id": tid, "expected_seq": 0, "reason": "One intended write"}
-        if kind == "task_entry_write":
-            return kind, {"id": tid, "entry_class": "decision", "kind": "question", "headline": "One intended question"}
-        if kind == "control_center_batch":
-            return kind, {
-                "stage": "to_launch",
-                "human_attention": "may_need",
-                "title": "One intended batch",
-                "task_ids": [tid],
-                "sections": [{"task_id": tid, "slice_md": "One intended slice"}],
-            }
-        return kind, {"id": tid, "complexity": "simple", "comment": "One intended write"}
+        tid, op = made.json()["metadata"]["id"], kind.removeprefix("task_")
+        return "task" if op in mcp_args.TASK_OPS else "task_control", {"op": op, **{
+            "start": {"id": tid},
+            "update": {"id": tid, "note": "One intended write"},
+            "done": {"id": tid, "summary": "One intended write"},
+            "park": {"id": tid, "reason": "One intended write"},
+            "substage": {"id": tid, "substage": "verifying", "reason": "One intended write"},
+            "batch": {"stage": "to_launch", "human_attention": "may_need", "title": "One intended batch", "task_ids": [tid],
+                      "sections": [{"task_id": tid, "slice_md": "One intended slice"}]},
+        }[op]}
     return kind, {
         "map_write": {"map": MAP, "note": "One map"},
         "message": {"to": PEER, "text": "One message"},
@@ -122,17 +110,11 @@ def _records(root, kind):
     if kind == "map_write":
         paths = sorted((root / "projects" / PROJECT / "map").glob("v*.json"))
         return [json.loads(path.read_text(encoding="utf-8")) for path in paths]
-    if kind in {"task_report", "task_update"}:
-        field = "agent_report" if kind == "task_report" else "comment"
-        return [row for row in _rows(root, "task_events.csv") if row["field"] == field]
-    if kind in {"task_agent_move", "task_takeover"}:
-        return list(_rows(root, "task_agent_state.csv"))
-    if kind == "task_assess":
-        return list(_rows(root, "task_assessments.csv"))
-    if kind == "task_entry_write":
-        return list(_rows(root, "task_entries.csv"))
-    if kind == "control_center_batch":
-        return list(_rows(root, "control_center_batches.csv"))
+    if kind == "task_done":
+        return [row for row in _rows(root, "task_events.csv") if row["field"] == "agent_report"]
+    if kind in TASK_KINDS:
+        return list(_rows(root, {"task_update": "task_entries.csv", "task_batch": "control_center_batches.csv",
+                                 "task_start": "task_participants.csv"}.get(kind, "task_agent_state.csv")))
     if kind == "chat_mark":
         p = root / "projects" / PROJECT / "chats" / ACTOR / "memory" / "fragments.json"
         return list((json.loads(p.read_text(encoding="utf-8")).get("items") or [])) if p.is_file() else []
@@ -149,18 +131,10 @@ def _target(kind, reply):
         return reply["n"]
     if kind == "note_write":
         return reply["id"], reply["version"]
-    if kind == "task_update":
-        return reply["task"]["id"]
-    if kind == "task_report":
+    if kind == "task_done":
         return reply["handover_note_id"]
-    if kind in {"task_agent_move", "task_takeover"}:
-        return reply["op_id"], reply["agent_state"]["seq"]
-    if kind == "task_assess":
-        return reply["op_id"], reply["assessment"]["seq"]
-    if kind == "task_entry_write":
-        return reply["op_id"], reply["entry"]["entry_id"]
-    if kind == "control_center_batch":
-        return reply["op_id"], reply["batch_id"], reply["note_id"]
+    if kind in TASK_KINDS:
+        return reply["op_id"]
     if kind == "chat_mark":
         return tuple(reply["created_topics"]), tuple(reply["created_fragments"])
     return reply["metadata"]["id"]
@@ -191,22 +165,13 @@ def _overlap(client, root, tool, args, monkeypatch):
             assert release.wait(10)
 
     key = writekeys.key
-    fingerprint = taskretry.fingerprint
 
     def gated_key(body, agent):
         if body.get("request_id") == "same-intent":
             pause()
         return key(body, agent)
 
-    def gated_comment(*parts):
-        if parts == (ACTOR, "same-intent"):
-            pause()
-        return fingerprint(*parts)
-
-    if tool == "task_update":
-        monkeypatch.setattr(taskretry, "fingerprint", gated_comment)
-    else:
-        monkeypatch.setattr(writekeys, "key", gated_key)
+    monkeypatch.setattr(writekeys, "key", gated_key)
 
     def submit():
         return mcp.Translator(_GatedApi(client), cwd=str(root)).call(tool, {**args, "request_id": "same-intent"})
@@ -244,8 +209,6 @@ def _separate(tr, tool, args, kind):
     elif kind == "standup":
         # The project has only one standup per covered day.
         args = {**args, "fields": {**args["fields"], "for_date": "2612-02"}}
-    elif kind == "task_takeover":
-        args = {**args, "expected_seq": 1}
     return tr.call(tool, {**args, "request_id": "deliberate-second-intent"})
 
 

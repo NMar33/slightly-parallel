@@ -3,7 +3,7 @@
 - ``GET /api/done-tags?agent_id=`` — applies every #done not applied yet and
   answers what this agent's latest #done did: the tasks it closed, each with
   its stretch of the chat, or ``unnamed`` when the chat named no task. The
-  MCP tool ``task_done`` reads it right after the notice; the board applies
+  MCP tool ``task_control {op: after_done}`` reads it right after the notice; the board applies
   the same tags on its next read, so a #done stands even if no agent asks.
 - ``GET /api/done-tags/capture`` — the outcome of the hook's exact captured
   turn on a server connected to the same data root.
@@ -78,7 +78,7 @@ def _latest_done(store: ViewStore, agent_id: str, capture_turn: int | None = Non
         # being written, or its adoption failed above. Not the one before it.
         return {"found": True, "turn": as_int(expected), "tasks": [], "pending": True,
                 "next": "This #done is not applied yet (its task card is still being written). "
-                        "Call task_done again in a moment; say nothing about tasks until then."}
+                        "Call task_control op after_done again in a moment; say nothing about tasks until then."}
     if not mine:
         return {"found": False, "tasks": [], "next": "No #done is in this chat's captured messages yet."}
     turn = max(as_int(r.get("turn")) for r in mine)
@@ -124,9 +124,9 @@ def _latest_done(store: ViewStore, agent_id: str, capture_turn: int | None = Non
     if not moved:
         step = f"Say in one line that {', '.join(archived)} is archived: nothing moved, and no report is taken on it."
     else:
-        step = (f"Say in one line what moved ({ids}). Then task_report {{id, summary}} for each of them: "
+        step = (f"Say in one line what moved ({ids}). Then task {{op: \"done\", id, summary}} for each of them: "
                 "one line, what shipped — it is your account on the card, it moves nothing. "
-                "Where evidence is true, follow the answer's evidence_prompt with task_evidence."
+                "Where evidence is true, follow the answer's evidence_prompt with task_control op evidence."
                 + (f" {', '.join(archived)} is archived: say so, no report." if archived else ""))
     if doubt:
         step += " Show the doubtful IDs, their reasons, and the confirmation line."
@@ -156,7 +156,7 @@ def _topic_step(tasks: list[dict[str, Any]]) -> str:
     loose = [t["id"] for t in moved if not t.get("topic")]
     if loose:
         out += (f" {', '.join(loose)} has no topic: if its work belongs to an entry point of this project (the "
-                "MCP tool entrypoints lists them), set it with task_topic and add that one message. Offer a new "
+                "MCP tool entrypoints lists them), set it with task_control op topic and add that one message. Offer a new "
                 "entry point only when something new to open appeared or a way to open one changed "
                 "(entrypoint_offer first).")
     return out
@@ -189,7 +189,7 @@ def done_tags_with_proposals(body: Any = Body(...), store: ViewStore = Depends(g
         got.pop("project", None)
         return got
     moved = [t["id"] for t in got.get("tasks") or [] if t.get("result") == "moved"]
-    why = ("this #done is not applied yet: send the proposals again with the next task_done" if got.get("pending")
+    why = ("this #done is not applied yet: send the proposals again with the next task_control op after_done" if got.get("pending")
            else "no task was closed by this chat's latest #done" if not moved else "")
     project = str(got.pop("project", "") or "")
     if why:
@@ -201,9 +201,9 @@ def done_tags_with_proposals(body: Any = Body(...), store: ViewStore = Depends(g
     return {**got, **offered, "next": (
         _topic_step(got.get("tasks") or []).strip() + " "
         "Show the operator this line as it is, as the last line of your reply: " + offered["show"]
-        + " Where a similar task is the same thing, leave that proposal out and call task_done again "
+        + " Where a similar task is the same thing, leave that proposal out and call task_control op after_done again "
         "with the rest, so the numbers match; name the task that is already on the board instead. "
-        "When the operator answers, call next_tasks with the numbers they chose.")}
+        "When the operator answers, call task_control op after_done with the numbers they chose.")}
 
 
 @router.post("/api/next-tasks/make")

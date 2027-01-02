@@ -404,16 +404,16 @@ def _task_done(ctx: Ctx, n: int) -> dict:
                                        "agent_id": "operator", "created_date": "2611-20", "created_time": "10:00"})
     ctx.say(f"{r.json()['metadata']['id']} step {n}: make it work")
     ctx.say("#done")
-    ctx.call("task_done", {})
+    ctx.call("task_control", {"op": "after_done"})
     # Words of their own each time: a proposal like an earlier one is dropped.
     w = hashlib.sha256(str(n).encode()).hexdigest()
-    return {"proposals": [{"title": f"Check {w[:6]} with {w[6:12]}", "line": f"{w[12:18]} ran on Linux only"}]}
+    return {"op": "after_done", "proposals": [{"title": f"Check {w[:6]} with {w[6:12]}", "line": f"{w[12:18]} ran on Linux only"}]}
 
 
 def _next_tasks(ctx: Ctx, n: int) -> dict:
-    ctx.call("task_done", _task_done(ctx, n))
+    ctx.call("task_control", _task_done(ctx, n))
     ctx.say("1")
-    return {"numbers": [1]}
+    return {"op": "after_done", "numbers": [1]}
 
 
 def _core_off(ctx: Ctx, n: int) -> dict:
@@ -422,7 +422,7 @@ def _core_off(ctx: Ctx, n: int) -> dict:
 
 
 def _task_move(ctx: Ctx, n: int) -> dict:
-    return {"id": ctx.task(f"Move me {n}"), "project": "BETA"}
+    return {"op": "move", "id": ctx.task(f"Move me {n}"), "project": "BETA"}
 
 
 def _messages(ctx: Ctx, n: int) -> dict:
@@ -448,7 +448,7 @@ def _story(ctx: Ctx, n: int) -> dict:
     """A request of its own each time: a fulfilled one takes nothing more."""
     r = ctx.c.post(f"/api/tasks/{ctx.ids['task']}/story-requests", json={"type": "release", "brief": f"Write it, {n}."})
     assert r.status_code == 201, r.text
-    return {"id": ctx.ids["task"], "request_id": _find_id(r.json(), "sr_"),
+    return {"op": "story", "id": ctx.ids["task"], "story": _find_id(r.json(), "sr_"),
             "body": f"# Release {n}\n\nThe calculator subtracts. ![chart](image:1)",
             "images": [{"title": f"chart {n}", "data_base64": base64.b64encode(PNG).decode()}]}
 
@@ -483,33 +483,16 @@ WALK: dict[str, Walk] = {
                     (("fields",),)),
     "update_entry": (lambda x, n: {"lens": "decision", "id": x.ids["decision"], "changes": {"why": f"because {n}"}},
                      (("changes",),)),
-    "task_update": (lambda x, n: {"id": x.ids["task"], "comment": f"A note on the seed, {n}."}, ()),
-    "easy_take": (_easy_take, ()),
-    "propose_changes": (lambda x, n: {"changes": [
-        {"task": x.ids["task"], "field": "status", "from": "todo", "to": "done", "reason": f"Proposal {n}"},
-    ]}, ()),
-    "task_due": (_task_due, (("changes", 0),)),
-    "task_report": (lambda x, n: {"id": x.ids["task"], "summary": f"Done, step {n}."}, ()),
-    "task_agent_move": (lambda x, n: {"id": x.task(f"Agent move {n}"), "agent_status": "doing",
-                                      "agent_substage": "working", "reason": f"work {n}"}, ()),
-    "task_takeover": (lambda x, n: {"id": x.task(f"Takeover {n}"), "expected_seq": 0,
-                                    "reason": f"takeover {n}"}, ()),
-    "task_assess": (lambda x, n: {"id": x.task(f"Assess {n}"), "complexity": "simple",
-                                  "comment": f"assess {n}"}, ()),
-    "task_entry_write": (
-        lambda x, n: {
-            "id": x.task(f"Entry {n}"),
-            "entry_class": "decision",
-            "kind": "question",
-            "headline": f"Question {n}",
-            "choices": [{"prompt": f"Pick {n}", "options": ["A", "B"]}],
-            "evidence": [{"label": "File", "value": "x.py", "kind": "file"}],
-        },
-        (("choices", 0), ("evidence", 0)),
-    ),
-    "control_center_batch": (
+    "task": (lambda x, n: {"op": "create", "title": f"Card {n}", "tags": ["ag_idea"]}, ()),
+    "task start": (lambda x, n: {"op": "start", **_easy_take(x, n)}, ()),
+    "task update": (lambda x, n: {"op": "update", "id": x.ids["task"], "note": f"A note on the seed, {n}."}, ()),
+    "task done": (lambda x, n: {"op": "done", "id": x.ids["task"], "summary": f"Done, step {n}.",
+                                "evidence": [{"label": "File", "value": "x.py", "kind": "file"}]}, (("evidence", 0),)),
+    "task park": (lambda x, n: {"op": "park", "id": x.task(f"Park {n}"), "reason": f"Not now {n}"}, ()),
+    "task_control": (
         lambda x, n: (
             lambda tid: {
+                "op": "batch",
                 "stage": "to_launch",
                 "human_attention": "may_need",
                 "title": f"Batch {n}",
@@ -519,10 +502,19 @@ WALK: dict[str, Walk] = {
         )(x.task(f"Batch task {n}")),
         (("sections", 0),),
     ),
-    "task_evidence": (lambda x, n: {"id": x.ids["task"], "items": [{"kind": "text", "title": f"t{n}", "body": "b"}]},
-                      (("items", 0),)),
-    "task_story": (_story, (("images", 0),)),
-    "task_move": (_task_move, ()),
+    "task_control propose": (lambda x, n: {"op": "propose", "changes": [
+        {"task": x.ids["task"], "field": "status", "from": "todo", "to": "done", "reason": f"Proposal {n}"},
+    ]}, ()),
+    "task_control substage": (lambda x, n: {"op": "substage", "id": x.task(f"Substage {n}"), "substage": "verifying"}, ()),
+    "task_control due": (lambda x, n: {"op": "due", **_task_due(x, n)}, (("changes", 0),)),
+    "task_control evidence": (lambda x, n: {"op": "evidence", "id": x.ids["task"],
+                                            "items": [{"kind": "text", "title": f"t{n}", "body": "b"}]}, (("items", 0),)),
+    "task_control story": (_story, (("images", 0),)),
+    "task_control move": (_task_move, ()),
+    "task_control commits": (lambda x, n: {"op": "commits", "id": x.ids["task"], "shas": [_commit(x, n)]}, ()),
+    "task_control proposals": (_task_done, (("proposals", 0),)),
+    "task_control numbers": (_next_tasks, ()),
+    "task_control topic": (lambda x, n: {"op": "topic", "id": x.task(f"Topic me {n}"), "topic": x.ids["entrypoint"]}, ()),
     "interpret": (lambda x, n: {"lens": "vision", "id": x.ids["vision"], "text": f"## What\nOne laptop, {n}.\n"}, ()),
     "skill_draft": (lambda x, n: {"id": x.ids["skill"], "skill_md": f"---\nname: changelog\ndescription: keep a "
                                   f"changelog {n}\n---\n\nWrite the entry.\n",
@@ -537,9 +529,6 @@ WALK: dict[str, Walk] = {
     "undo_propose": (_undo_propose, ()),
     "undo_apply": (_undo_apply, ()),
     "undo_restore": (_undo_restore, ()),
-    "task_commits": (lambda x, n: {"id": x.ids["task"], "shas": [_commit(x, n)]}, ()),
-    "task_done": (_task_done, (("proposals", 0),)),
-    "next_tasks": (_next_tasks, ()),
     "core_new": (lambda x, n: {"name": f"core {n}", "type": "feature", "text": f"keep {n} in view"}, ()),
     "core_note": (lambda x, n: {"id": x.ids["core"], "text": f"note {n}", "comment": "c"}, ()),
     "core_attach": (lambda x, n: {"id": x.ids["core"], "task_id": x.task(f"Attach me {n}"), "note": f"n{n}"}, ()),
@@ -564,7 +553,6 @@ WALK: dict[str, Walk] = {
                                       "name": f"the topic {n}"}), ()),
     "entrypoint_answer": (lambda x, n: (x.call("entrypoint_ask", WALK["entrypoint_ask"][0](x, n)) and x.say("1")
                                         and {"number": 1}), ()),
-    "task_topic": (lambda x, n: {"id": x.task(f"Topic me {n}"), "topic": x.ids["entrypoint"]}, ()),
     "carry_brief": (lambda x, n: {"message": f"{A}#1/reply", "text": f"The brief, {n}."}, ()),
     "note_write": (lambda x, n: {"text": f"# Note {n}\n\nbody {n}", "kind": "context",
                                  "images": [{"path": _picture(x, n), "caption": f"c{n}"}]}, (("images", 0),)),
@@ -641,6 +629,7 @@ def _cell(ctx: Ctx, tool: str, args: dict, value: str, before: dict[str, bytes])
 WALKED = {
     **{tool: tool for tool in (*_server._WRITE_TOOLS, *ops_tools.SUMMARIES, "standup_material", "notes", "memory_context", "search")},
     "core_attach message": "core_attach",
+    **{case: case.split()[0] for case in WALK if case.startswith("task") and " " in case},
 }
 
 
@@ -728,7 +717,7 @@ def _http_rows(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
         before = _files(ctx.root)
         row: dict[str, str] = {}
         for field, value in FORGED.items():
-            if tool == "write_entry" and field in ("created_date", "created_time"):
+            if case in ("write_entry", "task") and field in ("created_date", "created_time"):
                 # Plain lens creates actually persist these two stamps.
                 n += 1
                 _, _, stamped_body = _capture_request(ctx, tool, make(ctx, n))
@@ -911,6 +900,8 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
         if pattern in (r"/api/standups/(claim|postpone)",):
             assert any(re.fullmatch(pattern, p) for p in walked), pattern
             continue
+        if pattern == r"/api/tasks/[^/]+/easy-take":
+            continue    # A chat opened before the three task tools still has easy_take.
         assert any(re.fullmatch(pattern, p) for p in walked), f"no walk posts to {pattern}"
     assert "/api/decisions" in walked and f"/api/decisions/{ctx.ids['decision']}/update" in walked
 
@@ -919,7 +910,8 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
         for field in sorted(mcp_args.STAMPED):
             calls = len(tr.api.calls)
             with pytest.raises(mcp.ApiError, match=f"^{field} is stamped by Slightly Parallel; leave it out"):
-                tr.call(tool, {field: FORGED[field]})
+                op = {"task": {"op": "start", "id": "tk_1"}, "task_control": {"op": "help"}}.get(tool, {})
+                tr.call(tool, {**op, field: FORGED[field]})
             assert not [m for m, *_ in tr.api.calls[calls:] if m != "GET"], (tool, field)
 
     # MCP: every cell as the table says. Nothing forged is stored.
@@ -928,7 +920,8 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
             field = key.split("@")[0]
             assert got != "PASSED THROUGH", (tool, key)
             assert mcp_args.IDENTITY[field] == "refuse"
-            if field == "project" and key.endswith("@top") and tool in (mcp_args.PROJECT_TOOLS | ops_tools.SUMMARIES.keys()):
+            if field == "project" and key.endswith("@top") and (
+                    tool in (mcp_args.PROJECT_TOOLS | ops_tools.SUMMARIES.keys()) or tool == "task_control move"):
                 # A real argument there: a project the chat is not in is the gate's refusal.
                 assert got.startswith("refused (server)") and "not a member of GAMMA" in got, (tool, key, got)
             else:
@@ -940,7 +933,7 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
     for route, row in [*http_rows.items(), *lens_rows.items()]:
         for key, got in row.items():
             field = key.split("@")[0]
-            lens_create = route.startswith("POST /api/") and "(write_entry" in route
+            lens_create = route.startswith("POST /api/") and ("(write_entry" in route or route.endswith("(task)"))
             if lens_create and field in ("created_date", "created_time"):
                 assert got == "PASSED THROUGH", (route, key, got)
             else:

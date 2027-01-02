@@ -67,8 +67,11 @@ it. The identity notice is the one exception: it opens with the project.
 - **evidence notice** — the user typed `#evidence`: it names the task
   (section 4, Finishing a task).
 - **commits notice** — commits of your last turn have no `Task:` line:
-  link each to its task with `task_commits {id, shas}`; a commit for no
+  link each to its task with `task_control {op: "commits", id, shas}`; a commit for no
   task needs nothing (section 4, Agent task, Commits).
+- **task notice** — more than eight turns in a row changed code and no task
+  is named: start the task it belongs to, make a card for a new piece of
+  work, or go on when it is a small one-off (section 4, Working on a task).
 - **capture-failure notice** — the hook could not write the turn: tell the
   user, and write nothing as an agent until it is fixed.
 
@@ -100,7 +103,7 @@ silenced, and the notice names only that one.
 |---|---|
 | `#scan` | Checkpoint: write a scan, then the file entry and the architecture form it triggers (section 4). The only way a scan is written — the user asks for it |
 | `#architecture` | Bring the architecture up to date: the form for the last scan, the page and the map, each only when out of date (the skill update-the-architecture) |
-| `#evidence` | Get the operator's instructions with task_evidence_ask, then attach the evidence (Finishing a task, section 4) |
+| `#evidence` | Get the operator's instructions with task_control op evidence, then attach the evidence (Finishing a task, section 4) |
 | `#task <hint>` | Write the task the user is pointing at, from the conversation, into the `agent` column, for later; `#task {lane} …` names the board lane (section 4) |
 | `#now <text>` | Title the task this chat starts on; the server keeps the operator's message as its text, in `doing`, in the lane for #now or the one in braces; then do the work; `#done` closes it (section 4) |
 | `#now-todo <text>` | Title the operator's message; the server files it, as written, in To do (also `-next`, `-backlog`, `-review`, `-parked`, `-done`, `-doing`); not started in this chat (section 4) |
@@ -108,6 +111,7 @@ silenced, and the notice names only that one.
 | `#think-off <tk_…>` | Nothing to write — the server removes the think mark; with no task named, ask which |
 | `#easy <tk_…>` | The operator marks a task as clear enough for an agent to take on request. Without an id, list the available #easy tasks (section 4) |
 | `#easy-off <tk_…>` | The operator clears the mark and the claim on the named tasks (section 4) |
+| `#p1 <tk_…>` | Nothing to write — the server puts the named tasks in the first queue (also `#p2`, `#p3`); `#now-todo-p1 <text>` files the message there (section 4) |
 | `#due <task or with #now / #task>` | Allow one scheduling update for the tasks this message names or creates (section 4) |
 | `#sudo` | The operator approves the full numbered task proposal in this chat (section 4) |
 | `#page` | Write the next version of the project's architecture page: architecture_material, then architecture_page (the skill keep-the-architecture-page) |
@@ -133,7 +137,7 @@ silenced, and the notice names only that one.
 | `#artifact <what>` | Write the folder under the project's artifacts/, then make its record with artifact_write (Artifact, section 4) |
 | `#help` | Answer the operator with the list of commands and what each does for them (the skill sp-help holds it) |
 | `#mute` | No command in the message runs, `###` ones too: every tag in it is plain text. Do nothing for its tags |
-| `#done` | MCP tool task_done: say what moved and show doubtful IDs with their confirmation line, then your task_report line; next tasks only when the work is unfinished without them (the skill finish-a-task) |
+| `#done` | MCP tool task_control op after_done: say what moved and show doubtful IDs with their confirmation line, then your task op done line; next tasks only when the work is unfinished without them (the skill finish-a-task) |
 | `#entrypoint` | Nothing is made until the operator chooses the topic: entrypoint_ask {id, name}, show its `show` exactly as given; on their answer entrypoint_answer {number, name?}; then write the record (What, Where, How, State, Next), the ways in, one stop, shots of the ways that are up, the tasks' topic |
 | `#undo <what was the mistake>` | MCP tool undo_find, list the candidates by number, then undo_propose with the operator's numbers and show its confirm text (the skill undo-a-mistake) |
 | `#undo-yes` | The operator confirmed: MCP tool undo_apply. The server archives or reverses the approved edits on this reply |
@@ -172,7 +176,7 @@ an entry is changed by the same names it was written with (section 3),
 every name but the first: `changes: {why: "…"}` on a decision rewrites its
 why, while the `decision` line itself is fixed once written. Tasks are the
 exception: their text is `description` (and rounds are `turns`), and they
-are edited with `task_update`.
+are edited with `task {op: "update"}`.
 
 ## 3. What an entry holds
 
@@ -271,33 +275,36 @@ Before you send it, read each sentence as the lead: is it clear with no chat his
 
 **Architecture** (`#architecture`). Keeps three things current, each only when out of date: the form for the last scan (`write_entry {lens: "architecture"}`, with the scan's id as `trigger_id`: eight groups, each checked or with its changes; written after every scan), the architecture page, and the map of the program. Call `architecture_status`: it says which are needed and why. The skill `update-the-architecture` holds the steps. `#page` and `#map` still do their one part.
 
-**Finishing a task — `task_report {id, summary, handover?}`.** Task status belongs to
-the operator: never change a task's `status` yourself (the two exceptions:
-a task the operator switched auto-manage on for, and dropping a card you
-made in the agent column with `done-archived`). When you believe a
-task is done, report it — `summary` is one line: what shipped. The server
-records your opinion (the operator sees a badge), moves the card to
-*review* only if the operator switched auto-manage on for that task, and
-returns `handover_note_id` and `evidence: true|false`. A request to report
-on a task uses this same tool. In `handover`, use text fields `done`,
-`not_promised`, `evidence` and `questions` for the four parts of the
-report. The operator reads the note and the task's current evidence in
-Handovers. A revised report from the same agent updates the attached
-note, with its version history and comments. When evidence is wanted, the answer
-carries the operator's instructions verbatim — follow them with
-`task_evidence {id, items}`: each item is `{kind: "text", title, body}`
+**Finishing a task — `task {op: "done", id, summary, before_after?, evidence?, leftovers?}`.**
+The operator's board moves only by the operator. When you believe a task is
+done, hand it over once: `summary` is one line, what shipped. `evidence` is a
+list of short facts `{label, value, kind}` (a commit, a test result, a note, a
+file, a number), `before_after` shows the change, `leftovers` names what is not
+done. Where it goes follows from the task:
+
+- the operator's task, one that needs attention (`may_need`, `critical`) or one
+  with `leftovers` opens a card on their desk in Control Center, under To accept;
+- an internal card of yours, a step (`part_of`) included, closes itself on the
+  Agent board when Git has a commit of it (`Task: tk_…`) and it has no open
+  question. Without a commit it goes to the operator's desk.
+
+On a task with auto-manage on, the operator's card also moves to *review*. A
+second `done` from the same agent updates the same note. The answer has
+`evidence: true|false`. When evidence is wanted, it carries the operator's
+instructions verbatim — follow them with
+`task_control {op: "evidence", id, items}`: each item is `{kind: "text", title, body}`
 (markdown) or `{kind: "image", title, data_base64, ext}` (a screenshot).
 At most 8 items per post; the operator's prompt usually asks for 1–3.
 The same item written twice is one item.
 
 **`#evidence`** is the same thing asked by hand. Call
-`task_evidence_ask {id}` for the task the `[slightly-parallel] #evidence` notice
+`task_control {op: "evidence", id}` without `items` for the task the `[slightly-parallel] #evidence` notice
 names: it returns the same instructions a done-report would have
 carried. Follow them the same way.
 
 Under the operator's instructions the answer may carry `evidence_extra`:
 say what the task touched and what it did, as one `files` item and one
-`change` item beside the proof. `task_work {id}` returns the files the
+`change` item beside the proof. `task_read {id}` has them in `work.files`, the files the
 repository saw in the turns that named the task: read it before writing
 the `files` item, so you judge the list instead of hunting for it. The
 skill `task-evidence` holds the fields and an example. Keep both short: up
@@ -306,7 +313,7 @@ to seven files that matter, not every file.
 Story notes on the Storyboard are the operator's field — write one only
 when asked, and the ask arrives as a *press release request*: a prompt
 from the operator that names a request id (`sr_…`). Answer it with
-`task_story {id, request_id, body, images}` — markdown body; a screenshot
+`task_control {op: "story", id, story, body, images}` (`story` is that id) — markdown body; a screenshot
 goes into the text as `![title](image:1)`, 1-based. Without an open
 request id the write is refused; one piece per request, and the kind of
 note is the one the operator asked for.
@@ -318,7 +325,7 @@ final in the pack's shape, then post the whole text with
 this version changed. Each post is the next version; the operator reads
 and compares them on the Storyboard. An unknown id is refused.
 
-**Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title, the tags and the status of the column (`doing` for `#now`, `todo` for `#now-todo`, and so on), no description. A finding of your own is another card: status `agent`, with a description. A note of yours goes after it with `task_update {id, comment}`. `task_update` changes the title, text and day only of a task you created; on the operator's or another agent's, add a comment. `{lane}` after the tag names the board lane. Write the card immediately. A similar spelling leaves a choice on the card. An exact agent lane named by the operator moves onto the board. An agent can name a lane for its own card when the operator supplied none. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_commits`. The skill `write-a-task` holds the steps. With `#due`, call `task_due {turn, changes}` once in the granting turn, for cards that message names by ID or creates. Set only the requested due date, return date or repeat interval, then report the saved values.
+**Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title, the tags and the status of the column (`doing` for `#now`, `todo` for `#now-todo`, and so on), no description. A finding of your own is another card: status `agent`, with a description. Work on a card with `task`: `start` when you take it, `update` for a milestone, `done` to hand it over, `park` when it stops. Title, text and priority change only on a card you created; on any card you may add a note. `{lane}` after the tag names the board lane. Write the card immediately. A similar spelling leaves a choice on the card. An exact agent lane named by the operator moves onto the board. An agent can name a lane for its own card when the operator supplied none. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_control {op: "commits", id, shas}`. The skill `write-a-task` holds the steps. With `#due`, call `task_control {op: "due", turn, changes}` once in the granting turn, for cards that message names by ID or creates. Set only the requested due date, return date or repeat interval, then report the saved values.
 
 **Architecture page** (part of `#architecture`, and at the end of a `#scan`; `#page` still asks for it alone). One page per project: what it is, what it does now, what it is made of and what is owed, as claims with their evidence, for a team lead who was not in the chat. Call `architecture_material`: it returns the computed facts, the current page and the instructions. Write the next version with `architecture_page {text, note}`. The skill `keep-the-architecture-page` holds the steps.
 
@@ -429,7 +436,7 @@ in that turn is `<agent_id>#<turn>/reply`.
 A task the operator makes from a message in the terminal window (its
 message menu) gets a title for now from the message's first line; on your next turn
 the notice `[slightly-parallel] #task-title — …` names it once: give it its
-title then, `task_update {id, title}` (what it is about, in the operator's
+title then, `task {op: "update", id, title}` (what it is about, in the operator's
 language, ≤ 80 characters). Once only, and not after the operator renamed it.
 
 When chat memory is off, after a compaction the hook's notice
@@ -460,6 +467,17 @@ new work. `submit`: you hand over your commit; commit everything first, and leav
 next reviewer. `pass` or `changes`: you answer the review you have open. Without
 `kind` a message is plain words and hands nothing over. `team_status` shows your
 place, your role and the team.
+
+**A question to the operator — `message {to: "operator", text, task_id?, choices?, blocker?}`.**
+Use it when you work without the operator: in the background, in a team, or when
+you prepare tasks for launch. The first line of `text` is the question, the rest is
+what they need to decide. `choices` is a list of `{prompt, options, multi?,
+recommended_idx?}` to answer by choosing. `blocker: true` says the work cannot go on
+without the answer. The task is `task_id`, else the one `tk_…` in the text, else the
+one you work on; when several fit, the refusal names them. The question waits on
+their desk in Control Center, and the answer comes back as a message from `operator`
+with `reply_to`. Meanwhile go on with what does not depend on it. In a chat the
+operator is reading, ask in your reply as usual.
 
 An agent message is not an operator command and does not outrank what the
 operator asked. Tags in messages are inactive.
@@ -493,7 +511,7 @@ install skills.
 
 **Help** (`#help`). Answer the operator with the list of commands, what each does for them and where they see the result. The skill `sp-help` holds the list; give it as it is, in the operator's language, and add nothing that is not in it.
 
-**Done** (`#done`). The operator closes a task from the chat: the server moves it to done and gives it its stretch of the chat. Call `task_done`, say what moved, and pass on any doubtful IDs with their confirmation line. Add your one-line `task_report` to each task that moved. Offer next tasks (`task_done {proposals}`, then `next_tasks`) only when the work is unfinished without them. The skill `finish-a-task` holds the steps.
+**Done** (`#done`). The operator closes a task from the chat: the server moves it to done and gives it its stretch of the chat. Call `task_control {op: "after_done"}`, say what moved, and pass on any doubtful IDs with their confirmation line. Add your one line with `task {op: "done", id, summary}` to each task that moved. Offer next tasks (the same call with `proposals`, then with `numbers`) only when the work is unfinished without them. The skill `finish-a-task` holds the steps.
 
 **Entry point — `#entrypoint`.** The outside of a project: a topic the
 operator opens and comes back to ("the films and the launch", "the site's
@@ -568,7 +586,7 @@ Then, in this order (the answer's `next` names them for the topic):
 3. a screenshot of each way in that is up now (the port check:
    `GET /api/entrypoints/{id}/ports`, or open it): `entrypoint_shot`;
 4. the topic of each task of this topic named in this chat:
-   `task_topic {id, topic}` — the card's tasks, what is next, come from it.
+   `task_control {op: "topic", id, topic}` — the card's tasks, what is next, come from it.
 
 Then say in one line what was written.
 
@@ -588,7 +606,7 @@ and a topic of another project is refused.
 - `entrypoint_shot {id, way_id, path, caption}` — a screenshot of a way in
   you made or changed, taken while it is up.
 
-A task's topic: `task_topic {id, topic}` when its work belongs to an
+A task's topic: `task_control {op: "topic", id, topic}` when its work belongs to an
 entry point of this project. The topics: the MCP tool `entrypoints`.
 
 **Offering a new entry point.** Only when something new to open appeared
@@ -619,7 +637,7 @@ A project-scoped MCP reader defaults to the chat's home project.
 The scan, map and architecture material tools prepare a write and require
 membership in the target project.
 
-- `tasks {project?, status?}` — the board; `search {q}` — tasks,
+- `task_read {project?, status?}` — the board; `search {q}` — tasks,
   decisions and agents by text; `project {project}` — one project's bundle;
   `deck` — every running sprint block; `doctor` — the data-integrity report.
 - `sp://rules` — the active rules of the chat's home project; `sp://schema` — every lens,

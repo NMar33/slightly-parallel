@@ -191,8 +191,7 @@ def give(store, data) -> dict:
     for job in store.all(c.Assignment):
         if job.participation_id == seat.id and job.status not in c.ENDED:
             settle(store, job)
-    named = task_refs.task_ids(data["text"])
-    job_work = work.create(store, project, {"goal": data["text"], "task_id": named[0] if len(named) == 1 else None})
+    job_work = work.create(store, project, {"goal": data["text"], "task_id": task_refs.only_task(data["text"])})
     work.require_writer(store, None, seat, project)
     now = c.timestamp()
     job = store.add(c.Assignment, "message", participation_id=seat.id, work_id=job_work.id, start="go", status="started",

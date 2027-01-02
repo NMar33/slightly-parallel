@@ -1,4 +1,4 @@
-"""With auto on, an agent's task_update moves a card at most to review.
+"""With auto on, an agent's update moves a card at most to review.
 Done is the operator's; the
 operator, auto off, an agent's own drop and task_report are as before."""
 
@@ -106,18 +106,18 @@ def live(data_root: Path, monkeypatch):
 
 @pytest.mark.parametrize("status", STATUSES)
 @pytest.mark.parametrize("auto", ["yes", ""])
-def test_mcp_task_update_every_status(live, data_root: Path, status: str, auto: str) -> None:
+def test_an_agents_update_of_every_status(live, data_root: Path, status: str, auto: str) -> None:
     c, tr = live
     tid = _mk_task(c, f"mcp {status} {auto}")
     if auto:
         assert c.post(f"/api/tasks/{tid}/update", json={"auto_manage": "yes"}).status_code == 200
     before = _snapshot(data_root)
     if auto and status in BELOW_REVIEW:
-        tr.call("task_update", {"id": tid, "status": status})
+        tr.api.post(f"/api/tasks/{tid}/update", {"agent_id": tr.identity()["agent_id"], "status": status})
         assert _status(c, tid) == status
         return
     with pytest.raises(mcp.ApiError) as err:
-        tr.call("task_update", {"id": tid, "status": status})
+        tr.api.post(f"/api/tasks/{tid}/update", {"agent_id": tr.identity()["agent_id"], "status": status})
     assert str(err.value).startswith("422: " + (PAST_REVIEW_REFUSAL if auto else "task status belongs"))
     assert _snapshot(data_root) == before
     assert _status(c, tid) == "doing"

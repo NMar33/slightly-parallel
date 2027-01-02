@@ -57,9 +57,8 @@ def test_an_agent_task_lands_in_the_agent_column(client: TestClient) -> None:
     assert "`agent` column" not in wrong["detail"]
 
 
-def test_tags_come_from_the_closed_set_one_to_three(client: TestClient) -> None:
-    none = _post(client, expect=422, tags="")
-    assert "ag_debt" in none["detail"]
+def test_tags_come_from_the_closed_set_at_most_three(client: TestClient) -> None:
+    assert not _post(client, title="A card without tags", tags="")["metadata"]["tags"]
     unknown = _post(client, expect=422, tags="ag_followup, urgent")
     assert "urgent" in unknown["detail"]
     many = _post(client, expect=422, tags="ag_debt,ag_bug,ag_idea,ag_decision")
@@ -387,7 +386,7 @@ def test_the_sprint_is_the_operators_on_update_too(client: TestClient) -> None:
     operator's; the update gate used to take it from an agent."""
     tid = _post(client)["metadata"]["id"]
     r = client.post(f"/api/tasks/{tid}/update", json={"sprint_id": "sp_1", "actor": "cc-a"})
-    assert r.status_code == 422 and "task_report" in r.json()["detail"]
+    assert r.status_code == 422 and "op: \"done\"" in r.json()["detail"]
     assert client.get(f"/api/tasks/{tid}").json()["metadata"].get("sprint_id", "") in ("", None)
     # the operator still plans
     assert client.post(f"/api/tasks/{tid}/update",
@@ -412,7 +411,7 @@ def test_comments_go_after_the_operators_text_which_stays_as_written(tmp_path: P
         "#now fix the login timeout\n\n--- comment from agent:\nthe timeout is in auth/session.py"
         "\n\n--- comment from agent:\nfixed: 30 min, a test added")
     refused = up({"description": "my own words"})
-    assert refused.status_code == 422 and "comment" in refused.json()["detail"]
+    assert refused.status_code == 422 and "note}" in refused.json()["detail"]
     assert up({"comment": "  "}).status_code == 422
     c.__exit__(None, None, None)
 

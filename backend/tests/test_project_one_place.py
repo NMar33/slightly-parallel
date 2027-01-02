@@ -143,7 +143,7 @@ def test_core_attach_refuses_a_different_parsed_author_before_posting(monkeypatc
 def test_mcp_names_translate_to_the_existing_http_shapes(monkeypatch) -> None:
     tr = _bare(monkeypatch)
     message = "cc-aaaa1111#5"
-    tr.call("task_move", {"id": "tk_a", "project": "BETA"})
+    tr.call("task_control", {"op": "move", "id": "tk_a", "project": "BETA"})
     tr.call("carry_brief", {"message": message + "/reply", "text": "the brief"})
     tr.call("core_attach", {"id": "cr_a", "message": message, "task_id": "tk_a"})
     tr.call("publish_write", {"id": "pu_a", "links": [{"url": "https://example.org"}]})
@@ -157,7 +157,7 @@ def test_mcp_names_translate_to_the_existing_http_shapes(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(("tool", "args", "where"), [
-    ("task_evidence", {"id": "tk_12345678", "items": [{"kind": "text", "title": "t", "body": "b", "agent_id": "cc-x"}]},
+    ("task_control", {"op": "evidence", "id": "tk_12345678", "items": [{"kind": "text", "title": "t", "body": "b", "agent_id": "cc-x"}]},
      "items[0]"),
     ("map_write", {"map": {"template": "tool", "rows": [], "agent_id": "cc-x"}}, "map"),
     ("map_write", {"map": {"template": "tool", "rows": [{"kind": "module", "name": "m", "session_id": "s"}]}},
@@ -181,8 +181,8 @@ def test_a_project_inside_an_object_is_refused_and_a_maps_from_is_a_part(monkeyp
     tr = _bare(monkeypatch)
     with pytest.raises(mcp.ApiError, match=r"^put project next to the other arguments, not inside map$"):
         tr.call("map_write", {"map": {"template": "tool", "rows": [], "project": "GAMMA"}})
-    with pytest.raises(mcp.ApiError, match=r"^task_evidence takes no project, inside items\[0\] either$"):
-        tr.call("task_evidence", {"id": "tk_12345678", "items": [{"kind": "text", "project": "GAMMA"}]})
+    with pytest.raises(mcp.ApiError, match=r"^put project next to the other arguments, not inside items\[0\]$"):
+        tr.call("task_control", {"op": "evidence", "id": "tk_12345678", "items": [{"kind": "text", "project": "GAMMA"}]})
     # A relation's `from` names a part of the program, not a writer.
     tr.call("map_write", {"map": {"template": "tool", "rows": [], "relations": [{"from": "a", "to": "b", "verb": "calls"}]}})
     assert tr.api.posts and tr.api.posts[-1][0] == "/api/map"
@@ -191,7 +191,8 @@ def test_a_project_inside_an_object_is_refused_and_a_maps_from_is_a_part(monkeyp
 def test_an_argument_sent_as_null_is_no_argument(monkeypatch) -> None:
     """Some clients echo every optional key as null: that is not a value."""
     tr = _bare(monkeypatch)
-    tr.call("task_report", {"id": "tk_12345678", "summary": "Done.", "not_an_argument": None, "agent_id": None})
-    assert tr.api.posts[-1] == ("/api/tasks/tk_12345678/report", {"agent_id": "cc-aaaa1111", "summary": "Done."})
+    tr.call("task", {"op": "done", "id": "tk_12345678", "summary": "Done.", "not_an_argument": None, "agent_id": None})
+    path, sent = tr.api.posts[-1]
+    assert path == "/api/tasks/tk_12345678/report" and sent["summary"] == "Done." and "not_an_argument" not in sent
     with pytest.raises(mcp.ApiError, match="takes no argument not_an_argument"):
-        tr.call("task_report", {"id": "tk_12345678", "summary": "Done.", "not_an_argument": 0})
+        tr.call("task", {"op": "done", "id": "tk_12345678", "summary": "Done.", "not_an_argument": 0})

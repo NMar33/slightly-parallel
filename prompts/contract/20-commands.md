@@ -32,4 +32,4 @@ an entry is changed by the same names it was written with (section 3),
 every name but the first: `changes: {why: "…"}` on a decision rewrites its
 why, while the `decision` line itself is fixed once written. Tasks are the
 exception: their text is `description` (and rounds are `turns`), and they
-are edited with `task_update`.
+are edited with `task {op: "update"}`.

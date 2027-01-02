@@ -92,7 +92,7 @@ def test_the_other_agent_tools_never_reach_an_archived_topic(env) -> None:
     for name, args in [
         ("entrypoint_stop", {"id": gone, "text": "stopped"}),
         ("entrypoint_way", {"id": gone, "way": {"name": "x", "kind": "page", "url": "http://127.0.0.1:1/"}}),
-        ("task_topic", {"id": task, "topic": gone}),
+        ("task_control", {"op": "topic", "id": task, "topic": gone}),
     ]:
         with pytest.raises(mcp.ApiError):
             tr.call(name, args)
@@ -148,7 +148,7 @@ def _paths(tmp_path: Path, eid: str, way_id: str, task: str) -> dict[str, tuple[
         "entrypoint_way": ("entrypoint_way", {"id": eid, "way": {"name": "Totals", "kind": "page",
                                                                  "url": "http://127.0.0.1:8140/"}}),
         "entrypoint_shot": ("entrypoint_shot", {"id": eid, "way_id": way_id, "path": str(png)}),
-        "task_topic": ("task_topic", {"id": task, "topic": eid}),
+        "task_topic": ("task_control", {"op": "topic", "id": task, "topic": eid}),
         "update_entry": ("update_entry", {"lens": "entrypoint", "id": eid, "changes": {"topic": "Billing"}}),
         "note_write": ("note_write", {"title": "Invoices", "text": "The invoices.", "kind": "context", "entrypoint_id": eid}),
     }

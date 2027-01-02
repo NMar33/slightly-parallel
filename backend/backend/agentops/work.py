@@ -192,7 +192,7 @@ def pending(store, project):
 def notify(store, project):
     from itertools import islice
 
-    from . import lifecycle, replacement
+    from . import lifecycle, replacement, task_board
 
     for key, kind, job, work, seat in islice(pending(store, project), 100):
         about = f"Assignment {job.id}, hub {seat.hub_id}."
@@ -207,6 +207,8 @@ def notify(store, project):
                 lines.append(work.revision.model_dump_json())
             if kind == "handover":
                 lines.extend(replacement.handed_over(store, work, seat))
+                if told := task_board.context(store.view_store, work.task_id):
+                    lines.append(told)
         lifecycle.record(store, work.project, seat.agent_id, "\n".join(lines), key)
 
 

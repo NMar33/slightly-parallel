@@ -75,7 +75,7 @@ def test_agent_shaped_inputs_are_refused_before_a_request_and_write_nothing(env)
         ("entrypoint_way", {"id": eid, "way": {"name": "x", "kind": "page"}, "way_id": ["ew_1"]}, "way_id is text"),
         ("entrypoint_shot", {"id": eid, "way_id": "ew_1", "path": str(root / "nothere.png")}, "is not a file"),
         ("entrypoint_offer", {"name": {"x": 1}}, "name is text"),
-        ("task_topic", {"id": t1, "topic": [eid]}, "topic is text, not a list"),
+        ("task_control", {"op": "topic", "id": t1, "topic": [eid]}, "topic is text, not a list"),
     ]:
         with pytest.raises(mcp.ApiError, match=says):
             tr.call(name, args)
@@ -85,7 +85,7 @@ def test_agent_shaped_inputs_are_refused_before_a_request_and_write_nothing(env)
         ("entrypoint_way", {"id": eid, "way": {"name": "x", "kind": "page", "port": True, "url": "http://localhost:1"}}),
         ("entrypoint_way", {"id": eid, "way": {"name": ["x"], "kind": "page", "url": "http://localhost:1"}}),
         ("entrypoint_stop", {"id": eid, "text": "x", "task_id": t1}),        # t1 is not a task of the topic yet
-        ("task_topic", {"id": t1, "topic": "ep_nothere"}),
+        ("task_control", {"op": "topic", "id": t1, "topic": "ep_nothere"}),
     ]:
         with pytest.raises(mcp.ApiError):
             tr.call(name, args)
@@ -95,9 +95,9 @@ def test_agent_shaped_inputs_are_refused_before_a_request_and_write_nothing(env)
 def test_done_names_the_topic_and_asks_one_message_per_topic(env) -> None:
     tr, c, root, eid, (t1, t2, t3) = env
     for t in (t1, t2):
-        tr.call("task_topic", {"id": t, "topic": eid})
+        tr.call("task_control", {"op": "topic", "id": t, "topic": eid})
     _chat(root, ["#entrypoint the install film and its voice", f"{t1} {t2} {t3} voice and upload", f"#done {t1} {t2} {t3}"])
-    got = tr.call("task_done", {})
+    got = tr.call("task_control", {"op": "after_done"})
     by = {t["id"]: t for t in got["tasks"]}
     assert by[t1]["topic"]["id"] == eid and by[t3]["topic"] is None
     nxt = got["next"]

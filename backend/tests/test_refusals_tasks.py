@@ -31,9 +31,9 @@ def _think(c: TestClient, tid: str = TASK) -> None:
 
 
 OPERATOR_SWITCH = (f"priority is the operator's switch — an agent does not set it. Report your result "
-                   f"instead: MCP tool task_report {{id: \"{TASK}\", summary}}.")
+                   f"instead: MCP tool task {{op: \"done\", id: \"{TASK}\", summary}}.")
 LATER_ROUNDS = (f"a task's later rounds are the operator's — add your words after the text: "
-                f"task_update {{id: \"{TASK}\", comment}}.")
+                f"task {{op: \"update\", id: \"{TASK}\", note}}.")
 
 
 # -- the update route --------------------------------------------------------

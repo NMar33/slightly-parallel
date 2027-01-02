@@ -255,7 +255,7 @@ def test_the_notice_comes_once_on_the_source_chat_only(env):
     first = cap.format_signals(cap.TurnCapture(root, "alpha", AGENT).open_turn("go on"))
     assert first.count("#task-title") == 1
     assert (f"[slightly-parallel] #task-title — the operator made {tid} from your reply in turn 1" in first
-            and f'task_update {{id: "{tid}", title}}' in first and "Окно терминала теряет фокус" in first)
+            and f'task {{op: "update", id: "{tid}", title}}' in first and "Окно терминала теряет фокус" in first)
     second = cap.format_signals(cap.TurnCapture(root, "alpha", AGENT).open_turn("and then"))
     assert "#task-title" not in second
     other = cap.format_signals(cap.TurnCapture(root, "alpha", OTHER).open_turn("go on"))

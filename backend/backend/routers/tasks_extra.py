@@ -15,7 +15,7 @@ import time
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from .. import easychat, easylib, hookshared, limits, mcp_args, taskretry, taskreview, thinklib, titlelib, writekeys
+from .. import easychat, easylib, hookshared, limits, mcp_args, taskdesk, taskretry, taskreview, taskteam, thinklib, titlelib, writekeys
 from ..answers import create_answer
 from ..csvio import read_rows, read_task_row, rewrite_rows
 from ..date_utils import now_iso
@@ -23,7 +23,7 @@ from ..db import ViewStore
 from ..entities import (
     CONTROL_CENTER_BATCH_COLUMNS, DONE_MOVE_COLUMN, DONE_STATUSES, DOC_ITEM_COLUMNS, ENTITIES,
     TASK_AGENT_STATE_COLUMNS, TASK_ASSESSMENT_COLUMNS, TASK_ENTRY_COLUMNS, TASK_EVENT_COLUMNS,
-    TASK_HANDOVER_ITEM_COLUMNS, TASK_ITEM_COMMENT_COLUMNS, TASK_LINK_COLUMNS, TASK_NOTE_COLUMNS, is_done,
+    TASK_HANDOVER_ITEM_COLUMNS, TASK_ITEM_COMMENT_COLUMNS, TASK_LINK_COLUMNS, TASK_NOTE_COLUMNS, TASK_PARTICIPANT_COLUMNS, is_done,
 )
 from ..project_admin import (
     TRASH_DIR,
@@ -61,7 +61,7 @@ _MUTABLE_FIELDS = {
     "due_date", "impact", "effort", "tokens", "novelty", "projects",
     "sprint_id", "resurface_on", "resurface_to", "resurface_every_days",
     "remember", "today_on", "stack_id",
-    "auto_manage", "evidence_required", "evidence_prompt",
+    "auto_manage", "evidence_required", "evidence_prompt", "part_of",
 }
 
 # Switches only the operator throws. auto_manage lets a card move on an
@@ -77,7 +77,7 @@ _OPERATOR_FIELDS = frozenset({
     # Planning and placing (contract 44-task: the operator's): the lane and
     # the assignee, the value axes, the projects a card shows on, its
     # position in the column, and the operator's own note.
-    "lane", "assignee", "impact", "effort", "novelty", "tokens", "position", "projects", "remember",
+    "lane", "assignee", "impact", "effort", "novelty", "tokens", "position", "projects", "remember", "part_of",
 })
 # Keys an update body may carry that are not task columns.
 _UPDATE_META_KEYS = frozenset({"actor", "agent_id", "description", "turn", "comment", "think", "projects_from", "request_id"})
@@ -113,7 +113,7 @@ from ..actors import is_agent as actors_is_agent  # noqa: E402
 # /api/tasks/{id}/report, which moves it to review and stamps the badge.
 STATUS_REFUSAL = ("task status belongs to the operator: this task does not "
                   "allow auto-manage. Report your result instead: "
-                  "MCP tool task_report {{id: \"{task_id}\", summary}}.")
+                  "MCP tool task {{op: \"done\", id: \"{task_id}\", summary}}.")
 
 # Even with auto on, an agent moves a card at most to review: the verdict
 # past it is the operator's. The
@@ -121,8 +121,8 @@ STATUS_REFUSAL = ("task status belongs to the operator: this task does not "
 # finished ones and "review later" (the board's column after Review).
 PAST_REVIEW = frozenset((*DONE_STATUSES, "review-later"))
 AGENT_AUTO_STATUSES = TASK_STATUSES - PAST_REVIEW
-PAST_REVIEW_REFUSAL = "done is the operator's: hand it over with task_report"
-PAST_REVIEW_INSTEAD = "MCP tool task_report {{id: \"{task_id}\", summary}} moves it to review."
+PAST_REVIEW_REFUSAL = "done is the operator's: hand it over with task op done"
+PAST_REVIEW_INSTEAD = "MCP tool task {{op: \"done\", id: \"{task_id}\", summary}} moves it to review."
 
 
 def _past_review(body: dict, row: dict, actor: str) -> bool:
@@ -201,7 +201,7 @@ def easy_mark(task_id: str, body: dict = Body(...), store: ViewStore = Depends(g
 def easy_take(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_read_store)) -> dict:
     agent = identity_of(body)
     if agent in _HOUSE_ACTORS:
-        raise HTTPException(status_code=422, detail="an agent claims #easy through easy_take")
+        raise HTTPException(status_code=422, detail="an agent claims #easy by starting it: task op start")
     if body.keys() - {"actor", "agent_id"}:
         raise HTTPException(status_code=422, detail="the claim takes only the calling agent's identity")
     return {"task": easylib.take(store, task_id, agent)}
@@ -279,21 +279,21 @@ def _update_task(
             why.add(
                 f"{', '.join(held)} is the operator's switch",
                 "an agent does not set it. Report your result instead: "
-                f"MCP tool task_report {{id: \"{task_id}\", summary}}.",
+                f"MCP tool task {{op: \"done\", id: \"{task_id}\", summary}}.",
                 code="operator_field",
             )
         if "turn" in body:
             # The rounds after the first are the operator's, added on the
             # card; an agent adds its own words after the text as a comment.
             why.add("a task's later rounds are the operator's",
-                    f"add your words after the text: task_update {{id: \"{task_id}\", comment}}.",
+                    f"add your words after the text: task {{op: \"update\", id: \"{task_id}\", note}}.",
                     code="operator_field", field="turn")
         if "description" in body and store.query_one(
                 "SELECT task_id FROM task_events_mutual WHERE task_id = ? AND field IN ('started', 'filed') "
                 "AND new_value LIKE '%#now%'", (task_id,)):
             # The operator's #now message is the card's text, kept as written.
             why.add("a #now task's text is the operator's message, kept as it was written",
-                    f"add yours after it: task_update {{id: \"{task_id}\", comment}}",
+                    f"add yours after it: task {{op: \"update\", id: \"{task_id}\", note}}",
                     code="own_card", field="description")
     # A task made from a message (titlelib): its title waits for the source
     # chat's agent, who sets it once; no other agent, and none after the
@@ -441,7 +441,7 @@ def _update_task(
         if is_agent and "priority" in body and str(target.get("agent_id") or "").strip() != actor:
             refuse_agent(
                 "priority is the operator's switch",
-                f"an agent does not set it. Report your result instead: MCP tool task_report {{id: \"{task_id}\", summary}}.",
+                f"an agent does not set it. Report your result instead: MCP tool task {{op: \"done\", id: \"{task_id}\", summary}}.",
             )
         not_yours = own_card_refusal(target, actor, task_id, own_fields) if own_fields else None
         if not_yours:
@@ -523,6 +523,8 @@ def _update_task(
             elif body["think"] in (False, "", "no", "0", "false", None) and was:
                 target["think_at"] = target["think_by"] = ""
                 changes.append(("think", was, ""))
+        if "part_of" in body:
+            body["part_of"] = taskteam.check_parent(rows, task_id, body["part_of"])
         if "_agent_tags" in body:
             # The agent's tags replace its own (ag_*) on the card; the
             # operator's stay.
@@ -890,7 +892,7 @@ def tasks_add_turn(
     if identity_of(body) not in _HOUSE_ACTORS:
         # The same rule as `turn` on /update: the rounds are the operator's.
         refuse_agent("a task's later rounds are the operator's",
-                     f"add your words after the text: task_update {{id: \"{task_id}\", comment}}.")
+                     f"add your words after the text: task {{op: \"update\", id: \"{task_id}\", note}}.")
     # Who writes it, read the one way (deps.identity_of): an agent's write
     # names itself in agent_id, and was logged as the operator's.
     actor = identity_of(body) or _DEFAULT_ACTOR
@@ -1071,6 +1073,7 @@ def tasks_delete(task_id: str, store: ViewStore = Depends(get_store)) -> dict:
                     (taskreview.TASK_HANDOVER_ITEMS_CSV, TASK_HANDOVER_ITEM_COLUMNS, by_tid),
                     (taskreview.TASK_ENTRIES_CSV, TASK_ENTRY_COLUMNS, by_tid),
                     (taskreview.TASK_ITEM_COMMENTS_CSV, TASK_ITEM_COMMENT_COLUMNS, by_tid),
+                    (taskteam.PARTICIPANTS_CSV, TASK_PARTICIPANT_COLUMNS, by_tid),
                     (taskreview.CONTROL_CENTER_BATCHES_CSV, CONTROL_CENTER_BATCH_COLUMNS, by_single_task_batch),
                     (taskreview.PRIORITY_CSV, taskreview.PRIORITY_COLUMNS, by_tid),
                     ("task_links.csv", TASK_LINK_COLUMNS, by_link),
@@ -1099,6 +1102,9 @@ def tasks_delete(task_id: str, store: ViewStore = Depends(get_store)) -> dict:
             )
             moved["task_item_comments"] = split_rows(
                 root, trash, taskreview.TASK_ITEM_COMMENTS_CSV, TASK_ITEM_COMMENT_COLUMNS, by_tid,
+            )
+            moved["task_participants"] = split_rows(
+                root, trash, taskteam.PARTICIPANTS_CSV, TASK_PARTICIPANT_COLUMNS, by_tid,
             )
             moved["control_center_batches"] = split_rows(
                 root, trash, taskreview.CONTROL_CENTER_BATCHES_CSV, CONTROL_CENTER_BATCH_COLUMNS, by_single_task_batch,
@@ -1227,6 +1233,52 @@ def tasks_batch_verdict(
     """Apply operator verdicts across a Control Center batch."""
     _review_operator(request, body, "Applying a batch handover verdict")
     return taskreview.batch_verdict_tasks(store, body)
+
+
+def _from_agent(body: dict) -> None:
+    if not actors_is_agent(identity_of(body)):
+        raise HTTPException(status_code=422, detail="agent_id names the chat that works on the task")
+
+
+@router.get("/api/tasks/board")
+def tasks_board(
+    project: str = Query(...), layer: str = Query(""), status: str = Query(""), priority: str = Query(""),
+    ready: bool = Query(False), part_of: str = Query(""), q: str = Query(""),
+    limit: int = Query(taskdesk.LIST_DEFAULT, ge=1, le=taskdesk.LIST_MAX), store: ViewStore = Depends(get_read_store),
+) -> dict[str, Any]:
+    """A slice of a project's board for an agent, one line a card (MCP task_read without an id)."""
+    known_project(store, project)
+    if layer not in ("", *taskdesk.LAYERS):
+        raise HTTPException(status_code=422, detail="layer is agent or my")
+    return taskdesk.board(store, project, layer=layer, status=status, priority=priority, only_ready=ready,
+                          part_of=part_of, q=q, limit=limit)
+
+
+@router.get("/api/tasks/{task_id}/pack")
+def tasks_pack(task_id: str, store: ViewStore = Depends(get_read_store)) -> dict[str, Any]:
+    """One task whole: its text, steps, board, participants, open card, thread, notes and files (MCP task_read)."""
+    return taskdesk.pack(store, task_id)
+
+
+@router.post("/api/tasks/{task_id}/start")
+def tasks_start(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    """A chat starts on a task or takes it over; the answer is the task whole (MCP task, op start)."""
+    _from_agent(body)
+    return taskdesk.start(store, task_id, body)
+
+
+@router.post("/api/tasks/{task_id}/progress")
+def tasks_progress(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    """A milestone in the task's thread, and a higher human attention (MCP task, op update)."""
+    _from_agent(body)
+    return taskdesk.progress(store, task_id, body, edit=_update_task)
+
+
+@router.post("/api/tasks/{task_id}/park")
+def tasks_park(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    """The agents stop on a task, or drop a card of their own (MCP task, op park)."""
+    _from_agent(body)
+    return taskdesk.park(store, task_id, body, edit=_update_task)
 
 
 @router.post("/api/tasks/{task_id}/agent-move")
@@ -1398,7 +1450,7 @@ def task_move(task_id: str, body: Any = Body(...), store: ViewStore = Depends(ge
     """``{to}``: the task moves to project ``to``, keeping its id
     (tasklib.move_task). The operator can also set the resulting membership
     with ``projects``. An agent at task level 3 that's a member of both projects
-    can move it through MCP ``task_move``."""
+    can move it through MCP ``task_control {op: move}``."""
     from ..tasklib import move_task
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail=f"the body is one object {{to}}, not a {type(body).__name__}")

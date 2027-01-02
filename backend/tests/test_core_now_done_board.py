@@ -473,7 +473,7 @@ def test_done_closes_the_now_card_and_a_second_done_changes_nothing(chat: Chat) 
     assert boards() == ({card: "done", gate: "todo", stands: "doing"}, {fence: "doing"})
     assert chat.everywhere() == {card: "done", gate: "todo", stands: "doing", fence: "doing"}
     # What the agent is told, and the stretch of the chat the task keeps.
-    moved = chat.calls("task_done", {})
+    moved = chat.calls("task_control", {"op": "after_done"})
     assert [(t["id"], t["result"]) for t in moved["tasks"]] == [(card, "moved")]
     chat.answers("Closed.")
     closed = _get(chat.server, f"/api/tasks/{card}/done")
@@ -481,7 +481,7 @@ def test_done_closes_the_now_card_and_a_second_done_changes_nothing(chat: Chat) 
 
     history = _get(chat.server, f"/api/tasks/{card}/events")
     chat.types("#done")
-    again = chat.calls("task_done", {})
+    again = chat.calls("task_control", {"op": "after_done"})
     assert (again["turn"], again["tasks"]) == (3, [])
     chat.answers("Nothing to close.")
     assert boards() == ({card: "done", gate: "todo", stands: "doing"}, {fence: "doing"})
@@ -495,7 +495,7 @@ def test_a_muted_now_makes_no_card(chat: Chat) -> None:
     # The agent is told of the mute and of no other command, and to call nothing.
     commands = [line for line in notice.splitlines() if line.startswith("[slightly-parallel] #")]
     assert len(commands) == 1 and commands[0].startswith("[slightly-parallel] #mute —"), notice
-    assert "write_entry" not in notice and "task_done" not in notice, notice
+    assert "write_entry" not in notice and "after_done" not in notice, notice
     chat.answers("Read.")
     assert chat.board() == [] and chat.everywhere() == {}
     # The same chat, unmuted: the empty board above was the mute, not a broken chain.
@@ -530,7 +530,7 @@ def test_a_case_that_fails_leaves_no_process(running: tuple[Server, Path], tmp_p
     pids: list[int] = []
     with pytest.raises(ZeroDivisionError), _chatting(*running, tmp_path, "opencode", "failing") as chat:
         chat.types("the ladder is back in the shed")
-        chat.calls("tasks", {})
+        chat.calls("task_read", {})
         assert chat.opencode and chat.mcp
         pids = [chat.opencode.proc.pid, chat.mcp.proc.pid]
         assert all(psutil.pid_exists(pid) for pid in pids)

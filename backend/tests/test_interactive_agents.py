@@ -208,7 +208,7 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencod
                     frame = terminal.rendered if cli == "codex" and not approved else ""
                     if ("› 1. Allow" in frame and any(
                         f'Allow the slightly-parallel MCP server to run tool "{name}"?' in frame
-                        for name in ("write_entry", "task_done")
+                        for name in ("write_entry", "task_control")
                     )):
                         approved = True
                         terminal.send(ENTER)
@@ -370,7 +370,7 @@ def test_cli_runs_full_core_against_the_local_model(cli, monkeypatch, tmp_path):
         fixture = [] if cli == "codex" else [FIXTURE_TOOL]
         assert [row["request"]["params"]["name"] for row in messages] == [
             "write_entry", *fixture, "write_entry", "interpret", *fixture, "scan_material", "write_entry",
-            "write_entry", "write_entry", "checkup", "task_done", "task_report",
+            "write_entry", "write_entry", "checkup", "task_control", "task",
         ]
         assert all(row["result"] == "accepted" for row in messages)
         commit = subprocess.run(

@@ -20,7 +20,7 @@ Slightly Parallel MCP tools when the contract says so.
   `Task: tk_…` (one line per task) and `Agent: <your agent_id>`, after a
   blank line. That is how Slightly Parallel knows which task a commit is
   for, with several agents in one repository. A commit you forgot: link it
-  with the MCP tool `task_commits`.
+  with the MCP tool `task_control`, op `commits`.
 - Server: $api_url (reading, and the operator's own pages)
 - Data root: `$data_root`
 - Capture check: in Claude Code, Slightly Parallel's hook prints

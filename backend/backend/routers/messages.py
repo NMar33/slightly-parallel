@@ -11,6 +11,9 @@ body is read through the inbox.
 answers the chat's unread messages and marks them read, then its newest
 read ones.
 
+An agent's message to ``operator`` is a question about a task: it opens a card
+in Control Center (taskask.py).
+
 ``GET /api/messages`` (``?agent_id=&project=&limit=``) is the ledger,
 newest first, for a page to show: no write.
 
@@ -37,7 +40,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from pydantic import BaseModel, BeforeValidator, ValidationError
 
-from .. import chatstore, mcp_args, msgdeliver, msgledger, programs, writekeys
+from .. import chatstore, mcp_args, msgdeliver, msgledger, programs, taskask, writekeys
 from ..agentops.contract import Delivery
 from ..actors import identity_of, is_agent, refuse_agent
 
@@ -74,13 +77,17 @@ class SendBody(InboxBody):
     team_id: str = ""
     kind: Literal["chat", "task", "submit", "pass", "changes"] = "chat"
     session_id: _MessageString = ""
+    # Of a question to the operator (taskask.py).
+    task_id: _MessageString = ""
+    choices: Any = None
+    blocker: bool = False
 
 
 def _send_body(body: dict) -> SendBody:
     try:
         return SendBody.model_validate(body)
     except ValidationError:
-        raise HTTPException(422, "Invalid message delivery, kind or team_id") from None
+        raise HTTPException(422, "Invalid message delivery, kind, team_id or blocker") from None
 
 
 def _inbox_body(body: dict) -> InboxBody:
@@ -100,6 +107,13 @@ def send(request: Request, response: Response, body: Annotated[SendBody, Depends
                 raise HTTPException(403, "A message with a kind comes from a chat of the team")
             return team_messages.run(view, sender, body.model_dump())
         named = body.to.strip()
+        if agent and named == msgledger.OPERATOR:
+            out = taskask.ask(view, sender, text=body.text, task_id=body.task_id, choices=body.choices, blocker=body.blocker,
+                              reply_to=body.reply_to.strip(), request_id=body.request_id)
+            response.status_code = 200 if out.get("existing") else 201
+            return out
+        if body.task_id or body.choices or body.blocker:
+            raise HTTPException(422, 'task_id, choices and blocker are for a question to the operator: to: "operator"')
         if agent and named and not team_messages.agent_like(named) and not programs.is_program(named):
             body = body.model_copy(update={"to": team_messages.recipient(view, sender, named) or named})
         out = send_message(request, body)

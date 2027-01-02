@@ -304,7 +304,7 @@ def build_prompt(task: dict, req: dict, brief: str, style: str, level: str = "hi
     tid = str(task.get("id"))
     focus = str(req.get("focus") or "").strip()
     call = json.dumps({
-        "id": tid, "request_id": req["id"],
+        "op": "story", "id": tid, "story": req["id"],
         "body": "<the piece, markdown>",
         "images": [{"title": "…", "data_base64": "…", "ext": "png"}],
     }, ensure_ascii=False)
@@ -325,7 +325,7 @@ def build_prompt(task: dict, req: dict, brief: str, style: str, level: str = "hi
         "WHEN DONE",
         "Post the piece back. The request id is the permission to write on the "
         "Storyboard; without it the post is refused.",
-        "MCP tool task_story:",
+        "MCP tool task_control:",
         call,
         "Put a screenshot into the text as ![title](image:1) — 1-based, in the "
         f"order sent; up to {MAX_IMAGES} images, {MAX_IMAGE_BYTES // (1024 * 1024)} MB "

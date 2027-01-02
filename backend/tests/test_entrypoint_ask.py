@@ -493,7 +493,7 @@ def test_the_answer_names_the_steps_after_the_record(board) -> None:
     nxt = _answer(c, ME, n).json()["next"]
     steps = [nxt.index(x) for x in ("interpret {", "(1) each way in", "entrypoint_way", "(2) one message",
                                     "entrypoint_stop", "(3) for each way in that is up", "entrypoint_shot",
-                                    "(4) the topic of", "task_topic")]
+                                    "(4) the topic of", "task_control op topic")]
     assert steps == sorted(steps)
     assert tid in nxt and "/ports" in nxt
     # The exact-name path names them too.
@@ -505,7 +505,7 @@ def test_the_answer_names_the_steps_after_the_record(board) -> None:
 def test_the_hook_notice_and_the_contract_name_the_steps_after_the_record() -> None:
     hook = _hook()
     note = hook.format_signals({"kept": hook._kept("#entrypoint", "ALPHA", ME, 2)})
-    for tool in ("entrypoint_way", "entrypoint_stop", "entrypoint_shot", "task_topic"):
+    for tool in ("entrypoint_way", "entrypoint_stop", "entrypoint_shot", "task_control op topic"):
         assert tool in note.splitlines()[0], tool
     part = (Path(__file__).resolve().parents[2] / "prompts" / "contract" / "56-entrypoint.md").read_text(encoding="utf-8")
     order = [part.index(x) for x in ("1. each way in", "2. one message", "3. a screenshot", "4. the topic of")]

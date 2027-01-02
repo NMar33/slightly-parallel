@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import UUID
 
-from . import __version__, chatstore, mcp_args, mcp_memory_context
+from . import __version__, chatstore, mcp_args, mcp_memory_context, mcp_tasks
 from .agentops import tools as ops_tools
 # This process's parents: the capture hook reads them the same way, and the
 # two find each other by the tool process they share (hookshared.py).
@@ -113,31 +113,11 @@ REGISTRY_TOOLS = {name: OPTIONAL_TOOLS[name] for name in ops_tools.REGISTRY}
 TOOLS: dict[str, str] = {
     "write_entry": "Create an entry: what it holds and its lens's columns, by name.",
     "update_entry": "Change an entry's lifecycle fields or its text.",
-    "tasks": "The open board of a project.",
-    "easy_tasks": "List a project’s available #easy tasks.",
-    "easy_take": "Claim an available #easy task for this chat.",
-    "propose_changes": "Put one batch of task changes before the operator for #sudo approval.",
-    "task_due": "Use the current operator message’s #due grant for one batch of scheduling changes.",
-    "task_update": "Edit a task. Status is the operator's.",
-    "task_report": "Say a task is done, in your opinion.",
-    "task_agent_move": "Move a task on the agent board (todo, doing, review, done, parked) with substage, ball and open questions.",
-    "task_takeover": "Compare-and-swap takeover of a task's ownership on the agent board.",
-    "task_assess": "Record or escalate task assessment axes (complexity, clarity, user_impact, human_attention).",
-    "task_thread": "Read one task's thread: entries, clean batch note slices, item comments and active Control Center card.",
-    "task_entry_write": "Append a progress or decision entry to a task's thread (decision entries project onto Control Center 3x3).",
-    "control_center_batch": "Create a coordinator summary note (nt_...) and pack matching tasks into a Control Center batch.",
-    "task_commits": "Link commits that have no Task: line to the task they were made for.",
-    "task_move": "Move a task to another of this chat's projects, keeping its id (task level 3).",
-    "task_done": "After #done: what the operator's #done moved, and each task's stretch of the chat; with proposals, offers next tasks.",
-    "next_tasks": "After the operator answered the next tasks offered at #done: make the ones they chose by number.",
+    **mcp_tasks.SUMMARIES,
     "undo_find": "After #undo: the numbered reverse proposal or candidates for the operator to archive.",
     "undo_propose": "Send the entries the operator chose to archive; answers the confirmation to show.",
     "undo_apply": "After #undo-yes: apply the confirmed reverse proposal or archive the confirmed entries.",
     "undo_restore": "Bring back one entry archived with #undo.",
-    "task_evidence_ask": "After #evidence: the operator's instructions for this task.",
-    "task_evidence": "Attach evidence to a task.",
-    "task_work": "The files the repository saw this task touch.",
-    "task_story": "Post a piece on a task, under a request id the operator gave.",
     "cores": "The project's cores: the core elements the operator keeps in view, with each one's latest note.",
     "core_new": "After #core-new: a new core — a short name, a type, the files you know; the message is its first note.",
     "core_note": "After #core-note, or when finished work changes a tracked core: one note on a core.",
@@ -153,7 +133,6 @@ TOOLS: dict[str, str] = {
     "entrypoint_offer": "Before offering a new entry point: the topics like it, and the line to show the operator.",
     "entrypoint_ask": "After #entrypoint: the topics it may mean, numbered, and the line to show; nothing is made yet.",
     "entrypoint_answer": "After the operator answered the entrypoint_ask line: the topic they chose, opened or made.",
-    "task_topic": "Set the topic (entry point) of a task of this project.",
     "architecture_status": "After #architecture: which of the form, the page and the map are out of date, and why.",
     "architecture_material": "What the architecture page is written from: computed facts, the current page, instructions.",
     "architecture_page": "Write the next version of the project's architecture page.",
@@ -377,7 +356,8 @@ REPEAT_WHERE = " The answer's `where` says where it went: repeat it in your repl
 PROJECT_READ = "a project code; leave it out for this chat's home"
 #: Each project tool's ``project``, where it says more than PROJECT_READ.
 _PROJECT_ARG_OF = {
-    "task_move": "required destination project code",
+    "task": "the project of a new card (default: this chat's home)",
+    "task_control": "move: the project the task goes to; batch: the project of the summary",
     **dict.fromkeys(("write_entry", "core_new", "note_write", "map_write", "architecture_page",
                      "scan_material", "map_material", "architecture_material", "chat_mark"), PROJECT_ARG),
     "usage": "a project code, or all",
@@ -452,7 +432,10 @@ def _argument_problems(name: str, args: dict) -> list[str]:
         out.append(f"{name} takes no project: it works in this chat's home; it takes: {listed}")
     elif rest:
         out.append(f"{name} takes no argument {', '.join(rest)} — it takes: {listed}")
-    return out + _nested_identity(name, {k: v for k, v in args.items() if k not in extra})
+    known = {k: v for k, v in args.items() if k not in extra}
+    if name in ("task", "task_control"):
+        out += mcp_args.task_call_problems(name, known)
+    return out + _nested_identity(name, known)
 
 
 _JSON_TYPES = {str: "string", list: "array", dict: "object", bool: "boolean",
@@ -460,7 +443,7 @@ _JSON_TYPES = {str: "string", list: "array", dict: "object", bool: "boolean",
 _TYPE_LABELS = {"string": "text", "array": "a list", "object": "an object",
                 "boolean": "a boolean", "integer": "an integer", "number": "a number", "null": "null"}
 _SINGLE_ITEM_LISTS = frozenset({
-    ("undo_propose", "ids"), ("core_new", "anchors"), ("task_commits", "shas"), ("usage_prices_write", "sources"),
+    ("undo_propose", "ids"), ("core_new", "anchors"), ("task_control", "shas"), ("usage_prices_write", "sources"),
 })
 
 
@@ -493,7 +476,7 @@ def _argument_schema(tool: dict) -> dict:
             properties[field] = {**spec, "type": ["array", "string"]}
         if (name, field) == ("publish_write", "files"):
             properties[field] = {**spec, "items": {**spec["items"], "type": ["object", "string"]}}
-        if (name, field) == ("task_done", "proposals"):
+        if (name, field) == ("task_control", "proposals"):
             # The server parses encoded lists and accepts title-only items.
             properties[field] = {
                 **spec, "type": ["array", "string"],
@@ -511,7 +494,7 @@ def _nested_identity(name: str, args: dict) -> list[str]:
     is a line."""
     skip = ("fields", "changes") if name in ("write_entry", "update_entry") else ()
     out: list[str] = []
-    for where, keys in mcp_args.nested_by_object(args, skip, allow_change_from=name == "propose_changes"):
+    for where, keys in mcp_args.nested_by_object(args, skip, allow_change_from=(name, args.get("op")) == ("task_control", "propose")):
         stamped = [k for k in keys if k != "project"]
         if stamped:
             out.append(f"{mcp_args.stamped_refusal(stamped)} (inside {where})")
@@ -666,6 +649,13 @@ class Translator:
         if who.get("identity_source") in ("process", "thread", "conversation") and who.get("project") and who.get("session_id"):
             identity.update(chat_project=str(who["project"]), session_id=str(who["session_id"]))
         return identity
+
+    def _captured_identity(self) -> dict[str, str]:
+        """For a write that the operator's message in this very chat allows."""
+        stamp = self._approval_identity()
+        if "session_id" not in stamp:
+            raise ApiError("this needs the full identity of this captured chat")
+        return stamp
 
     def _target(self, args: dict, who: dict | None = None) -> str:
         """Use the named project or the chat's membership home."""
@@ -822,15 +812,12 @@ class Translator:
 
     def _tool_definitions(self) -> list[dict]:
         arch = (self.schema or {}).get("architecture") or {}
-        ARCH_TYPES = [t for types in (arch.get("groups") or {}).values() for t in types]
-        ARCH_OPS = arch.get("ops") or ["add", "change", "remove"]
         # Only the lenses an agent may create. The schema marks the rest
         # `agent_write: false` (routers/lenses.py OPERATOR_ONLY), so the
         # picker never offers a lens the server refuses.
         lens_names = sorted(n for n, l in self.lenses.items() if l.get("agent_write", True))
         mutable = sorted(n for n, l in self.lenses.items()
                          if l.get("mutable") and l.get("agent_update", l.get("agent_write", True)))
-        task_status = self.vocab.get("task", {}).get("status", [])
         evidence_max = ((self.schema or {}).get("limits") or {}).get("evidence_items", 8)
         tools = _with_common_arguments([
             {"name": "write_entry",
@@ -864,292 +851,7 @@ class Translator:
                  },
                  "required": ["lens", "id", "changes"],
              }},
-            {"name": "tasks",
-             "description": "Open board of a project (defaults to this session's project).",
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "status": {"type": "string", "enum": task_status},
-                 }}},
-            {"name": "task_story",
-             "description": (
-                 "Post a press release / article / post on a task — only "
-                 "under a request id (sr_…) the operator handed you in the "
-                 "prompt. Markdown body; screenshots as base64, referenced "
-                 "in the text as ![title](image:1)."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "request_id": {"type": "string"},
-                     "body": {"type": "string"},
-                     "images": {"type": "array", "items": {
-                         "type": "object",
-                         "properties": {
-                             "title": {"type": "string"},
-                             "data_base64": {"type": "string"},
-                             "ext": {"type": "string", "enum": ["png", "jpg", "jpeg", "webp", "gif"]},
-                         },
-                         "required": ["title", "data_base64"],
-                     }},
-                 },
-                 "required": ["id", "request_id", "body"],
-             }},
-            {"name": "easy_tasks",
-             "description": (
-                 "List unfinished, unclaimed #easy tasks. A task marked #think stays with the operator. "
-                 "Use the list to answer what work can proceed without the operator."),
-             "inputSchema": {"type": "object", "properties": {}}},
-            {"name": "propose_changes",
-             "description": (
-                 "Propose one batch of operator task edits. Show the operator the numbered proposal. "
-                 "Only their next message in this chat can approve it with #sudo. "
-                 "This tool never applies the proposed edits."),
-             "inputSchema": {"type": "object", "properties": {
-                 "changes": {"type": "array", "minItems": 1, "items": {
-                     "type": "object", "additionalProperties": False,
-                     "properties": {
-                         "task": {"type": "string", "description": "Task ID"},
-                         "field": {"type": "string", "enum": [
-                             "projects", "status", "lane", "assignee", "priority", "due_date", "resurface_on",
-                             "resurface_to", "resurface_every_days", "today_on", "sprint_id", "archive",
-                         ]},
-                         "from": {"type": ["string", "boolean"]},
-                         "to": {"type": ["string", "boolean"]},
-                         "reason": {"type": "string"},
-                     }, "required": ["task", "field", "from", "to", "reason"],
-                 }},
-             }, "required": ["changes"]}},
-            {"name": "easy_take",
-             "description": (
-                 "Claim an available #easy task for this chat after the operator asks for it, "
-                 "including under a standing instruction to take easy work. If another chat claimed it, "
-                 "the refusal names that chat. Retrying your own claim returns the same claim."),
-             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
-            {"name": "task_report",
-             "description": (
-                 "Report a task done, in your opinion. Never moves it to done: "
-                 "with auto-manage it lands in review for the operator's "
-                 "verdict; otherwise only a badge appears. The response says "
-                 "whether evidence is wanted and carries the instructions. The report becomes a task note "
-                 "in Handovers. Use handover to describe the outcome, its limits, evidence and questions."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string"},
-                     "summary": {"type": "string",
-                                 "description": "one line: what shipped"},
-                     "handover": {"type": "object", "properties": {
-                         "done": {"type": "string", "description": "What shipped and how it works"},
-                         "not_promised": {"type": "string", "description": "Work outside this handover"},
-                         "evidence": {"type": "string", "description": "Proof such as test results and commit references"},
-                         "questions": {"type": "string", "description": "Questions for the operator"},
-                     }, "additionalProperties": False},
-                     "leftovers": {"type": "array", "items": {"type": "string"},
-                                   "description": "Structured leftover items for operator review"},
-                     "questions": {"type": "array", "items": {"type": "string"},
-                                   "description": "Structured open questions for the operator"},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"],
-                                         "description": "Requested human attention level (escalate-only for agents)"},
-                     "reported_files_n": {"type": "integer", "minimum": 0,
-                                          "description": "Number of files touched when git work is unavailable"},
-                 },
-                 "required": ["id", "summary"],
-             }},
-            {"name": "task_agent_move",
-             "description": (
-                 "Move a task on the agent board (`todo`, `doing`, `review`, `done`, `parked`) with its "
-                 "`agent_substage` and `reason`. Looping Review rule: when `ball` is `operator` or `coordinator` or `questions` "
-                 "are supplied, the task automatically enters `review` (`to_launch` or `doing_blocked`), never staying in `doing`."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "agent_status": {"type": "string", "enum": ["todo", "doing", "review", "done", "parked"]},
-                     "agent_substage": {"type": "string", "enum": [
-                         "", "working", "verifying", "integrating",
-                         "to_launch", "doing_blocked", "to_accept",
-                         "clarify", "inspect", "ready_to_close",
-                     ]},
-                     "reason": {"type": "string", "description": "why the task moved"},
-                     "role": {"type": "string", "enum": [
-                         "", "coordinating", "working", "reviewing", "integrating", "handed_over", "parallel",
-                     ]},
-                     "ball": {"type": "string", "enum": ["", "agent", "operator", "coordinator", "critic", "ci", "date"]},
-                     "waiting_on": {"type": "string"},
-                     "worktree": {"type": "string"},
-                     "branch": {"type": "string"},
-                     "sha": {"type": "string"},
-                     "next_step": {"type": "string"},
-                     "goal_check": {"type": "string"},
-                     "questions": {"type": "array", "items": {"type": "string"}},
-                 },
-                 "required": ["id", "agent_status", "reason"],
-             }},
-            {"name": "task_takeover",
-             "description": (
-                 "Take over ownership of a task on the agent board using compare-and-swap on `expected_seq` "
-                 "(and optional `expected_owner`). Returns 409 if another transition landed first."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "expected_seq": {"type": "integer", "minimum": 0},
-                     "expected_owner": {"type": "string"},
-                     "reason": {"type": "string"},
-                     "role": {"type": "string", "enum": [
-                         "", "coordinating", "working", "reviewing", "integrating", "handed_over", "parallel",
-                     ]},
-                     "worktree": {"type": "string"},
-                     "branch": {"type": "string"},
-                     "sha": {"type": "string"},
-                     "next_step": {"type": "string"},
-                 },
-                 "required": ["id", "expected_seq", "reason"],
-             }},
-            {"name": "task_assess",
-             "description": (
-                 "Record or escalate task assessment axes (`complexity`, `clarity`, `user_impact`, `human_attention`). "
-                 "Disputing a non-empty axis set by another actor requires `comment`; agents cannot lower `critical`."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "complexity": {"type": "string", "enum": ["simple", "complex"]},
-                     "clarity": {"type": "string", "enum": ["clear", "needs_answer", "ambiguous"]},
-                     "user_impact": {"type": "string", "enum": ["internal", "user_facing"]},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"]},
-                     "comment": {"type": "string"},
-                 },
-                 "required": ["id"],
-             }},
-            {"name": "task_thread",
-             "description": (
-                 "Read one task's thread (`TaskThreadResponse`): original `task_text`, chronological `entries`, "
-                 "own `batch_slices` (`intro_md` + this task's `slice_md` only, without sibling tasks), "
-                 "`item_comments`, and `active_card`."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                 },
-                 "required": ["id"],
-             }},
-            {"name": "task_entry_write",
-             "description": (
-                 "Append a `progress` (`progress`, `handoff`, `critic_round`, `context`) or `decision` "
-                 "(`question`, `proposal`, `blocker`, `delivery`) entry to a task's thread. `progress` entries stay "
-                 "in Task Thread only; `decision` entries project onto Control Center 3x3 as a single merged card "
-                 "per task (`supersedes_entry_id` replaces an earlier open entry). When `choices` is non-empty, "
-                 "`headline` is optional."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "entry_class": {"type": "string", "enum": ["progress", "decision"]},
-                     "kind": {"type": "string", "enum": [
-                         "progress", "handoff", "critic_round", "context",
-                         "question", "proposal", "blocker", "delivery",
-                     ]},
-                     "stage": {"type": "string", "enum": ["to_launch", "doing_blocked", "to_accept"]},
-                     "ball": {"type": "string", "enum": ["operator", "coordinator"]},
-                     "headline": {"type": "string"},
-                     "body_md": {"type": "string"},
-                     "choices": {"type": "array", "items": {"type": "object"}},
-                     "leftovers": {"type": "array", "items": {"type": "string"}},
-                     "before_after": {"type": "object"},
-                     "evidence": {"type": "array", "items": {"type": "object"}},
-                     "supersedes_entry_id": {"type": "string"},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"]},
-                     "branch": {"type": "string"},
-                     "worktree": {"type": "string"},
-                     "sha": {"type": "string"},
-                     "next_step": {"type": "string"},
-                 },
-                 "required": ["id", "entry_class", "kind"],
-             }},
-            {"name": "control_center_batch",
-             "description": (
-                 "Create a coordinator summary Note (`nt_…`, `kind: 'review'`) with `### tk_…` sections and "
-                 "pack the listed tasks' open cards into one Control Center 3x3 batch."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "stage": {"type": "string", "enum": ["to_launch", "doing_blocked", "to_accept"]},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"]},
-                     "title": {"type": "string"},
-                     "summary": {"type": "string"},
-                     "intro_md": {"type": "string"},
-                     "sections": {"type": "array", "items": {
-                         "type": "object",
-                         "properties": {
-                             "task_id": {"type": "string"},
-                             "slice_md": {"type": "string"},
-                         },
-                         "required": ["task_id", "slice_md"],
-                     }},
-                     "body_md": {"type": "string"},
-                     "task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                 },
-                 "required": ["stage", "human_attention", "title", "task_ids"],
-             }},
-            {"name": "task_commits",
-             "description": (
-                 "Link commits to the task they were made for, when their message has no "
-                 "`Task: tk_…` line (the contract asks for that line in every commit made for a "
-                 "task). The same as the line: the commit then counts for this task and for no "
-                 "other task's stretch of the chat. Only commits you made."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task"},
-                     "shas": {"type": "array", "items": {"type": "string"}, "description": "commit hashes, 7 to 40 hex"},
-                 },
-                 "required": ["id", "shas"],
-             }},
-            {"name": "task_move",
-             "description": (
-                 "Move a task to another of this chat's projects; it keeps its id, so commits, messages "
-                 "and notes still find it. Only at task level 3 (whoami's level), between projects this "
-                 "chat is a member of, and never a done or archived task. The column stays; the lane "
-                 "stays when the new board has it, else it is cleared; the answer says what changed."
-                 + REPEAT_WHERE),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task"},
-                 },
-                 "required": ["id", "project"],
-             }},
-            {"name": "task_done",
-             "description": (
-                 "The operator typed #done: the server moves the task to done as the operator's "
-                 "verdict and gives it its stretch of the chat. This returns what moved (or "
-                 "unnamed: ask which task), each with its stretch counted, and `next`: your "
-                 "one-line task_report and any evidence (the skill finish-a-task). You never "
-                 "change a status yourself. Call it once without arguments; then, only when a next "
-                 "step truly follows (without it the work stays unfinished), call it again with "
-                 "`proposals`: at most three {title, line}. The answer gives each its similar open "
-                 "tasks on the board and the line to show the operator."),
-             "inputSchema": {"type": "object", "properties": {
-                 "proposals": {"type": "array", "maxItems": 3, "items": {
-                     "type": "object",
-                     "properties": {
-                         "title": {"type": "string", "description": "the task's title, at most 80 characters"},
-                         "line": {"type": "string", "description": "one line: what is left and why it follows"},
-                     },
-                     "required": ["title"]}},
-             }}},
-            {"name": "next_tasks",
-             "description": (
-                 "The operator answered the line 'Make these tasks? 1) … 2) …' that task_done gave. "
-                 "Send the numbers they chose ([] when they chose none). The server checks them "
-                 "against the operator's next message and makes the tasks in the agent column; "
-                 "a retry answers the same tasks."),
-             "inputSchema": {"type": "object", "properties": {
-                 "numbers": {"type": "array", "items": {"type": "integer"},
-                             "description": "the numbers the operator chose, such as [1, 3]"}},
-                 "required": ["numbers"]}},
+            *mcp_tasks.definitions(arch, evidence_max),
             {"name": "undo_find",
              "description": (
                  "The operator typed #undo and said what was a mistake. This returns their request "
@@ -1335,22 +1037,6 @@ class Translator:
              "description": "The operator said later: nobody is asked about this day's standup for `hours` (default 4).",
              "inputSchema": {"type": "object", "properties": {
                  "date": {"type": "string"}, "hours": {"type": "number"}}}},
-            {"name": "task_work",
-             "description": (
-                 "What the repository saw in the turns that named this task: "
-                 "the files, with lines added and deleted. Read it before "
-                 "writing a `files` evidence item, so you judge the list "
-                 "instead of hunting for it."),
-             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
-                             "required": ["id"]}},
-            {"name": "task_evidence_ask",
-             "description": (
-                 "The operator typed `#evidence`: get the instructions for this "
-                 "task. Returns the operator's evidence prompt verbatim, the "
-                 "server's short addition, and the files the repository saw. "
-                 "Follow them, then call task_evidence."),
-             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}},
-                             "required": ["id"]}},
             {"name": "publish_write",
              "description": (
                  "After the operator's #publish (the hook names the card, pu_…): write the card in the same turn. "
@@ -1409,7 +1095,7 @@ class Translator:
             {"name": "entrypoint_stop",
              "description": (
                  "One message of where a topic stopped, in one or two plain sentences: what is done, "
-                 "what is not, what waits for whom. At #done, once for the task's topic (the task_done "
+                 "what is not, what waits for whom. At #done, once for the task's topic (the task_control after_done "
                  "answer names it, with `task_id`). Never the record, never a list of everything."),
              "inputSchema": {"type": "object", "properties": {
                  "id": {"type": "string", "description": "the entry point, ep_…"},
@@ -1480,139 +1166,6 @@ class Translator:
                  "name": {"type": "string", "description": "the name the operator wrote, if any"},
                  "id": {"type": "string", "description": "the #entrypoint's id, when the chat asked about two"}},
                  "required": ["number"]}},
-            {"name": "task_topic",
-             "description": "Set the topic of a task: the entry point (ep_…) its work belongs to; \"\" clears.",
-             "inputSchema": {"type": "object", "properties": {
-                 "id": {"type": "string", "description": "the task, tk_…"},
-                 "topic": {"type": "string", "description": "the entry point, ep_…"}},
-                 "required": ["id", "topic"]}},
-            {"name": "task_evidence",
-             "description": (
-                 "Attach evidence to a task. Follow the operator's instructions: "
-                 "they arrive in the task_report answer, or from "
-                 "task_evidence_ask after `#evidence`. Each item has a one-line "
-                 "title. `text`: markdown. `image`: base64 (png/jpg/webp/gif). "
-                 "`files`: what was touched. `change`: what landed. At most "
-                 f"{evidence_max} items in one post; the operator's prompt usually "
-                 "asks for 1–3. The same item posted twice is one item."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string"},
-                     "items": {"type": "array", "items": {
-                         "type": "object",
-                         "properties": {
-                             "kind": {"type": "string", "enum": ["text", "image", "files", "change"]},
-                             "title": {"type": "string"},
-                             "body": {"type": "string", "description": "text items: the markdown"},
-                             "data_base64": {"type": "string", "description": "image items: the file, base64"},
-                             "ext": {"type": "string", "enum": ["png", "jpg", "jpeg", "webp", "gif"]},
-                             "start_here": {
-                                 "type": "string",
-                                 "description": "files items: the one file or file:Symbol to open first",
-                             },
-                             "paths": {
-                                 "type": "array",
-                                 "description": "files items: one record per file touched",
-                                 "items": {
-                                     "type": "object",
-                                     "properties": {
-                                         "path": {"type": "string"},
-                                         "action": {"type": "string",
-                                                    "enum": ["created", "modified", "deleted", "renamed"]},
-                                         "lines_add": {"type": "integer"},
-                                         "lines_del": {"type": "integer"},
-                                         "importance": {"type": "integer", "description": "1-5"},
-                                         "blast_radius": {"type": "integer", "description": "1-10"},
-                                         "test_coverage": {"type": "string",
-                                                           "enum": ["covered", "partial", "untested"]},
-                                         "security_surface": {"type": "boolean"},
-                                         "why": {"type": "string", "description": "one sentence"},
-                                     },
-                                     "required": ["path"],
-                                 },
-                             },
-                             "changes": {
-                                 "type": "array",
-                                 "description": "change items: one record per thing that landed",
-                                 "items": {
-                                     "type": "object",
-                                     "properties": {
-                                         "op": {"type": "string", "enum": ARCH_OPS},
-                                         "type": {"type": "string", "enum": sorted(ARCH_TYPES)},
-                                         "name": {"type": "string"},
-                                         "path": {"type": "array", "items": {"type": "string"}},
-                                         "note": {"type": "string", "description": "one line"},
-                                     },
-                                     "required": ["op", "type", "name"],
-                                 },
-                             },
-                         },
-                         "required": ["kind", "title"],
-                     }},
-                 },
-                 "required": ["id", "items"],
-             }},
-            {"name": "task_due",
-             "description": (
-                 "The operator's #due in this turn grants one scheduling write. Only the tasks "
-                 "named or created by that message may be changed. Read dates and recurrence from "
-                 "the message, then report the values returned by this tool."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "turn": {"type": "integer", "minimum": 1, "description": "The turn from the #due notice"},
-                     "changes": {"type": "array", "minItems": 1, "items": {
-                         "type": "object", "additionalProperties": False,
-                         "properties": {
-                             "id": {"type": "string"},
-                             "due_date": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"},
-                             "resurface_on": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"},
-                             "resurface_every_days": {"description": "Days between returns, or empty to clear",
-                                                      "anyOf": [{"type": "integer", "minimum": 1}, {"const": ""}]},
-                         },
-                         "required": ["id"], "minProperties": 2,
-                     }},
-                 },
-                 "required": ["turn", "changes"],
-             }},
-            {"name": "task_update",
-             "description": (
-                 "Edit one task; every change lands in its history log. "
-                 "Status belongs to the operator — changing it is refused "
-                 "unless the task allows auto-manage; use task_report when "
-                 "your work is done. The one exception: a card you created "
-                 "in the `agent` column you may drop with "
-                 "`status: \"done-archived\"`. Priority, sprint, due date "
-                 "and the operator's switches are refused by name. Title, "
-                 "description and today_on: only on a task you created; on "
-                 "the operator's or another agent's task they are refused — "
-                 "add a comment instead (open on any task). "
-                 "Keep the same request_id when retrying a comment. A task the "
-                 "operator made from a message of your chat (the #task-title "
-                 "notice names it): you set its title once, ≤ 80 characters."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string"},
-                     "status": {"type": "string", "enum": task_status},
-                     "priority": {"type": "string", "enum": ["p1", "p2", "p3"],
-                                  "description": "queue priority on a task you created (p1, p2, p3)"},
-                     "title": {"type": "string"},
-                     "today_on": {"type": "string",
-                                  "description": "ISO date to plan it for that day; empty clears "
-                                                 "(a task you created only)"},
-                     "description": {"type": "string",
-                                     "description": "the task's text: what is wrong or wanted, and where "
-                                                    "(not on a #now card: its text is the operator's message)"},
-                     "comment": {"type": "string",
-                                 "description": "a note of yours, added after the task's text under "
-                                                "'--- comment from agent:'"},
-                     "request_id": {"type": "string", "minLength": 1, "maxLength": 128,
-                                    "description": "use a new ID for each new comment"},
-                 },
-                 "required": ["id"],
-             }},
             {"name": "interpret",
              "description": (
                  "Write the interpretation of a kept #vision, #rule, #problem or "
@@ -1792,11 +1345,20 @@ class Translator:
                  "Send a message to another chat — an agent, by its agent_id (cc-…, codex-…). Loaded Codex threads receive a wake to read messages. "
                  "Terminal and hook delivery send a short notice; a short text may come quoted with it. Otherwise read the body with messages. "
                  "Tags in the message are inactive. `reply_to` is the msg_… you answer. "
-                 "Your agent_id is stamped; you cannot send as the operator."),
+                 "Your agent_id is stamped; you cannot send as the operator. `to: \"operator\"` asks the operator about a task: the "
+                 "question waits on their desk in Control Center and the answer comes back as a message. In a chat they are "
+                 "reading, ask in your reply instead."),
              "inputSchema": {"type": "object", "properties": {
                  "to": {"type": "string", "description": "the agent_id of the chat the message is for"},
                  "text": {"type": "string", "description": "the message, at most 8000 characters"},
-                 "reply_to": {"type": "string", "description": "the msg_… this message answers"}},
+                 "reply_to": {"type": "string", "description": "the msg_… this message answers"},
+                 "task_id": {"type": "string", "description": "to operator: the task it is about, when the text does not name one"},
+                 "choices": {"type": "array", "description": "to operator: questions to answer by choosing", "items": {
+                     "type": "object", "properties": {
+                         "prompt": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}},
+                         "multi": {"type": "boolean"}, "recommended_idx": {"type": "integer"}},
+                     "required": ["prompt", "options"]}},
+                 "blocker": {"type": "boolean", "description": "to operator: the work cannot go on without the answer"}},
                  "required": ["to", "text"]}},
             {"name": "messages",
              "description": (
@@ -1887,7 +1449,10 @@ class Translator:
         allowed = {t["name"] for t in schema.get("tools", [])}.intersection(OPTIONAL_TOOLS)
         team = bool(allowed)
         if team:
-            allowed = self._team_tools(allowed)
+            allowed = self._team_tools(allowed | {mcp_tasks.LEADS_ONLY})
+            if mcp_tasks.LEADS_ONLY not in allowed:
+                tools = [t for t in tools if t["name"] != mcp_tasks.LEADS_ONLY]
+            allowed.discard(mcp_tasks.LEADS_ONLY)
         elif schema.get("registry_available"):
             try:
                 if self.identity().get("registry"):
@@ -2035,25 +1600,6 @@ class Translator:
         return self.api.post(f"/api/{spec['base']}/{_id(args)}/update",
                              {**changes, "agent_id": self.identity()["agent_id"]})
 
-    def _call_tasks(self, _name: str, args: dict) -> Any:
-        project = self._target(args)
-        q = f"/api/tasks?project={urllib.parse.quote(project)}"
-        if args.get("status"):
-            q += f"&status={urllib.parse.quote(args['status'])}"
-        return self.api.get(q)
-
-    def _call_task_done(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        raw = args.get("proposals")
-        if raw is None or raw == "" or raw == []:
-            # Without proposals: the answer it always was.
-            return self.api.get(f"/api/done-tags?agent_id={urllib.parse.quote(str(who['agent_id']))}")
-        return self.api.post("/api/done-tags", {"agent_id": who["agent_id"], "proposals": raw})
-
-    def _call_next_tasks(self, _name: str, args: dict) -> Any:
-        return self.api.post("/api/next-tasks/make",
-                             {"agent_id": self.identity()["agent_id"], "numbers": args.get("numbers")})
-
     def _call_undo(self, name: str, args: dict) -> Any:
         stamp = self._approval_identity()
         if name == "undo_find":
@@ -2110,22 +1656,6 @@ class Translator:
             query["clip"] = "true"
         return self.api.get("/api/standups/material?" + urllib.parse.urlencode(query))
 
-    def _call_task_evidence(self, _name: str, args: dict) -> Any:
-        return self.api.post(
-            f"/api/tasks/{_id(args)}/evidence",
-            {"agent_id": self.identity()["agent_id"],
-             "items": args.get("items") or []},
-        )
-
-    def _call_task_story(self, _name: str, args: dict) -> Any:
-        return self.api.post(
-            f"/api/tasks/{_id(args)}/story",
-            {"agent_id": self.identity()["agent_id"],
-             "request_id": _text(args, "request_id"),
-             "body": _text(args, "body"),
-             "images": args.get("images") or []},
-        )
-
     def _call_pins(self, _name: str, args: dict) -> Any:
         kind = _text(args, "kind", default="pin")
         path = {"pin": "pins", "carry": "carries", "fork": "forks"}.get(kind)
@@ -2156,7 +1686,7 @@ class Translator:
             body |= {"kind": kind, "session_id": who.get("session_id")}
         if args.get("reply_to"):
             body["reply_to"] = args["reply_to"]
-        for field in ("delivery", "team_id"):
+        for field in ("delivery", "team_id", "task_id", "choices", "blocker"):
             if args.get(field) is not None:
                 body[field] = args[field]
         try:
@@ -2344,119 +1874,6 @@ class Translator:
         if not out["attached"]:
             raise ApiError("core_attach needs message, task_id, or both")
         return out
-
-    def _call_task_move(self, _name: str, args: dict) -> Any:
-        project = _project_arg(args)
-        if not project:
-            raise ApiError("task_move needs a destination: task_move {id, project}")
-        return self.api.post(f"/api/tasks/{_id(args)}/move",
-                             {"agent_id": self.identity()["agent_id"], "to": project})
-
-    def _call_task_commits(self, _name: str, args: dict) -> Any:
-        return self.api.post(
-            f"/api/tasks/{_id(args)}/commits",
-            {"agent_id": self.identity()["agent_id"], "shas": _list(args, "shas")},
-        )
-
-    def _call_easy_tasks(self, _name: str, args: dict) -> Any:
-        query = urllib.parse.urlencode({"project": self._target(args)})
-        return self.api.get(f"/api/tasks/easy?{query}")
-
-    def _call_propose_changes(self, _name: str, args: dict) -> Any:
-        stamp = self._approval_identity()
-        if "session_id" not in stamp:
-            raise ApiError("propose_changes needs the full identity of this captured chat")
-        return self.api.post("/api/sudo/proposals", {**stamp, "changes": args.get("changes")})
-
-    def _call_task_due(self, _name: str, args: dict) -> Any:
-        stamp = self._approval_identity()
-        if "session_id" not in stamp:
-            raise ApiError("task_due needs the full identity of this captured chat")
-        return self.api.post("/api/tasks/due", {**stamp, "turn": args.get("turn"), "changes": args.get("changes")})
-
-    def _call_task_report(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {
-            "agent_id": who["agent_id"],
-            "summary": _text(args, "summary"),
-            **_write_key(args),
-        }
-        for opt in ("handover", "leftovers", "questions", "human_attention", "reported_files_n"):
-            if opt in args and args[opt] is not None:
-                payload[opt] = args[opt]
-        return self._post_intent(
-            f"/api/tasks/{_id(args)}/report",
-            payload,
-            who, preserve_legacy=True,
-        )
-
-    def _call_task_agent_move(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in (
-            "agent_status", "agent_substage", "reason", "role", "ball",
-            "waiting_on", "worktree", "branch", "sha", "next_step", "goal_check", "questions",
-        ):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/agent-move", payload, who)
-
-    def _call_task_takeover(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in (
-            "expected_seq", "expected_owner", "reason", "role",
-            "worktree", "branch", "sha", "next_step",
-        ):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/takeover", payload, who)
-
-    def _call_task_assess(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in ("complexity", "clarity", "user_impact", "human_attention", "comment"):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/assess", payload, who)
-
-    def _call_task_entry_write(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in (
-            "entry_class", "kind", "stage", "ball", "headline", "body_md",
-            "choices", "leftovers", "before_after", "evidence", "supersedes_entry_id",
-            "human_attention", "branch", "worktree", "sha", "next_step",
-        ):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/entries", payload, who)
-
-    def _call_control_center_batch(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        if args.get("project"):
-            payload["project"] = self._target(args)
-        for key in ("stage", "human_attention", "title", "summary", "intro_md", "sections", "body_md", "task_ids"):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent("/api/control-center/batches", payload, who)
-
-    def _call_task_update(self, _name: str, args: dict) -> Any:
-        body = {k: v for k, v in args.items() if k != "id" and v is not None}
-        self._check_vocab("task", body)
-        who = self.identity()
-        body["actor"] = who["agent_id"]
-        path = f"/api/tasks/{_id(args)}/update"
-        if body.get("comment"):
-            return self._post_intent(path, body, who, legacy_key=True, preserve_legacy=True)
-        return self.api.post(path, body)
-
-    def _call_task_thread(self, _name: str, args: dict) -> Any:
-        tid = _id(args)
-        got = self.api.get(f"/api/tasks/{tid}/thread")
-        self._observe_memory({"kind": "bypass", "event_kind": "task_thread_detail", "target_ref": tid})
-        return got
 
     def _call_search(self, _name: str, args: dict) -> Any:
         got = self.api.get(f"/api/search?q={urllib.parse.quote(_text(args, 'q'))}")
@@ -2662,9 +2079,6 @@ class Translator:
             words = " — ".join(x for x in (_text(args, "name", required=True), _text(args, "why")) if x)
             q = urllib.parse.urlencode({"project": project, "text": words})
             return self.api.get(f"/api/entrypoints/similar?{q}")
-        if name == "task_topic":
-            return self.api.post(f"/api/tasks/{_id(args)}/topic",
-                                 {"agent_id": who["agent_id"], "entrypoint_id": _text(args, "topic")})
         if name == "entrypoint_stop":
             return self.api.post(f"/api/entrypoints/{_id(args)}/stops",
                                  {"agent_id": who["agent_id"], "text": _text(args, "text", required=True), "task_id": _text(args, "task_id")})
@@ -2696,9 +2110,7 @@ class Translator:
         "artifact_write": _call_artifact_write,
         "doc_version": _call_doc_version,
         "skill_draft": _call_skill_draft,
-        "tasks": _call_tasks,
-        "task_done": _call_task_done,
-        "next_tasks": _call_next_tasks,
+        **dict.fromkeys(mcp_tasks.TOOLS, mcp_tasks.call),
         "undo_find": _call_undo,
         "undo_propose": _call_undo,
         "undo_apply": _call_undo,
@@ -2711,9 +2123,6 @@ class Translator:
         "scan_material": _call_scan_material,
         "standup_material": _call_standup_material,
         "standup_postpone": _call_standup_material,
-        "task_evidence_ask": lambda self, _name, args: self.api.get(f"/api/tasks/{_id(args)}/evidence/ask"),
-        "task_work": lambda self, _name, args: self.api.get(f"/api/tasks/{_id(args)}/work"),
-        "task_evidence": _call_task_evidence,
         "publish_write": lambda self, _name, args: self._publish(args),
         "entrypoints": _entrypoint,
         "entrypoint_stop": _entrypoint,
@@ -2722,12 +2131,10 @@ class Translator:
         "entrypoint_offer": _entrypoint,
         "entrypoint_ask": _entrypoint,
         "entrypoint_answer": _entrypoint,
-        "task_topic": _entrypoint,
         "note_write": _note,
         "note_image": _note,
         "note_subscribe": _note,
         "notes": _note,
-        "task_story": _call_task_story,
         "pins": _call_pins,
         "message": _call_message,
         **dict.fromkeys(ops_tools.SUMMARIES, _call_team),
@@ -2738,20 +2145,6 @@ class Translator:
         "core_note": _call_core_note,
         "core_attach": _call_core_attach,
         "core_off": lambda self, _name, args: self.api.post(f"/api/cores/{_id(args)}/off", {"agent_id": self.identity()["agent_id"]}),
-        "task_move": _call_task_move,
-        "task_commits": _call_task_commits,
-        "easy_tasks": _call_easy_tasks,
-        "propose_changes": _call_propose_changes,
-        "task_due": _call_task_due,
-        "easy_take": lambda self, _name, args: self.api.post(f"/api/tasks/{_id(args)}/easy-take", {"agent_id": self.identity()["agent_id"]}),
-        "task_report": _call_task_report,
-        "task_agent_move": _call_task_agent_move,
-        "task_takeover": _call_task_takeover,
-        "task_assess": _call_task_assess,
-        "task_thread": _call_task_thread,
-        "task_entry_write": _call_task_entry_write,
-        "control_center_batch": _call_control_center_batch,
-        "task_update": _call_task_update,
         "deck": _call_deck,
         "search": _call_search,
         "project": _call_project,

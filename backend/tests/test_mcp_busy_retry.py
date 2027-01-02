@@ -60,13 +60,16 @@ def test_a_busy_answer_names_the_id_it_was_sent_under(agent, source) -> None:
     assert again["existing"] and again["metadata"]["id"] == made["metadata"]["id"]
 
 
-def test_a_tool_that_takes_no_id_is_not_told_to_keep_one(agent) -> None:
-    tr, _api, root, _who = agent
+def test_a_busy_title_change_keeps_its_id_and_lands_once(agent) -> None:
+    tr, api, root, _who = agent
     card = tr.call("write_entry", CARD)["metadata"]["id"]
     with acquire_flock(root / taskreview.TASK_DOMAIN_LOCK_NAME), pytest.raises(mcp.BusyServer) as refused:
-        tr.call("task_update", {"id": card, "title": "The gate sticks in the rain"})
-    assert str(refused.value) == "503: Another task write is still running; retry shortly."
-    assert tr.call("task_update", {"id": card, "title": "The gate sticks in the rain"})["task"]["id"] == card
+        tr.call("task", {"op": "update", "id": card, "title": "The gate sticks in the rain"})
+    said = str(refused.value)
+    assert said.startswith("503: Another task write is still running; retry shortly.") and repr(api.sent[-1]) in said, said
+    retitled = {"op": "update", "id": card, "title": "The gate sticks in the rain", "request_id": api.sent[-1]}
+    assert tr.call("task", retitled)["changed"] == ["title"]
+    assert "changed" not in tr.call("task", retitled)
 
 
 def test_a_busy_answer_leaves_no_id_for_a_later_call(agent) -> None:

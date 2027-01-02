@@ -13,9 +13,9 @@ from typing import Any, Literal
 from fastapi import HTTPException
 from pydantic import Field, StrictBool, StrictInt, model_validator
 
-from .. import chatstore, clocktime, memberships, msgledger, termlib
+from .. import chatstore, clocktime, memberships, msgledger, task_refs, termlib
 from . import access, agent_card, contract as c, mode, naming, permissions, pool, registry, roles, slots, spawn_context, spawn_directory, spawn_existing
-from . import brief_delivery, spawn_mcp, spawn_reconcile, spawn_repository
+from . import brief_delivery, spawn_mcp, spawn_reconcile, spawn_repository, task_board
 from .preview import Preview, validate_expiry, validation_problem
 from .snapshot import saved_reason
 from .spawn_model import Selection, select
@@ -818,7 +818,8 @@ class Runner:
             for wanted in spec.grants:
                 permissions.issue(store, project, agent.agent_id, agent.session_ref, wanted)
             work = (store.get(c.Work, spec.work) if spec.work else
-                    assignments.create(store, project, {"goal": spec.goal.strip()}) if spec.goal else None)
+                    assignments.create(store, project, {"goal": spec.goal.strip(), "task_id": task_refs.only_task(spec.goal)})
+                    if spec.goal else None)
             # The brief tells about it, so this assignment owes no notice of its own.
             job = assignments.assign(store, project, seat, work, spec.start, "sent") if work else None
             self.finish(store, seat.id)
@@ -835,7 +836,8 @@ class Runner:
         if job:
             with self.transaction() as store:
                 work = store.get(c.Work, job.work_id)
-                goal = f"{work.id} · {work.goal[:2000]}"
+                goal, named = f"{work.id} · {work.goal[:2000]}", work.task_id
+            context += (told + "\n" if (told := task_board.context(self.view_store, named)) else "")
         context += spawn_mcp.contract_hint(self.root, project, directory, spec.cli)
         text = (f"{spec.name} · {project} · role {spec.role_id} · hub {spec.hub_id} · "
                 f"coordinator {self.item.coordinator_id}\nWorkspace {place.id}: {place.directory}\n"

@@ -111,7 +111,7 @@ def test_the_offer_names_similar_open_tasks_and_the_line_to_show(env) -> None:
     assert set(got["proposals"][0]["similar"][0]) == {"id", "title", "status", "score"}
     assert got["proposals"][1]["similar"] == []
     assert got["show"] == "Make these tasks? 1) Set up www DNS for the site 2) Check the deploy script on Windows"
-    assert got["show"] in got["next"] and "next_tasks" in got["next"]
+    assert got["show"] in got["next"] and "after_done with the numbers" in got["next"]
     assert got["tasks"][0]["id"] == work            # the done answer is all there
     row = nextlib.rows(c.app.state.store)[0]
     assert (row["state"], row["done_turn"], row["offered_turn"], row["closed"]) == ("offered", "2", "2", work)
@@ -519,7 +519,7 @@ def test_the_skill_carries_the_step_and_the_examples() -> None:
     step6, step7 = text.index("\n6. "), text.index("\n7. ")
     assert step6 < step7 and "#decision" in text[step6:step7]
     six = text[step7:text.index("\n\n", step7)]
-    assert "task_done" in six and "next_tasks" in six and "show" in six
+    assert "after_done\", proposals" in six and "after_done\", numbers" in six and "show" in six
     assert text.count("   - yes:") == 2 and text.count("   - no:") == 2
     assert "Never write them with `write_entry`" in text
     assert "not finished" in text and "At most three" in text
@@ -529,7 +529,7 @@ def test_the_contract_is_composed_from_the_parts() -> None:
     from backend import contract_parts
     composed = contract_parts.compose(contract_parts.load_parts(_REPO))
     assert (_REPO / "SLIGHTLY-PARALLEL.md").read_text(encoding="utf-8") == composed
-    assert "next_tasks" in composed and "unfinished without them" in composed
+    assert "then with `numbers`" in composed and "unfinished without them" in composed
 
 
 def test_the_server_sentence_and_the_rule_name_the_same_limit() -> None:

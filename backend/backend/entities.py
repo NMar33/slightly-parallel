@@ -438,6 +438,8 @@ ENTITIES: dict[str, Entity] = {
                 CREATE_FOLLOWUPS_COLUMN,
                 # Immutable birth origin: "" (legacy) | "human" | "agent".
                 "origin",
+                # The task this one is a step of: one level, no chains (taskteam.py).
+                "part_of",
             ),
             ints=("position",),
             # The id seed must include the title: without it, two tasks
@@ -659,7 +661,7 @@ ENTRYPOINT_VERSION_COLUMNS: tuple[str, ...] = ("id", "entrypoint_id", "n", "at",
 # (a chat, or operator) and the #entrypoint whose answer gave it.
 ENTRYPOINT_NAME_COLUMNS: tuple[str, ...] = ("id", "entrypoint_id", "at", "old", "new", "agent_id", "command_id")
 
-# A commit linked to a task after the fact (MCP task_commits): the agent's
+# A commit linked to a task after the fact (MCP task_control, op commits): the agent's
 # word, the same as a ``Task:`` line in the commit, for one it did not sign.
 COMMIT_LINK_COLUMNS: tuple[str, ...] = ("id", "sha", "task_id", "agent_id", "at", "actor")
 
@@ -733,6 +735,12 @@ TASK_ENTRY_COLUMNS: tuple[str, ...] = (
     "detail_requested_at",
 )
 
+#: Who works on a task, one row for each change. The newest row of an agent in a place is how it stands now.
+TASK_PARTICIPANT_COLUMNS: tuple[str, ...] = (
+    "id", "task_id", "seq", "op_id", "at", "agent_id", "slot", "role", "model", "effort",
+    "substage", "worktree", "branch", "sha", "critic_round", "active",
+)
+
 TASK_ITEM_COMMENT_COLUMNS: tuple[str, ...] = (
     "comment_id", "task_id", "op_id", "at", "actor", "submission_id",
     "entry_id", "batch_note_id", "target_key", "target_label", "comment", "delivered",
@@ -774,6 +782,7 @@ LEDGERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("task_handover_items_mutual", "task_handover_items.csv", TASK_HANDOVER_ITEM_COLUMNS),
     ("task_entries_mutual", "task_entries.csv", TASK_ENTRY_COLUMNS),
     ("task_item_comments_mutual", "task_item_comments.csv", TASK_ITEM_COMMENT_COLUMNS),
+    ("task_participants_mutual", "task_participants.csv", TASK_PARTICIPANT_COLUMNS),
     ("control_center_batches_mutual", "control_center_batches.csv", CONTROL_CENTER_BATCH_COLUMNS),
     ("docs_mutual", "docs.csv", DOC_COLUMNS),
     ("doc_items_mutual", "doc_items.csv", DOC_ITEM_COLUMNS),

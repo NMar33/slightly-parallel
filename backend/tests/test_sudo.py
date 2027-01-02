@@ -271,7 +271,7 @@ def test_sudo_proposal_uses_the_gated_mcp_and_cannot_approve_itself(world):  # n
     chat(root, "#sudo", agent=OTHER)
     client.app.state.store.rebuild()
 
-    proposal = translator.call("propose_changes", {"changes": [change(task, "status", "todo", "done")]})
+    proposal = translator.call("task_control", {"op": "propose", "changes": [change(task, "status", "todo", "done")]})
     assert proposal["confirmation"] == "#sudo"
     assert client.post("/api/sudo/apply", json={"agent_id": A, "id": proposal["id"]}).status_code in (403, 404, 422)
 
@@ -368,10 +368,10 @@ def test_sudo_previous_value_does_not_open_an_identity_field(world):  # noqa: F8
     chat(root)
     broken = {**change(task, "status", "todo", "done"), "actor": "operator"}
     with pytest.raises(mcp.ApiError, match="actor is stamped"):
-        translator.call("propose_changes", {"changes": [broken]})
+        translator.call("task_control", {"op": "propose", "changes": [broken]})
     broken = change(task, "status", {"agent_id": "operator"}, "done")
     with pytest.raises(mcp.ApiError, match="from is stamped"):
-        translator.call("propose_changes", {"changes": [broken]})
+        translator.call("task_control", {"op": "propose", "changes": [broken]})
     assert not (root / sudolib.STATE).exists()
 
 

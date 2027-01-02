@@ -29,6 +29,7 @@ rest; you see the result on the page named.
 | `#task <hint>` | Writes the task you are pointing at onto the board, in the agent column, for later. `#task {ui} …` names the lane. | Kanban |
 | `#now <text>` | Your message becomes the task this chat starts on, as you wrote it (the agent adds a title): into doing, in the lane for #now (Settings › Tasks) or the one in braces, `#now {ui} …`; then the agent works on it. `#done` closes it. | Kanban |
 | `#now-todo <text>` | Your message, as you wrote it, filed in To do and not started; `-next`, `-backlog`, `-review`, `-parked`, `-done` file it in those columns. | Kanban |
+| `#p1` `#p2` `#p3` `<tk_…>` | Puts those tasks in that queue, p1 first. `#now-todo-p1 <text>` files your message in To do, in that queue. | Kanban |
 | `#think` | Marks a task as yours to think through: agents never start, move or finish it, they only gather context, comment and ask. With `#now-todo` (or `#now`, `#task`) the new task gets the mark; `#think tk_…` marks those tasks. Remove it with the × on the badge. | Kanban · the task's window |
 | `#think-off <tk_…>` | Removes the think mark from those tasks. | Kanban · the task's window |
 | `#easy` | Lists easy tasks. With a task id, marks it as available for an agent to take on request. | Kanban · the task's window |

@@ -69,7 +69,7 @@ def choose(items: list[dict], tools: Sequence[str | None]) -> tuple[str, dict] |
     elif action == "decision":
         suffix, arguments = "write_entry", {"lens": "decision", "fields": {"decision": DECISION}}
     elif action == "done" and task:
-        suffix, arguments = "task_done", {}
+        suffix, arguments = "task_control", {"op": "after_done"}
     else:
         return None  # the operator's rule is written by the capture hook
     name = named(tools, suffix)

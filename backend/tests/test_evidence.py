@@ -158,7 +158,7 @@ def test_report_answers_with_the_evidence_prompt(client: TestClient) -> None:
     body = client.post(f"/api/tasks/{tid}/report", json={"agent_id": "cc-test"}).json()
     assert body["evidence"] is True
     assert "before/after" in body["evidence_prompt"]
-    assert "task_evidence" in body["next"] and "POST" not in body["next"]
+    assert "task_control" in body["next"] and "POST" not in body["next"]
 
 
 # ----------------------------------------------------------------- guard ---
@@ -168,7 +168,7 @@ def test_agent_status_change_refused_without_auto(client: TestClient) -> None:
     tid = _mk_task(client, "hands off")
     r = client.post(f"/api/tasks/{tid}/update", json={"status": "done", "actor": "cc-test"})
     assert r.status_code == 422
-    assert "report" in r.json()["detail"]
+    assert "op: \"done\"" in r.json()["detail"]
     # operator (default actor) still may
     r2 = client.post(f"/api/tasks/{tid}/update", json={"status": "done"})
     assert r2.status_code == 200
@@ -679,7 +679,7 @@ def test_both_ways_in_carry_the_same_instructions(client: TestClient) -> None:
     reported = client.post(f"/api/tasks/{tid}/report", json={"agent_id": "cc-test"}).json()
     assert reported["evidence_prompt"] == asked["evidence_prompt"]
     assert reported["evidence_extra"] == asked["evidence_extra"]
-    assert "task_evidence" in reported["next"]
+    assert "task_control" in reported["next"]
 
     # The operator's prompt is never edited by the server; the addition is apart.
     assert "files" not in reported["evidence_prompt"]

@@ -175,7 +175,7 @@ def test_the_hook_names_unsigned_commits_once(data_root: Path) -> None:
     assert [u["sha"] for u in signals["unsigned_commits"]["commits"]] == [a[:7]]
     note = mod.format_signals(signals)
     assert f"[slightly-parallel] commits — {a[:7]} \"Fix it\" has no `Task:` line." in note
-    assert "If you made them" not in note and "task_commits" in note
+    assert "If you made them" not in note and "op: \"commits\"" in note
     assert cap.open_turn("again")["unsigned_commits"] is None   # told once
     # A shell call that commits is recognised; other git calls are not.
     rec = lambda cmd: {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}}

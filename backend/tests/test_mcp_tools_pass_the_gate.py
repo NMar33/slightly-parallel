@@ -26,20 +26,12 @@ ARGS: dict[str, dict[str, Any]] = {
     "update_entry": {"lens": "decision", "id": "dc_none", "changes": {"why": "x"}},
     "interpret": {"lens": "vision", "id": "vs_none", "text": "x"},
     "undo_propose": {"ids": ["vs_none"]},
-    "task_done": {"proposals": [{"title": "Check it on Windows", "line": "run on Linux only"}]},
-    "next_tasks": {"numbers": [1]},
+    "task": {"op": "start"},
+    "task_control": {"op": "after_done", "numbers": [1], "id": None},
     "standup_postpone": {"date": "2609-17", "hours": 4},
     "standup_material": {"date": "2609-17", "claim": True},
     "map_write": {"map": {"template": "tool", "rows": []}, "note": "x"},
     "architecture_page": {"text": "x", "note": "x"},
-    "task_update": {"id": "tk_none", "title": "x"},
-    "easy_take": {"id": "tk_none"},
-    "propose_changes": {"changes": [
-        {"task": "tk_none", "field": "status", "from": "todo", "to": "done", "reason": "Fixture"},
-    ]},
-    "task_due": {"turn": 1, "changes": [{"id": "tk_12345678", "due_date": "2026-12-22"}]},
-    "task_move": {"id": "tk_none", "project": "beta"},
-    "task_commits": {"id": "tk_none", "shas": ["abc1234"]},
     "core_new": {"name": "x", "type": "feature", "text": "x"},
     "core_attach": {"id": "cr_none", "message": f"{AGENT}#1"},
     "publish_write": {"id": "pu_none", "links": [{"title": "x", "url": "https://example.org"}]},
@@ -49,7 +41,6 @@ ARGS: dict[str, dict[str, Any]] = {
     "entrypoint_offer": {"name": "the install film"},
     "entrypoint_ask": {"id": "ep_none", "name": "the install film"},
     "entrypoint_answer": {"number": 1},
-    "task_topic": {"id": "tk_none", "topic": "ep_none"},
     "carry_brief": {"message": f"{AGENT}#1", "text": "x"},
     "note_write": {"text": "# A note", "kind": "context"},
     "note_image": {"id": "nt_none", "path": __file__},
@@ -102,6 +93,41 @@ def _run(tr: mcp.Translator, tool: str) -> list[tuple[str, str, int, str]]:
     except mcp.ApiError:
         pass  # refused by its router, or by the translator before a request
     return api.calls[before:]
+
+
+#: Every op of the two task tools that write, with arguments that reach its route.
+TASK_CALLS: dict[tuple[str, str], dict[str, Any]] = {
+    ("task", "create"): {"title": "x"}, ("task", "start"): {"id": "tk_none"}, ("task", "update"): {"id": "tk_none", "note": "x"},
+    ("task", "done"): {"id": "tk_none", "summary": "x"}, ("task", "park"): {"id": "tk_none", "reason": "x"},
+    ("task_control", "batch"): {"stage": "to_launch", "human_attention": "may_need", "title": "x", "task_ids": ["tk_none"]},
+    ("task_control", "propose"): {"changes": [
+        {"task": "tk_none", "field": "status", "from": "todo", "to": "done", "reason": "Fixture"}]},
+    ("task_control", "substage"): {"id": "tk_none", "substage": "verifying"},
+    ("task_control", "after_done"): {"proposals": [{"title": "Check it on Windows", "line": "run on Linux only"}]},
+    ("task_control", "evidence"): {"id": "tk_none", "items": [{"kind": "text", "title": "x"}]},
+    ("task_control", "due"): {"turn": 1, "changes": [{"id": "tk_12345678", "due_date": "2026-12-22"}]},
+    ("task_control", "commits"): {"id": "tk_none", "shas": ["abc1234"]},
+    ("task_control", "move"): {"id": "tk_none", "project": "beta"},
+    ("task_control", "topic"): {"id": "tk_none", "topic": "ep_none"},
+    ("task_control", "story"): {"id": "tk_none", "story": "sr_none", "body": "x"},
+}
+
+
+def test_every_op_of_the_task_tools_reaches_its_route(translator) -> None:
+    every = {("task", op) for op in mcp_args.TASK_OPS} | {("task_control", op) for op in mcp_args.TASK_CONTROL_OPS}
+    assert set(TASK_CALLS) == every - {("task_control", "help")}
+    for (tool, op), args in TASK_CALLS.items():
+        at = len(translator.api.calls)
+        try:
+            translator.call(tool, {"op": op, **args})
+        except mcp.ApiError:
+            pass    # Refused by its router: no such task.
+        calls = translator.api.calls[at:]
+        assert any(method == "POST" for method, *_ in calls), (tool, op, calls)
+        for _, path, status, detail in calls:
+            assert not (status == 403 and any(r in detail for r in GATE_REFUSALS)), (tool, op, path, detail)
+            assert status not in (404, 405) or "tk_none" in detail or "sr_none" in detail, (tool, op, path, status, detail)
+    assert "| `batch` |" in translator.call("task_control", {"op": "help"})
 
 
 @pytest.mark.parametrize("tool", sorted(mcp.TOOLS))

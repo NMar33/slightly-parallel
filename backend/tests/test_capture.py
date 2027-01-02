@@ -990,7 +990,7 @@ def test_evidence_notice_names_the_task(tmp_path):
     cap.complete_turn("done")
     later = capture.format_signals(cap.open_turn("ok, #evidence"))
     assert '#evidence for tk_e0001002 · Evidence check' in later
-    assert 'task_evidence_ask {id: "tk_e0001002"}' in later
+    assert 'task_control {op: "evidence", id: "tk_e0001002"}' in later
     cap.complete_turn("posted")
 
     # An id in the message itself wins over the remembered one.
@@ -1546,11 +1546,11 @@ def test_easy_notice_distinguishes_operator_marks_from_a_bare_list_request(root:
     cap = capture.TurnCapture(root, "alpha", "cc-abc12345")
     task = "tk_easyabc"
     bare = capture.format_signals(cap.open_turn("#easy"))
-    assert "take-easy-work" in bare and "easy_tasks {}" in bare
+    assert "take-easy-work" in bare and "task_read {ready: true}" in bare
 
     mark = capture.format_signals(cap.open_turn(f"#easy {task}"))
     assert f"the server sets the Easy mark on {task}" in mark
-    assert "easy_tasks" not in mark
+    assert "task_read" not in mark
 
     clear = capture.format_signals(cap.open_turn(f"#easy-off {task}"))
     assert f"the server clears the Easy mark and claim on {task}" in clear

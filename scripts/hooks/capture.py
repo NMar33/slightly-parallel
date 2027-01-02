@@ -444,14 +444,14 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "prompt": ("", "nothing to write: the server keeps the message in the prompt library"),
     "help": ("sp-help", "answering with its list, as it is"),
     # The operator's verdict: the server moves the task (backend donelib.py).
-    "done": ("finish-a-task", "MCP tool task_done"),
+    "done": ("finish-a-task", "MCP tool task_control {op: \"after_done\"}"),
     "sudo": ("", "read the server’s approval result"),
     "due": ("", "set the scheduling fields asked for by the operator"),
     # The operator's think mark: the server sets it and refuses an agent's
     # moves on the task (backend thinklib.py); format_signals says which tasks.
     "think": ("", "nothing to write: the server marks the task the operator thinks through himself"),
     "think-off": ("", "nothing to write: the server removes the operator's think mark"),
-    "easy": ("take-easy-work", "easy_tasks {}"),
+    "easy": ("take-easy-work", "task_read {ready: true}"),
     "easy-off": ("", "ask the operator which task to clear, in one line"),
     "problem solved": ("", "MCP tool update_entry, lens problem, changes {status: \"resolved\"}"),
     # Archiving entries made by mistake: the operator asks, chooses by number
@@ -677,6 +677,58 @@ def _task_append_offset(previous: object, current: os.stat_result) -> int | None
             and modified <= current.st_mtime_ns):
         return size
     return None
+
+
+# More turns in a row than this, each editing code, and no task: the chat is told once (tk_… named nowhere).
+CODE_TURNS_WITHOUT_TASK = 8
+_PROSE_FILES = (".md", ".txt", ".rst", ".csv", ".log")
+
+
+def _code_without_task(data_root: Path, folder: Path, agent: str, meta: dict, turn: int) -> bool:
+    """Whether this chat has edited code for more than CODE_TURNS_WITHOUT_TASK turns in a row with no task in
+    sight. Said once for each such stretch. The files are read only when the chat's own log says so."""
+    told = meta.get("no_task_told")
+    if turn <= CODE_TURNS_WITHOUT_TASK or isinstance(told, int) and turn - told <= CODE_TURNS_WITHOUT_TASK:
+        return False
+    began = turn        # The first turn of the stretch: read from the end, up to the turn that edited nothing.
+    for raw in reversed(shared.tail_lines(folder / "work.jsonl", 16 * 1024)):
+        try:
+            stamp = json.loads(raw)
+        except ValueError:
+            continue
+        at = stamp.get("turn") if isinstance(stamp, dict) else None
+        if not isinstance(at, int) or at >= began:
+            continue
+        if at < began - 1:
+            break
+        if any(isinstance(path, str) and not path.lower().endswith(_PROSE_FILES) for path in stamp.get("touched") or []):
+            began = at
+    if turn - began <= CODE_TURNS_WITHOUT_TASK:
+        return False
+    if isinstance(told, int) and told >= began:
+        return False
+    looked = meta.get("no_task_looked")
+    if isinstance(looked, int) and looked >= began and turn - looked < 2 * CODE_TURNS_WITHOUT_TASK:
+        return False        # A task was in sight a few turns ago. The ledgers are not read on every prompt.
+    meta["no_task_looked"] = turn
+    for line in reversed(shared.tail_lines(folder / "chat.md")):
+        if _TASK_ID_RE.search(line):
+            return False
+        if line.startswith(f"## Turn {began} "):
+            break       # A task of an earlier stretch says nothing about this one.
+    status = {}
+    for row in _read_csv(data_root / "tasks.csv"):
+        if row.get("agent_id") == agent and row.get("status") == "doing":
+            return False    # Its #now card.
+        status[row.get("id")] = str(row.get("status") or "")
+    held: dict = {}
+    for row in _read_csv(data_root / "task_participants.csv"):
+        if row.get("agent_id") == agent:
+            held[row.get("task_id"), row.get("slot")] = row.get("active") == "yes"
+    if any(active and not status.get(task, "done").startswith("done") for (task, _slot), active in held.items()):
+        return False
+    meta["no_task_told"] = turn
+    return True
 
 
 def _tasks_made(data_root: Path, agent: str, meta: dict) -> list[dict[str, str]]:
@@ -2678,6 +2730,8 @@ class TurnCapture:
                     meta["where_told_complete"] = pre["where_told_complete_next"]
             else:
                 tasks_made = _tasks_made(self.data_root, self.agent_name, meta)
+        code_without_task = not (quiet or helper or named) and _code_without_task(
+            self.data_root, self.folder, self.agent_name, meta, turn)
         self._remember_spool_key(meta, spool_key)
         _atomic_write_json(self.meta_path, meta)
 
@@ -2696,6 +2750,7 @@ class TurnCapture:
             "architecture_due": architecture_due,
             "evidence_for": evidence_for,
             "unsigned_commits": {"commits": unsigned, "sure": unsigned_sure} if unsigned else None,
+            "code_without_task": code_without_task,
             "commands": commands,
             "ping_commands": self._ping_commands(said) if "ping" in commands and not quiet else [],
             "done_lookup": (str(self.data_root.resolve()), self.agent_name) if "done" in commands else None,
@@ -6227,9 +6282,9 @@ def _done_outcome_notice(outcome: dict) -> str:
 
 #: What an agent may and may not do with a task the operator marked «think».
 THINK_RULE = ("An agent never picks it up, starts it or finishes it: the server refuses your status, lane and "
-              "assignee changes, your task_report, archiving and moving it to another project while the mark "
+              "assignee changes, your task op done, archiving and moving it to another project while the mark "
               "is on. You may read it, comment "
-              "(task_update {id, comment}), add notes, evidence and links, propose options and ask the operator. "
+              "(task {op: \"update\", id, note}), add notes, evidence and links, propose options and ask the operator. "
               "Only the operator removes the mark (the badge's × on the board, or #think-off tk_…).")
 
 
@@ -6907,7 +6962,7 @@ def format_signals(
             notes.append(
                 "[slightly-parallel] #due — the operator grants one scheduling write for the tasks named "
                 "or created in this message. Create any #now or #task card first. "
-                f"Use MCP tool task_due {{turn: {signals['turn_number']}, changes}}. "
+                f"Use MCP tool task_control {{op: \"due\", turn: {signals['turn_number']}, changes}}. "
                 "Set due_date, resurface_on or resurface_every_days from the operator's words "
                 "and report the saved values in your reply."
             )
@@ -6953,7 +7008,7 @@ def format_signals(
         notes.append(
             f"[slightly-parallel] #task-title — the operator made {w.get('task_id')} from {whose} "
             f"{w.get('turn')}; give it a title now (≤ 80 characters, what it is about, in the operator's "
-            f"language) with task_update {{id: \"{w.get('task_id')}\", title}}. Its title for now: "
+            f"language) with task {{op: \"update\", id: \"{w.get('task_id')}\", title}}. Its title for now: "
             f"\"{w.get('provisional') or ''}\". The skill write-a-task holds the rule.")
     notes.extend(signals.get("outgoing_wait_notices") or [])
     if late := signals.get("message_late"):
@@ -6979,13 +7034,13 @@ def format_signals(
             title = f" · {ev['title']}" if ev.get("title") else ""
             notes.append(
                 f"[slightly-parallel] #evidence for {ev['id']}{title}. Call MCP tool "
-                f"task_evidence_ask {{id: \"{ev['id']}\"}} and follow its instructions. "
+                f"task_control {{op: \"evidence\", id: \"{ev['id']}\"}} and follow its instructions. "
                 "If this is the wrong task, ask the user."
             )
         else:
             notes.append(
                 "[slightly-parallel] #evidence: no task named in this chat. "
-                "Ask the user which task, then call MCP tool task_evidence_ask {id}."
+                "Ask the user which task, then call MCP tool task_control {op: \"evidence\", id}."
             )
     due = signals.get("standup_due")
     if due:
@@ -7028,8 +7083,13 @@ def format_signals(
             f"[slightly-parallel] commits — {listed}{f' and {more} more' if more > 0 else ''} "
             f"{'have' if len(unsigned['commits']) > 1 else 'has'} no `Task:` line. "
             + ("" if unsigned.get("sure") else "If you made them: ")
-            + "link each to its task with MCP tool task_commits {id, shas}; a commit for no task needs nothing. "
+            + "link each to its task with MCP tool task_control {op: \"commits\", id, shas}; a commit for no task needs nothing. "
             "In the next commits, end the message with `Task: tk_…` and `Agent: <your agent_id>`."
+        )
+    if signals.get("code_without_task"):
+        notes.append(
+            f"[slightly-parallel] task — over {CODE_TURNS_WITHOUT_TASK} turns of code here name no task. If it belongs to one: "
+            'task {op: "start", id}. A new piece of work: task {op: "create", title}. A small one-off: go on, nothing to write.'
         )
     tracked = signals.get("cores_tracking")
     if tracked:
@@ -7095,7 +7155,7 @@ def format_signals(
                 "name?}; then write the record with MCP tool interpret {lens: \"entrypoint\", id: <the id it "
                 "answered>, text}, and do the steps its answer names after it: the ways in (entrypoint_way), one "
                 "stop (entrypoint_stop), a shot of each way that is up (entrypoint_shot), the topic of the tasks "
-                "named for it (task_topic)."
+                "named for it (task_control op topic)."
             )
             continue
         if k["kind"] == "skill":

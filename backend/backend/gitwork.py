@@ -1358,7 +1358,7 @@ def owns_commit(chat_path: Path, commit: "Commit", stamp: dict[str, Any]) -> boo
     in the same repository too. A commit only this chat saw is its own. One
     several chats saw goes to the chat maker_of names; when the evidence
     does not tell, to none of them: the commit is then linked by hand
-    (task_commits), never guessed.
+    (MCP task_control, op commits), never guessed.
     """
     me = chat_path.parent.name
     # Signed by its agent: the line says whose it is, nothing to guess.
@@ -1963,6 +1963,8 @@ class TaskGitProbe:
     git_paths: frozenset[str]
     missing_linked: bool
     confirmed: bool
+    #: A commit of the task is in Git, whatever it touched: an empty one names the task too.
+    found: bool = False
 
 
 def probe_task_commits_bounded(
@@ -1984,8 +1986,10 @@ def probe_task_commits_bounded(
     if head_sha and hist_ok:
         known_shas = {c.sha[:7].lower() for c in commits}
         paths: set[str] = set()
+        found = False
         for c in commits:
             if task_id in c.tasks or c.sha[:7].lower() in norm_linked:
+                found = True
                 for f_path, _a, _d in c.files:
                     if f_path:
                         paths.add(f_path)
@@ -2007,6 +2011,7 @@ def probe_task_commits_bounded(
                 git_paths=frozenset(paths),
                 missing_linked=invalid_hex or any_missing,
                 confirmed=True,
+                found=found or bool(extra),
             )
 
     stop = threading.Event()
@@ -2035,6 +2040,7 @@ def probe_task_commits_bounded(
                     return
 
             found_paths: set[str] = set()
+            matched_any = False
             with _log_lock:
                 cached = _log_cache.get((repo, HORIZON_DAYS))
             used_incremental = False
@@ -2047,6 +2053,7 @@ def probe_task_commits_bounded(
                 if anc is not None and not stop.is_set():
                     for c in cached.commits:
                         if task_id in c.tasks or c.sha[:7].lower() in norm_linked:
+                            matched_any = True
                             for f_path, _a, _d in c.files:
                                 if f_path:
                                     found_paths.add(f_path)
@@ -2066,6 +2073,7 @@ def probe_task_commits_bounded(
                         if delta is not None and not stop.is_set():
                             for c in delta:
                                 if task_id in c.tasks:
+                                    matched_any = True
                                     for f_path, _a, _d in c.files:
                                         if f_path:
                                             found_paths.add(f_path)
@@ -2085,6 +2093,7 @@ def probe_task_commits_bounded(
                     return
                 for c in matched:
                     if task_id in c.tasks:
+                        matched_any = True
                         for f_path, _a, _d in c.files:
                             if f_path:
                                 found_paths.add(f_path)
@@ -2101,6 +2110,7 @@ def probe_task_commits_bounded(
                 extra_c, any_miss, all_ok = peek_short_shas_status(repo, valid_linked, schedule_warm=False)
                 if not all_ok:
                     return
+                matched_any = matched_any or bool(extra_c)
                 for ec in extra_c:
                     for f_path, _a, _d in ec.files:
                         if f_path:
@@ -2117,6 +2127,7 @@ def probe_task_commits_bounded(
                 git_paths=frozenset(found_paths),
                 missing_linked=invalid_hex or any_miss,
                 confirmed=True,
+                found=matched_any,
             ))
         finally:
             with _log_lock:

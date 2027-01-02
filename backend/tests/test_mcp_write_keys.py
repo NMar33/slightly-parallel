@@ -43,8 +43,8 @@ def test_explicit_intent_key_survives_the_server_restart(data_root, monkeypatch,
             "message": ("message", {"to": PEER, "text": "One message"}, "text"),
             "note": ("note_write", {"text": "# A note\n\nOne note.", "kind": "context"}, "text"),
             "map": ("map_write", {"map": MAP, "note": "One map"}, "note"),
-            "report": ("task_report", {"id": task_id, "summary": "One report"}, "summary"),
-            "comment": ("task_update", {"id": task_id, "comment": "One comment"}, "comment"),
+            "report": ("task", {"op": "done", "id": task_id, "summary": "One report"}, "summary"),
+            "comment": ("task", {"op": "update", "id": task_id, "note": "One comment"}, "note"),
         }[kind]
         if changed:
             if field == "fields":
@@ -65,7 +65,7 @@ def test_explicit_intent_key_survives_the_server_restart(data_root, monkeypatch,
         if kind == "map":
             return out["n"]
         if kind == "comment":
-            return out["task"]["id"]
+            return out["entry"]["entry_id"]
         return out["handover_note_id"]
 
     with TestClient(app()) as client:
@@ -82,11 +82,10 @@ def test_explicit_intent_key_survives_the_server_restart(data_root, monkeypatch,
         with pytest.raises(mcp.ApiError, match="409:"):
             submit(client, "original", changed=True)
         other = submit(client, "separate")
-    if kind in ("map", "report", "comment"):
+    if kind in ("map", "report"):
         assert identifier(first) == identifier(other)
-        if kind in ("report", "comment"):
-            field = "agent_report" if kind == "report" else "comment"
-            assert sum(r["task_id"] == task_id and r["field"] == field
+        if kind == "report":
+            assert sum(r["task_id"] == task_id and r["field"] == "agent_report"
                        for r in _rows(data_root, "task_events.csv")) == 2
     else:
         assert identifier(first) != identifier(other)
@@ -275,15 +274,15 @@ def test_report_retry_publishes_its_first_handover(data_root, monkeypatch):
         task = client.post("/api/tasks", json={"project": PROJECT, "actor": "operator", "title": "Report here"})
         task.raise_for_status()
         task_id = task.json()["metadata"]["id"]
-        args = {"id": task_id, "summary": "Same handover", "request_id": "one-report"}
+        args = {"op": "done", "id": task_id, "summary": "Same handover", "request_id": "one-report"}
         patch.setattr(notelib, "atomic_write", refuse_publication)
         tr = mcp.Translator(_GatedApi(client), cwd=str(data_root))
         with pytest.raises(OSError, match="before handover publication"):
-            tr.call("task_report", args)
+            tr.call("task", args)
     first, = _rows(data_root, "note_versions.csv")
     with TestClient(app()) as client:
         tr = mcp.Translator(_GatedApi(client), cwd=str(data_root))
-        out = tr.call("task_report", args)
+        out = tr.call("task", args)
         assert out["handover_note_id"] == first["note_id"]
     assert _rows(data_root, "note_versions.csv") == [first]
     assert sum(r["task_id"] == task_id and r["field"] == "agent_report"
@@ -375,7 +374,7 @@ def test_mcp_retry_key_is_reused_only_until_a_definite_answer(data_root, monkeyp
     assert len(mine) == 2
 
 
-@pytest.mark.parametrize("kind", ["decision", "task", "scan", "architecture", "report", "comment"])
+@pytest.mark.parametrize("kind", ["decision", "task", "scan", "architecture", "report"])
 def test_automatic_key_preserves_legacy_repeats(data_root, monkeypatch, kind):
     from backend import taskretry
     from backend.archvocab import GROUPS
@@ -426,14 +425,11 @@ def test_automatic_key_preserves_legacy_repeats(data_root, monkeypatch, kind):
         elif kind == "architecture":
             scan = tr.call(tool, {"lens": "scan", "fields": {"summary": "One scan"}})
             args = {"lens": kind, "fields": {"trigger_id": scan["metadata"]["id"], "checked": list(GROUPS)}}
-        elif kind in ("report", "comment"):
+        elif kind == "report":
             row = client.post("/api/tasks", json={"project": PROJECT, "actor": "operator", "title": "Task"})
             row.raise_for_status()
             task_id = row.json()["metadata"]["id"]
-            if kind == "report":
-                tool, args = "task_report", {"id": task_id, "summary": "One report"}
-            else:
-                tool, args = "task_update", {"id": task_id, "comment": "One comment"}
+            tool, args = "task", {"op": "done", "id": task_id, "summary": "One report"}
         else:
             args = {"lens": "decision", "fields": {"decision": "One decision", "why": "The reason"}}
         first = tr.call(tool, args)
@@ -451,11 +447,10 @@ def test_automatic_key_preserves_legacy_repeats(data_root, monkeypatch, kind):
         assert replay["existing"] and identifier(replay) == identifier(first)
         separate = tr.call(tool, {**args, "request_id": "a different intent"})
         assert not separate.get("existing")
-        if kind not in ("comment", "report"):
+        if kind != "report":
             assert identifier(separate) != identifier(first)
-    if kind in ("comment", "report"):
-        field = "comment" if kind == "comment" else "agent_report"
-        assert sum(row["task_id"] == task_id and row["field"] == field
+    if kind == "report":
+        assert sum(row["task_id"] == task_id and row["field"] == "agent_report"
                    for row in _rows(data_root, "task_events.csv")) == 2
 
 

@@ -48,7 +48,7 @@ in that turn is `<agent_id>#<turn>/reply`.
 A task the operator makes from a message in the terminal window (its
 message menu) gets a title for now from the message's first line; on your next turn
 the notice `[slightly-parallel] #task-title — …` names it once: give it its
-title then, `task_update {id, title}` (what it is about, in the operator's
+title then, `task {op: "update", id, title}` (what it is about, in the operator's
 language, ≤ 80 characters). Once only, and not after the operator renamed it.
 
 When chat memory is off, after a compaction the hook's notice

@@ -171,7 +171,7 @@ def looking(view):
 
 def retry(view, write_gate=None):
     """Use the existing SP message tick after a restart or a change in membership."""
-    from . import brief_delivery, check_bot, context_use
+    from . import brief_delivery, check_bot, context_use, task_board
     from .mode import shown
     from .store import Store
 
@@ -184,15 +184,26 @@ def retry(view, write_gate=None):
         # An idle round looks at the journal once. What it found decides whether anything opens it again.
         places, told = context_use.places(store), store._state.notified
         checks = check_bot.waiting(store)
+        cards = task_board.behind(store)
     brief_delivery.record(view, confirmed)
     if due:
         flush(view, None)
+    elif cards:
+        task_board.catch_up(view)
     context_use.notify(view, places, told)
     if checks:
         check_bot.tick(view, write_gate)
 
 
 def flush(view, project):
+    """Send what the journal owes, then bring the cards of its tasks up to date."""
+    from . import task_board
+
+    send(view, project)
+    task_board.catch_up(view)
+
+
+def send(view, project):
     """The committed reservation is the intent. Confirm by SP return key on recovery."""
     from .. import msgledger
     from . import contract as c

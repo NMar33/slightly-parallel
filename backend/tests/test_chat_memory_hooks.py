@@ -1363,7 +1363,7 @@ def test_contract_part_disabled_by_default_and_uses_canonical_terms() -> None:
     next(p for p in parts if p.key == part.key).enabled = True
     composed_on = contract_parts.compose(parts)
     assert guard in composed_on
-    for required in ("chat_mark", "chat_memory {chat?", "task_thread", "log", "quotes", "highlights", "full", "cores", "cr_"):
+    for required in ("chat_mark", "chat_memory {chat?", "task_read", "log", "quotes", "highlights", "full", "cores", "cr_"):
         assert required in composed_on
     for forbidden in ("L1", "L2", "L3", "L4", "domains", "agent_id"):
         assert forbidden not in part.body

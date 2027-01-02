@@ -703,7 +703,7 @@ def add_stop(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
     task_id = _text(body, "task_id", 40)
     _member_of_row(store, row, who)
     if task_id and topics_by_task(store).get(task_id) != ep_id:
-        raise EntryRefused(f"{task_id} is not a task of {ep_id}: set its topic first (task_topic)")
+        raise EntryRefused(f"{task_id} is not a task of {ep_id}: set its topic first (task_control, op topic)")
     turn = _last_turn(store, who) if is_agent(who) else 0
     sid = _mint("es_", ep_id, who, task_id, " ".join(text.split()))
     rec = {"id": sid, "entrypoint_id": ep_id, "at": now_iso(), "author": who if is_agent(who) else "operator",

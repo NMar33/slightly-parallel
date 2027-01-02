@@ -174,7 +174,7 @@ def test_the_create_tools_ask_to_repeat_where(world) -> None:
 
 
 @pytest.mark.parametrize(("tool", "args", "path"), [
-    ("tasks", {}, "/api/tasks"),
+    ("task_read", {}, "/api/tasks/board"),
     ("cores", {}, "/api/cores"),
     ("pins", {}, "/api/pins"),
     ("notes", {}, "/api/notes/list"),

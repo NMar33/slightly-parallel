@@ -19,50 +19,72 @@ SPRINT_DECK_DAYS_LIMIT = 120
 PROJECT_TOOLS: frozenset[str] = frozenset({
     "write_entry", "scan_material",
     "architecture_status", "architecture_material", "architecture_page", "map_material", "map_write",
-    "core_new", "note_write", "control_center_batch", "chat_mark", "chat_memory", "memory_context",
-    "tasks", "easy_tasks", "task_move", "cores", "pins", "entrypoints", "entrypoint_offer", "notes", "usage", "project",
+    "core_new", "note_write", "chat_mark", "chat_memory", "memory_context",
+    "task_read", "task", "task_control", "cores", "pins", "entrypoints", "entrypoint_offer", "notes", "usage", "project",
 })
 
 LEGACY_ARGUMENTS: dict[tuple[str, str], str] = {
-    ("task_move", "to"): "task_move {id, project}",
     ("core_attach", "turn"): "core_attach {id, message?, task_id?, note?}",
     ("carry_brief", "turn"): "carry_brief {message, text}",
 }
 
+#: What each op of ``task`` takes beside ``op`` and ``request_id``, and what it cannot do without.
+TASK_OPS: dict[str, tuple[str, ...]] = {
+    "create": ("title", "description", "priority", "human_attention", "part_of", "lane", "tags", "project"),
+    "start": ("id", "role", "takeover"),
+    "update": ("id", "note", "title", "description", "priority", "human_attention"),
+    "done": ("id", "summary", "before_after", "evidence", "leftovers", "human_attention"),
+    "park": ("id", "reason", "drop"),
+}
+#: The same for ``task_control``.
+TASK_CONTROL_OPS: dict[str, tuple[str, ...]] = {
+    "help": (),
+    "batch": ("stage", "human_attention", "title", "summary", "intro_md", "sections", "body_md", "task_ids", "project"),
+    "propose": ("changes",),
+    "substage": ("id", "substage", "reason"),
+    "after_done": ("proposals", "numbers"),
+    "evidence": ("id", "items"),
+    "due": ("turn", "changes"),
+    "commits": ("id", "shas"),
+    "move": ("id", "project"),
+    "topic": ("id", "topic"),
+    "story": ("id", "story", "body", "images"),
+}
+TASK_NEEDS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("task", "create"): ("title",), ("task", "start"): ("id",), ("task", "update"): ("id",),
+    ("task", "done"): ("id", "summary"), ("task", "park"): ("id", "reason"),
+    ("task_control", "batch"): ("stage", "human_attention", "title", "task_ids"),
+    ("task_control", "propose"): ("changes",), ("task_control", "substage"): ("id", "substage"),
+    ("task_control", "evidence"): ("id",), ("task_control", "due"): ("turn", "changes"),
+    ("task_control", "commits"): ("id", "shas"), ("task_control", "move"): ("id", "project"),
+    ("task_control", "topic"): ("id", "topic"), ("task_control", "story"): ("id", "story", "body"),
+}
+#: The ops whose write is kept under the caller's ``request_id``.
+TASK_KEYED = frozenset({*(("task", op) for op in TASK_OPS), ("task_control", "batch"), ("task_control", "substage")})
+
+
+def task_call_problems(tool: str, args: dict) -> list[str]:
+    """Why this call of ``task`` or ``task_control`` cannot run: the op, a field of another op, a field left out."""
+    ops = TASK_OPS if tool == "task" else TASK_CONTROL_OPS
+    op = args.get("op")
+    if not isinstance(op, str) or op not in ops:
+        return [f"op is one of: {', '.join(ops)}"]
+    sent = {key for key, value in args.items() if value is not None} - {"op"}
+    takes = {*ops[op], *({"request_id"} if (tool, op) in TASK_KEYED else ())}
+    out = []
+    if extra := sorted(sent - takes):
+        out.append(f"{tool} {op} takes no {', '.join(extra)}; it takes: {', '.join(ops[op]) or 'nothing'}")
+    if absent := [key for key in TASK_NEEDS.get((tool, op), ()) if args.get(key) in (None, "")]:
+        out.append(f"{tool} {op} needs {', '.join(absent)}")
+    return out
+
+
 _ARGS: dict[str, tuple[str, ...]] = {
     "write_entry": ("lens", "fields"),
     "update_entry": ("lens", "id", "changes"),
-    "tasks": ("status",),
-    "easy_tasks": (),
-    "easy_take": ("id",),
-    "propose_changes": ("changes",),
-    "task_due": ("turn", "changes"),
-    "task_story": ("id", "request_id", "body", "images"),
-    "task_report": ("id", "summary", "handover", "leftovers", "questions", "human_attention", "reported_files_n"),
-    "task_agent_move": (
-        "id", "agent_status", "agent_substage", "reason", "role", "ball",
-        "waiting_on", "worktree", "branch", "sha", "next_step", "goal_check", "questions",
-    ),
-    "task_takeover": (
-        "id", "expected_seq", "expected_owner", "reason", "role",
-        "worktree", "branch", "sha", "next_step",
-    ),
-    "task_assess": (
-        "id", "complexity", "clarity", "user_impact", "human_attention", "comment",
-    ),
-    "task_thread": ("id",),
-    "task_entry_write": (
-        "id", "entry_class", "kind", "stage", "ball", "headline", "body_md",
-        "choices", "leftovers", "before_after", "evidence", "supersedes_entry_id",
-        "human_attention", "branch", "worktree", "sha", "next_step",
-    ),
-    "control_center_batch": (
-        "stage", "human_attention", "title", "summary", "intro_md", "sections", "body_md", "task_ids",
-    ),
-    "task_commits": ("id", "shas"),
-    "task_move": ("id",),
-    "task_done": ("proposals",),
-    "next_tasks": ("numbers",),
+    "task_read": ("id", "layer", "status", "priority", "ready", "part_of", "q", "limit"),
+    "task": tuple(sorted({"op"}.union(*TASK_OPS.values()) - {"project"})),
+    "task_control": tuple(sorted({"op"}.union(*TASK_CONTROL_OPS.values()) - {"project"})),
     "undo_find": (),
     "undo_propose": ("ids",),
     "undo_apply": (),
@@ -82,8 +104,6 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "scan_material": (),
     "standup_material": ("date", "claim", "clip"),
     "standup_postpone": ("date", "hours"),
-    "task_work": ("id",),
-    "task_evidence_ask": ("id",),
     "publish_write": ("id", "text", "context", "note", "merge", "base", "tasks", "notes",
                       "commits", "links", "images", "files"),
     "entrypoints": ("id",),
@@ -93,9 +113,6 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "entrypoint_offer": ("name", "why"),
     "entrypoint_ask": ("id", "name"),
     "entrypoint_answer": ("number", "name", "id"),
-    "task_topic": ("id", "topic"),
-    "task_evidence": ("id", "items"),
-    "task_update": ("id", "title", "description", "status", "priority", "comment", "request_id", "today_on"),
     "interpret": ("lens", "id", "text", "note"),
     "skill_draft": ("id", "skill_md", "files", "note"),
     "artifact_write": ("id", "name", "kind", "description"),
@@ -113,7 +130,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "note_image": ("id", "path", "caption"),
     "note_subscribe": ("id", "off"),
     "notes": ("id", "task_id", "answers"),
-    "message": ("to", "text", "reply_to", "delivery", "team_id", "kind"),
+    "message": ("to", "text", "reply_to", "task_id", "choices", "blocker", "delivery", "team_id", "kind"),
     "team_status": ("project", "team_id", "full"),
     "team_spawn": ("project", "request_id", "name", "role", "goal", "model", "reasoning", "cli", "team_id",
                    "agents"),
@@ -130,9 +147,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
 
 # These tools forward a caller's stable retry ID.
 WRITE_KEY_TOOLS = frozenset({
-    "write_entry", "message", "note_write", "map_write", "task_report",
-    "task_agent_move", "task_takeover", "task_assess", "task_entry_write", "control_center_batch",
-    "chat_mark",
+    "write_entry", "message", "note_write", "map_write", "task", "task_control", "chat_mark",
 })
 AUTOMATIC_REQUEST = "automatic_request"
 REQUEST_ID_MAX = 128

@@ -544,9 +544,9 @@ def _checkup_plan(plan: _CorePlan, _context: _CoreContext) -> None:
 
 
 def _done_plan(plan: _CorePlan, context: _CoreContext) -> None:
-    fields = {"id": context.state.task, "summary": "Added subtraction and tests for both calculator operations."}
-    plan.calls = [["task_done", {}], ["task_report", fields]]
-    plan.prompt += (" Call task_done with no arguments once, then task_report with exactly "
+    fields = {"op": "done", "id": context.state.task, "summary": "Added subtraction and tests for both calculator operations."}
+    plan.calls = [["task_control", {"op": "after_done"}], ["task", fields]]
+    plan.prompt += (" Call task_control with exactly {\"op\": \"after_done\"} once, then task with exactly "
                     + json.dumps(fields) + ". No other MCP calls. Summarize the result in chat.")
 
 
@@ -738,7 +738,7 @@ def _core_approval(screen: Screen, step: scenario.Step | None = None, rule_id: C
             "fields": {"decision": scenario.DECISION_TEXT},
         }),
         scenario.SCAN: ("scan_material", {}),
-        scenario.DONE: ("task_done", {}),
+        scenario.DONE: ("task_control", {"op": "after_done"}),
         scenario.RULE: ("interpret", {"lens": "rule", "text": RULE_INTERPRETATION}),
     }.get(step) if step is not None else None
     handled_shell = ""

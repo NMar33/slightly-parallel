@@ -130,7 +130,7 @@ def definitions(allowed, arguments):
 
 def message_fields():
     return {
-        "to": {"type": "string", "description": "a place of your team by name (backend, critic, coordinator) or a chat's agent_id. Leave it out for submit, pass and changes: the server knows who is next."},
+        "to": {"type": "string", "description": "a place of your team by name (backend, critic, coordinator), a chat's agent_id, or operator for a question about a task. Leave it out for submit, pass and changes: the server knows who is next."},
         "kind": {"type": "string", "enum": ["chat", "task", "submit", "pass", "changes"],
                  "description": "chat (default): plain words. task: the coordinator gives a place new work, and what it had open ends. submit: hand over your commit; the folder must be clean, and the server adds branch, SHA, diff and round. pass or changes: answer your open review; changes goes back to its author."},
         "delivery": {"type": "string", "description": "Use normal delivery by default, soft for inbox or hook only, or hard for a permitted wake attempt."},

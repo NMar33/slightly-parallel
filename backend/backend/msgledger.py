@@ -589,6 +589,9 @@ def record(data_root, *, project, from_agent, to_agent, text, reply_to="", retur
                    text=text, sent_at=now_local(), reply_to=reply_to, _return_key=return_key)
         if to_agent.startswith(PROGRAM_PREFIX):
             _deliver(row, "program", row["sent_at"])
+        elif to_agent == OPERATOR:      # It is on their desk in Control Center: no terminal and no wait.
+            _deliver(row, "inbox", row["sent_at"])
+            row["read_at"] = row["sent_at"]
         db.execute(messagedb.INSERT, tuple(row[key] for key in _STORAGE_COLUMNS))
         if delivery != "normal":
             _update(db, row, {"delivery": delivery, "team_id": team_id})

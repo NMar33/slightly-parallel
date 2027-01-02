@@ -93,7 +93,7 @@ def translator(monkeypatch, tmp_path: Path):
 
 @pytest.mark.parametrize("args", [{}, {"proposals": None}, {"proposals": []}, {"proposals": ""}])
 def test_task_done_without_proposals_reads_as_before(translator, args) -> None:
-    translator.call("task_done", args)
+    translator.call("task_control", {"op": "after_done", **args})
     assert translator.api.calls == [("GET", "/api/done-tags?agent_id=cc-x", None)]
 
 
@@ -104,28 +104,27 @@ def test_task_done_without_proposals_reads_as_before(translator, args) -> None:
     "[1]",  # The server validates the contents of encoded lists.
 ])
 def test_task_done_with_proposals_posts_them_as_sent(translator, sent) -> None:
-    translator.call("task_done", {"proposals": sent})
+    translator.call("task_control", {"op": "after_done", "proposals": sent})
     assert translator.api.calls == [("POST", "/api/done-tags", {"agent_id": "cc-x", "proposals": sent})]
 
 
 @pytest.mark.parametrize("sent", [1, [1], [{"title": 1}]])
 def test_task_done_refuses_invalid_structured_proposals_before_request(translator, sent) -> None:
     with pytest.raises(mcp.ApiError, match="proposals"):
-        translator.call("task_done", {"proposals": sent})
+        translator.call("task_control", {"op": "after_done", "proposals": sent})
     assert translator.api.calls == []
 
 
 def test_next_tasks_posts_the_numbers(translator) -> None:
-    translator.call("next_tasks", {"numbers": [1, 3]})
+    translator.call("task_control", {"op": "after_done", "numbers": [1, 3]})
     assert translator.api.calls == [("POST", "/api/next-tasks/make", {"agent_id": "cc-x", "numbers": [1, 3]})]
 
 
 def test_the_tools_say_what_they_take() -> None:
-    assert "next_tasks" in mcp.TOOLS and "proposals" in mcp.TOOLS["task_done"]
     tr = mcp.Translator.__new__(mcp.Translator)
     tr.schema, tr.lenses, tr.vocab = {}, {}, {}
     tr.ensure = lambda: None      # type: ignore[method-assign]
     defs = {d["name"]: d for d in tr.tool_defs()}
-    props = defs["task_done"]["inputSchema"]["properties"]["proposals"]
+    props = defs["task_control"]["inputSchema"]["properties"]["proposals"]
     assert props["maxItems"] == 3 and props["items"]["required"] == ["title"]
-    assert defs["next_tasks"]["inputSchema"]["required"] == ["numbers"]
+    assert defs["task_control"]["inputSchema"]["properties"]["numbers"]["items"] == {"type": "integer"}

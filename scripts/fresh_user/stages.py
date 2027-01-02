@@ -386,7 +386,7 @@ def wiring(space: Space, report: Report, code: str) -> None:
     by_id = {a.get("id"): a for a in answers}
     report.add(s, "the MCP server starts from .mcp.json", 1 in by_id and "result" in by_id[1], json.dumps(answers)[:300])
     names = [t.get("name") for t in by_id.get(2, {}).get("result", {}).get("tools", [])]
-    report.add(s, "it offers its tools", {"write_entry", "task_report", "task_done", "interpret"} <= set(names), f"{len(names)} tools: {names[:8]}")
+    report.add(s, "it offers its tools", {"write_entry", "task_read", "task", "task_control", "interpret"} <= set(names), f"{len(names)} tools: {names[:8]}")
     wrote = by_id.get(3, {}).get("result", {})
     said = " ".join(c.get("text", "") for c in wrote.get("content", []))
     report.add(s, "write_entry writes a decision", wrote.get("isError") is False, said[:400])

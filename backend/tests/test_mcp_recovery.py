@@ -130,7 +130,7 @@ def test_a_server_that_stays_down_is_said_after_the_wait(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(("tool", "args", "hint"), [
-    ("task_move", {"id": "tk_a", "to": "BETA"}, "task_move takes no argument to — use task_move {id, project}"),
+    ("task_control", {"op": "move", "id": "tk_a", "to": "BETA"}, "task_control takes no argument to — it takes:"),
     ("core_attach", {"id": "cr_a", "turn": 5},
      "core_attach takes no argument turn — use core_attach {id, message?, task_id?, note?}"),
     ("carry_brief", {"turn": 5, "text": "brief"},
@@ -157,11 +157,11 @@ def test_a_cold_call_refuses_the_old_argument_without_a_schema_request(monkeypat
     ("messages", {"recent": True}, "recent is an integer, not a boolean"),
     ("update_entry", {"lens": "decision", "id": "dc_x", "changes": []},
      "changes is an object, not a list"),
-    ("task_commits", {"id": "tk_x", "shas": [123]}, "shas[0] is text, not an integer"),
+    ("task_control", {"op": "commits", "id": "tk_x", "shas": [123]}, "shas[0] is text, not an integer"),
     ("entrypoint_way", {"id": "ep_x", "way": {"name": ["entry"], "kind": "page"}},
      "way.name is text, not a list"),
-    ("task_report", {"id": "tk_x", "summary": "done", "handover": {"done": [1]}},
-     "handover.done is text, not a list"),
+    ("task", {"op": "done", "id": "tk_x", "summary": "done", "evidence": [{"label": [1]}]},
+     "evidence[0].label is text, not a list"),
     ("note_write", {"text": "# Note", "kind": "plan", "images": [{"path": 42}]},
      "images[0].path is text, not an integer"),
 ])

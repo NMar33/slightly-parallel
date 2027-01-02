@@ -3418,7 +3418,7 @@ META_TURN_FIELDS = frozenset({
     "architecture_notified", "base_head", "capture_stamps", "capture_warnings", "chat_bytes", "chat_title",
     "codex_read_t", "codex_stop_pairs", "codex_turn_ids", "continued_fp", "files_notified", "helper_turns",
     "identity_told", "inflight_prompt", "last_active", "last_answer_at", "last_ping_turn", "last_stop", "last_task",
-    "membership_seen", "message_count", "pending_chat_gap", "pending_claude_pos", "pending_codex_pos",
+    "membership_seen", "message_count", "no_task_looked", "no_task_told", "pending_chat_gap", "pending_claude_pos", "pending_codex_pos",
     "pending_dirty", "pending_operator", "pending_ping", "pending_quiet", "pending_session_ref", "pending_started",
     "pending_turn", "pending_user_text", "publish_recent", "spooled_finishing", "spooled_keys", "standup_asked",
     "synthetic_closes", "tasks_seen", "titles_told", "transcript_pos", "turns", "unanswered_pos",

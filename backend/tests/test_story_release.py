@@ -167,7 +167,7 @@ def test_request_builds_the_prompt_and_keeps_it(client: TestClient, root: Path):
     assert req["brief_id"] == "brief-default" and req["style_id"] == "inline"
     assert prompt.startswith(f"{tid} · Collapsable sidebar — press release request {req['id']}")
     for piece in ("FOCUS\nthe rail", "WHAT TO DO", "1.1 What was built", "STYLE EXAMPLES\nWrite like Slack",
-                  "MCP tool task_story", req["id"], "(image:1)"):
+                  "MCP tool task_control", '"op": "story"', req["id"], "(image:1)"):
         assert piece in prompt, piece
     assert (root / "task_story" / tid / f"{req['id']}.prompt.md").read_text(encoding="utf-8") == prompt
     assert client.get(f"/api/story/requests/{req['id']}/prompt").text == prompt

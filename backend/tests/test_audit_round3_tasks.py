@@ -67,7 +67,7 @@ def test_a_list_for_a_text_field_is_refused_not_stored_as_its_repr(client: TestC
 def test_the_turn_refusal_points_at_comment(client: TestClient) -> None:
     tid = _task(client, "Rounds")
     r = client.post(f"/api/tasks/{tid}/update", json={"agent_id": AGENT, "turn": {"n": 1, "text": "x"}})
-    assert r.status_code == AGENT_REFUSED and "comment" in r.json()["detail"]
+    assert r.status_code == AGENT_REFUSED and "note}" in r.json()["detail"]
 
 
 # -- task_commits -------------------------------------------------------------
@@ -130,7 +130,7 @@ def test_done_on_an_archived_task_asks_no_report(client: TestClient, data_root: 
     client.app.state.store.rebuild()
     got = client.get(f"/api/done-tags?agent_id={AGENT}").json()
     assert [t["result"] for t in got["tasks"]] == ["archived"]
-    assert "no report" in got["next"] and "task_report" not in got["next"]
+    assert "no report" in got["next"] and "op: \"done\"" not in got["next"]
 
 
 # -- #now and #task in one message --------------------------------------------
@@ -213,7 +213,7 @@ def test_the_contract_is_the_composition_of_its_parts() -> None:
 def test_the_turn_route_is_the_operators_too(client: TestClient) -> None:
     tid = _task(client, "Rounds")
     r = client.post(f"/api/tasks/{tid}/turn", json={"agent_id": AGENT, "text": "a new round"})
-    assert r.status_code == AGENT_REFUSED and "comment" in r.json()["detail"]
+    assert r.status_code == AGENT_REFUSED and "note}" in r.json()["detail"]
     assert client.post(f"/api/tasks/{tid}/turn", json={"text": "a new round"}).status_code == 201
 
 

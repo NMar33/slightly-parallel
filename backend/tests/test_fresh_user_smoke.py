@@ -1266,7 +1266,7 @@ def test_actions_canary_cannot_start_an_agent_without_provider_preflight(monkeyp
     ("slightly-parallel", "write_entry", "task", "sp-expected", "› 1. Allow", True),
     ("slightly-parallel", "write_entry", "task", "sp-other", "› 1. Allow", False),
     ("slightly-parallel", "write_entry", "task", "sp-expected", "› 3. Always allow", False),
-    ("slightly-parallel", "task_done", "task", "sp-expected", "› 1. Allow", False),
+    ("slightly-parallel", "task_control", "task", "sp-expected", "› 1. Allow", False),
     ("slightly-parallel", "write_entry", "decision", "sp-expected", "› 1. Allow", False),
     ("other", "write_entry", "task", "sp-expected", "› 1. Allow", False),
 ])
@@ -1287,8 +1287,8 @@ def test_codex_only_confirms_the_pending_canary_task(monkeypatch, server, operat
     ("SCAN", "scan_material", "", "1. Allow Run the tool and continue", True),
     ("SCAN", "scan_material", "  unexpected: true\n", "1. Allow", False),
     ("SCAN", "write_entry", "  lens: decision\n", "1. Allow", False),
-    ("DONE", "task_done", "", "1. Allow Run the tool and continue", True),
-    ("DONE", "task_done", '  proposals: [{"title":"extra"}]\n', "1. Allow", False),
+    ("DONE", "task_control", "  op: after_done\n", "1. Allow Run the tool and continue", True),
+    ("DONE", "task_control", '  op: after_done\n  proposals: [{"title":"extra"}]\n', "1. Allow", False),
     ("RULE", "write_entry", '  lens: rule\n', "1. Allow", False),
     ("DECISION", "write_entry", '  lens: decision\n'
      '  fields: {"decision": "Use pytest for the calculator tests."}\n', "1. Allow", True),
@@ -1296,7 +1296,7 @@ def test_codex_only_confirms_the_pending_canary_task(monkeypatch, server, operat
      '  fields: {"decision": "Use pytest for the calculator tests.", "x...\n', "1. Allow", False),
     ("DECISION", "write_entry", '  lens: decision\n'
      '  fields: {"decision": "Use another runner."}\n', "1. Allow", False),
-    ("DONE", "task_done", "", "3. Always allow", False),
+    ("DONE", "task_control", "  op: after_done\n", "3. Always allow", False),
 ])
 def test_codex_core_only_confirms_the_exact_expected_mcp_call(
     monkeypatch, step, tool, arguments, choice, allowed,
