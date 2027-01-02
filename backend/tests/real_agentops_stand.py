@@ -22,12 +22,10 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[2]
 LAUNCH = re.compile(r"Launch (t[0-9a-f]{8})")
 DO = re.compile(r"SP-DO:(\w+)")
-# Both spellings: the brief of a launch, and the message about a later assignment.
-ASSIGNMENT = re.compile(r"Assignment:? (aoa_\w+).*?(Accept[^.]*)", re.DOTALL)
 
 
 class Agents:
-    """What the stand-in models do: a named plan the test wrote, or reading messages and taking an assignment."""
+    """What the stand-in models do: a named plan the test wrote, or reading messages from Slightly Parallel."""
 
     def __init__(self):
         import stub_agent_turn  # Stand put scripts/ci on the path
@@ -39,7 +37,10 @@ class Agents:
         self.tools: dict[str, int] = {}  # Slightly Parallel's tools each launched agent had, by its terminal
 
     def __call__(self, items, tools):
-        said, outputs, _ = self.stub.last_turn(items, lambda text: DO.search(text) or "Read messages" in text)
+        said, outputs, _ = self.stub.last_turn(
+            items,
+            lambda text: DO.search(text) or "Read messages" in text or "Its text, already marked read:" in text,
+        )
         if tools and (launched := LAUNCH.findall("\n".join(self.stub.texts(items)))):
             count = sum("slightly" in (name or "") for name in tools)
             self.tools[launched[0]] = max(count, self.tools.get(launched[0], 0))
@@ -61,27 +62,7 @@ class Agents:
         return "Done."
 
 
-def mine(outputs):
-    """The assignment named in the messages, at the version ops_read shows."""
-    if not (found := ASSIGNMENT.search(outputs[0])):
-        return None
-    version = re.search(r'"id":\s*"' + found[1] + r'",\s*"version":\s*(\d+)', outputs[1].replace('\\"', '"'))
-    return found[1], int(version[1]) if version else 0, "start now" in found[2]
-
-
-def accept(outputs):
-    got = mine(outputs)
-    return got and ("ops_work", {"action": "accept", "assignment": got[0], "expected_version": got[1]})
-
-
-def start(outputs):
-    """The version comes from the answer to accept: the delivery mark may have moved it since ops_read."""
-    got, answer = mine(outputs), re.search(r'"version":\s*(\d+)', outputs[-1].replace('\\"', '"'))
-    return got and got[2] and answer and (
-        "ops_work", {"action": "start", "assignment": got[0], "expected_version": int(answer[1])})
-
-
-INBOX = [("messages", {}), lambda outputs: ("ops_read", {}) if ASSIGNMENT.search(outputs[0]) else None, accept, start]
+INBOX = [("messages", {})]
 
 
 class Refused(AssertionError):

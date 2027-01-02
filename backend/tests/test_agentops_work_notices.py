@@ -225,3 +225,240 @@ def test_a_handed_over_assignment_and_an_unread_one_are_refused(world):  # noqa:
     with pytest.raises(HTTPException) as refused:
         step(world, job, "accept", ATLAS, version=1)
     assert refused.value.status_code in (403, 409)
+
+
+def test_received_work_notices_advance_assignments(world):  # noqa: F811
+    _, seat = setup_team(world)
+
+    def current(job_id):
+        with Store.open(world.data_root, "operator", world) as store:
+            return store.get(c.Assignment, job_id)
+
+    direct = assign(world, seat, start="go")
+    delivery.retry(world)
+    assert current(direct["assignment"]).status == "sent"
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    started = current(direct["assignment"])
+    assert started.status == "started" and started.accepted_at and started.started_at
+
+    waiting = assign_again(world, seat)
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    assert current(waiting["assignment"]).status == "accepted"
+    step(world, waiting, "go", version=1)
+    delivery.retry(world)
+    assert current(waiting["assignment"]).status == "accepted"
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    assert current(waiting["assignment"]).status == "started"
+
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        work = store.add(c.Work, "work", project="app", goal="Sirius")
+        spawned = store.add(c.Assignment, "sent", participation_id=seat, work_id=work.id, start="wait", status="sent")
+        spawned = store.edit(spawned, c.DELIVERED, status="delivered")
+    step(world, {"assignment": spawned.id}, "go")
+    delivery.retry(world)
+    assert current(spawned.id).status == "delivered"
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    assert current(spawned.id).status == "started"
+
+    swapped = call(world, "ops_replace", "handover", participation_id=seat, expected_version=1, to=NOVA, transfer=False)
+    handed = swapped["assignments"]
+    assert len(handed) == 3
+    delivery.retry(world)
+    assert all(current(job_id).status == "sent" for job_id in handed)
+    assert msgledger.inbox(world.data_root, NOVA)["unread"]
+    delivery.retry(world)
+    assert all(current(job_id).status == "accepted" for job_id in handed)
+
+    with patch.object(msgledger, "find_return", side_effect=AssertionError("idle tick read msgledger")):
+        delivery.retry(world)
+
+
+def test_operator_retry_of_coordinator_launch_confirms_delayed_brief(world):  # noqa: F811
+    from datetime import timedelta
+    from backend import clocktime
+
+    ids, seat = setup_team(world)
+    with Store.open(world.data_root, ATLAS, world, write=True) as store:
+        team_id = store.all(c.Team)[0].id
+        launch = store.add(c.Launch, "spawn", request_id="L1", project="app", team_id=team_id, initiator=ATLAS)
+        work = store.add(c.Work, "work", project="app", goal="Retry brief")
+        job = store.add(c.Assignment, "sent", participation_id=seat, work_id=work.id, start="go",
+                        go_at=c.timestamp(), status="sent")
+        item = store.add(c.Item, "failed", launch_id=launch.id, name="Vega", hub_id=ids["Vega"], key="vega",
+                         parameters={}, coordinator_id=ATLAS, mode="new", start="go", stage="failed", retry=True)
+    message = msgledger.add(world.data_root, project="app", from_agent="operator", to_agent=ATLAS,
+                            text="Start now.", return_key="ops_spawn:" + item.id)
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        item = store.edit(item, "ready", stage="ready", agent_id=ATLAS, participation_id=seat,
+                          assignment_id=job.id, delivery_status="pending", retry=False)
+        lease = c.Effect(id=store._id(c.Effect), object_id=item.id, operation="brief", status="claimed",
+                         lease_owner="operator", lease_until=clocktime.now() + timedelta(minutes=5))
+        store.claim(lease)
+        assert store.finish(lease, "done", message["id"])
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Item, item.id).delivery_status == "pending"
+        assert store.get(c.Assignment, job.id).status == "sent"
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Item, item.id).delivery_status == "delivered"
+        assert store.get(c.Assignment, job.id).status == "started"
+
+
+def test_revised_work_notices_and_go_with_revision_advance_on_receipt(world):  # noqa: F811
+    _, seat = setup_team(world)
+
+    def current(job_id):
+        with Store.open(world.data_root, "operator", world) as store:
+            return store.get(c.Assignment, job_id)
+
+    with patch.object(lifecycle, "record", side_effect=OSError("lost")):
+        with pytest.raises(HTTPException):
+            assign(world, seat)
+        with Store.open(world.data_root, "operator", world) as store:
+            job = {"assignment": store.all(c.Assignment)[0].id}
+        with pytest.raises(HTTPException):
+            step(world, job, "revise", version=1, revision=REV)
+    delivery.retry(world)
+    assert msgledger.find_return(world.data_root, f"{delivery.PREFIX}assigned:{job['assignment']}:2")
+    assert current(job["assignment"]).status == "sent"
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    assert current(job["assignment"]).status == "accepted"
+
+    with patch.object(lifecycle, "record", side_effect=OSError("lost")):
+        with pytest.raises(HTTPException):
+            step(world, job, "go")
+        with pytest.raises(HTTPException):
+            step(world, job, "revise", version=2, revision=REV)
+    delivery.retry(world)
+    go_key = f"{delivery.PREFIX}go:{job['assignment']}:3"
+    assert msgledger.find_return(world.data_root, go_key)
+    delivery.retry(world)
+    assert current(job["assignment"]).status == "accepted"
+    assert not delivery.cancelled(world.data_root, go_key, ATLAS)
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    assert current(job["assignment"]).status == "started"
+    with patch.object(msgledger, "find_return", side_effect=AssertionError("idle tick read msgledger")):
+        delivery.retry(world)
+
+
+def test_waiting_spawn_raced_with_go_waits_for_go_notice(world):  # noqa: F811
+    from datetime import timedelta
+    from backend import clocktime
+
+    ids, seat = setup_team(world)
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        team_id = store.all(c.Team)[0].id
+        launch = store.add(c.Launch, "spawn", request_id="L2", project="app", team_id=team_id, initiator="operator")
+        work = store.add(c.Work, "work", project="app", goal="Wait then go")
+        job = store.add(c.Assignment, "sent", participation_id=seat, work_id=work.id, start="wait", status="sent")
+        item = store.add(c.Item, "ready", launch_id=launch.id, name="Vega", hub_id=ids["Vega"], key="vega",
+                         parameters={"start": "wait"}, coordinator_id=ATLAS, mode="new", start="wait", stage="ready",
+                         agent_id=ATLAS, participation_id=seat, assignment_id=job.id, delivery_status="pending")
+        brief_msg = msgledger.add(world.data_root, project="app", from_agent="operator", to_agent=ATLAS,
+                                  text="Wait for the coordinator's word before you start.",
+                                  return_key="ops_spawn:" + item.id)
+        lease = c.Effect(id=store._id(c.Effect), object_id=item.id, operation="brief", status="claimed",
+                         lease_owner="operator", lease_until=clocktime.now() + timedelta(minutes=5))
+        store.claim(lease)
+        assert store.finish(lease, "done", brief_msg["id"])
+
+    step(world, {"assignment": job.id}, "go")
+    go_key = f"{delivery.PREFIX}go:{job.id}"
+    assert msgledger.find_return(world.data_root, go_key)
+
+    assert msgledger.take_marker(world.data_root, ATLAS, msgledger.wake_text(brief_msg))
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Item, item.id).delivery_status == "delivered"
+        assert store.get(c.Assignment, job.id).status == "delivered"
+    assert delivery.allowed(world.data_root, go_key, ATLAS) and not delivery.cancelled(world.data_root, go_key, ATLAS)
+
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Assignment, job.id).status == "started"
+
+
+def test_stopped_writer_falls_back_to_accepted_without_idle_polling(world):  # noqa: F811
+    _, seat = setup_team(world)
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        place = store.add(c.Workspace, "workspace", project="app", workspace_type="worktree",
+                          directory=str(world.data_root / "tree"), writer_id=ATLAS)
+        store.edit(store.get(c.Participation, seat), "workspace", workspace_id=place.id)
+    job = assign(world, seat, start="go")
+    with Store.open(world.data_root, "operator", world, write=True) as store:
+        store.edit(store.get(c.Workspace, place.id), "stop_writer", writer_id=None)
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert store.get(c.Assignment, job["assignment"]).status == "accepted"
+    with patch.object(msgledger, "find_return", side_effect=AssertionError("idle tick read msgledger")):
+        delivery.retry(world)
+
+
+def _pending_spawn(view, ids, seat, key="L3"):
+    from datetime import timedelta
+    from backend import clocktime
+
+    with Store.open(view.data_root, "operator", view, write=True) as store:
+        team_id = store.all(c.Team)[0].id
+        launch = store.add(c.Launch, "spawn", request_id=key, project="app", team_id=team_id, initiator="operator")
+        work = store.add(c.Work, "work", project="app", goal="Delayed brief " + key)
+        job = store.add(c.Assignment, "sent", participation_id=seat, work_id=work.id, start="go",
+                        go_at=c.timestamp(), status="sent")
+        item = store.add(c.Item, "ready", launch_id=launch.id, name="Vega", hub_id=ids["Vega"], key="vega",
+                         parameters={"start": "go"}, coordinator_id=ATLAS, mode="new", start="go", stage="ready",
+                         agent_id=ATLAS, participation_id=seat, assignment_id=job.id, delivery_status="pending")
+        message = msgledger.add(view.data_root, project="app", from_agent="operator", to_agent=ATLAS,
+                                text="Start now.", return_key="ops_spawn:" + item.id)
+        lease = c.Effect(id=store._id(c.Effect), object_id=item.id, operation="brief", status="claimed",
+                         lease_owner="operator", lease_until=clocktime.now() + timedelta(minutes=5))
+        store.claim(lease)
+        assert store.finish(lease, "done", message["id"])
+    return item, job
+
+
+def test_paused_team_holds_delayed_brief_confirmation_until_resume(world):  # noqa: F811
+    ids, seat = setup_team(world)
+    item, job = _pending_spawn(world, ids, seat, "L3")
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    change(world, "pause")
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert item.id in store._state.pending_briefs
+        assert store.get(c.Item, item.id).delivery_status == "pending"
+        assert store.get(c.Assignment, job.id).status == "sent"
+    change(world, "resume")
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert not store._state.pending_briefs
+        assert store.get(c.Item, item.id).delivery_status == "delivered"
+        assert store.get(c.Assignment, job.id).status == "started"
+
+
+def test_delayed_brief_for_stale_session_retires_item_without_starting_assignment(world):  # noqa: F811
+    import json
+    from backend.db import ViewStore
+
+    ids, seat = setup_team(world)
+    item, job = _pending_spawn(world, ids, seat, "L4")
+    assert msgledger.inbox(world.data_root, ATLAS)["unread"]
+    meta_path = world.data_root / "projects" / "app" / "chats" / ATLAS / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["session_ref"] = "Other"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    chats = ViewStore(world.data_root, build=False)
+    world.captured_agents = world.agents = chats.captured_agents
+    delivery.retry(world)
+    with Store.open(world.data_root, "operator", world) as store:
+        assert not store._state.pending_briefs
+        assert store.get(c.Item, item.id).delivery_status == "delivered"
+        assert store.get(c.Assignment, job.id).status == "sent"
