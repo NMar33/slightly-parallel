@@ -57,7 +57,8 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(spawn.roles.msgdeliver, "chat_meta",
                         lambda *_: {"agent_id": VEGA, "session_ref": "session-Vega"})
     monkeypatch.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: True})
-    monkeypatch.setattr(spawn.access, "member", lambda *_: {"session_ref": "session-Atlas"})
+    monkeypatch.setattr(spawn.access, "member",
+                        lambda _, agent="", *__: {"session_ref": "session-Vega" if agent == VEGA else "session-Atlas"})
     monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": repo})
     with Store.open(root, "operator", write=True) as s:
         team = s.add(c.Team, "team", name="Atlas", projects=["app"])
@@ -923,7 +924,8 @@ def test_zero_config_worktree_auto_enables_registry_and_defaults(tmp_path, monke
     monkeypatch.setattr(spawn.roles.msgdeliver, "chat_meta",
                         lambda *_: {"agent_id": VEGA, "session_ref": "session-Vega"})
     monkeypatch.setattr(app_settings, "load", lambda _: {agent_roles.SETTING: True, "terminal.agent": "codex"})
-    monkeypatch.setattr(spawn.access, "member", lambda *_: {"session_ref": "session-Atlas"})
+    monkeypatch.setattr(spawn.access, "member",
+                        lambda _, agent="", *__: {"session_ref": "session-Vega" if agent == VEGA else "session-Atlas"})
     monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": repo})
     monkeypatch.setattr(spawn_terminal, "launchable", lambda name: name in ("claude-code", "codex"))
     cli = CLI()

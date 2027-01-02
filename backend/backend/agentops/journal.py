@@ -79,6 +79,7 @@ class Fold:
         self.seat_notices = {}
         self.outgoing = {}      # messages a committed command still owes, by their return key
         self.work_notices = {}
+        self.sent_work_notices = {}
         self.pending_briefs = {}
         self.work_jobs = {}
         self.notified = set()
@@ -148,6 +149,10 @@ class Fold:
                     for item, (_, seat) in list(self.pending_briefs.items()):
                         if seat == key:
                             del self.pending_briefs[item]
+                    for job_id in list(self.sent_work_notices):
+                        raw_job = self.latest.get("Assignment", {}).get(job_id)
+                        if raw_job and decode(raw_job).get("participation_id") == key:
+                            del self.sent_work_notices[job_id]
                 session = record["agent_id"], record.get("session_ref")
                 hub = record["hub_id"]
                 if version == 1 or (why == "workspace" and record.get("workspace_id")):
@@ -162,9 +167,28 @@ class Fold:
                 if version == 1:
                     self.work_jobs.setdefault(record["work_id"], []).append(key)
                 self.announce(record, why, actor)
-            elif kind == "Work" and why == "revised":
-                for job in self.work_jobs.get(key, ()):
-                    self.announce(decode(self.latest["Assignment"][job]), why, actor, version)
+                if record["status"] in ("started", "waiting", "completed", "cancelled"):
+                    self.sent_work_notices.pop(key, None)
+                elif record["status"] == "accepted" and key in self.sent_work_notices:
+                    remaining = [(n, t) for n, t in self.sent_work_notices[key] if t == "started"]
+                    if remaining:
+                        self.sent_work_notices[key] = remaining
+                    else:
+                        del self.sent_work_notices[key]
+            elif kind == "Work":
+                if why == "revised":
+                    for job in self.work_jobs.get(key, ()):
+                        self.announce(decode(self.latest["Assignment"][job]), why, actor, version)
+                if record.get("status") != "open":
+                    for job in self.work_jobs.get(key, ()):
+                        self.sent_work_notices.pop(job, None)
+            elif kind == "Team" and record.get("status") == "archived":
+                for job_id in list(self.sent_work_notices):
+                    raw_job = self.latest.get("Assignment", {}).get(job_id)
+                    raw_seat = raw_job and self.latest.get("Participation", {}).get(decode(raw_job)["participation_id"])
+                    raw_hub = raw_seat and self.latest.get("Hub", {}).get(decode(raw_seat)["hub_id"])
+                    if raw_hub and decode(raw_hub).get("team_id") == key:
+                        del self.sent_work_notices[job_id]
             elif kind == "Observation" and record["fact"] == "expiry_due":
                 notice = record["notification_key"]
                 group = expiry_notice(notice)
@@ -195,6 +219,16 @@ class Fold:
                 elif (not self.outgoing.pop(notice, None) and not self.expiry_notices.pop(notice, None) and not self.scan_notices.pop(notice, None)
                       and not self.seat_notices.pop(notice, None)):
                     self.notified.add(notice)
+                if (record["fact"] == "notice_recorded" and about
+                        and about[0] in ("assigned", "handover", "go")
+                        and (raw_job := self.latest.get("Assignment", {}).get(about[1]))):
+                    current_job = decode(raw_job)
+                    target = "started" if (about[0] == "go" or current_job.get("go_at")) else "accepted"
+                    if current_job["status"] in UNTOLD and not (
+                            target == "accepted" and current_job["status"] == "accepted"):
+                        entries = self.sent_work_notices.setdefault(about[1], [])
+                        if (notice, target) not in entries:
+                            entries.append((notice, target))
             elif kind == "Observation" and why == ENABLED:
                 enabled[record["external_id"]] = key
             elif kind == "Observation" and record["fact"] == "coordinator_returned":
