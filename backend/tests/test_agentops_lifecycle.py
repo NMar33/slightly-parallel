@@ -7,6 +7,7 @@ from backend import msgledger
 from backend.agentops import commands, delivery, snapshot
 from backend.agentops import contract as c
 from backend.agentops.store import Store
+from tests.agentops_agent import AgentOps
 from tests.test_agentops_commands import page  # noqa: F401
 from tests.test_agentops_org import ATLAS, NOVA, world  # noqa: F401
 from tests.test_agentops_requests import REV, call, prepare, setup_team
@@ -378,7 +379,7 @@ def test_mcp_surrender(page, world, monkeypatch):  # noqa: F811
     with Store.open(world.data_root, "operator", world, write=True) as store:
         place = store.add(c.Workspace, "place", project="app", directory="Vega", writer_id=ATLAS, owned=["Sol"])
         store.edit(store.get(c.Participation, seat), "place", workspace_id=place.id)
-    translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    translator = AgentOps(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
     args = {"action": "stop_writer", "slot": seat, "expected_version": 1, "request_id": "stop"}
@@ -389,7 +390,7 @@ def test_mcp_surrender(page, world, monkeypatch):  # noqa: F811
     app_settings.save(world.data_root, {agent_roles.SETTING: False})
     translator.schema = page.get("/api/schema").json()
     names = {t["name"] for t in translator._tool_definitions()}
-    assert {"ops_read", "ops_resource"} <= names and "ops_graph" not in names
+    assert {"team_status", "team_control"} <= names and "team_spawn" not in names
     own, = translator.call("ops_read", {})["objects"]
     assert own == {"type": "Workspace", "id": place.id, "version": 1, "participation_id": seat, "writer_id": ATLAS}
     args["expected_cursor"] = translator.call("ops_read", {})["cursor"]

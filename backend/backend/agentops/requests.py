@@ -240,13 +240,17 @@ def receiving_place(store, project, source, data):
         return pool.address(store, project, store.get(c.Request, data["request"]).to_hub)
     if data.get("type_id") not in (None, "", "review"):
         raise HTTPException(422, "Choose a target hub")
-    critics = [hub for hub in store.all(c.Hub)
-               if hub.team_id == source.team_id and hub.id != source.id and criticizes(store, project, hub)]
+    critics = critics_of(store, project, source)
     if not critics:
         raise HTTPException(422, reasons.text("critic_missing"))
     if len(critics) > 1:
         raise HTTPException(422, reasons.text("critic_choose", names=", ".join(sorted(hub.name for hub in critics))))
     return pool.address(store, project, critics[0].id)
+
+
+def critics_of(store, project, source):
+    return [hub for hub in store.all(c.Hub)
+            if hub.team_id == source.team_id and hub.id != source.id and criticizes(store, project, hub)]
 
 
 def criticizes(store, project, hub):
@@ -415,6 +419,11 @@ def resubmit_action(candidate, key, status):
     return c.Actions(blocked={"resubmit": block})
 
 
+def is_review(request):
+    """A review decides about a commit. A consultation is answered and decides nothing."""
+    return request.rules.purpose == "review"
+
+
 def with_findings(attempts):
     return {a.request_id for a in attempts if a.status == "closed" and a.outcome == "changes"}
 
@@ -425,12 +434,17 @@ def current_reviews(revisions, ordered):
     for request in ordered:
         if (revisions.get(request.work_id) and not revision_error(request.revision)
                 and revisions[request.work_id] == request.revision.model_dump(mode="json")):
-            reviews.setdefault(request.work_id, {})[request.to_hub] = request
+            known = reviews.setdefault(request.work_id, {})
+            if request.to_hub in known and is_review(known[request.to_hub]) and not is_review(request):
+                continue        # A question asked beside a review says nothing about it.
+            known[request.to_hub] = request
     return reviews
 
 
 def checks(required, results, findings):
     """Each hub's answer, and whether all the required ones passed. None without required hubs."""
+    if required:        # Only a review opens a gate. A question answered there leaves it pending on one.
+        results = {key: request for key, request in results.items() if is_review(request)}
     answers = {key: outcome(results.get(key), findings) for key in required or results}
     ready = all(key in results and answers[key] == expected(results[key]) for key in required) if required else None
     return answers, ready

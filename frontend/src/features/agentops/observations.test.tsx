@@ -3,6 +3,7 @@ import { afterEach, expect, it } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
 import { Observations } from './Observations'
 import { projectView } from './snapshot'
+import { seenHelpers } from './helperRecords'
 import type { Values } from './view'
 
 afterEach(cleanup)
@@ -39,4 +40,19 @@ it('shows linked CLI evidence separately from parent confirmation', () => {
   expect(screen.getByText(/Observed by CLI · Nova/)).toBeVisible()
   expect(screen.getByText(/Confirmed by parent/)).toBeVisible()
   expect(screen.queryByText('CLI data · Unknown')).toBeNull()
+})
+
+const seen = (source: string, external_id: string | null) => ({ ...observation, id: source + external_id, source, external_id })
+it.each([
+  ['nothing for a plan nobody confirmed', [], 'open', 0],
+  ['one for the word of the parent', [observation], 'open', 1],
+  ['the parent\'s two and the one the CLI repeats', [seen('parent', 'A'), seen('parent', 'B'), seen('cli', 'A')], 'open', 2],
+  ['one the CLI showed beside the parent\'s', [seen('parent', 'A'), seen('cli', 'C')], 'open', 2],
+  ['one for what has no ID', [seen('parent', null), seen('cli', null)], 'open', 1],
+  ['nothing once the work is over', [observation], 'completed', 0],
+])('counts helpers by what was seen: %s', (_, facts, status, count) => {
+  const objects = fixture.objects.map(row => row.id === job.work_id ? { ...row, status } : row)
+  const view = projectView({ ...fixture, objects: [...objects, intent, ...facts] } as never)
+  const member = view.teams[0]!.hubs.flatMap(h => h.members).find(m => m.seat?.id === parent.id)!
+  expect(seenHelpers(member.helpers!)).toBe(count)
 })

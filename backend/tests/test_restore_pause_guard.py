@@ -43,6 +43,7 @@ PAUSED_BACKGROUND_WRITERS: dict[tuple[str, str, str], tuple[str, ...]] = {
     ("backend/backend/routers/usage.py", "usage_limits_refresh", "Thread:codexlimits.poll"): ("write_gate",),
     ("backend/backend/toolwaits.py", "Collector.__init__", "Process:_collect"): ("pause_for_restore",),
     ("backend/backend/tablink.py", "meta_changed", "Thread:run"): ("write_gate",),
+    ("backend/backend/agentops/check_bot.py", "tick", "Thread:run"): ("write_gate",),
     ("backend/backend/example.py", "example.build", "Thread:run"): ("ready_for_restore",),
     # File watcher driving _watch_commands (easychat.adopt, sudolib.reconcile) and tablink.meta_changed
     ("backend/backend/watcher.py", "DebouncedHandler._schedule", "Timer:self._fire"): ("_write_gate",),

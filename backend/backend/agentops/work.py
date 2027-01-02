@@ -213,7 +213,4 @@ def notify(store, project):
 def directive(job, kind):
     if kind == "revision":
         return "Revised. Check it before you continue."
-    accept = job.status in c.UNTAKEN
-    if job.go_at:
-        return "Accept, then start now." if accept else "Start now."
-    return "Accept first, wait for go."
+    return "Start now." if job.go_at else "Wait for the coordinator's word before you start."

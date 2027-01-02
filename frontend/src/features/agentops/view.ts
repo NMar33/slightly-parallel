@@ -33,8 +33,21 @@ export interface TeamFacts {
 /** One observed fact. A null value is unknown: it must never read as good news. */
 export interface Fact<T> { value: T | null; source: string; at?: string | null }
 
+export type Zone = 'green' | 'yellow' | 'red'
+/** Above `green` the context is large, from `red` on it is due for a compact. */
+export interface ContextPolicy { green: number; red: number }
+/** The size of a chat's context after its last turn. The server decides the zone. */
+export interface ContextFact extends ContextPolicy {
+  tokens: number
+  zone: Zone
+  /** The provider's one-hour cache is gone: the next turn reads the whole context again. */
+  cache_cold: boolean
+  last_turn_at?: string | null
+}
+
 /** Participation.overview of the server. Free texts can be withheld, so each is optional. */
 export interface Overview {
+  context?: ContextFact | null
   last_event?: Fact<string>
   /** Present only past the server's own threshold. */
   quiet_s?: Fact<number>
@@ -83,6 +96,8 @@ export interface HubView {
   /** Connection types it takes one-time requests of. */
   inbound: string[]
   manager?: string
+  /** The command of a check that the server runs here. Such a place has no participants. */
+  argv?: string[]
   members: Member[]
   blocked?: string
   failures: { id: string; name: string; reason: string }[]
@@ -100,6 +115,7 @@ export interface ProjectSettings {
   scan_interval_minutes?: number
   escalation_minutes?: number
   base?: string | null
+  context_policy?: ContextPolicy | null
   /** Names the server suggests for a launch. Without one the names are typed. */
   branch_template?: string | null
   path_template?: string | null
@@ -111,6 +127,8 @@ export interface TeamView {
   status?: string
   launches: { id: string; items: LaunchItem[] }[]
   defaults: ModelChoice
+  /** The context limits in force for the team. The server fills in the project's. */
+  context?: ContextPolicy
   version: number
   id: string
   projects: string[]

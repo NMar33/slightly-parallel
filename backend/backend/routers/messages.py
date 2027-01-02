@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import re
 from secrets import compare_digest
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
@@ -72,13 +72,15 @@ class SendBody(InboxBody):
     request_id: object = None
     delivery: Delivery = "normal"
     team_id: str = ""
+    kind: Literal["chat", "task", "submit", "pass", "changes"] = "chat"
+    session_id: _MessageString = ""
 
 
 def _send_body(body: dict) -> SendBody:
     try:
         return SendBody.model_validate(body)
     except ValidationError:
-        raise HTTPException(422, "Invalid message delivery or team_id") from None
+        raise HTTPException(422, "Invalid message delivery, kind or team_id") from None
 
 
 def _inbox_body(body: dict) -> InboxBody:
@@ -88,13 +90,36 @@ def _inbox_body(body: dict) -> InboxBody:
 @router.post("/api/messages", status_code=201)
 def send(request: Request, response: Response, body: Annotated[SendBody, Depends(_send_body)]) -> dict[str, Any]:
     """``{to, text, reply_to?, agent_id?}`` — a message to a chat."""
+    from ..agentops import team_messages
+
+    sender, view = body.sender(), request.app.state.store
+    agent = is_agent(sender) and not programs.is_program(sender)
     try:
+        if body.kind != "chat":
+            if not agent:
+                raise HTTPException(403, "A message with a kind comes from a chat of the team")
+            return team_messages.run(view, sender, body.model_dump())
+        named = body.to.strip()
+        if agent and named and not team_messages.agent_like(named) and not programs.is_program(named):
+            body = body.model_copy(update={"to": team_messages.recipient(view, sender, named) or named})
         out = send_message(request, body)
         if out.get("existing"):
             response.status_code = 200
+        elif agent and (advice := _hint(view, sender, body.to.strip())):
+            out["hint"] = advice
         return out
     except msgledger.LedgerBusy as exc:
         raise _ledger_busy(exc) from exc
+
+
+def _hint(view: Any, sender: str, to: str) -> str:
+    """The message is sent. Nothing that goes wrong here may say otherwise."""
+    from ..agentops import team_messages
+
+    try:
+        return team_messages.hint(view, sender, to)
+    except (HTTPException, OSError, ValueError, KeyError):
+        return ""
 
 
 def send_message(request: Request, body: SendBody | dict, *, return_key: str = "") -> dict[str, Any]:

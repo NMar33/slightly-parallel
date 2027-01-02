@@ -15,6 +15,7 @@ from backend.agentops import delivery, lifecycle, mode, spawn
 from backend.agentops.store import Store
 from backend.agentops.workspace import git
 from backend.server import create_app, operator_cookie
+from tests.agentops_agent import AgentOps
 from tests.conftest import make_chat
 from tests.test_agentops_mirrors import focus, receive
 from tests.test_agentops_org import ATLAS, NOVA
@@ -80,7 +81,7 @@ def story(tmp_path, monkeypatch):
         return answer.json()
 
     def agent(actor, session, op, **body):
-        translator = mcp.Translator(_Api(e.client), cwd=str(root))
+        translator = AgentOps(_Api(e.client), cwd=str(root))
         monkeypatch.setattr(translator, "_ask_identity", lambda: {
             "agent_id": actor, "project": "app", "session_id": session, "identity_source": "thread"})
         return translator.call(op, body)
@@ -385,7 +386,7 @@ def test_off(story, monkeypatch):
         assert answer.status_code == 200, (path, answer.status_code)
     e.agent(ATLAS, "Atlas", "messages")
     names = {t["name"] for t in e.client.get("/api/schema").json()["tools"]}
-    assert "ops_graph" not in names and "ops_spawn" not in names
+    assert not [name for name in names if name.startswith(("ops_", "team_"))]
     off = e.http("ops_graph", status=409, name="Atlas")
     assert off["reason_code"] == "team_mode_off"
     assert opened == [], opened

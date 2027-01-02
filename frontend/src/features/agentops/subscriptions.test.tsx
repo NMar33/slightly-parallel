@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
 import { projectView } from './snapshot'
-import { TeamGraph } from './TeamGraph'
+import { Catalog } from './Catalog'
 import type { Values } from './view'
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
@@ -22,7 +22,7 @@ function mount(rows: object[], allowed = ['ops_graph']) {
     calls.push(body)
     return Response.json({ version: 2 })
   })
-  render(<QueryClientProvider client={new QueryClient()}><TeamGraph view={view} team={view.teams[0]!} open={() => {}} /></QueryClientProvider>)
+  render(<QueryClientProvider client={new QueryClient()}><Catalog section="roles" view={view} team={view.teams[0]!} /></QueryClientProvider>)
   return calls
 }
 const section = (count: number) => fireEvent.click(screen.getByText('Subscriptions · ' + count))

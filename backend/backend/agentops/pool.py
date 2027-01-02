@@ -152,6 +152,11 @@ def select(store, project, hub, line, *, exclude=None):
     past = [a for a in attempts if a.request_id in line]
     previous = max(past, key=lambda a: (a.round, a.assigned_at, a.id)).executor if past else None
     busy = load(store)
+    if hub.purpose == "review":
+        # A critic's own standing task is no review. Counted as one, it would keep every review away.
+        mine = {seat.id: seat.agent_id for seat in store.all(c.Participation) if seat.hub_id == hub.id and not seat.left_at}
+        busy.subtract(mine[j.participation_id] for j in store.all(c.Assignment)
+                      if j.status not in c.ENDED and j.participation_id in mine)
     options = []
     for p in eligible(store, project, hub):
         if p.availability != "available" or p.agent_id in (exclude or ()):
@@ -181,16 +186,26 @@ def reserve(store, request, project):
         if request.reason != "No available participant":
             store.edit(request, "queued", reason="No available participant")
         return None
-    completed = [r for r in line if r.status == "completed" and r.round]
-    order = creation_order(store)
-    last = max(completed, key=lambda r: order[r.id], default=None)
-    number = request.round or (1 + (last.round or 0) if last and last.reason not in ("pass", "answer") else 1)
+    last = last_round(store, request)
+    number = next_round(store, request)
     if request.rules.max_rounds and number > request.rules.max_rounds:
         store.edit(request, "escalated", status="escalated", round=last.round if last else None, reason="Round limit reached")
         return None
     store.edit(request, "assigned", round=number, status="assigned", reason=None)
     return store.add(c.Attempt, "reserved", request_id=request.id, executor=agent, round=number,
                      revision=request.revision, assigned_at=c.timestamp(), status="reserved")
+
+
+def last_round(store, request):
+    """The newest finished request of this kind for this work at this place."""
+    order = creation_order(store)
+    return max((r for r in store.all(c.Request) if r.work_id == request.work_id and r.to_hub == request.to_hub
+                and r.rules.purpose == request.rules.purpose and r.status == "completed" and r.round), key=lambda r: order[r.id], default=None)
+
+
+def next_round(store, request):
+    last = last_round(store, request)
+    return request.round or (1 + (last.round or 0) if last and last.reason not in ("pass", "answer") else 1)
 
 
 def creation_order(store):
@@ -217,6 +232,8 @@ def dispatch(store, project):
         attempt = active(store, request, tried)
         work = store.get(c.Work, request.work_id)
         target = store.get(c.Hub, request.to_hub)
+        if target.argv:     # A program holds it, nobody sits there: check_bot.py.
+            continue
         if attempt and not eligible(store, work.project, target, attempt.executor):
             if attempt.status in ("started", "waiting", "accepted"):
                 store.edit(request, "handover", status="handover", reason="Executor unavailable")
@@ -226,7 +243,7 @@ def dispatch(store, project):
     queued = (r for r in in_order(store) if r.status == "queued")
     for request in queued:
         work = store.get(c.Work, request.work_id)
-        if work.status != "open":
+        if work.status != "open" or store.get(c.Hub, request.to_hub).argv:
             continue
         try:
             reserve(store, request, work.project)

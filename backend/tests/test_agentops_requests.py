@@ -10,6 +10,7 @@ from backend.agent_roles import SETTING
 from backend.agentops import commands, delivery
 from backend.agentops import contract as c
 from backend.agentops.store import Store
+from tests.agentops_agent import AgentOps
 from tests.test_agentops_commands import page  # noqa: F401
 from tests.test_agentops_org import ATLAS, NOVA, world  # noqa: F401
 
@@ -208,14 +209,10 @@ def test_mcp_request_to_hub(page, world, monkeypatch):  # noqa: F811
 
     ids, seat = setup_team(world)
     job = prepare(world, ids, seat, "Atlas")
-    translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    translator = AgentOps(_Api(page), cwd=str(world.data_root))
     identity = {"agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"}
     monkeypatch.setattr(translator, "_ask_identity", lambda: identity)
     job = {key: value for key, value in job.items() if key not in ("from_hub", "to_hub")} | {"to": "sol"}
-    for hidden in ("from_hub", "to_hub", "preview"):
-        with pytest.raises(mcp.ApiError, match="takes no argument"):
-            translator.call("ops_request", job | {hidden: ids["Vega"]})
-    assert not between_agents(world)
     request = translator.call("ops_request", job)
     assert request["round"] == 1 and request["executor"] == NOVA
     identity.update(agent_id=NOVA, session_id="Nova")

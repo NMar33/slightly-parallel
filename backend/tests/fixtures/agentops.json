@@ -22,7 +22,8 @@
         "app"
       ],
       "status": "active",
-      "language": null
+      "language": null,
+      "context_policy": null
     },
     {
       "type": "Hub",
@@ -33,7 +34,10 @@
       "purpose": "coordinate",
       "manager_id": null,
       "role_ids": [],
-      "inbound": []
+      "inbound": [],
+      "context_policy": null,
+      "argv": null,
+      "timeout_s": null
     },
     {
       "type": "Participation",
@@ -163,7 +167,10 @@
       "purpose": "work",
       "manager_id": "aoh_00000002",
       "role_ids": [],
-      "inbound": []
+      "inbound": [],
+      "context_policy": null,
+      "argv": null,
+      "timeout_s": null
     },
     {
       "type": "Item",
@@ -324,7 +331,10 @@
       "purpose": "work",
       "manager_id": "aoh_00000002",
       "role_ids": [],
-      "inbound": []
+      "inbound": [],
+      "context_policy": null,
+      "argv": null,
+      "timeout_s": null
     },
     {
       "type": "Item",
@@ -488,7 +498,10 @@
       "purpose": "work",
       "manager_id": "aoh_00000002",
       "role_ids": [],
-      "inbound": []
+      "inbound": [],
+      "context_policy": null,
+      "argv": null,
+      "timeout_s": null
     },
     {
       "type": "Item",

@@ -43,7 +43,7 @@ def test_three_outcomes_and_retry(setup, monkeypatch):  # noqa: F811
     vega, nova, failed = result["items"]
     assert [vega["stage"], nova["stage"], failed["stage"]] == ["ready", "ready", "failed"]
     assert failed["error"] == "occupied" and failed["retry"]
-    assert "start now" in e.cli.briefs[0] and "wait for go" in e.cli.briefs[1]
+    assert "Start now" in e.cli.briefs[0] and "Wait for the coordinator" in e.cli.briefs[1]
     retry = body | {"retry": failed["id"], "expected_version": failed["version"], "request_id": "L8",
                     "items": [last | {"workspace": last["workspace"] | {"path": "Sirius"}}]}
     fixed = run(e, retry)

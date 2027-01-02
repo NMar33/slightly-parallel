@@ -39,7 +39,7 @@ def test_each_command_is_told_once(world):  # noqa: F811
     _, seat = setup_team(world)
     job = assign(world, seat)
     assert [who for who, _ in told(world)] == [ATLAS]
-    assert told(world)[0][1][0] == "Vega" and "wait for go" in line(job, told(world)[0][1])
+    assert told(world)[0][1][0] == "Vega" and "Wait for the coordinator" in line(job, told(world)[0][1])
     step(world, job, "accept", ATLAS)
     step(world, job, "go")
     assert len(told(world)) == 2 and line(job, told(world)[1][1]).endswith("Start now.")
@@ -66,7 +66,7 @@ def test_a_go_before_the_first_message_joins_it(world):  # noqa: F811
     assert not told(world)
     delivery.retry(world)
     delivery.retry(world)
-    assert len(told(world)) == 1 and line(job, told(world)[0][1]).endswith("Accept, then start now.")
+    assert len(told(world)) == 1 and line(job, told(world)[0][1]).endswith("Start now.")
 
 
 def test_an_early_accept_keeps_the_go(world):  # noqa: F811

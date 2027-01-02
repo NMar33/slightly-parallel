@@ -641,7 +641,7 @@ def _join_existing_team(
             view.data_root,
             project,
             agent_id,
-            f'You joined team "{team_title}" in project {project}. Call ops_read {{project: "{project}"}} to inspect team state.',
+            f'You joined team "{team_title}" in project {project}. Call team_status {{project: "{project}"}} to inspect team state.',
         )
     if flushed:
         delivery.flush(view, project)
@@ -758,7 +758,7 @@ def _apply_permission_toggles(
         view.data_root,
         project,
         agent_id,
-        f'Your permissions in project {project} were updated ({en_summary}). Call ops_read {{project: "{project}"}} to inspect active grants.',
+        f'Your permissions in project {project} were updated ({en_summary}). Call team_status {{project: "{project}"}} to inspect active grants.',
     )
     lines = _format_permissions_lines(after_operator, lang)
     summary = _permissions_summary(after_operator, lang)

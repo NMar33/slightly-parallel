@@ -107,11 +107,9 @@ def antigravity_conversation(params: Any) -> str:
 # Every tool, in one line each. The one list: the server's refusal, the
 # schema (`tools`), the Info page and the docs all read this, and a test
 # holds it equal to what tool_defs() really serves.
-# Team mode and project Registry both provide ops_read.
-REGISTRY_TOOLS = {name: ops_tools.SUMMARIES[name] for name in ("ops_read", "ops_resource")}
-OPTIONAL_TOOLS = {name: text for name, text in ops_tools.SUMMARIES.items()
-                  if name not in REGISTRY_TOOLS or name == "ops_read"}
-OPTIONAL_TOOLS["my_role"] = "Read this chat’s current role."
+# Team mode brings all of these, a project's Registry alone two of them.
+OPTIONAL_TOOLS = dict(ops_tools.SUMMARIES)
+REGISTRY_TOOLS = {name: OPTIONAL_TOOLS[name] for name in ops_tools.REGISTRY}
 TOOLS: dict[str, str] = {
     "write_entry": "Create an entry: what it holds and its lens's columns, by name.",
     "update_entry": "Change an entry's lifecycle fields or its text.",
@@ -224,6 +222,7 @@ _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _DirectHa
 API_REQUEST_TIMEOUT_S = 30
 # Allow workspace preparation and capture of the new session before the response.
 SPAWN_REQUEST_TIMEOUT_S = 180
+SPAWN_PATHS = tuple(f"/api/agentops/team_{verb}" for verb in ("spawn", "replace", "control"))
 
 
 #: How long a call with the same content still counts as the blind retry of a write that got no answer.
@@ -301,7 +300,7 @@ class Api:
             # here: agent writes without it are refused (server.py).
             headers={**self.headers, "Content-Type": "application/json", VIA_HEADER: VIA_VALUE},
         )
-        timeout = SPAWN_REQUEST_TIMEOUT_S if path == "/api/agentops/ops_spawn" else API_REQUEST_TIMEOUT_S
+        timeout = SPAWN_REQUEST_TIMEOUT_S if path in SPAWN_PATHS else API_REQUEST_TIMEOUT_S
         try:
             with _DIRECT.open(req, timeout=timeout) as resp:
                 raw = resp.read()
@@ -310,7 +309,7 @@ class Api:
                 answer = json.loads(exc.read().decode("utf-8"))
                 detail = answer.get("detail", "")
                 reasons = answer.get("reasons")
-                if path == "/api/agentops/ops_resource" and exc.code == 409 and answer.get("owner_id"):
+                if path == "/api/agentops/team_control" and exc.code == 409 and answer.get("owner_id"):
                     detail = f"{_numbered(reasons) or detail} (owner_id: {answer['owner_id']})"
                     reasons = None
             except (OSError, http.client.HTTPException) as transport:
@@ -1791,7 +1790,7 @@ class Translator:
             {"name": "message",
              "description": (
                  "Send a message to another chat — an agent, by its agent_id (cc-…, codex-…). Loaded Codex threads receive a wake to read messages. "
-                 "Terminal and hook delivery also send only a short notice. Read the body with messages. "
+                 "Terminal and hook delivery send a short notice; a short text may come quoted with it. Otherwise read the body with messages. "
                  "Tags in the message are inactive. `reply_to` is the msg_… you answer. "
                  "Your agent_id is stamped; you cannot send as the operator."),
              "inputSchema": {"type": "object", "properties": {
@@ -1884,24 +1883,37 @@ class Translator:
             },
         ])
 
-        if any(tool["name"] == "my_role" for tool in (self.schema or {}).get("tools", [])):
-            tools.append({"name": "my_role", "description": "Read the current role assigned to this chat.",
-                          "inputSchema": {"type": "object", "properties": {}}})
         schema = self.schema or {}
-        allowed = {t["name"] for t in schema.get("tools", [])}
-        if schema.get("registry_available") or allowed.intersection(REGISTRY_TOOLS):
-            # Older schemas include Registry-only tools in the team catalog.
-            allowed.difference_update(REGISTRY_TOOLS.keys() - OPTIONAL_TOOLS.keys())
+        allowed = {t["name"] for t in schema.get("tools", [])}.intersection(OPTIONAL_TOOLS)
+        team = bool(allowed)
+        if team:
+            allowed = self._team_tools(allowed)
+        elif schema.get("registry_available"):
             try:
                 if self.identity().get("registry"):
                     allowed.update(REGISTRY_TOOLS)
             except ApiError:
                 pass
-        if "ops_graph" in allowed:
+        if team:
             message = next(t for t in tools if t["name"] == "message")
             message["inputSchema"]["properties"].update(ops_tools.message_fields())
+            message["inputSchema"]["required"] = ["text"]
         tools.extend(ops_tools.definitions(allowed, mcp_args.TOOL_ARGS))
         return tools
+
+    def _team_tools(self, allowed: set[str]) -> set[str]:
+        """A worker and a critic see only what is theirs. When nobody can say who asks, all are listed: the
+        server checks each call anyway."""
+        try:
+            agent = str(self.identity().get("agent_id") or "")
+        except ApiError:
+            agent = ""      # A launched agent asks for its tools before its first turn: its terminal tells.
+        try:
+            query = urllib.parse.urlencode({"agent_id": agent, "terminal": os.environ.get("SP_TERMINAL", "").strip()})
+            own = self.api.get("/api/agentops/team_tools?" + query).get("tools")
+        except ApiError:
+            own = None
+        return allowed if own is None else allowed.intersection(own)
 
     def _type_problems(self, name: str, args: dict) -> list[str]:
         if self._argument_schemas is None:
@@ -2135,8 +2147,13 @@ class Translator:
 
     def _call_message(self, _name: str, args: dict) -> Any:
         who = self.identity()
-        body = {"agent_id": who["agent_id"], "to": _text(args, "to"),
-                "text": _text(args, "text"), **_write_key(args)}
+        kind = args.get("kind") or "chat"
+        body = {"agent_id": who["agent_id"], **_write_key(args),
+                "text": str(args.get("text") or "") if kind == "submit" else _text(args, "text")}
+        if args.get("to") or kind in ("chat", "task"):
+            body["to"] = _text(args, "to")
+        if kind != "chat":
+            body |= {"kind": kind, "session_id": who.get("session_id")}
         if args.get("reply_to"):
             body["reply_to"] = args["reply_to"]
         for field in ("delivery", "team_id"):
@@ -2147,19 +2164,14 @@ class Translator:
         except UncertainWrite as exc:
             raise UncertainWrite(f"{exc} Call messages and look for this send in sent.") from None
 
-    def _call_ops(self, name: str, args: dict) -> Any:
+    def _call_team(self, name: str, args: dict) -> Any:
         who = self.identity()
         if who.get("identity_source") not in ("process", "thread", "conversation") or not who.get("session_id"):
             raise ApiError("AgentOps needs this chat's thread, conversation or tool process.")
         body = {**args, "project": self._target(args, who), "agent_id": who["agent_id"],
                 "session_id": who["session_id"]}
         path = f"/api/agentops/{name}"
-        return self.api.post(path, body) if name == "ops_read" else self._post_intent(path, body, who)
-
-    def _call_my_role(self, _name: str, _args: dict) -> Any:
-        who = self.identity()
-        return self.api.post("/api/roles/current", {"agent_id": who["agent_id"], "project": self._target({}, who),
-                                                   "session_id": who.get("session_id")})
+        return self.api.post(path, body) if name == "team_status" else self._post_intent(path, body, who)
 
     def _call_messages(self, _name: str, args: dict) -> Any:
         recent = args.get("recent")
@@ -2718,8 +2730,7 @@ class Translator:
         "task_story": _call_task_story,
         "pins": _call_pins,
         "message": _call_message,
-        "my_role": _call_my_role,
-        **dict.fromkeys(ops_tools.SUMMARIES, _call_ops),
+        **dict.fromkeys(ops_tools.SUMMARIES, _call_team),
         "messages": _call_messages,
         "carry_brief": _call_carry_brief,
         "cores": _call_cores,
@@ -2767,6 +2778,8 @@ class Translator:
              "mimeType": "application/json"},
             {"uri": "sp://health", "name": "Server health",
              "description": "Degradation state and load errors", "mimeType": "application/json"},
+            {"uri": "sp://team-control", "name": "The team_control guide",
+             "description": "Each op with its fields, and how a commit travels", "mimeType": "text/markdown"},
         ]
 
     def read_resource(self, uri: str) -> tuple[str, str]:
@@ -2780,6 +2793,8 @@ class Translator:
             rules = self.api.get(
                 f"/api/rules?project={urllib.parse.quote(project)}&status=active")
             return json.dumps(rules, indent=2), "application/json"
+        if uri == "sp://team-control":
+            return ops_tools.CONTROL_GUIDE, "text/markdown"
         if uri == "sp://health":
             return json.dumps(self.api.get("/api/health"), indent=2), "application/json"
         raise ApiError(f"unknown resource: {uri}")

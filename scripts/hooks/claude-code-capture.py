@@ -804,6 +804,8 @@ def main() -> int:
             else shared.HOOK_STOP_LOCK_TIMEOUT_S
         )
         cap = TurnCapture(args.data_root, args.project, agent, lock_timeout_s=lock_timeout_s)
+        if event == "UserPromptSubmit":
+            cap.message_room = msgs.BODY_LIMIT
         if event == "SessionStart":
             source = payload.get("source")
             if args.tool in ("claude-code", "codex") and session_id and not other_thread:

@@ -4,11 +4,12 @@ import json
 import pytest
 from fastapi import HTTPException
 
-from backend import app_settings, mcp, mcp_args
+from backend import app_settings, mcp_args
 from backend.agent_roles import SETTING
 from backend.agentops import contract as c, pool, roles, slots, tools
 from backend.agentops.slots import Named
 from backend.agentops.store import Store
+from tests.agentops_agent import AgentOps
 from tests.test_agentops_commands import page, post  # noqa: F401
 from tests.test_agentops_org import ATLAS, NOVA, world  # noqa: F401
 from tests.test_agentops_requests import REV, call
@@ -149,7 +150,7 @@ def test_agents_are_shown_places_and_no_machinery(page, world, team, monkeypatch
     for name in tools.SUMMARIES:
         assert not hidden & mcp_args.TOOL_ARGS[name], name
         assert ("preview" in mcp_args.TOOL_ARGS[name]) == (name in ("ops_spawn", "ops_replace", "ops_team")), name
-    translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    translator = AgentOps(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
         "agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"})
     made = translator.call("ops_work", {"action": "create", "to": "worker-1", "goal": "Search", "request_id": "work"})

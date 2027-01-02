@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from backend import app_settings, mcp
 from backend.agent_roles import SETTING
 from backend.server import create_app, operator_cookie
+from tests.agentops_agent import AgentOps
 from tests.test_agentops_org import ATLAS, NOVA, world  # noqa: F401
 
 
@@ -146,7 +147,7 @@ def test_mcp_grants_and_stale_tools(page, world, monkeypatch):  # noqa: F811
 
     root = world.data_root
     app_settings.save(root, {SETTING: True})
-    translator = mcp.Translator(_Api(page), cwd=str(root))
+    translator = AgentOps(_Api(page), cwd=str(root))
     who = {"agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"}
     monkeypatch.setattr(translator, "_ask_identity", lambda: who)
     with pytest.raises(mcp.ApiError):
@@ -336,7 +337,7 @@ def test_mcp_scoped_catalog(page, world, monkeypatch):  # noqa: F811
 
     root = world.data_root
     app_settings.save(root, {SETTING: True})
-    translator = mcp.Translator(_Api(page), cwd=str(root))
+    translator = AgentOps(_Api(page), cwd=str(root))
     who = {"agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"}
     monkeypatch.setattr(translator, "_ask_identity", lambda: who)
     with pytest.raises(mcp.ApiError):
@@ -398,7 +399,7 @@ def test_environment_receipts(page, world, monkeypatch):  # noqa: F811
     from tests.test_codex_identity import _Api
 
     root = world.data_root
-    translator = mcp.Translator(_Api(page), cwd=str(root))
+    translator = AgentOps(_Api(page), cwd=str(root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
     args = {"action": "register", "kind": "environment", "address": "Sol", "purpose": "Vega",
@@ -406,8 +407,8 @@ def test_environment_receipts(page, world, monkeypatch):  # noqa: F811
     assert post(page, "ops_resource", "off", to=ATLAS, **args).status_code == 409
     assert post(page, "ops_config", "enable", settings={"registry": True}).is_success
     translator.schema = page.get("/api/schema").json()
-    schema = next(t["inputSchema"] for t in translator._tool_definitions() if t["name"] == "ops_resource")
-    assert "register" in schema["properties"]["action"]["enum"]
+    schema = next(t["inputSchema"] for t in translator._tool_definitions() if t["name"] == "team_control")
+    assert "resource" in schema["properties"]["op"]["enum"]
     assert schema["properties"]["expires_at"]["type"] == ["string", "null"]
     assert post(page, "ops_resource", "extra", to=ATLAS, resource_id="Nova", **args).status_code == 422
     for expiry in (12, "2030-01-01T01:02:03"):
@@ -455,14 +456,14 @@ def test_visible_registry_owner_in_mcp_error(monkeypatch):
 
     monkeypatch.setattr(mcp._DIRECT, "open", conflict)
     with pytest.raises(mcp.ApiError, match=f"owner_id: {ATLAS}"):
-        mcp.Api("http://127.0.0.1").post("/api/agentops/ops_resource", {})
+        mcp.Api("http://127.0.0.1").post("/api/agentops/team_control", {})
 
 
 def test_registry_lifetime_routes(page, world, monkeypatch):  # noqa: F811
     from tests.test_codex_identity import _Api
 
     assert post(page, "ops_config", "enable", settings={"registry": True}).is_success
-    translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    translator = AgentOps(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
     translator.schema = page.get("/api/schema").json()
@@ -608,7 +609,7 @@ def test_registry_snapshot(page, world, monkeypatch):  # noqa: F811
     from tests.test_codex_identity import _Api
 
     assert post(page, "ops_config", "enable", settings={"registry": True}).is_success
-    translator = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    translator = AgentOps(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(translator, "_ask_identity", lambda: {
         "agent_id": NOVA, "project": "app", "session_id": "Nova", "identity_source": "thread", "registry": True})
     translator.schema = page.get("/api/schema").json()
@@ -703,7 +704,7 @@ def test_create_branch_route(page, world, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(termlib, "registered_project_dirs", lambda _: {"app": repo})
     app_settings.save(world.data_root, {SETTING: True})
     assert post(page, "ops_config", "enable", settings={"registry": True, "base": "trunk"}).is_success
-    client = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    client = AgentOps(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(client, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
     fields = {"action": "create_branch", "purpose": "Search", "expires_at": None}
@@ -748,7 +749,7 @@ def test_register_existing_route(page, world, tmp_path, monkeypatch):  # noqa: F
     app_settings.save(world.data_root, {SETTING: True})
     assert post(page, "ops_config", "enable", settings={
         "registry": True, "scan_roots": [str(trees)], "scan_interval_minutes": 0}).is_success
-    client = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    client = AgentOps(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(client, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread", "registry": True})
     common = {"action": "register", "purpose": "Search", "expires_at": None}

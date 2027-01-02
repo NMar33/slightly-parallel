@@ -57,6 +57,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
+from uuid import uuid4
 
 from . import ultralog
 from .agentops.freeze import replacing, socket_delivery
@@ -2075,6 +2076,33 @@ def _ping_one(root: Path, path: Path, clock: Callable[[], datetime], seconds: in
                 draftdelivery.keep_for_automatic_restore(root, sid, moved)
             if sent is not True:
                 termlib.tmux(root, "delete-buffer", "-b", buf)
+
+
+def type_command(data_root: Path, agent: str, text: str) -> tuple[bool | None, str]:
+    """Type one line into the chat's idle, empty terminal and press Enter. (sent, why not): None when nobody can
+    say whether it went. No draft is moved for it: whoever asked is told and asks again."""
+    sid = _codex_terminal(data_root, agent) if agent.startswith("codex-") else terminal_of(data_root, agent)
+    if not re.fullmatch(r"t[0-9a-f]{8}", sid):
+        return False, WHY_NO_TERMINAL
+    buf = "sp-command-" + uuid4().hex[:8]
+    try:
+        with acquire_flock(termlib.delivery_lock(data_root, sid), timeout_s=0):
+            current, pinned, why = _check(data_root, agent, idle_only=True)
+            if current != sid or pinned is None:
+                return False, why or WHY_WORKING
+            if termlib.tmux(data_root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
+                return False, WHY_BUSY
+            sent: bool | None = None
+            try:
+                sent, why = _submit_checked(data_root, sid, pinned, agent, buf, idle_only=True)
+                return sent, why
+            finally:
+                if sent is not True:
+                    termlib.tmux(data_root, "delete-buffer", "-b", buf)
+    except FileSafetyError:
+        return False, WHY_BUSY
+    except termlib.TmuxError as exc:
+        return None, str(exc)
 
 
 @ultralog.measured("loop", "pings")

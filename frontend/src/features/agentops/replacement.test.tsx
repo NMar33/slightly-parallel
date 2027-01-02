@@ -81,7 +81,7 @@ it('does not guess missing membership or reveal a hidden successor', () => {
 it('labels the same participant on the graph and in the work table', () => {
   const view = projectView({ ...fixture, agents: fixture.agents.map(a => a.name === 'Atlas' ? { ...a, replacement } : a) })
   render(<QueryClientProvider client={client()}><TeamGraph team={view.teams[0]} view={view} open={vi.fn()} /></QueryClientProvider>)
-  expect(within(screen.getByRole('table', { name: 'Who works where' })).getByText('replaced → Vega')).toBeVisible()
+  expect(within(screen.getByRole('table', { name: 'Who works where' })).getByText(/replaced → Vega/)).toBeVisible()
   expect(within(document.querySelector('[data-hierarchy]')!).getByText('replaced → Vega')).toBeVisible()
 })
 

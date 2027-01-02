@@ -125,11 +125,14 @@ it('keeps the active screen and manual layout through two team views of one sess
     fireEvent.click(graph())
     const panel = within(screen.getByRole('region', { name: team.name }))
     expect(panel.getByRole('table', { name: 'Who works where' })).toBeVisible()
-    expect(panel.getAllByText('started').length).toBeGreaterThan(0)
-    expect(panel.getAllByText('waiting').length).toBeGreaterThan(0)
-    fireEvent.click(panel.getByText(/Launch failed/))
-    expect(panel.getByText(/Path occupied/)).toBeVisible()
-    fireEvent.click(panel.getAllByRole('button', { name: 'Atlas' })[0]!)
+    expect(panel.getAllByText('Waiting').length).toBeGreaterThan(0)
+    fireEvent.click(panel.getByText('Launch failed'))
+    expect(screen.getByText(/Path occupied/)).toBeVisible()
+    // Escape closes the inspector and leaves the graph under it.
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByText(/Path occupied/)).toBeNull()
+    expect(screen.getByRole('region', { name: team.name })).toBeVisible()
+    fireEvent.click(within(panel.getByRole('table')).getByRole('button', { name: 'Atlas' }))
     choose('Group')
     expect(screen.getByRole('button', { name: 'Vega' })).toHaveAttribute('aria-expanded', 'false')
     expect(localStorage.getItem('sp-aqua-tab-order')).toBe('{"p:app":["nova","atlas"]}')
@@ -157,6 +160,30 @@ it('projects a permitted terminal from a second project without changing the ses
     expect(screen.getByTestId('nova')).toBeVisible()
     fireEvent.click(screen.getByRole('radio', { name: 'Group' }))
     expect(screen.queryByRole('tab', { name: /Atlas/ })).toBeNull()
+  } finally {
+    routes['/api/terminal/sessions'] = previous
+  }
+})
+
+it('gives an archived team no tab beside the active one of the same name, and keeps its terminal', async () => {
+  const live = projectView(fixture).teams[0]!
+  const member = live.hubs.flatMap(h => h.members).find(m => m.name === 'Atlas')!
+  const old = fixture.objects.find(o => o.type === 'Team')!
+  const seat = fixture.objects.find(o => o.type === 'Participation' && o.agent_id === member.id)!
+  const hub = fixture.objects.find(o => o.id === seat.hub_id)!
+  const previous = routes['/api/terminal/sessions']
+  routes['/api/terminal/sessions'] = { sessions: [{ ...atlas, id: member.terminal, agent_id: member.id, group: '' }, nova], counts: {} }
+  try {
+    // Atlas sits only in the archived team; the active one has the same name.
+    terminal({ ...fixture, objects: [
+      ...fixture.objects.filter(o => o !== seat),
+      { ...old, id: 'old', status: 'archived' }, { ...hub, id: 'old-hub', team_id: 'old' }, { ...seat, id: 'old-seat', hub_id: 'old-hub' },
+    ] as typeof fixture.objects })
+    expect(await screen.findAllByRole('tab', { name: 'Team graph: ' + live.name })).toHaveLength(1)
+    fireEvent.click(screen.getByRole('radio', { name: 'Team' }))
+    expect(screen.getAllByRole('tab', { name: 'Team graph: ' + live.name })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: live.name })).toHaveLength(1)
+    expect(screen.getByRole('tab', { name: /Atlas/ })).toBeVisible()
   } finally {
     routes['/api/terminal/sessions'] = previous
   }

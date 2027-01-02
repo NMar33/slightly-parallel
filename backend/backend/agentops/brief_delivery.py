@@ -50,5 +50,8 @@ def record(view, confirmed):
 def mark(store, item):
     job = store.find(c.Assignment, item.assignment_id) if item.assignment_id else None
     if job and job.status == "sent" and job.participation_id == item.participation_id:
-        store.edit(job, c.DELIVERED, status="delivered")
+        # Nobody accepts a task by hand any more: an agent that has one and may start has started.
+        now = c.timestamp()
+        store.edit(job, c.DELIVERED, **({"status": "started", "accepted_at": now, "started_at": now} if job.go_at
+                                        else {"status": "delivered"}))
     return store.edit(item, "brief", delivery_status="delivered")

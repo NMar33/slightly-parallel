@@ -47,18 +47,18 @@ async function openSettings(tab?: string) {
   if (tab) await click(tab, 'radio')
 }
 async function access() {
-  await openSettings('Roles')
+  await openSettings('Roles & checks')
   await click('Atlas')
 }
 
-it('hides the 6-tab header and opens Registry/Settings via the Settings button when team mode is off', async () => {
+it('offers only the environments in Settings while team mode is off', async () => {
   const { commands, reads } = mount(false)
   await waitFor(() => expect(screen.getByRole('switch', { name: 'Team mode' })).toBeEnabled())
-  expect(screen.queryByRole('radio', { name: 'Roles' })).toBeNull()
+  expect(screen.queryByRole('radio', { name: 'Roles & checks' })).toBeNull()
   expect(reads).not.toHaveBeenCalled()
-  await openSettings('Settings')
+  await openSettings()
   expect(await screen.findByText(/No scan performed/)).toBeVisible()
-  await click('Registry')
+  await click('Registry settings')
   await click('Registry', 'switch')
   await click('Save changes')
   await waitFor(() => expect(commands).toHaveLength(1))
@@ -69,7 +69,7 @@ it('hides the 6-tab header and opens Registry/Settings via the Settings button w
 
 it('saves role template edits and restores the original directly without preview', async () => {
   const { commands } = mount()
-  await openSettings('Roles')
+  await openSettings('Roles & checks')
   fireEvent.click((await screen.findAllByRole('button', { name: 'Edit role' }))[0]!)
   fireEvent.change(screen.getByLabelText('Internal reviewers'), { target: { value: '0' } })
   await click('Off', 'radio')
@@ -134,7 +134,7 @@ it('revokes an existing grant directly in one click', async () => {
 
 it('saves project model defaults directly and shows the server-selected launch source', async () => {
   const { commands } = mount()
-  await openSettings('Models and tiers')
+  await openSettings('Models & context')
   await click('Project · app')
   fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'Vega' } })
   await click('Save changes')
@@ -148,8 +148,8 @@ it('saves project model defaults directly and shows the server-selected launch s
 it('saves a zero scan interval and escalation delay directly with team mode off', async () => {
   const change = { scan_interval_minutes: 0, escalation_minutes: 15 }
   const { commands } = mount(false)
-  await openSettings('Settings')
-  await click('Registry')
+  await openSettings()
+  await click('Registry settings')
   await click('Registry', 'switch')
   expect(screen.getByText(/Skip temporary files/)).toBeVisible()
   const interval = screen.getByLabelText('Scan interval (minutes)')
@@ -177,7 +177,7 @@ it('shows the authorized Registry without a team inside the Settings modal', asy
   })
   await waitFor(() => expect(screen.getByRole('switch', { name: 'Team mode' })).toBeEnabled())
   expect(reads).not.toHaveBeenCalled()
-  await openSettings('Registry')
+  await openSettings()
   expect(await screen.findByText('Needs review')).toBeVisible()
   expect(screen.getByText(/Partial scan/)).toHaveTextContent('Scan errors · 2')
   expect(screen.getByText('3')).toBeVisible()
@@ -203,7 +203,7 @@ it('checks the project only on request, separating candidates from missing resou
         kind: 'directory', address: 'Astra', discrepancy: 'missing', created_at: expiry }],
   })
   await waitFor(() => expect(screen.getByRole('switch', { name: 'Team mode' })).toBeEnabled())
-  await openSettings('Registry')
+  await openSettings()
   const candidates = await screen.findByRole('table', { name: 'Unregistered resources' })
   expect(candidates).toHaveTextContent('Sirius')
   expect(candidates).toHaveTextContent('Nova')
@@ -214,4 +214,18 @@ it('checks the project only on request, separating candidates from missing resou
   await waitFor(() => expect(commands).toHaveLength(1))
   expect(commands[0]).toMatchObject({ project: 'app', action: 'scan' })
   expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' })).toBeVisible()
+})
+
+it('gathers every setting under three tabs', async () => {
+  mount(true, { objects: [settings, role, { type: 'ConnectionType', id: 'review', version: 1, purpose: 'Review' },
+    { type: 'Team', id: 'team', version: 1, name: 'Orion', projects: ['app'], status: 'active' }], actions: { team: { allowed: ['ops_graph'], blocked: {} } } })
+  await openSettings()
+  const tabs = within(await screen.findByRole('radiogroup', { name: 'Settings' }))
+  expect(tabs.getAllByRole('radio').map(tab => tab.textContent)).toEqual(['Models & context', 'Roles & checks', 'Environments (Advanced)'])
+  const dialog = within(screen.getByRole('dialog'))
+  for (const text of ['Default model', 'Tiers', 'Context limits']) expect(dialog.getByText(text)).toBeVisible()
+  await click('Roles & checks', 'radio')
+  for (const text of ['Create role', 'Connection types', 'Create connection type', 'Subscriptions · 0']) expect(dialog.getByText(text)).toBeVisible()
+  await click('Environments (Advanced)', 'radio')
+  for (const text of ['Registry settings', /^Creation roots/, /^Scan roots/, /^Base revision/]) expect(dialog.getByText(text)).toBeVisible()
 })

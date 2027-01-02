@@ -752,7 +752,7 @@ async def _message_loop(app: FastAPI) -> None:
     @ultralog.measured("loop", "agentops_deliveries")
     def deliver_agentops(_root: Path) -> None:
         from .agentops.delivery import retry
-        retry(app.state.store)
+        retry(app.state.store, app.state.run_background_write)
 
     while True:
         delay = MESSAGE_TICK_SECONDS
@@ -1074,8 +1074,7 @@ _MCP_WRITE_PATHS = (
     r"/api/notes/[^/]+/subscribe",
     r"/api/messages",
     r"/api/messages/inbox",
-    r"/api/roles/current",
-    r"/api/agentops/ops_(?:read|graph|access|work|request|result|spawn|team|intent|replace|resource)",
+    r"/api/agentops/team_(?:status|spawn|replace|control)",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/mark",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/context",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/observe",
@@ -1130,7 +1129,7 @@ def stamped_in_body(path: str, data: Any, *, via_mcp: bool = False) -> list[str]
     # there. The task, scan and architecture creates have routes of their
     # own and dropped the rest without a word.
     own = ("agent_id", "actor", *(("created_date", "created_time") if lens_create(path) else ()))
-    if via_mcp and (path.startswith("/api/agentops/") or path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply")):
+    if via_mcp and (path.startswith("/api/agentops/") or path in ("/api/messages", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply")):
         own += ("session_id",)  # The translator stamps the calling session.
     return sorted(k for k in data if k in mcp_args.STAMPED and k not in own and data[k] not in (None, ""))
 
@@ -1889,7 +1888,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_refusal(request: Request, exc: StarletteHTTPException) -> Response:
-        if request.url.path.startswith("/api/agentops/") and isinstance(exc.detail, (dict, str)):
+        if (request.url.path.startswith("/api/agentops/") or request.url.path == "/api/messages" and isinstance(exc.detail, dict)) \
+                and isinstance(exc.detail, (dict, str)):
             from .routers.agentops import refusal
             if (response := refusal(exc.status_code, exc.detail)) is not None:
                 return response

@@ -3,9 +3,10 @@ import json
 
 import pytest
 
-from backend import agent_roles, app_settings, mcp, termlib
+from backend import agent_roles, app_settings, termlib
 from backend.agentops import contract as c, spawn, workspace
 from backend.agentops.store import Store
+from tests.agentops_agent import AgentOps
 from tests.test_agentops_commands import page, post  # noqa: F401
 from tests.test_agentops_org import world  # noqa: F401
 from tests.test_codex_identity import _Api
@@ -164,7 +165,7 @@ def test_routes(page, world, monkeypatch):  # noqa: F811
     cli = CLI()
     cli.fail = "open"
     monkeypatch.setattr(spawn, "Terminal", lambda *_: cli)
-    client = mcp.Translator(_Api(page), cwd=str(root))
+    client = AgentOps(_Api(page), cwd=str(root))
     monkeypatch.setattr(client, "_ask_identity", lambda: {
         "agent_id": ATLAS, "project": "app", "session_id": "Atlas", "identity_source": "thread"})
     team = post(page, "ops_graph", "Atlas", name="Atlas", changes=[

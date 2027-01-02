@@ -933,14 +933,14 @@ def test_codex_tool_approvals_are_explicit_and_additive(client, config_paths, mo
     opt_in = dict(write_codex_tool_approvals=True)
     preview = integrate(dry_run=True, **opt_in)
     assert not config.exists()
-    assert '[mcp_servers.slightly-parallel.tools.ops_read]\napproval_mode = "approve"' in preview["content"]
+    assert '[mcp_servers.slightly-parallel.tools.team_status]\napproval_mode = "approve"' in preview["content"]
     assert integrate(**opt_in)["action"] == "created"
     assert tools() == {name: {"approval_mode": "approve"} for name in mcp_args.TOOL_ARGS}
     assert status()["tools_allowed"] is True and "mcp_table_kept" not in status()
     before = config.read_bytes()
     assert integrate(**opt_in)["action"] == "unchanged"
     assert config.read_bytes() == before
-    monkeypatch.setitem(mcp_args.TOOL_ARGS, "nova", mcp_args.TOOL_ARGS["ops_read"])
+    monkeypatch.setitem(mcp_args.TOOL_ARGS, "nova", mcp_args.TOOL_ARGS["team_status"])
     assert status()["tools_allowed"] is False
     integrate()
     integrate(write_codex_tool_approvals=False)
@@ -965,7 +965,7 @@ def test_codex_approvals_preserve_existing_decisions_and_other_servers(client, c
     server = config.read_bytes()
     assert b"approval_mode" not in server
     before = (server + b'[mcp_servers.slightly-parallel.tools.messages]\napproval_mode = "prompt" # Atlas\n'
-              b'[mcp_servers.sirius.tools.ops_read]\napproval_mode = "prompt"').replace(b"\n", b"\r\n")
+              b'[mcp_servers.sirius.tools.team_status]\napproval_mode = "prompt"').replace(b"\n", b"\r\n")
     config.write_bytes(before)
     integrate(write_codex_tool_approvals=False)
     assert config.read_bytes() == before
@@ -973,9 +973,9 @@ def test_codex_approvals_preserve_existing_decisions_and_other_servers(client, c
     after = config.read_bytes()
     assert after.startswith(before) and b"\n" not in after.replace(b"\r\n", b"")
     tables = tomllib.loads(after.decode())["mcp_servers"]
-    assert tables["sirius"]["tools"]["ops_read"]["approval_mode"] == "prompt"
+    assert tables["sirius"]["tools"]["team_status"]["approval_mode"] == "prompt"
     assert tables["slightly-parallel"]["tools"]["messages"]["approval_mode"] == "prompt"
-    assert tables["slightly-parallel"]["tools"]["ops_read"]["approval_mode"] == "approve"
+    assert tables["slightly-parallel"]["tools"]["team_status"]["approval_mode"] == "approve"
     assert client.get("/api/setup/info").json()["codex"]["tools_allowed"] is False
     integrate(write_codex_tool_approvals=True)
     assert config.read_bytes() == after

@@ -77,6 +77,7 @@ class Fold:
         self.reviews = {}
         self.expiry_notices = {}
         self.seat_notices = {}
+        self.outgoing = {}      # messages a committed command still owes, by their return key
         self.work_notices = {}
         self.pending_briefs = {}
         self.work_jobs = {}
@@ -184,12 +185,14 @@ class Fold:
             elif kind == "Observation" and record.get("scan_notice"):
                 for target in record["scan_notice"]["recipients"]:
                     self.scan_notices[f"ao:scan:{key}:{target}"] = (key, target)
+            elif kind == "Observation" and record.get("outgoing"):
+                self.outgoing[record["notification_key"]] = key
             elif kind == "Observation" and record["fact"] in ("notice_recorded", "notice_conflict", "scan_notice_skipped"):
                 notice = record["notification_key"]
                 about = work_notice(notice)
                 if about and self.work_notices.get(about[1]) == notice:
                     del self.work_notices[about[1]]
-                elif (not self.expiry_notices.pop(notice, None) and not self.scan_notices.pop(notice, None)
+                elif (not self.outgoing.pop(notice, None) and not self.expiry_notices.pop(notice, None) and not self.scan_notices.pop(notice, None)
                       and not self.seat_notices.pop(notice, None)):
                     self.notified.add(notice)
             elif kind == "Observation" and why == ENABLED:

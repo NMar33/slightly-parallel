@@ -50,7 +50,6 @@ from fastapi.testclient import TestClient
 from backend import keeplib, mcp
 from backend import server as _server
 from backend.agentops import tools as ops_tools
-from tests.test_agentops_requests import REV
 from tests.conftest import git_env, git_repo, make_chat
 from tests.test_membership_tools import A, PAGE, world  # noqa: F401 — the fixture
 
@@ -577,32 +576,13 @@ WALK: dict[str, Walk] = {
     # Not a write tool by the list, but it posts: it claims the day for the helper.
     "standup_material": (lambda x, n: {"date": f"2610-{(n % 28) + 1:02d}", "claim": True}, ()),
     "messages": (_messages, ()),
-    "my_role": (lambda x, n: {}, ()),
-    "ops_read": (lambda x, n: {}, ()),
-    "ops_resource": (lambda x, n: {"request_id": f"release{n}", "action": "stop_writer",
-                                   "slot": x.ids["writer"], "expected_version": 1}, ()),
-    "ops_intent": (lambda x, n: {"request_id": f"intent{n}", "work": x.ids["work"],
-                                 "purpose": "Review", "role": "critic", "round": 1}, ()),
-    "ops_team": (lambda x, n: {"request_id": f"pause{n}", "action": "pause",
-                               "team_id": x.ids["other"], "expected_version": 1}, ()),
-    "ops_replace": (lambda x, n: {"request_id": f"swap{n}", "to": B, "expected_version": 1,
-                                  "slot": x.ids["other_seat"]}, ()),
-    "ops_work": (lambda x, n: {"request_id": f"work{n}", "action": "create", "goal": "Vega",
-                               "to": "Atlas", "revision": REV}, (("revision",),)),
-    "ops_request": (lambda x, n: {"request_id": f"review{n}", "work": x.ids["work"],
-                                  "assignment": x.ids["assignment"], "expected_version": 1,
-                                  "to": "Sol",
-                                  "connection_id": x.ids["edge"], "revision": REV}, (("revision",),)),
-    "ops_result": (lambda x, n: {"request_id": f"accept{n}", "action": "accept", "round": 1,
-                                 "request": x.ids["request"], "attempt": x.ids["attempt"],
-                                 "revision": REV}, (("revision",),)),
-    "ops_graph": (lambda x, n: {"request_id": f"graph{n}", "name": "Atlas", "changes": [
-        {"op": "hub", "key": "Sol", "name": "Sol", "purpose": "work"}]}, (("changes", 0),)),
-    "ops_access": (lambda x, n: {"request_id": f"role{n}", "catalog": {"name": "Astra"}}, (("catalog",),)),
-    "ops_spawn": (lambda x, n: {"request_id": f"launch{n}", "team_id": x.ids["team"], "items": [
-        {"key": "Vega", "name": "Vega", "role_id": "worker", "hub_id": x.ids["hub"], "mode": "new",
-         "cli": "codex", "start": "wait", "workspace": {"type": "project"}}]},
-        (("items", 0), ("items", 0, "workspace"))),
+    "team_status": (lambda x, n: {}, ()),
+    "team_spawn": (lambda x, n: {"request_id": f"launch{n}", "team_id": x.ids["team"], "agents": [
+        {"name": "Lyra", "role": "critic", "cli": "codex", "goal": "Read"}]}, (("agents", 0),)),
+    "team_replace": (lambda x, n: {"request_id": f"swap{n}", "team_id": x.ids["team"], "slot": "Swap",
+                                   "model": "gpt-6-luna"}, ()),
+    "team_control": (lambda x, n: {"request_id": f"bounds{n}", "team_id": x.ids["team"], "op": "policy",
+                                   "context_green": 1000 + n, "context_red": 2000 + n}, ()),
     "chat_mark": (
         lambda x, n: {
             "mark": [{
@@ -659,7 +639,7 @@ def _cell(ctx: Ctx, tool: str, args: dict, value: str, before: dict[str, bytes])
 
 #: Matrix case labels and the MCP tools they call.
 WALKED = {
-    **{tool: tool for tool in (*_server._WRITE_TOOLS, *ops_tools.SUMMARIES, "standup_material", "my_role", "notes", "memory_context", "search")},
+    **{tool: tool for tool in (*_server._WRITE_TOOLS, *ops_tools.SUMMARIES, "standup_material", "notes", "memory_context", "search")},
     "core_attach message": "core_attach",
 }
 
@@ -679,13 +659,8 @@ def _mcp_rows(ctx: Ctx) -> tuple[dict[str, dict[str, str]], list[tuple[str, str,
         calls = len(ctx.tr.api.calls)
         result = ctx.tr.call(tool, args)
         wrote = _stored(ctx.root, before, "\0")[0]
-        if tool == "ops_read":
-            assert result["team_mode"] and not wrote
-        elif tool == "ops_request":
-            assert wrote and result["executor"] == A
-            ctx.ids.update(request=result["request"], attempt=result["attempt"])
-        elif tool == "my_role":
-            assert result["role"] == "critic" and not wrote
+        if tool == "team_status":
+            assert result["me"]["role"]["role"] == "critic" and not wrote
         elif tool == "notes":
             # The chat's read is kept in the server's memory, not on disk.
             assert result["id"] == args["id"] and not wrote
@@ -869,29 +844,9 @@ def _review_fixture(ctx):
     with Store.open(ctx.root, "operator", ctx.c.app.state.store, write=True) as store:
         seat, = store.all(c.Participation)
         store.add(c.ProjectSettings, "registry", project="ALPHA", registry=True)
-        place = store.add(c.Workspace, "ready", project="ALPHA", directory="Sol", writer_id=A, owned=["Vega"])
-        ctx.ids["writer"] = store.add(c.Participation, "join", hub_id=ctx.ids["hub"], agent_id=A,
-                                      session_ref=seat.session_ref, joined_at=c.timestamp(), workspace_id=place.id).id
         make_chat(ctx.root, "ALPHA", B, [("2026-11-20T10:00:00", "hello", "ok")], session_ref="Nova")
-        other = store.add(c.Team, "team", name="Sirius", projects=["ALPHA"])
-        hub = store.add(c.Hub, "hub", team_id=other.id, name="Astra", purpose="work")
-        other_seat = store.add(c.Participation, "joined", hub_id=hub.id, agent_id=A,
-                               session_ref=seat.session_ref, joined_at=c.timestamp())
-        ctx.ids["other"] = store.add(c.Team, "team", name="Nova", projects=["ALPHA"]).id
-        ctx.ids["other_seat"] = other_seat.id
-        review = store.add(c.Hub, "review", team_id=ctx.ids["team"], purpose="review", name="Sol")
-        store.add(c.Participation, "join", hub_id=review.id, agent_id=A, session_ref=seat.session_ref,
-                  availability="available", capacity=4, joined_at=c.timestamp())
-        work = store.add(c.Work, "work", project="ALPHA", goal="Vega", revision=REV)
-        job = store.add(c.Assignment, "start", work_id=work.id, participation_id=seat.id,
-                        start="go", status="started", started_at=c.timestamp())
-    graph = ctx.call("ops_graph", {"request_id": "route", "team_id": ctx.ids["team"], "expected_version": 1,
-        "changes": [{"op": "connection_type", "key": "rule", "rules": {
-            "purpose": "review", "sender_instruction": "Send revision", "receiver_instruction": "Read revision",
-            "expected_result": "Findings", "trigger": "manual", "max_rounds": 2, "escalation_hub_id": seat.hub_id}},
-            {"op": "connect", "key": "edge", "from_hub": seat.hub_id, "to_hub": review.id, "type_id": "rule"}]})
-    ctx.ids.update(seat=seat.id, lead=seat.hub_id, review=review.id, edge=graph["ids"]["edge"],
-                   work=work.id, assignment=job.id)
+        other = store.add(c.Hub, "hub", team_id=ctx.ids["team"], name="Swap", purpose="work", manager_id=seat.hub_id)
+        store.add(c.Participation, "joined", hub_id=other.id, agent_id=B, session_ref="Nova", joined_at=c.timestamp())
 
 
 def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F811
@@ -923,12 +878,12 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
     for action in ("register", "use", "stop_use", "extend", "release", "transfer"):
         fields = ({"kind": "environment", "address": "Vega", "purpose": "Atlas", "expires_at": None}
                   if action == "register" else {"resource_id": "Nova", "expected_version": 1})
-        body = {"action": action, "request_id": action, **fields}
+        body = {"op": "resource", "action": action, "request_id": action, **fields}
         with pytest.raises(mcp.ApiError):
-            ctx.call("ops_resource", {**body, "agent_id": B})
+            ctx.call("team_control", {**body, "agent_id": B})
         with pytest.raises(mcp.ApiError, match="403"):
             extra = {"extend": {"expires_at": None}, "release": {"reason": "Vega"}}.get(action, {"to": B})
-            ctx.call("ops_resource", {**body, **extra})
+            ctx.call("team_control", {**body, **extra})
     mcp_rows, posted = _mcp_rows(ctx)
     for tool in ops_tools.SUMMARIES:
         path = f"/api/agentops/{tool}"

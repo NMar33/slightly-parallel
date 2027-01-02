@@ -672,7 +672,7 @@ def test_messages(app, rows, monkeypatch):
     from backend.agentops import delivery
     done = []
     monkeypatch.setattr(notesubs, "flush_due_root", lambda _root, deadlines: done.append("notes"))
-    monkeypatch.setattr(delivery, "retry", lambda _view: done.append("agentops"))
+    monkeypatch.setattr(delivery, "retry", lambda _view, write_gate: done.append("agentops"))
     turn(monkeypatch, lambda: server._message_loop(app))
     assert done == ["notes", "agentops"]
     assert loops(rows) == {

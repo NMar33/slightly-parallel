@@ -201,16 +201,24 @@ def _break_s(cu: dict[str, Any], turn: int, lib: Any) -> float | None:
     return (b - a).total_seconds() if a is not None and b is not None else None
 
 
+def reported_window(lib: Any, data_root: Path, folder: Path) -> int | None:
+    """The context window the chat's status line reported, in tokens; None without a report."""
+    meta = lib.chat_meta(Path(folder))
+    state = lib.session_state(data_root, str(meta.get("tool") or "claude-code"), str(meta.get("session_ref") or ""))
+    ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
+    size = ctx.get("size")
+    if isinstance(size, bool) or not isinstance(size, (int, float)) or not 0 < size < float("inf"):
+        return None
+    return int(size)
+
+
 def context_window(lib: Any, data_root: Path, folder: Path, turns: dict[int, dict[str, Any]]) -> int:
     """The chat's context window in tokens: the size the status line reported
     for its session; without one, 1M when the chat's context already passed
     200k (only a 1M window holds that), else 200k."""
-    meta = lib.chat_meta(Path(folder))
-    state = lib.session_state(data_root, "claude-code", str(meta.get("session_ref") or ""))
-    ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
-    size = ctx.get("size")
-    if not isinstance(size, bool) and isinstance(size, (int, float)) and size == size and size > COMPACT_HEADROOM:
-        return int(size)
+    size = reported_window(lib, data_root, folder)
+    if size is not None and size > COMPACT_HEADROOM:
+        return size
     peak = max((lib._context_tokens(t) for t in turns.values()), default=0)
     return BIG_WINDOW if peak > SMALL_WINDOW else SMALL_WINDOW
 

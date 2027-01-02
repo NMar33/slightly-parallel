@@ -957,8 +957,21 @@ To export the current ledger, run `python3 sp.py export messages > export.csv`.
   recognized `Try "…"` placeholder count as empty. The placeholder's
   non-space characters must all be faint. Whitespace may use any styling.
   Other text keeps the notice waiting.
-  The inbox supplies the body. Answers `{message, delivered_via,
+  The typed line never holds the body. In Claude Code and Codex the prompt hook adds the
+  text of an agent's message, each line quoted, when the waiting texts fit in 6,000
+  characters, and the message counts as read. Otherwise the inbox supplies it. Answers `{message, delivered_via,
   typed, waiting}`.
+  With team mode on, `to` may name a place of the sender's own team, and `kind`
+  moves work. `chat` is the default. `task` gives the named place new work, started, and completes what it had
+  open; it needs the graph grant. `submit` takes the sender's open work and its copy's
+  HEAD: 409 for uncommitted changes, without a commit of its own, or while the
+  coordinator's decision is due. It asks the next place on the line: the checks of the
+  team, then the places its review routes name, else the one critic, else the
+  coordinator. `pass` and `changes` settle the sender's open review; `to` or `reply_to`
+  chooses one of several. An answer counts only after the review's message was read: 409 otherwise,
+  and for a `reply_to` whose review is over. `to` may be left out of these three. The answer holds
+  `kind`, `slot`, `status` and, for a commit, `branch`, `sha` and `round`. A plain message
+  sent while a review is open may bring a `hint`.
 - `POST /api/messages/inbox` — `{agent_id}` (the MCP tool `messages`): the
   chat's `unread` messages, marked read now, then its `recent` read ones
   and its newest outgoing messages in `sent` (`?recent=`, default 10 per list).
@@ -2964,12 +2977,9 @@ shape, as are `/api/prompts/{item_id}` and `/api/prompts/{key}`.
 The installation-wide Settings switch **Multi-agent development** defaults to off.
 With it enabled, an operator session can post `{"to":"<chat ID>","role":"task-manager"}`
 with `POST /api/roles/assign`. Assignment binds the full captured session reference to the chat and project. An operator can assign the role again to bind an older assignment that predates session references. A null role removes the assignment. The addressed notice
-refers the recipient to the `my_role` MCP tool. The translator resolves the caller through `whoami`, as it does for
-`write_entry` and `message`, and posts the stamped agent ID and home project
-with `POST /api/roles/current` on the MCP path. The assignment must match both.
+refers the recipient to the MCP tool `team_status`, whose `me` holds the caller's place, role and rights.
 Built-in role cards are public product text. This local trust model assumes
-processes on the machine respect MCP identity stamping. An unassigned chat
-or a disabled installation receives an empty object.
+processes on the machine respect MCP identity stamping. For an unassigned chat `me` has no role.
 
 The tool list reflects the setting when the MCP session opens. Each call checks the current setting, including calls from an already open session. Claude Code and Codex read the current role again when the chat resumes or its context is compacted. This works even when the MCP session opened with the switch off. The hook checks the project, chat and captured session before returning the role text. Role re-delivery for the Cursor and OpenCode adapters is outside this stage.
 
@@ -2981,6 +2991,40 @@ successor_id, optional successor_name and time (at) of a committed transfer.
 MCP returns only the caller and masks successors outside the project.
 A new participation or workspace assignment clears the previous replacement.
 
+
+Agents reach teams through four MCP tools and `message`. Each tool posts to its own route
+with the stamped agent ID and session; the routes named ops_ below are the page's.
+
+- `GET /api/agentops/team_tools?agent_id=&terminal=` answers `{tools}`: the team tools the
+  translator lists for one chat. A worker and a critic get team_status. Null means all four.
+- `POST /api/agentops/team_status` answers `{me, teams, slots, reviews, waits}` in brief, and
+  with `full: true` everything the caller may see under full. An agent's read only.
+- `POST /api/agentops/team_spawn` takes name, role, goal, model, reasoning and cli, or several
+  such objects in agents. The CLI follows from the model: a tier, a family, a CLI or a full
+  name. reasoning is fitted to the nearest level the CLI takes. A worker and a bug-hunter get
+  a Git copy, the others the project's folder. Places are linked to the team's one
+  critic. A caller with the graph grant and no team gets a team.
+- `POST /api/agentops/team_replace` takes slot and optionally model, reasoning, cli, goal and
+  force. It starts a fresh agent at the old one's last commit, hands over the open work and
+  reviews, then ends the old seat. A failed launch changes nothing: replaced is false.
+  Uncommitted changes or a running turn answer 409 without force.
+- `POST /api/agentops/team_control` takes op and its flat fields: stop, pool_add, join, route,
+  check_bot, manager, compact, policy, role, team, resource or help. The MCP resource
+  `sp://team-control` holds the fields of each. The page may send it too, with team_id.
+  `POST /api/agentops/ops_control` is the same route under the page's naming.
+
+policy sets context_green and context_red, in tokens, for a place, a team or, from the
+operator without team_id, the project. Each Team and ProjectSettings record in ops_read has
+`context_policy: {green, red}`, the bounds in force there (400,000 and 700,000 by default). With
+overview, each participant has `context: {tokens, green, red, zone, cache_cold, last_turn_at}`
+after its last recorded turn, or null without one. The bounds are for a window of a
+million tokens and shrink with a smaller window the status line reported. The coordinator gets one
+soft message when a place enters yellow or red, and again after a compaction or a replacement.
+
+check_bot keeps argv, a list run without a shell in a temporary folder that holds exactly the submitted commit, and timeout_s (600 by
+default, 3,600 at most). Exit code 0 passes. A command that does not start or runs out of time goes to the coordinator.
+
+Two live teams of a project cannot share a name, without regard to case: 409.
 
 The operator page calls `POST /api/agentops/ops_read` with `project` and optional
 `team_id`. It returns the project, `team_mode`, `registry`, version, event cursor,
@@ -3061,7 +3105,7 @@ reads include the caller's visible teams and assignments.
 For graph, access and Registry settings, pass `preview: true` to validate
 the same change on a read-only snapshot. The changes list gives the
 affected record type, temporary ID, resulting version, reason and fields
-under after. Agents have preview in ops_spawn, ops_replace and ops_team.
+under after. The MCP tools have no preview.
 Submit the original body without preview to commit. The
 server rechecks permissions and versions. A version conflict includes
 version and changed, an ordered list of change reasons.
@@ -3071,7 +3115,7 @@ launch preview and a workspace check may carry reason_code and reason_args, the 
 blocked action may also carry next_step_code and next_step_args. The codes are listed in
 backend/backend/agentops/reasons.py. code keeps its general meaning.
 
-Team mode adds three project commands to HTTP and MCP. Send a request_id
+Team mode adds three project commands for the page. Agents use `message` with a kind. Send a request_id
 for each command. Use preview to check changes without reserving a place.
 
 - `POST /api/agentops/ops_work` creates a job for the place named in to and a

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, expect, it, vi } from 'vitest'
 import fixture from '../../../../backend/tests/fixtures/agentops.json'
 import { Catalog } from './Catalog'
+import { inspectPair } from '../../test/agentopsInspector'
 import { projectView } from './snapshot'
 import { TeamGraph } from './TeamGraph'
 import type { Values } from './view'
@@ -16,7 +17,7 @@ const rule = { type: 'ConnectionType', id: 'review', version: 4, purpose: 'Revie
 const route = { type: 'Connection', id: 'route', version: 1, from_hub: atlas!.id, to_hub: vega!.id, type_id: 'review', type_version: 4, enabled: true }
 const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }))
 
-function mount(section: 'types' | 'graph', allowed = ['ops_graph', 'ops_request']) {
+function mount(section: 'roles' | 'graph', allowed = ['ops_graph', 'ops_request']) {
   const calls: Values[] = []
   const view = projectView({ ...fixture, objects: [...fixture.objects, rule, route], actions: { [team.id]: { allowed, blocked: {} } } } as never)
   vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
@@ -25,15 +26,15 @@ function mount(section: 'types' | 'graph', allowed = ['ops_graph', 'ops_request'
     return Response.json({ version: 2 })
   })
   render(<QueryClientProvider client={new QueryClient()}>
-    {section === 'types' ? <Catalog section="types" view={view} team={view.teams[0]} />
+    {section === 'roles' ? <Catalog section="roles" view={view} team={view.teams[0]} />
       : <TeamGraph view={view} team={view.teams[0]!} open={() => {}} />}
   </QueryClientProvider>)
   return calls
 }
 
 it('edits a connection type directly from its present rules', async () => {
-  const calls = mount('types')
-  fireEvent.click(screen.getByText('Review · Version 4'))
+  const calls = mount('roles')
+  fireEvent.click(screen.getByText('Review', { selector: 'summary' }))
   click('Edit connection type')
   expect(screen.queryByRole('radiogroup', { name: 'Action' })).toBeNull()
   expect(screen.getByText(/finish under the old ones/)).toBeVisible()
@@ -52,7 +53,7 @@ it('edits a connection type directly from its present rules', async () => {
 
 it('disconnects a route directly naming its ends', async () => {
   const calls = mount('graph')
-  fireEvent.click(screen.getAllByText('Review')[0]!)
+  inspectPair()
   click('Disconnect route')
   const dialog = within(screen.getByRole('dialog'))
   expect(dialog.getByText(`${atlas!.name} → ${vega!.name}`)).toBeVisible()
@@ -67,8 +68,9 @@ it('disconnects a route directly naming its ends', async () => {
 
 it('offers neither without the right to edit the graph', () => {
   mount('graph', ['ops_request'])
+  inspectPair()
   expect(screen.queryByRole('button', { name: 'Disconnect route' })).toBeNull()
   cleanup()
-  mount('types', [])
+  mount('roles', [])
   expect(screen.queryByRole('button', { name: 'Edit connection type' })).toBeNull()
 })

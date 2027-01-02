@@ -127,8 +127,8 @@ def test_project_needs_no_git_and_no_repeated_launch(setup):
     assert result["stage"] == "ready" and result["delivery_status"] == "delivered"
     assert e.run() == result and len(e.cli.opened) == 1
     assert e.cli.opened[0][1] == e.repo and not e.records(c.Resource)
-    assert "Accept, then start now" in e.cli.briefs[0]
-    assert e.records(c.Assignment)[0].started_at is None
+    assert "Start now" in e.cli.briefs[0]
+    assert e.records(c.Assignment)[0].status == "started"
     e.spec.update(start="wait")
     with pytest.raises(HTTPException) as error:
         e.run()
@@ -149,7 +149,7 @@ def test_failed_cli_then_wait_transfers_once(setup):
     assert result["stage"] == "ready" and e.run(**retry) == result
     assert {r.kind: (r.owner, r.version) for r in e.records(c.Resource)} == {
         "branch": (VEGA, 2), "worktree": (VEGA, 3)}
-    assert "wait for go" in e.cli.briefs[0]
+    assert "Wait for the coordinator" in e.cli.briefs[0]
     assert len(e.cli.opened) == len(e.cli.briefs) == 1
     assert e.records(c.Assignment)[0].status == "delivered"
     assert git(e.trees / "Vega", "symbolic-ref", "HEAD") == "refs/heads/feat/vega"
@@ -562,7 +562,7 @@ def test_delayed_brief_is_confirmed_without_resending(setup, monkeypatch, confir
     else:
         assert after.delivery_status == "delivered"
         assert not load(path).pending_briefs
-        assert assignment.status == ("accepted" if confirmation == "accept" else "delivered")
+        assert assignment.status == ("accepted" if confirmation == "accept" else "started")
     delivery.retry(e.view)
     assert e.records(c.Item) == [after] and e.records(c.Assignment) == [assignment]
     assert len(msgledger.read_rows(e.root)) == 1

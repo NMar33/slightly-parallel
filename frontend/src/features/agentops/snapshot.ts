@@ -4,6 +4,7 @@ import { graphData, groupBy, rowsByType, type AssignmentView } from './graphData
 import { useQuery, type QueryFunctionContext } from '@tanstack/react-query'
 import { answered, postJson } from '../../lib/getJson'
 import { useSettingsValues } from '../../lib/settings'
+import { readPolicy } from './contextFacts'
 import { helperRecords } from './helperRecords'
 import { nextStep, reasonText, type Advised, type Reasoned } from './reasons'
 import type { HubView, Job, Member, Overview, TeamFacts, ProjectView, ProjectSettings, ModelChoice, ModeEnabled, Values } from './view'
@@ -130,6 +131,7 @@ export function projectView(data: Snapshot): ProjectView {
       }))
       return {
         id, name: String(h.name), purpose: String(h.purpose), inbound: Array.isArray(h.inbound) ? h.inbound.map(String) : [], manager: word(h.manager_id),
+        argv: Array.isArray(h.argv) ? h.argv.map(String) : undefined,
         vacant: Array.isArray(h.vacant_seats) ? h.vacant_seats : [],
         members: members(id), blocked: blocked(id), failures,
       }
@@ -142,7 +144,7 @@ export function projectView(data: Snapshot): ProjectView {
       ...i, assignment: word(byId.get(i.assignment_id)?.status), untaken: byId.get(i.assignment_id)?.untaken === true,
     } as unknown as LaunchItem)) })).filter(l => l.items.length)
   const teams = rows('Team').filter(team => Array.isArray(team.projects) && team.projects.includes(project))
-    .map(team => ({ id: String(team.id), projects: (team.projects as unknown[]).map(String), version: Number(team.version), status: word(team.status), name: String(team.name), launches: launches(team.id), defaults: (team.model_defaults ?? {}) as ModelChoice, hubs: hubs(String(team.id)) }))
+    .map(team => ({ id: String(team.id), projects: (team.projects as unknown[]).map(String), version: Number(team.version), status: word(team.status), name: String(team.name), launches: launches(team.id), defaults: (team.model_defaults ?? {}) as ModelChoice, context: readPolicy(team.context_policy), hubs: hubs(String(team.id)) }))
   const roles = rows('Role').map(r => ({ id: String(r.id), name: String(r.name),
     builtin: r.builtin === true, fields: (r.fields ?? {}) as Values, version: Number(r.version) }))
   const agents = data.agents.map(a => {

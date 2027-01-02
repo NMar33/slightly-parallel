@@ -3,6 +3,7 @@ import pytest
 
 from backend import agent_roles, app_settings, mcp, msgledger
 from backend.agentops import spawn
+from tests.agentops_agent import AgentOps
 from tests.test_agentops_commands import page, post  # noqa: F401
 from tests.test_agentops_org import ATLAS, world  # noqa: F401
 from tests.test_codex_identity import _Api
@@ -16,7 +17,7 @@ def test_mcp_batch(page, world, monkeypatch):  # noqa: F811
         {"op": "hub", "key": "work", "purpose": "work", "name": "Vega", "manager_id": "lead"}]).json()
     grant, = [row["id"] for row in post(page, "ops_read", "grants").json()["objects"]
               if row["type"] == "Grant" and row["agent_id"] == ATLAS]
-    client = mcp.Translator(_Api(page), cwd=str(world.data_root))
+    client = AgentOps(_Api(page), cwd=str(world.data_root))
     monkeypatch.setattr(client, "_ask_identity", lambda: {
         "agent_id": ATLAS, "session_id": "Atlas", "project": "app", "identity_source": "thread"})
     monkeypatch.setattr(spawn.Runner, "prepare", lambda _: pytest.fail("Unexpected workspace operation"))

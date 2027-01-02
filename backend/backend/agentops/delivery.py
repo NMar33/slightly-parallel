@@ -143,7 +143,7 @@ def owed(store):
     from . import contract as c, lifecycle, pool, work
     from .preview import Preview
 
-    if (any(True for _ in work.pending(store, None)) or any(True for _ in lifecycle.notices(store, None))
+    if (store._state.outgoing or any(True for _ in work.pending(store, None)) or any(True for _ in lifecycle.notices(store, None))
             or any(True for _ in responses(store, None))
             or any(a.status == "reserved" for a in store.all(c.Attempt))):
         return True
@@ -169,9 +169,9 @@ def looking(view):
         yield store
 
 
-def retry(view):
+def retry(view, write_gate=None):
     """Use the existing SP message tick after a restart or a change in membership."""
-    from . import brief_delivery
+    from . import brief_delivery, check_bot, context_use
     from .mode import shown
     from .store import Store
 
@@ -181,9 +181,15 @@ def retry(view):
     with looking(view) as store:
         due = owed(store)
         confirmed = brief_delivery.confirmations(store)
+        # An idle round looks at the journal once. What it found decides whether anything opens it again.
+        places, told = context_use.places(store), store._state.notified
+        checks = check_bot.waiting(store)
     brief_delivery.record(view, confirmed)
     if due:
         flush(view, None)
+    context_use.notify(view, places, told)
+    if checks:
+        check_bot.tick(view, write_gate)
 
 
 def flush(view, project):
@@ -193,6 +199,7 @@ def flush(view, project):
     from . import lifecycle, pool, work as assignments
     from .mode import team_enabled
     from .store import Store
+    from .team_messages import described
 
     root = view.data_root
     if not team_enabled(root):
@@ -211,6 +218,7 @@ def flush(view, project):
     with memberships.locked(root), Store.open(root, "operator", view, write=True) as store:
         if not team_enabled(root):
             return
+        lifecycle.send_owed(store)
         lifecycle.notify(store, project)
         assignments.notify(store, project)
         if project is None:
@@ -230,9 +238,10 @@ def flush(view, project):
             key = PREFIX + attempt.id
             if not _current(root, key, attempt.executor):
                 continue
-            text = (f"{work.goal}\n{request.rules.receiver_instruction}\n"
-                    f"{request.rules.expected_result}\n{request.revision.model_dump_json()}\n"
-                    f"ops_result request={request.id} attempt={attempt.id} round={attempt.round}")
+            about = (described(request, work.goal, attempt.round) if request.passport
+                     else f"{work.goal}\n{request.revision.model_dump_json()}\nR{attempt.round}")
+            text = (f"{about}\n{request.rules.receiver_instruction}\n{request.rules.expected_result}\n"
+                    'Answer with message {kind: "pass" | "changes", text}.')
             message = msgledger.find_return(root, key)
             if message is None:
                 message, _ = msgledger.record(root, project=work.project, from_agent=request.author,
@@ -258,6 +267,9 @@ def responses(store, project):
     from .. import msgledger
     from . import access, pool
     from . import contract as c
+
+    from . import connections
+    from .team_messages import described
 
     root = store.view_store.data_root
     done = {e.operation for e in store.all(c.Effect) if e.status == "done"}
@@ -292,6 +304,9 @@ def responses(store, project):
             recipients.append(("response", c.Address(kind="hub", id=source.id), "normal"))
             if request.status == "escalated" and request.rules.escalation_hub_id:
                 recipients.append(("escalation", c.Address(kind="hub", id=request.rules.escalation_hub_id), "normal"))
+            if request.passport and passed.get(work.id) == request.id and (
+                    lead := connections.team_coordinator_hub(store, source.team_id)):
+                recipients.append(("accepted", c.Address(kind="hub", id=lead), "normal"))
             for sub in store.all(c.Subscription):
                 if (sub.enabled and created[sub.id] < finished.get(request.id, 0)
                         and project_id in sub.scope.projects and team.id in (sub.scope.team_ids or [])):
@@ -320,10 +335,23 @@ def responses(store, project):
                 target = seat.agent_id
             if not access.member(store.view_store, target, project_id):
                 continue
-            text = (f"{request.id} R{request.round} {request.status} {request.revision.model_dump_json()}\n"
-                    f"{last.outcome} {last.evidence or ''}\n" + "\n".join(last.findings))
+            # An answer sent as a message repeats its first line as the evidence.
+            said = last.findings if last.evidence in last.findings[:1] else [last.evidence or "", *last.findings]
+            if request.passport:
+                card = request.passport
+                text = (f"{last.outcome} · R{request.round} · {card.get('branch') or 'no branch'} · {card.get('sha')}\n"
+                        + "\n".join(said))
+                if request.status == "escalated":
+                    text += "\nThe last round is over. The coordinator decides what comes next."
+                if reason in ("accepted", "escalation"):
+                    text = f"{text}\n\n{described(request, work.goal)}"
+            else:
+                text = (f"{request.id} R{request.round} {request.status} {request.revision.model_dump_json()}\n"
+                        f"{last.outcome} {last.evidence or ''}\n" + "\n".join(last.findings))
             sender = request.author if last.outcome == "withdrawn" else last.executor
             body = f"{work.id}: all required reviews passed.\n{text}" if reason.endswith(":checks_passed") else text
+            if reason == "accepted":
+                body = f"Every check passed. Ready for you.\n{text}"
             if reason == "response" and not known:
                 body = f"{work.id}: nobody in {source.id} holds this assignment now.\n{text}"
             yield key, request, project_id, sender, target, body, how

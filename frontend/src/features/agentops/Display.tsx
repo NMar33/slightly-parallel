@@ -258,6 +258,15 @@ export function placeLabel(kind: unknown, count?: number) {
   if (kind === 'worktree' || kind === 'directory' || kind === 'existing') return label('workspace_' + kind)
 }
 
+/** The same in a word, where a whole row is one line: «worktree», «shared · 2». */
+export function shortKind(kind: unknown, count = 1) {
+  if (kind === 'project') return count > 1 ? tc('place', 'shared') + ' · ' + count : tc('place', 'project')
+  return kind === 'worktree' ? tc('place', 'worktree') : kind ? tc('place', 'folder') : undefined
+}
+
+export const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
+export const shortRef = (ref: string) => ref.replace(/^refs\/heads\//, '')
+
 export function Place({ value }: { value: unknown }) {
   const p = value as Values | undefined
   const kind = placeLabel(p?.type)
